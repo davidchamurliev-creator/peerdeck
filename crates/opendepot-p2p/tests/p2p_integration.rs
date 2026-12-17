@@ -1,0 +1,815 @@
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use chrono::{Duration as ChronoDuration, Utc};
+use ed25519_dalek::SigningKey;
+use mainline::Testnet;
+use opendepot_p2p::{
+    ContentEngine, DhtBep44Client, HttpsCatalogTransport, HybridCatalogSync, IrohDownloadProgress,
+    IrohNode, P2pError, RqbitEngine, compress_catalog, create_torrent_from_path,
+    decompress_catalog,
+};
+use opendepot_spec::{
+    Attestation, AttestationPayload, CatalogDocument, CatalogEntry, CatalogPayload, CheckRecord,
+    CriticalFile, CuratorKey, DEFAULT_DHT_SALT, DhtBep44Config, DhtCatalogPointer,
+    DistributionInfo, ExternalIds, GameMetadata, LaunchConfig, ManifestDocument, ManifestPayload,
+    QuorumPolicy, RevocationList, RevocationPayload, RootKey, SCHEMA_VERSION, SignatureEntry,
+    SourceDocument, SourcePayload, TransportsConfig, TrustSummary,
+};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+fn sample_bundle_documents(
+    dht_public_key_hex: String,
+    mirror_url: String,
+) -> (
+    SourceDocument,
+    RevocationList,
+    CatalogDocument,
+    ManifestDocument,
+) {
+    let now = Utc::now();
+    let expires_at = now + ChronoDuration::days(30);
+
+    let source = SourceDocument {
+        payload: SourcePayload {
+            schema_version: SCHEMA_VERSION,
+            source_id: "community-open-games".to_string(),
+            name: "Community Open Games".to_string(),
+            description: "Curated free and open source games".to_string(),
+            seq: 1,
+            expires_at,
+            quorum: QuorumPolicy {
+                manifest_required: 1,
+                revocation_required: 1,
+                catalog_required: 1,
+            },
+            root_keys: vec![RootKey {
+                key_id: "root-1".to_string(),
+                algorithm: "ed25519".to_string(),
+                public_key: dht_public_key_hex.clone(),
+            }],
+            curator_keys: vec![CuratorKey {
+                key_id: "curator-1".to_string(),
+                label: "Primary Curator".to_string(),
+                algorithm: "ed25519".to_string(),
+                public_key: dht_public_key_hex.clone(),
+            }],
+            transports: TransportsConfig {
+                https_mirrors: vec![mirror_url],
+                dht_bep44: Some(DhtBep44Config {
+                    public_key: dht_public_key_hex,
+                    salt: DEFAULT_DHT_SALT.to_string(),
+                }),
+                iroh_node_id: None,
+            },
+        },
+        signatures: vec![SignatureEntry {
+            key_id: "root-1".to_string(),
+            sig: "00".repeat(64),
+        }],
+    };
+
+    let revocations = RevocationList {
+        payload: RevocationPayload {
+            schema_version: SCHEMA_VERSION,
+            source_id: "community-open-games".to_string(),
+            seq: 1,
+            expires_at,
+            revoked_releases: vec![],
+            revoked_keys: vec![],
+        },
+        signatures: vec![SignatureEntry {
+            key_id: "root-1".to_string(),
+            sig: "11".repeat(64),
+        }],
+    };
+
+    let manifest = ManifestDocument {
+        payload: ManifestPayload {
+            schema_version: SCHEMA_VERSION,
+            source_id: "community-open-games".to_string(),
+            game_id: "open-arena".to_string(),
+            title: "Open Arena".to_string(),
+            version: "1.0.0".to_string(),
+            platform: "linux-x86_64".to_string(),
+            release_date: now,
+            metadata: GameMetadata {
+                summary: "Fast paced open source arena shooter".to_string(),
+                genres: vec!["fps".to_string(), "arena".to_string()],
+                license: "GPL-2.0".to_string(),
+                external_ids: ExternalIds::default(),
+                cover_url: None,
+            },
+            distribution: DistributionInfo {
+                protocol: "bittorrent".to_string(),
+                infohash_v1: Some("a".repeat(40)),
+                infohash_v2: None,
+                torrent_url: None,
+                magnet_uri: Some(format!("magnet:?xt=urn:btih:{}", "a".repeat(40))),
+                iroh_node_id: None,
+                web_seeds: vec![],
+                total_size_bytes: 1024,
+                critical_files: vec![CriticalFile {
+                    path: "bin/openarena".to_string(),
+                    sha256: "b".repeat(64),
+                }],
+            },
+            launch: LaunchConfig {
+                executable: "bin/openarena".to_string(),
+                args: vec![],
+                working_dir: ".".to_string(),
+                env: BTreeMap::new(),
+                prerequisites: vec![],
+                linux_compat: None,
+                save_paths: vec![],
+            },
+        },
+        attestations: vec![Attestation {
+            payload: AttestationPayload {
+                key_id: "curator-1".to_string(),
+                checked_at: now,
+                checks: vec![CheckRecord {
+                    tool: "sha256sum".to_string(),
+                    version: Some("1.0".to_string()),
+                    result: "clean".to_string(),
+                }],
+                notes: None,
+            },
+            sig: "22".repeat(64),
+        }],
+    };
+
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
+
+    let catalog = CatalogDocument {
+        payload: CatalogPayload {
+            schema_version: SCHEMA_VERSION,
+            source_id: "community-open-games".to_string(),
+            seq: 1,
+            expires_at,
+            entries: vec![CatalogEntry {
+                game_id: "open-arena".to_string(),
+                title: "Open Arena".to_string(),
+                version: "1.0.0".to_string(),
+                platform: "linux-x86_64".to_string(),
+                summary: "Fast paced open source arena shooter".to_string(),
+                genres: vec!["fps".to_string(), "arena".to_string()],
+                license: "GPL-2.0".to_string(),
+                cover_url: None,
+                total_size_bytes: 1024,
+                manifest_path: "manifests/open-arena.json".to_string(),
+                manifest_sha256,
+                trust_summary: TrustSummary {
+                    quorum_met: true,
+                    valid_attestations: 1,
+                    required_attestations: 1,
+                    revoked: false,
+                    curators: vec!["curator-1".to_string()],
+                },
+            }],
+        },
+        signatures: vec![SignatureEntry {
+            key_id: "curator-1".to_string(),
+            sig: "33".repeat(64),
+        }],
+    };
+
+    (source, revocations, catalog, manifest)
+}
+
+async fn serve_bundle_file(
+    State(root): State<Arc<PathBuf>>,
+    AxumPath(path): AxumPath<String>,
+) -> impl IntoResponse {
+    if path.contains("..") {
+        return (StatusCode::BAD_REQUEST, Vec::new()).into_response();
+    }
+    let full = root.join(path);
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, Vec::new()).into_response(),
+    }
+}
+
+#[test]
+fn catalog_zstd_roundtrip() {
+    let (_, _, catalog, _) =
+        sample_bundle_documents("aa".repeat(32), "https://mirror.local".to_string());
+    let compressed = compress_catalog(&catalog).unwrap();
+    let restored = decompress_catalog(&compressed).unwrap();
+    assert_eq!(restored, catalog);
+}
+
+#[test]
+fn local_bundle_dir_uncompressed_catalog() {
+    let dir = TempDir::new().unwrap();
+    let (source, _, catalog, manifest) =
+        sample_bundle_documents("cc".repeat(32), "https://mirror.local".to_string());
+
+    std::fs::create_dir_all(dir.path().join("manifests")).unwrap();
+    std::fs::write(
+        dir.path().join("source.json"),
+        serde_json::to_vec(&source).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("catalog.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("manifests").join("open-arena.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let bundle = HybridCatalogSync::fetch_from_local_bundle_dir(dir.path(), "local_disk").unwrap();
+    assert_eq!(bundle.transport_used, "local_disk");
+    assert_eq!(bundle.source, source);
+    assert!(bundle.revocations.is_none());
+    assert_eq!(bundle.catalog, catalog);
+    assert_eq!(
+        bundle.manifests,
+        vec![("manifests/open-arena.json".to_string(), manifest)]
+    );
+}
+
+#[test]
+fn dht_pointer_rejects_oversized_payload() {
+    let testnet = Testnet::builder(2).build().unwrap();
+    let client = DhtBep44Client::new_with_bootstrap(testnet.bootstrap.clone()).unwrap();
+    let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+    let oversized = DhtCatalogPointer {
+        v: SCHEMA_VERSION,
+        seq: 1,
+        ih: "a".repeat(1100),
+        src_sha: "b".repeat(64),
+    };
+    let err = client
+        .publish_catalog_pointer(&signing_key, DEFAULT_DHT_SALT, &oversized)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        opendepot_p2p::P2pError::DhtPayloadTooLarge { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_p2p_multi_file_transfer() {
+    let seed_temp = TempDir::new().unwrap();
+    let download_temp = TempDir::new().unwrap();
+    let engine_a_default = TempDir::new().unwrap();
+    let engine_b_default = TempDir::new().unwrap();
+
+    let nested_dir = seed_temp.path().join("assets");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+
+    let readme_bytes = b"OpenDepot P2P test payload text file\nsecond line\n".to_vec();
+    let binary_bytes: Vec<u8> = (0..65_537u32)
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+        .collect();
+    let config_bytes = br#"{"name":"sample","version":1}"#.to_vec();
+
+    std::fs::write(seed_temp.path().join("README.txt"), &readme_bytes).unwrap();
+    std::fs::write(nested_dir.join("game.bin"), &binary_bytes).unwrap();
+    std::fs::write(nested_dir.join("config.json"), &config_bytes).unwrap();
+
+    let expected_total = (readme_bytes.len() + binary_bytes.len() + config_bytes.len()) as u64;
+
+    let created = create_torrent_from_path(
+        seed_temp.path(),
+        Some("sample-game"),
+        &["https://mirror.example.com/sample-game/".to_string()],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(created.infohash_v1.len(), 40);
+    assert_eq!(created.total_size_bytes, expected_total);
+    assert!(
+        created
+            .magnet_uri
+            .starts_with(&format!("magnet:?xt=urn:btih:{}", created.infohash_v1))
+    );
+    assert!(created.magnet_uri.contains("&ws="));
+
+    let engine_a = RqbitEngine::new(engine_a_default.path().to_path_buf(), false, None)
+        .await
+        .unwrap();
+    let port_a = engine_a.listen_port().unwrap();
+    assert!(port_a > 0);
+
+    let seed_progress = engine_a
+        .add_torrent_bytes(
+            created.torrent_bytes.clone(),
+            seed_temp.path().to_path_buf(),
+            vec![],
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_progress.infohash, created.infohash_v1);
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        engine_a.wait_until_completed(&created.infohash_v1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let engine_b = RqbitEngine::new(engine_b_default.path().to_path_buf(), false, None)
+        .await
+        .unwrap();
+
+    let seeder_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port_a));
+    engine_b
+        .add_torrent_bytes(
+            created.torrent_bytes.clone(),
+            download_temp.path().to_path_buf(),
+            vec![seeder_addr],
+            true,
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        engine_b.wait_until_completed(&created.infohash_v1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(download_temp.path().join("README.txt")).unwrap(),
+        readme_bytes
+    );
+    assert_eq!(
+        std::fs::read(download_temp.path().join("assets").join("game.bin")).unwrap(),
+        binary_bytes
+    );
+    assert_eq!(
+        std::fs::read(download_temp.path().join("assets").join("config.json")).unwrap(),
+        config_bytes
+    );
+
+    let status_b = engine_b.status(&created.infohash_v1).await.unwrap().unwrap();
+    assert!(status_b.finished);
+    assert_eq!(status_b.downloaded_bytes, expected_total);
+    assert_eq!(status_b.total_bytes, expected_total);
+
+    let list_b = engine_b.list().await.unwrap();
+    assert_eq!(list_b.len(), 1);
+
+    engine_b.pause(&created.infohash_v1).await.unwrap();
+    let paused = engine_b.status(&created.infohash_v1).await.unwrap().unwrap();
+    assert_eq!(paused.state, "paused");
+
+    engine_b.resume(&created.infohash_v1).await.unwrap();
+    engine_b.remove(&created.infohash_v1, false).await.unwrap();
+    assert!(engine_b.status(&created.infohash_v1).await.unwrap().is_none());
+
+    engine_b.stop().await;
+    engine_a.stop().await;
+}
+
+#[test]
+fn local_bep44_dht_testnet_publish_and_update() {
+    let testnet = Testnet::builder(5).build().unwrap();
+
+    let publisher = DhtBep44Client::new_with_bootstrap(testnet.bootstrap.clone()).unwrap();
+    let reader = DhtBep44Client::new_with_bootstrap(testnet.bootstrap.clone()).unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let pub_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
+
+    let pointer_v1 = DhtCatalogPointer {
+        v: SCHEMA_VERSION,
+        seq: 1,
+        ih: "1111111111111111111111111111111111111111".to_string(),
+        src_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+    };
+
+    publisher
+        .publish_catalog_pointer(&signing_key, DEFAULT_DHT_SALT, &pointer_v1)
+        .unwrap();
+
+    let fetched_v1 = reader
+        .fetch_catalog_pointer(&pub_key_hex, DEFAULT_DHT_SALT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched_v1, pointer_v1);
+
+    let pointer_v2 = DhtCatalogPointer {
+        v: SCHEMA_VERSION,
+        seq: 2,
+        ih: "2222222222222222222222222222222222222222".to_string(),
+        src_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+    };
+
+    publisher
+        .publish_catalog_pointer(&signing_key, DEFAULT_DHT_SALT, &pointer_v2)
+        .unwrap();
+
+    let fetched_v2 = reader
+        .fetch_catalog_pointer(&pub_key_hex, DEFAULT_DHT_SALT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched_v2, pointer_v2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hybrid_sync_kill_the_server_fallback_to_dht_p2p() {
+    let bundle_dir = TempDir::new().unwrap();
+    let cache_https = TempDir::new().unwrap();
+    let cache_p2p = TempDir::new().unwrap();
+    let engine_a_default = TempDir::new().unwrap();
+    let engine_b_default = TempDir::new().unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+    let pub_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let mirror_url = format!("http://{http_addr}");
+
+    let (source, revocations, catalog, manifest) =
+        sample_bundle_documents(pub_key_hex.clone(), mirror_url.clone());
+
+    let source_bytes = serde_json::to_vec_pretty(&source).unwrap();
+    let revocations_bytes = serde_json::to_vec_pretty(&revocations).unwrap();
+    let catalog_zst_bytes = compress_catalog(&catalog).unwrap();
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+
+    std::fs::create_dir_all(bundle_dir.path().join("manifests")).unwrap();
+    std::fs::write(bundle_dir.path().join("source.json"), &source_bytes).unwrap();
+    std::fs::write(bundle_dir.path().join("revocations.json"), &revocations_bytes).unwrap();
+    std::fs::write(bundle_dir.path().join("catalog.json.zst"), &catalog_zst_bytes).unwrap();
+    std::fs::write(
+        bundle_dir.path().join("manifests").join("open-arena.json"),
+        &manifest_bytes,
+    )
+    .unwrap();
+
+    let root_state = Arc::new(bundle_dir.path().to_path_buf());
+    let app = Router::new()
+        .route("/{*path}", get(serve_bundle_file))
+        .with_state(root_state);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let https_bundle = HybridCatalogSync::sync_source(
+        std::slice::from_ref(&mirror_url),
+        None,
+        None,
+        None,
+        cache_https.path(),
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(https_bundle.transport_used, "https");
+    assert_eq!(https_bundle.source, source);
+    assert_eq!(https_bundle.revocations, Some(revocations.clone()));
+    assert_eq!(https_bundle.catalog, catalog);
+    assert_eq!(
+        https_bundle.manifests,
+        vec![("manifests/open-arena.json".to_string(), manifest.clone())]
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+
+    assert!(HttpsCatalogTransport::fetch_bundle(&mirror_url).await.is_err());
+
+    let bundle_torrent = create_torrent_from_path(bundle_dir.path(), Some("source-bundle"), &[])
+        .await
+        .unwrap();
+
+    let engine_a = RqbitEngine::new(engine_a_default.path().to_path_buf(), false, None)
+        .await
+        .unwrap();
+    let port_a = engine_a.listen_port().unwrap();
+
+    engine_a
+        .add_torrent_bytes(
+            bundle_torrent.torrent_bytes.clone(),
+            bundle_dir.path().to_path_buf(),
+            vec![],
+            true,
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        engine_a.wait_until_completed(&bundle_torrent.infohash_v1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let src_sha = hex::encode(Sha256::digest(&source_bytes));
+    let pointer = DhtCatalogPointer {
+        v: SCHEMA_VERSION,
+        seq: 1,
+        ih: bundle_torrent.infohash_v1.clone(),
+        src_sha,
+    };
+
+    let (testnet, reader) = tokio::task::spawn_blocking(move || {
+        let testnet = Testnet::builder(5).build().unwrap();
+        let publisher = DhtBep44Client::new_with_bootstrap(testnet.bootstrap.clone()).unwrap();
+        publisher
+            .publish_catalog_pointer(&signing_key, DEFAULT_DHT_SALT, &pointer)
+            .unwrap();
+        let reader = DhtBep44Client::new_with_bootstrap(testnet.bootstrap.clone()).unwrap();
+        (testnet, reader)
+    })
+    .await
+    .unwrap();
+
+    let dht_config = DhtBep44Config {
+        public_key: pub_key_hex,
+        salt: DEFAULT_DHT_SALT.to_string(),
+    };
+
+    let engine_b = RqbitEngine::new(engine_b_default.path().to_path_buf(), false, None)
+        .await
+        .unwrap();
+
+    let seeder_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port_a));
+
+    let p2p_bundle = tokio::time::timeout(
+        Duration::from_secs(30),
+        HybridCatalogSync::sync_source(
+            std::slice::from_ref(&mirror_url),
+            Some(&reader),
+            Some(&dht_config),
+            Some(&engine_b),
+            cache_p2p.path(),
+            &[seeder_addr],
+            false,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(p2p_bundle.transport_used, "dht_bep44_p2p");
+    assert_eq!(p2p_bundle.source, source);
+    assert_eq!(p2p_bundle.revocations, Some(revocations));
+    assert_eq!(p2p_bundle.catalog, catalog);
+    assert_eq!(
+        p2p_bundle.manifests,
+        vec![("manifests/open-arena.json".to_string(), manifest)]
+    );
+
+    drop(testnet);
+    engine_b.stop().await;
+    engine_a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_parse_node_id_and_secret_key_persistence() {
+    let key_dir = TempDir::new().unwrap();
+    let key_path = key_dir.path().join("node.key");
+
+    let node_first = IrohNode::start(Some(&key_path)).await.unwrap();
+    let first_id = node_first.node_id();
+    let share_code = node_first.share_code();
+    assert_eq!(share_code, format!("iroh:{first_id}"));
+    assert_eq!(IrohNode::parse_node_id(&first_id).unwrap(), first_id);
+    assert_eq!(IrohNode::parse_node_id(&share_code).unwrap(), first_id);
+    assert_eq!(
+        IrohNode::parse_node_id(&format!("opendepot://{first_id}")).unwrap(),
+        first_id
+    );
+    assert!(matches!(
+        IrohNode::parse_node_id("not-a-valid-node-id"),
+        Err(P2pError::InvalidIrohNodeId(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    node_first.shutdown().await;
+
+    let node_second = IrohNode::start_local(Some(&key_path)).await.unwrap();
+    assert_eq!(node_second.node_id(), first_id);
+    node_second.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_end_to_end_catalog_and_game_transfer_with_resume() {
+    let bundle_dir = TempDir::new().unwrap();
+    let shared_root = TempDir::new().unwrap();
+    let game_dir = shared_root.path().join("game_payload");
+    let dest_dir = TempDir::new().unwrap();
+
+    std::fs::write(shared_root.path().join("secret.txt"), b"do-not-leak").unwrap();
+
+    let provider = IrohNode::start_local(None).await.unwrap();
+    let client = IrohNode::start_local(None).await.unwrap();
+    client.add_peer_addr(provider.endpoint_addr());
+
+    let (source, revocations, catalog, manifest) =
+        sample_bundle_documents("dd".repeat(32), "https://mirror.local".to_string());
+
+    std::fs::create_dir_all(bundle_dir.path().join("manifests")).unwrap();
+    std::fs::write(
+        bundle_dir.path().join("source.json"),
+        serde_json::to_vec(&source).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("revocations.json"),
+        serde_json::to_vec(&revocations).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("catalog.json.zst"),
+        compress_catalog(&catalog).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("manifests").join("open-arena.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    provider
+        .set_catalog_source_dir(bundle_dir.path().to_path_buf())
+        .await;
+
+    let fetched_bundle = client
+        .fetch_catalog_bundle(&provider.share_code())
+        .await
+        .unwrap();
+    assert_eq!(fetched_bundle.transport_used, "iroh_quic");
+    assert_eq!(fetched_bundle.source, source);
+    assert_eq!(fetched_bundle.revocations, Some(revocations));
+    assert_eq!(fetched_bundle.catalog, catalog);
+    assert_eq!(
+        fetched_bundle.manifests,
+        vec![("manifests/open-arena.json".to_string(), manifest)]
+    );
+
+    let bin_dir = game_dir.join("bin");
+    let assets_dir = game_dir.join("assets").join("textures");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&assets_dir).unwrap();
+
+    let large_payload: Vec<u8> = (0..700_000u32)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xff) as u8)
+        .collect();
+    let medium_payload: Vec<u8> = (0..120_000u32)
+        .map(|i| ((i.wrapping_mul(53).wrapping_add(3)) & 0xff) as u8)
+        .collect();
+    let config_payload = br#"{"fullscreen":true,"vsync":true}"#.to_vec();
+    let empty_payload = Vec::<u8>::new();
+
+    std::fs::write(bin_dir.join("game.bin"), &large_payload).unwrap();
+    std::fs::write(assets_dir.join("atlas.dat"), &medium_payload).unwrap();
+    std::fs::write(game_dir.join("config.json"), &config_payload).unwrap();
+    std::fs::write(game_dir.join("empty.flag"), &empty_payload).unwrap();
+
+    let mut small_files = Vec::new();
+    for idx in 0..8usize {
+        let name = format!("chunk_{idx}.txt");
+        let content = format!("nested file content number {idx}\n").into_bytes();
+        std::fs::write(assets_dir.join(&name), &content).unwrap();
+        small_files.push((name, content));
+    }
+
+    provider
+        .register_shared_game("space-sim".to_string(), "2.1.0".to_string(), game_dir.clone())
+        .await;
+
+    std::fs::create_dir_all(dest_dir.path().join("bin")).unwrap();
+    std::fs::write(
+        dest_dir.path().join("bin").join("game.bin"),
+        &large_payload[..100_000],
+    )
+    .unwrap();
+    std::fs::write(dest_dir.path().join("config.json"), &config_payload).unwrap();
+
+    let expected_total: u64 = (large_payload.len()
+        + medium_payload.len()
+        + config_payload.len()
+        + empty_payload.len()
+        + small_files.iter().map(|(_, c)| c.len()).sum::<usize>())
+        as u64;
+
+    let progress_events = Arc::new(Mutex::new(Vec::<IrohDownloadProgress>::new()));
+    let progress_sink = progress_events.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let downloaded = client
+        .download_game(
+            &provider.share_code(),
+            "space-sim",
+            "2.1.0",
+            dest_dir.path(),
+            cancelled,
+            move |p| {
+                if let Ok(mut guard) = progress_sink.lock() {
+                    guard.push(p);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(downloaded, expected_total);
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("bin").join("game.bin")).unwrap(),
+        large_payload
+    );
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("assets").join("textures").join("atlas.dat")).unwrap(),
+        medium_payload
+    );
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("config.json")).unwrap(),
+        config_payload
+    );
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("empty.flag")).unwrap(),
+        empty_payload
+    );
+    for (name, content) in &small_files {
+        assert_eq!(
+            std::fs::read(dest_dir.path().join("assets").join("textures").join(name)).unwrap(),
+            *content
+        );
+    }
+
+    {
+        let events = progress_events.lock().unwrap();
+        assert!(!events.is_empty());
+        let last = events.last().unwrap();
+        assert_eq!(last.downloaded_bytes, expected_total);
+        assert_eq!(last.total_bytes, expected_total);
+        assert_eq!(last.completed_files, last.total_files);
+        assert_eq!(last.total_files, 12);
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(true));
+    assert!(cancel_flag.load(Ordering::SeqCst));
+    let cancel_res = client
+        .download_game(
+            &provider.share_code(),
+            "space-sim",
+            "2.1.0",
+            dest_dir.path(),
+            cancel_flag,
+            |_| {},
+        )
+        .await;
+    assert!(matches!(cancel_res, Err(P2pError::Cancelled)));
+
+    provider.unregister_shared_game("space-sim", "2.1.0").await;
+    let missing_res = client
+        .download_game(
+            &provider.share_code(),
+            "space-sim",
+            "2.1.0",
+            dest_dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await;
+    assert!(matches!(missing_res, Err(P2pError::Iroh(_))));
+
+    client.shutdown().await;
+    provider.shutdown().await;
+}

@@ -1,0 +1,139 @@
+name: Publish OpenDepot Source
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenDepot CLI
+        env:
+          OPENDEPOT_CLI_URL: ${{ vars.OPENDEPOT_CLI_URL }}
+          OPENDEPOT_REPO: ${{ vars.OPENDEPOT_REPO }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          if [ -n "${OPENDEPOT_CLI_URL}" ]; then
+            curl -fsSL "${OPENDEPOT_CLI_URL}" -o "$HOME/.local/bin/opendepot"
+            chmod +x "$HOME/.local/bin/opendepot"
+          elif [ -n "${OPENDEPOT_REPO}" ]; then
+            cargo install --git "${OPENDEPOT_REPO}" opendepot-cli --locked --root "$HOME/.local"
+          else
+            echo "Set OPENDEPOT_CLI_URL or OPENDEPOT_REPO repository variable" >&2
+            exit 1
+          fi
+
+      - name: Verify source integrity and signatures
+        run: opendepot verify --source-dir .
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenDepot CLI
+        env:
+          OPENDEPOT_CLI_URL: ${{ vars.OPENDEPOT_CLI_URL }}
+          OPENDEPOT_REPO: ${{ vars.OPENDEPOT_REPO }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          if [ -n "${OPENDEPOT_CLI_URL}" ]; then
+            curl -fsSL "${OPENDEPOT_CLI_URL}" -o "$HOME/.local/bin/opendepot"
+            chmod +x "$HOME/.local/bin/opendepot"
+          elif [ -n "${OPENDEPOT_REPO}" ]; then
+            cargo install --git "${OPENDEPOT_REPO}" opendepot-cli --locked --root "$HOME/.local"
+          else
+            echo "Set OPENDEPOT_CLI_URL or OPENDEPOT_REPO repository variable" >&2
+            exit 1
+          fi
+
+      - name: Build catalog and bundle torrent
+        id: build_catalog
+        env:
+          CURATOR_KEY_JSON: ${{ secrets.CURATOR_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/torrents
+          if [ -n "${CURATOR_KEY_JSON}" ]; then
+            KEY_FILE="$(mktemp)"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s' "${CURATOR_KEY_JSON}" > "$KEY_FILE"
+            BUILD_OUTPUT="$(opendepot catalog build --source-dir . --curator-key "$KEY_FILE" --out-bundle-torrent dist/torrents/catalog-bundle.torrent)"
+            printf '%s\n' "$BUILD_OUTPUT"
+            INFOHASH="$(printf '%s\n' "$BUILD_OUTPUT" | sed -n 's/^infohash_v1=//p' | head -n 1)"
+            echo "bundle_infohash=${INFOHASH}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Re-verify source before publishing
+        run: opendepot verify --source-dir .
+
+      - name: Assemble static site
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp source.json dist/source.json
+          cp revocations.json dist/revocations.json
+          cp catalog.json dist/catalog.json
+          cp catalog.json.zst dist/catalog.json.zst
+          if [ -d manifests ]; then
+            cp -R manifests dist/manifests
+          fi
+          if [ -d torrents ]; then
+            mkdir -p dist/torrents
+            cp -R torrents/. dist/torrents/
+          fi
+          touch dist/.nojekyll
+
+      - name: Publish catalog pointer to BitTorrent DHT
+        if: steps.build_catalog.outputs.bundle_infohash != ''
+        env:
+          DHT_KEY_JSON: ${{ secrets.DHT_KEY_JSON }}
+          BUNDLE_INFOHASH: ${{ steps.build_catalog.outputs.bundle_infohash }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DHT_KEY_JSON}" ]; then
+            DHT_KEY_FILE="$(mktemp)"
+            trap 'rm -f "$DHT_KEY_FILE"' EXIT
+            printf '%s' "${DHT_KEY_JSON}" > "$DHT_KEY_FILE"
+            opendepot publish-dht --source-dir . --dht-key "$DHT_KEY_FILE" --bundle-infohash "${BUNDLE_INFOHASH}"
+          fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

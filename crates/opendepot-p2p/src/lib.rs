@@ -1,0 +1,19 @@
+mod catalog;
+mod dht;
+mod engine;
+mod error;
+mod iroh_transport;
+mod sync;
+mod torrent;
+mod types;
+
+pub use catalog::{compress_catalog, decompress_catalog};
+pub use dht::DhtBep44Client;
+pub use engine::{ContentEngine, RqbitEngine};
+pub use error::P2pError;
+pub use iroh_transport::{
+    IrohDownloadProgress, IrohFileEntry, IrohNode, OPENDEPOT_IROH_ALPN,
+};
+pub use sync::{HttpsCatalogTransport, HybridCatalogSync};
+pub use torrent::create_torrent_from_path;
+pub use types::{CreatedTorrent, DownloadProgress, FetchedSourceBundle};

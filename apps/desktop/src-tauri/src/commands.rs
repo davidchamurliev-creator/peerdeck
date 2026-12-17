@@ -1,0 +1,1567 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use opendepot_p2p::{
+    ContentEngine, HttpsCatalogTransport, HybridCatalogSync, IrohDownloadProgress, IrohNode,
+    P2pError,
+};
+use opendepot_runner::{
+    RunnerError, launch_and_track_playtime, uninstall_game_dir, verify_installed_files,
+};
+use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, TrustStatus};
+use opendepot_store::{DownloadRecord, InstalledGameRecord};
+use opendepot_trust::evaluate_manifest;
+use tauri::{AppHandle, Manager, State};
+use tracing::{error, info, warn};
+
+use crate::local_host::{probe_lan_peers, scan_game_folder_blocking};
+use crate::models::{
+    AddLocalGameRequest, AppSettings, AttestationView, CatalogEntryView, DaemonStatus,
+    DownloadView, FolderScanResult, GameDetailView, InstalledGameView, LaunchResult, ShareInfo,
+    SourceView, SyncResult, VerifyResult,
+};
+use crate::state::{
+    AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, emit_if_window_exists,
+    expand_tilde_path, is_iroh_transport_label, source_to_view,
+};
+
+#[tauri::command]
+pub async fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = tokio::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"Select game folder\")",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open macOS folder picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let cleaned = if raw.len() > 1 {
+            raw.trim_end_matches('/').to_string()
+        } else {
+            raw
+        };
+        Ok(Some(cleaned))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "[System.Reflection.Assembly]::LoadWithPartialName('System.windows.forms') | Out-Null; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select game folder'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+        let output = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open Windows folder picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let output = tokio::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=Select game folder",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open Linux folder picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn scan_game_folder(folder_path: String) -> Result<FolderScanResult, String> {
+    let trimmed = folder_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("folder path cannot be empty".to_string());
+    }
+    let path = expand_tilde_path(&trimmed);
+    tokio::task::spawn_blocking(move || scan_game_folder_blocking(&path))
+        .await
+        .map_err(|e| format!("folder scan task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn add_local_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: AddLocalGameRequest,
+) -> Result<CatalogEntryView, String> {
+    let expanded_folder = expand_tilde_path(request.folder_path.trim());
+    let normalized_request = AddLocalGameRequest {
+        folder_path: expanded_folder.to_string_lossy().to_string(),
+        ..request
+    };
+
+    let iroh_node = match state.ensure_iroh_node().await {
+        Ok(node) => Some(node),
+        Err(err) => {
+            warn!(error = %err, "iroh node unavailable while adding local game");
+            None
+        }
+    };
+
+    let engine = state.ensure_engine().await?;
+    let (bundle, shared_game, progress) = state
+        .local_host
+        .add_and_share_game(&engine, &normalized_request)
+        .await?;
+
+    if let Some(ref node) = iroh_node {
+        node.set_catalog_source_dir(state.local_host.source_dir().to_path_buf())
+            .await;
+        node.register_shared_game(
+            shared_game.game_id.clone(),
+            shared_game.version.clone(),
+            PathBuf::from(&shared_game.folder_path),
+        )
+        .await;
+    }
+
+    let source_doc = bundle.source.clone();
+    let sync_result = state.verify_and_ingest_bundle(bundle, None)?;
+
+    let installed_record = InstalledGameRecord {
+        source_id: sync_result.source_id.clone(),
+        game_id: shared_game.game_id.clone(),
+        version: shared_game.version.clone(),
+        platform: shared_game.platform.clone(),
+        title: shared_game.title.clone(),
+        install_path: shared_game.folder_path.clone(),
+        size_bytes: shared_game.total_size_bytes,
+        playtime_seconds: 0,
+        last_played_at: None,
+        installed_at: Utc::now(),
+    };
+    state
+        .store
+        .upsert_installed_game(&installed_record)
+        .map_err(|e| e.to_string())?;
+
+    let download_id = format!("seed-{}-{}", shared_game.game_id, shared_game.version);
+    let download_record = DownloadRecord {
+        download_id: download_id.clone(),
+        source_id: sync_result.source_id.clone(),
+        game_id: shared_game.game_id.clone(),
+        title: shared_game.title.clone(),
+        version: shared_game.version.clone(),
+        platform: shared_game.platform.clone(),
+        infohash: progress.infohash,
+        state: "seeding".to_string(),
+        progress_percent: 100.0,
+        downloaded_bytes: shared_game.total_size_bytes,
+        total_bytes: shared_game.total_size_bytes,
+        install_path: shared_game.folder_path.clone(),
+        error_message: None,
+        updated_at: Utc::now(),
+    };
+    state
+        .store
+        .upsert_download(&download_record)
+        .map_err(|e| e.to_string())?;
+
+    {
+        let mut guard = state.downloads.write().await;
+        guard.insert(
+            download_id,
+            TrackedDownload {
+                record: download_record,
+                download_speed_bps: progress.download_speed_bps,
+                upload_speed_bps: progress.upload_speed_bps,
+                peers: progress.peers,
+            },
+        );
+    }
+
+    if let Ok(source_views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", source_views);
+    }
+    if let Ok(installed_views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", installed_views);
+    }
+    let dl_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", dl_views);
+
+    let entry = find_catalog_entry(&state, &sync_result.source_id, &shared_game.game_id)?;
+    let manifest = state
+        .store
+        .get_manifest(
+            &sync_result.source_id,
+            &entry.game_id,
+            &entry.version,
+            &entry.platform,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut installed_keys = HashSet::new();
+    installed_keys.insert((sync_result.source_id.clone(), shared_game.game_id.clone()));
+
+    Ok(catalog_entry_to_view(
+        &source_doc,
+        &entry,
+        manifest.as_ref(),
+        None,
+        &installed_keys,
+    ))
+}
+
+#[tauri::command]
+pub async fn get_share_info(state: State<'_, AppState>) -> Result<ShareInfo, String> {
+    Ok(state.local_host.share_info())
+}
+
+#[tauri::command]
+pub async fn start_local_sharing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ShareInfo, String> {
+    let _ = state.ensure_iroh_node().await;
+    let engine = state.ensure_engine().await?;
+    let p2p_port = engine.listen_port().unwrap_or(0);
+    let _ = state.local_host.ensure_source_ready(p2p_port).await?;
+    let _ = state.resume_local_sharing(&app).await;
+    Ok(state.local_host.share_info())
+}
+
+#[tauri::command]
+pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
+    state.build_source_views()
+}
+
+#[tauri::command]
+pub async fn add_source_iroh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<SourceView, String> {
+    let node_id = IrohNode::parse_node_id(&code)
+        .map_err(|e| format!("invalid Internet Share Code: {e}"))?;
+    let iroh_node = state.ensure_iroh_node().await?;
+    let bundle = iroh_node
+        .fetch_catalog_bundle(&node_id)
+        .await
+        .map_err(|e| format!("failed to connect over Internet P2P: {e}"))?;
+
+    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+    let stored = state
+        .store
+        .get_source(&sync.source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "source was not persisted after verification".to_string())?;
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+
+    Ok(source_to_view(&stored, sync.entry_count))
+}
+
+#[tauri::command]
+pub async fn add_source_https(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<SourceView, String> {
+    let trimmed = url.trim().to_string();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("source URL must start with https:// or http://".to_string());
+    }
+
+    let bundle = HttpsCatalogTransport::fetch_bundle(&trimmed)
+        .await
+        .map_err(|e| format!("failed to fetch HTTPS source: {e}"))?;
+
+    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+    let stored = state
+        .store
+        .get_source(&sync.source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "source was not persisted after verification".to_string())?;
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+
+    Ok(source_to_view(&stored, sync.entry_count))
+}
+
+#[tauri::command]
+pub async fn add_source_dht(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    public_key: String,
+    salt: Option<String>,
+) -> Result<SourceView, String> {
+    let dht_config = build_dht_config(&public_key, salt.as_deref());
+    let dht_client = state
+        .ensure_dht_client()
+        .ok_or_else(|| "DHT client is unavailable".to_string())?;
+    let engine = state.ensure_engine().await?;
+
+    let bundle = HybridCatalogSync::sync_source(
+        &[],
+        Some(&dht_client),
+        Some(&dht_config),
+        Some(&engine),
+        &state.catalog_cache_dir,
+        &[],
+        true,
+    )
+    .await
+    .map_err(|e| format!("failed to fetch DHT BEP 44 source: {e}"))?;
+
+    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+    let stored = state
+        .store
+        .get_source(&sync.source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "DHT source was not persisted after verification".to_string())?;
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+
+    Ok(source_to_view(&stored, sync.entry_count))
+}
+
+#[tauri::command]
+pub async fn remove_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<(), String> {
+    state
+        .store
+        .remove_source(&source_id)
+        .map_err(|e| e.to_string())?;
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<SyncResult, String> {
+    let stored = state
+        .store
+        .get_source(&source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("source not found: {source_id}"))?;
+
+    let result = state.sync_stored_source(&stored).await?;
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn sync_all_sources(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<SyncResult>, String> {
+    let results = state.sync_all_stored_sources().await?;
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn list_catalog(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    genre: Option<String>,
+    source_id: Option<String>,
+) -> Result<Vec<CatalogEntryView>, String> {
+    let entries = state
+        .store
+        .search_catalog(
+            query.as_deref().unwrap_or(""),
+            source_id.as_deref(),
+            genre.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let sources = state.store.list_sources().map_err(|e| e.to_string())?;
+    let source_map: HashMap<String, _> = sources
+        .into_iter()
+        .map(|s| (s.source_id.clone(), s))
+        .collect();
+
+    let installed = state
+        .store
+        .list_installed_games()
+        .map_err(|e| e.to_string())?;
+    let installed_keys: HashSet<(String, String)> = installed
+        .into_iter()
+        .map(|g| (g.source_id, g.game_id))
+        .collect();
+
+    let mut rev_cache = HashMap::new();
+    let mut views = Vec::with_capacity(entries.len());
+
+    for stored_entry in entries {
+        let Some(stored_source) = source_map.get(&stored_entry.source_id) else {
+            continue;
+        };
+
+        if !rev_cache.contains_key(&stored_entry.source_id) {
+            let rev = state
+                .store
+                .get_revocations(&stored_entry.source_id)
+                .map_err(|e| e.to_string())?;
+            rev_cache.insert(stored_entry.source_id.clone(), rev);
+        }
+        let revocations = rev_cache
+            .get(&stored_entry.source_id)
+            .and_then(|opt| opt.as_ref());
+
+        let manifest = state
+            .store
+            .get_manifest(
+                &stored_entry.source_id,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            )
+            .map_err(|e| e.to_string())?;
+
+        views.push(catalog_entry_to_view(
+            &stored_source.document,
+            &stored_entry.entry,
+            manifest.as_ref(),
+            revocations,
+            &installed_keys,
+        ));
+    }
+
+    Ok(views)
+}
+
+#[tauri::command]
+pub async fn get_game_detail(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<GameDetailView, String> {
+    let stored_source = state
+        .store
+        .get_source(&source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("source not found: {source_id}"))?;
+
+    let catalog_entry = find_catalog_entry(&state, &source_id, &game_id)?;
+    let manifest = state
+        .store
+        .get_manifest(
+            &source_id,
+            &catalog_entry.game_id,
+            &catalog_entry.version,
+            &catalog_entry.platform,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+
+    let revocations = state
+        .store
+        .get_revocations(&source_id)
+        .map_err(|e| e.to_string())?;
+
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    let mut installed_keys = HashSet::new();
+    if installed {
+        installed_keys.insert((source_id.clone(), game_id.clone()));
+    }
+
+    let entry_view = catalog_entry_to_view(
+        &stored_source.document,
+        &catalog_entry,
+        Some(&manifest),
+        revocations.as_ref(),
+        &installed_keys,
+    );
+
+    let report = evaluate_manifest(
+        &stored_source.document,
+        &manifest,
+        revocations.as_ref(),
+        Utc::now(),
+    );
+
+    let curator_labels: HashMap<&str, &str> = stored_source
+        .document
+        .payload
+        .curator_keys
+        .iter()
+        .map(|k| (k.key_id.as_str(), k.label.as_str()))
+        .collect();
+
+    let attestations = manifest
+        .attestations
+        .iter()
+        .map(|att| {
+            let label = curator_labels
+                .get(att.payload.key_id.as_str())
+                .map(|v| (*v).to_string())
+                .unwrap_or_else(|| att.payload.key_id.clone());
+            let checks = att
+                .payload
+                .checks
+                .iter()
+                .map(|c| match &c.version {
+                    Some(ver) if !ver.is_empty() => format!("{} {}: {}", c.tool, ver, c.result),
+                    _ => format!("{}: {}", c.tool, c.result),
+                })
+                .collect();
+            AttestationView {
+                key_id: att.payload.key_id.clone(),
+                curator_label: label,
+                checked_at: att.payload.checked_at.to_rfc3339(),
+                checks,
+                notes: att.payload.notes.clone(),
+            }
+        })
+        .collect();
+
+    let infohash = manifest
+        .payload
+        .distribution
+        .infohash_v1
+        .clone()
+        .or_else(|| manifest.payload.distribution.infohash_v2.clone())
+        .or_else(|| {
+            manifest
+                .payload
+                .distribution
+                .iroh_node_id
+                .as_ref()
+                .map(|id| format!("iroh:{id}"))
+        })
+        .or_else(|| manifest.payload.distribution.magnet_uri.clone())
+        .unwrap_or_default();
+
+    let save_paths = manifest
+        .payload
+        .launch
+        .save_paths
+        .iter()
+        .map(|rule| format!("{}: {}", rule.os, rule.path))
+        .collect();
+
+    Ok(GameDetailView {
+        entry: entry_view,
+        release_date: manifest.payload.release_date.to_rfc3339(),
+        executable: manifest.payload.launch.executable.clone(),
+        infohash,
+        web_seeds: manifest.payload.distribution.web_seeds.clone(),
+        save_paths,
+        attestations,
+        revocation_reason: report.revocation_reason,
+        warnings: report.warnings,
+    })
+}
+
+#[tauri::command]
+pub async fn list_installed_games(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledGameView>, String> {
+    state.build_installed_views()
+}
+
+#[tauri::command]
+pub async fn install_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<DownloadView, String> {
+    let stored_source = state
+        .store
+        .get_source(&source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("source not found: {source_id}"))?;
+
+    let catalog_entry = find_catalog_entry(&state, &source_id, &game_id)?;
+    let manifest = state
+        .store
+        .get_manifest(
+            &source_id,
+            &catalog_entry.game_id,
+            &catalog_entry.version,
+            &catalog_entry.platform,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+
+    let revocations = state
+        .store
+        .get_revocations(&source_id)
+        .map_err(|e| e.to_string())?;
+
+    let report = evaluate_manifest(
+        &stored_source.document,
+        &manifest,
+        revocations.as_ref(),
+        Utc::now(),
+    );
+
+    if report.status != TrustStatus::Verified {
+        return Err(match report.status {
+            TrustStatus::Revoked => format!(
+                "Cannot install revoked release: {}",
+                report
+                    .revocation_reason
+                    .unwrap_or_else(|| "revoked by source curators".to_string())
+            ),
+            TrustStatus::InsufficientQuorum => format!(
+                "Cannot install release with insufficient curator quorum ({}/{})",
+                report.valid_curators.len(),
+                report.required_quorum
+            ),
+            TrustStatus::Expired => "Cannot install release from an expired source".to_string(),
+            TrustStatus::InvalidSignature => {
+                "Cannot install release with invalid manifest signatures".to_string()
+            }
+            TrustStatus::RollbackDetected => {
+                "Cannot install release because a rollback was detected".to_string()
+            }
+            TrustStatus::Verified => unreachable!(),
+        });
+    }
+
+    let existing_download = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .find(|d| {
+                d.record.source_id == source_id
+                    && d.record.game_id == game_id
+                    && d.record.state != "error"
+            })
+            .map(|d| d.to_view())
+    };
+    if let Some(existing) = existing_download {
+        return Ok(existing);
+    }
+
+    let install_root = {
+        let cfg = state.settings.read().await;
+        expand_tilde_path(&cfg.install_dir)
+    };
+    let install_dir = install_root.join(&manifest.payload.game_id);
+    tokio::fs::create_dir_all(&install_dir)
+        .await
+        .map_err(|e| format!("failed to create install directory: {e}"))?;
+
+    let mirrors = &stored_source.document.payload.transports.https_mirrors;
+    let source_used_iroh = is_iroh_transport_label(stored_source.sync_state.transport_used.as_deref());
+    let iroh_target = manifest
+        .payload
+        .distribution
+        .iroh_node_id
+        .clone()
+        .or_else(|| stored_source.document.payload.transports.iroh_node_id.clone());
+
+    let initial_peers = if source_used_iroh || mirrors.is_empty() {
+        Vec::new()
+    } else {
+        probe_lan_peers(mirrors).await
+    };
+
+    if let Some(node_id) = iroh_target
+        && (source_used_iroh || initial_peers.is_empty())
+    {
+        let iroh_node = state.ensure_iroh_node().await?;
+        let download_id = format!(
+            "dl-{}-{}-{}",
+            manifest.payload.game_id,
+            manifest.payload.version,
+            Utc::now().timestamp_millis()
+        );
+        let record = DownloadRecord {
+            download_id: download_id.clone(),
+            source_id: manifest.payload.source_id.clone(),
+            game_id: manifest.payload.game_id.clone(),
+            title: manifest.payload.title.clone(),
+            version: manifest.payload.version.clone(),
+            platform: manifest.payload.platform.clone(),
+            infohash: format!("iroh:{node_id}"),
+            state: "downloading".to_string(),
+            progress_percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: manifest.payload.distribution.total_size_bytes,
+            install_path: install_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+
+        let tracked = TrackedDownload {
+            record: record.clone(),
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            peers: 1,
+        };
+        let view = tracked.to_view();
+
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(download_id.clone(), tracked);
+        }
+
+        spawn_iroh_download(
+            app.clone(),
+            iroh_node,
+            node_id,
+            record,
+            manifest,
+            revocations,
+        )
+        .await;
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(&app, "downloads-updated", all_views);
+
+        return Ok(view);
+    }
+
+    if !initial_peers.is_empty() {
+        info!(peers = ?initial_peers, "discovered LAN P2P peers from source mirror");
+    }
+
+    let engine = state.ensure_engine().await?;
+    let progress =
+        start_manifest_download(&engine, &manifest, mirrors, install_dir.clone(), initial_peers)
+            .await?;
+
+    let download_id = format!(
+        "dl-{}-{}-{}",
+        manifest.payload.game_id,
+        manifest.payload.version,
+        Utc::now().timestamp_millis()
+    );
+    let total_bytes = if progress.total_bytes > 0 {
+        progress.total_bytes
+    } else {
+        manifest.payload.distribution.total_size_bytes
+    };
+
+    let record = DownloadRecord {
+        download_id: download_id.clone(),
+        source_id: manifest.payload.source_id.clone(),
+        game_id: manifest.payload.game_id.clone(),
+        title: manifest.payload.title.clone(),
+        version: manifest.payload.version.clone(),
+        platform: manifest.payload.platform.clone(),
+        infohash: progress.infohash.clone(),
+        state: "downloading".to_string(),
+        progress_percent: progress.progress_percent,
+        downloaded_bytes: progress.downloaded_bytes,
+        total_bytes,
+        install_path: install_dir.to_string_lossy().to_string(),
+        error_message: None,
+        updated_at: Utc::now(),
+    };
+
+    state
+        .store
+        .upsert_download(&record)
+        .map_err(|e| e.to_string())?;
+
+    let tracked = TrackedDownload {
+        record,
+        download_speed_bps: progress.download_speed_bps,
+        upload_speed_bps: progress.upload_speed_bps,
+        peers: progress.peers,
+    };
+    let view = tracked.to_view();
+
+    {
+        let mut guard = state.downloads.write().await;
+        guard.insert(download_id, tracked);
+    }
+
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views);
+
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn uninstall_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<(), String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+
+    let matching_downloads: Vec<(String, String)> = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .filter(|d| d.record.source_id == source_id && d.record.game_id == game_id)
+            .map(|d| (d.record.download_id.clone(), d.record.infohash.clone()))
+            .collect()
+    };
+
+    if !matching_downloads.is_empty() {
+        let maybe_engine = { state.engine.lock().await.clone() };
+        let mut guard = state.downloads.write().await;
+        let mut cancels = state.iroh_cancels.write().await;
+        for (dl_id, infohash) in matching_downloads {
+            if let Some(flag) = cancels.remove(&dl_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if !infohash.starts_with("iroh:")
+                && let Some(ref engine) = maybe_engine
+            {
+                let _ = engine.remove(&infohash, false).await;
+            }
+            guard.remove(&dl_id);
+            let _ = state.store.remove_download(&dl_id);
+        }
+    }
+
+    if let Some(record) = installed {
+        uninstall_game_dir(Path::new(&record.install_path))
+            .map_err(|e| format!("failed to remove install directory: {e}"))?;
+        state
+            .store
+            .remove_installed_game(&source_id, &game_id)
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+    let dl_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", dl_views);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn launch_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<LaunchResult, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let manifest = state
+        .store
+        .get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("manifest not found for installed game {game_id}"))?;
+
+    let revocations = state
+        .store
+        .get_revocations(&source_id)
+        .map_err(|e| e.to_string())?;
+
+    let install_path = Path::new(&installed.install_path).to_path_buf();
+    let verification = match verify_installed_files(&install_path, &manifest, revocations.as_ref())
+    {
+        Ok(res) => res,
+        Err(RunnerError::Revoked(reason)) => {
+            return Ok(LaunchResult {
+                game_id,
+                launched: false,
+                pid: None,
+                message: format!("Launch blocked because release is revoked: {reason}"),
+            });
+        }
+        Err(err) => {
+            return Ok(LaunchResult {
+                game_id,
+                launched: false,
+                pid: None,
+                message: format!("Launch verification failed: {err}"),
+            });
+        }
+    };
+
+    if let Some(reason) = verification.revocation_reason {
+        return Ok(LaunchResult {
+            game_id,
+            launched: false,
+            pid: None,
+            message: format!("Launch blocked because release is revoked: {reason}"),
+        });
+    }
+
+    if !verification.ok {
+        return Ok(LaunchResult {
+            game_id,
+            launched: false,
+            pid: None,
+            message: format!(
+                "Launch blocked due to modified or missing files: {}",
+                verification.failed_files.join(", ")
+            ),
+        });
+    }
+
+    let _ = state
+        .store
+        .add_playtime(&source_id, &game_id, 0, Utc::now());
+
+    let app_handle = app.clone();
+    let src_for_task = source_id.clone();
+    let game_for_task = game_id.clone();
+    let title_for_msg = installed.title.clone();
+    let version_for_msg = installed.version.clone();
+
+    tauri::async_runtime::spawn(async move {
+        match launch_and_track_playtime(&install_path, &manifest, revocations.as_ref()).await {
+            Ok(elapsed_secs) => {
+                let st = app_handle.state::<AppState>();
+                if let Err(err) =
+                    st.store
+                        .add_playtime(&src_for_task, &game_for_task, elapsed_secs, Utc::now())
+                {
+                    error!(error = %err, "failed to record playtime");
+                }
+                if let Ok(views) = st.build_installed_views() {
+                    emit_if_window_exists(&app_handle, "library-updated", views);
+                }
+                info!(
+                    game_id = %game_for_task,
+                    elapsed_secs,
+                    "game session ended and playtime recorded"
+                );
+            }
+            Err(err) => {
+                error!(game_id = %game_for_task, error = %err, "game execution failed");
+            }
+        }
+    });
+
+    Ok(LaunchResult {
+        game_id,
+        launched: true,
+        pid: None,
+        message: format!("Launched {title_for_msg} ({version_for_msg})"),
+    })
+}
+
+#[tauri::command]
+pub async fn verify_game_files(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<VerifyResult, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let manifest = state
+        .store
+        .get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+
+    let revocations = state
+        .store
+        .get_revocations(&source_id)
+        .map_err(|e| e.to_string())?;
+
+    let install_path = Path::new(&installed.install_path);
+    match verify_installed_files(install_path, &manifest, revocations.as_ref()) {
+        Ok(res) => {
+            if let Some(reason) = res.revocation_reason {
+                return Ok(VerifyResult {
+                    game_id,
+                    ok: false,
+                    files_checked: res.checked_files,
+                    corrupted_files: Vec::new(),
+                    missing_files: Vec::new(),
+                    message: format!("Release is revoked: {reason}"),
+                });
+            }
+
+            let mut missing_files = Vec::new();
+            let mut corrupted_files = Vec::new();
+            for rel in res.failed_files {
+                if install_path.join(&rel).exists() {
+                    corrupted_files.push(rel);
+                } else {
+                    missing_files.push(rel);
+                }
+            }
+
+            let ok = res.ok;
+            let message = if ok {
+                format!(
+                    "Verified {} critical files for {}. All hashes match.",
+                    res.checked_files, installed.title
+                )
+            } else {
+                format!(
+                    "Verification failed: {} corrupted, {} missing",
+                    corrupted_files.len(),
+                    missing_files.len()
+                )
+            };
+
+            Ok(VerifyResult {
+                game_id,
+                ok,
+                files_checked: res.checked_files,
+                corrupted_files,
+                missing_files,
+                message,
+            })
+        }
+        Err(RunnerError::ExecutableNotFound(exec)) => Ok(VerifyResult {
+            game_id,
+            ok: false,
+            files_checked: manifest.payload.distribution.critical_files.len(),
+            corrupted_files: Vec::new(),
+            missing_files: vec![exec.clone()],
+            message: format!("Missing game executable: {exec}"),
+        }),
+        Err(err) => Err(format!("file verification error: {err}")),
+    }
+}
+
+#[tauri::command]
+pub async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadView>, String> {
+    Ok(state.build_download_views().await)
+}
+
+#[tauri::command]
+pub async fn pause_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<DownloadView, String> {
+    let infohash = {
+        let guard = state.downloads.read().await;
+        guard
+            .get(&download_id)
+            .map(|d| d.record.infohash.clone())
+            .ok_or_else(|| format!("download not found: {download_id}"))?
+    };
+
+    if infohash.starts_with("iroh:") {
+        let mut cancels = state.iroh_cancels.write().await;
+        if let Some(flag) = cancels.remove(&download_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    } else if let Some(engine) = state.engine.lock().await.clone() {
+        let _ = engine.pause(&infohash).await;
+    }
+
+    let view = {
+        let mut guard = state.downloads.write().await;
+        let tracked = guard
+            .get_mut(&download_id)
+            .ok_or_else(|| format!("download not found: {download_id}"))?;
+        tracked.record.state = "paused".to_string();
+        tracked.download_speed_bps = 0;
+        tracked.upload_speed_bps = 0;
+        tracked.peers = 0;
+        tracked.record.updated_at = Utc::now();
+        let _ = state.store.upsert_download(&tracked.record);
+        tracked.to_view()
+    };
+
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views);
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn resume_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<DownloadView, String> {
+    let record = {
+        let guard = state.downloads.read().await;
+        guard
+            .get(&download_id)
+            .map(|d| d.record.clone())
+            .ok_or_else(|| format!("download not found: {download_id}"))?
+    };
+
+    if let Some(node_id) = record.infohash.strip_prefix("iroh:").map(str::to_string) {
+        let manifest = state
+            .store
+            .get_manifest(
+                &record.source_id,
+                &record.game_id,
+                &record.version,
+                &record.platform,
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("manifest not found for {}", record.game_id))?;
+        let revocations = state
+            .store
+            .get_revocations(&record.source_id)
+            .map_err(|e| e.to_string())?;
+        let iroh_node = state.ensure_iroh_node().await?;
+
+        let (updated_record, view) = {
+            let mut guard = state.downloads.write().await;
+            let tracked = guard
+                .get_mut(&download_id)
+                .ok_or_else(|| format!("download not found: {download_id}"))?;
+            tracked.record.state = "downloading".to_string();
+            tracked.record.error_message = None;
+            tracked.peers = 1;
+            tracked.record.updated_at = Utc::now();
+            let _ = state.store.upsert_download(&tracked.record);
+            (tracked.record.clone(), tracked.to_view())
+        };
+
+        spawn_iroh_download(
+            app.clone(),
+            iroh_node,
+            node_id,
+            updated_record,
+            manifest,
+            revocations,
+        )
+        .await;
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(&app, "downloads-updated", all_views);
+        return Ok(view);
+    }
+
+    let engine = state.ensure_engine().await?;
+    engine
+        .resume(&record.infohash)
+        .await
+        .map_err(|e| format!("failed to resume download: {e}"))?;
+
+    let view = {
+        let mut guard = state.downloads.write().await;
+        let tracked = guard
+            .get_mut(&download_id)
+            .ok_or_else(|| format!("download not found: {download_id}"))?;
+        tracked.record.state = if record.progress_percent >= 100.0 {
+            "seeding".to_string()
+        } else {
+            "downloading".to_string()
+        };
+        tracked.record.error_message = None;
+        tracked.record.updated_at = Utc::now();
+        let _ = state.store.upsert_download(&tracked.record);
+        tracked.to_view()
+    };
+
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views);
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn cancel_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<(), String> {
+    let removed = {
+        let mut guard = state.downloads.write().await;
+        guard.remove(&download_id)
+    };
+
+    if let Some(tracked) = removed {
+        let delete_files = tracked.record.state != "seeding" && tracked.record.state != "completed";
+        if tracked.record.infohash.starts_with("iroh:") {
+            let mut cancels = state.iroh_cancels.write().await;
+            if let Some(flag) = cancels.remove(&download_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if delete_files {
+                let _ = uninstall_game_dir(Path::new(&tracked.record.install_path));
+            }
+        } else if let Some(engine) = state.engine.lock().await.clone() {
+            let _ = engine.remove(&tracked.record.infohash, delete_files).await;
+        }
+    }
+
+    state
+        .store
+        .remove_download(&download_id)
+        .map_err(|e| e.to_string())?;
+
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.settings.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    state.save_settings(settings).await
+}
+
+#[tauri::command]
+pub async fn get_daemon_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
+    let unload_webview_on_close = state.unload_webview_on_close.load(Ordering::SeqCst);
+    let tray_active = state.tray_active.load(Ordering::SeqCst);
+    let dht_nodes = if state.has_dht_client() { 1 } else { 0 };
+    Ok(DaemonStatus {
+        running: true,
+        tray_active,
+        unload_webview_on_close,
+        dht_nodes,
+    })
+}
+
+async fn spawn_iroh_download(
+    app: AppHandle,
+    iroh_node: IrohNode,
+    node_id: String,
+    record: DownloadRecord,
+    manifest: ManifestDocument,
+    revocations: Option<RevocationList>,
+) {
+    let download_id = record.download_id.clone();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let state = app.state::<AppState>();
+        let mut cancels = state.iroh_cancels.write().await;
+        if let Some(old) = cancels.insert(download_id.clone(), Arc::clone(&cancel_flag)) {
+            old.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let app_for_progress = app.clone();
+    let dl_id_for_progress = download_id.clone();
+    let progress_cb = move |prog: IrohDownloadProgress| {
+        let handle = app_for_progress.clone();
+        let dl_id = dl_id_for_progress.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = handle.state::<AppState>();
+            let mut updated = false;
+            {
+                let mut guard = state.downloads.write().await;
+                if let Some(tracked) = guard.get_mut(&dl_id)
+                    && tracked.record.state == "downloading"
+                {
+                    let total = if prog.total_bytes > 0 {
+                        prog.total_bytes
+                    } else {
+                        tracked.record.total_bytes
+                    };
+                    let pct = if total > 0 {
+                        ((prog.downloaded_bytes as f64 / total as f64) * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    };
+                    tracked.record.downloaded_bytes = prog.downloaded_bytes;
+                    tracked.record.total_bytes = total;
+                    tracked.record.progress_percent = pct;
+                    tracked.download_speed_bps = prog.speed_bps;
+                    tracked.peers = 1;
+                    tracked.record.updated_at = Utc::now();
+                    updated = true;
+                }
+            }
+            if updated {
+                let views = state.build_download_views().await;
+                emit_if_window_exists(&handle, "downloads-updated", views);
+            }
+        });
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let install_dir = PathBuf::from(&record.install_path);
+        let outcome = iroh_node
+            .download_game(
+                &node_id,
+                &record.game_id,
+                &record.version,
+                &install_dir,
+                Arc::clone(&cancel_flag),
+                progress_cb,
+            )
+            .await;
+
+        let state = app.state::<AppState>();
+        {
+            let mut cancels = state.iroh_cancels.write().await;
+            cancels.remove(&download_id);
+        }
+
+        match outcome {
+            Ok(final_bytes) => {
+                {
+                    let mut guard = state.downloads.write().await;
+                    if let Some(tracked) = guard.get_mut(&download_id) {
+                        tracked.record.state = "verifying".to_string();
+                        tracked.record.downloaded_bytes = final_bytes;
+                        if final_bytes > 0 {
+                            tracked.record.total_bytes = final_bytes;
+                        }
+                        tracked.record.progress_percent = 100.0;
+                        tracked.download_speed_bps = 0;
+                        tracked.record.updated_at = Utc::now();
+                    }
+                }
+                let views = state.build_download_views().await;
+                emit_if_window_exists(&app, "downloads-updated", views);
+
+                let verify_dir = install_dir.clone();
+                let manifest_for_verify = manifest.clone();
+                let rev_for_verify = revocations.clone();
+                let verify_res = tokio::task::spawn_blocking(move || {
+                    verify_installed_files(&verify_dir, &manifest_for_verify, rev_for_verify.as_ref())
+                })
+                .await;
+
+                let verify_outcome: Result<(), String> = match verify_res {
+                    Ok(Ok(check)) => {
+                        if let Some(reason) = check.revocation_reason {
+                            Err(format!("release revoked during download: {reason}"))
+                        } else if !check.ok {
+                            Err(format!(
+                                "critical file verification failed for: {}",
+                                check.failed_files.join(", ")
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(Err(err)) => Err(format!("post-download verification failed: {err}")),
+                    Err(err) => Err(format!("verification task failed: {err}")),
+                };
+
+                let mut library_changed = false;
+                {
+                    let mut guard = state.downloads.write().await;
+                    if let Some(tracked) = guard.get_mut(&download_id) {
+                        match verify_outcome {
+                            Ok(()) => {
+                                let installed_rec = InstalledGameRecord {
+                                    source_id: record.source_id.clone(),
+                                    game_id: record.game_id.clone(),
+                                    version: record.version.clone(),
+                                    platform: record.platform.clone(),
+                                    title: record.title.clone(),
+                                    install_path: record.install_path.clone(),
+                                    size_bytes: tracked.record.total_bytes,
+                                    playtime_seconds: 0,
+                                    last_played_at: None,
+                                    installed_at: Utc::now(),
+                                };
+                                if let Err(err) = state.store.upsert_installed_game(&installed_rec) {
+                                    error!(error = %err, "failed to persist installed game");
+                                } else {
+                                    library_changed = true;
+                                }
+                                tracked.record.state = "completed".to_string();
+                                tracked.record.progress_percent = 100.0;
+                                tracked.record.error_message = None;
+                                tracked.download_speed_bps = 0;
+                                tracked.peers = 0;
+                            }
+                            Err(err_msg) => {
+                                tracked.record.state = "error".to_string();
+                                tracked.record.error_message = Some(err_msg);
+                                tracked.download_speed_bps = 0;
+                                tracked.peers = 0;
+                            }
+                        }
+                        tracked.record.updated_at = Utc::now();
+                        let _ = state.store.upsert_download(&tracked.record);
+                    }
+                }
+
+                let views = state.build_download_views().await;
+                emit_if_window_exists(&app, "downloads-updated", views);
+                if library_changed && let Ok(installed) = state.build_installed_views() {
+                    emit_if_window_exists(&app, "library-updated", installed);
+                }
+            }
+            Err(P2pError::Cancelled) => {
+                let mut changed = false;
+                {
+                    let mut guard = state.downloads.write().await;
+                    if let Some(tracked) = guard.get_mut(&download_id) {
+                        tracked.record.state = "paused".to_string();
+                        tracked.download_speed_bps = 0;
+                        tracked.peers = 0;
+                        tracked.record.updated_at = Utc::now();
+                        let _ = state.store.upsert_download(&tracked.record);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let views = state.build_download_views().await;
+                    emit_if_window_exists(&app, "downloads-updated", views);
+                }
+            }
+            Err(err) => {
+                {
+                    let mut guard = state.downloads.write().await;
+                    if let Some(tracked) = guard.get_mut(&download_id) {
+                        tracked.record.state = "error".to_string();
+                        tracked.record.error_message = Some(err.to_string());
+                        tracked.download_speed_bps = 0;
+                        tracked.peers = 0;
+                        tracked.record.updated_at = Utc::now();
+                        let _ = state.store.upsert_download(&tracked.record);
+                    }
+                }
+                let views = state.build_download_views().await;
+                emit_if_window_exists(&app, "downloads-updated", views);
+            }
+        }
+    });
+}
+
+fn find_catalog_entry(
+    state: &AppState,
+    source_id: &str,
+    game_id: &str,
+) -> Result<CatalogEntry, String> {
+    let entries = state
+        .store
+        .search_catalog("", Some(source_id), None)
+        .map_err(|e| e.to_string())?;
+    entries
+        .into_iter()
+        .find(|item| item.entry.game_id == game_id)
+        .map(|item| item.entry)
+        .ok_or_else(|| format!("game {game_id} not found in source {source_id}"))
+}
+
+async fn start_manifest_download(
+    engine: &opendepot_p2p::RqbitEngine,
+    manifest: &ManifestDocument,
+    mirrors: &[String],
+    install_dir: PathBuf,
+    initial_peers: Vec<std::net::SocketAddr>,
+) -> Result<opendepot_p2p::DownloadProgress, String> {
+    let dist = &manifest.payload.distribution;
+
+    let mut torrent_urls = Vec::new();
+    if let Some(ref torrent_url) = dist.torrent_url {
+        torrent_urls.push(torrent_url.clone());
+        if let Some(idx) = torrent_url.find("/torrents/") {
+            let suffix = &torrent_url[idx..];
+            for mirror in mirrors {
+                let candidate = format!("{}{}", mirror.trim_end_matches('/'), suffix);
+                if !torrent_urls.contains(&candidate) {
+                    torrent_urls.push(candidate);
+                }
+            }
+        }
+    }
+
+    if !torrent_urls.is_empty()
+        && let Ok(client) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+    {
+        for url in torrent_urls {
+            if let Ok(resp) = client.get(&url).send().await
+                && resp.status().is_success()
+                && let Ok(bytes) = resp.bytes().await
+            {
+                return engine
+                    .add_torrent_bytes(bytes.to_vec(), install_dir, initial_peers, true)
+                    .await
+                    .map_err(|e| format!("failed to start torrent download: {e}"));
+            }
+        }
+    }
+
+    if let Some(ref magnet) = dist.magnet_uri {
+        return engine
+            .add_magnet(magnet, install_dir, initial_peers)
+            .await
+            .map_err(|e| format!("failed to start magnet download: {e}"));
+    }
+
+    if let Some(ref ih) = dist.infohash_v1 {
+        let mut magnet = format!("magnet:?xt=urn:btih:{}", ih.trim());
+        for seed in &dist.web_seeds {
+            magnet.push_str("&ws=");
+            magnet.push_str(seed.trim());
+        }
+        return engine
+            .add_magnet(&magnet, install_dir, initial_peers)
+            .await
+            .map_err(|e| format!("failed to start infohash download: {e}"));
+    }
+
+    Err("manifest has no supported torrent_url, magnet_uri, or infohash_v1".to_string())
+}

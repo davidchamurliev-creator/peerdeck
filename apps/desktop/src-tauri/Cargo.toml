@@ -1,0 +1,37 @@
+[package]
+name = "opendepot-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "peerdeck"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+directories.workspace = true
+hex.workspace = true
+opendepot-p2p.workspace = true
+opendepot-runner.workspace = true
+opendepot-spec.workspace = true
+opendepot-store.workspace = true
+opendepot-trust.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tauri.workspace = true
+tauri-plugin-process.workspace = true
+tauri-plugin-updater.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

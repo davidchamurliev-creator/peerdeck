@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "source_id": "org.opendepot.flagship",
+  "game_id": "openttd",
+  "title": "OpenTTD",
+  "version": "14.1",
+  "platform": "linux-x86_64",
+  "release_date": "2026-01-15T00:00:00Z",
+  "metadata": {
+    "summary": "Open-source transport simulation game inspired by Transport Tycoon Deluxe.",
+    "genres": [
+      "Simulation",
+      "Strategy",
+      "Management"
+    ],
+    "license": "GPL-2.0-only",
+    "external_ids": {
+      "igdb": 18248,
+      "steam": 1536610
+    },
+    "cover_url": "https://cdn.opendepot.example/covers/openttd.webp"
+  },
+  "distribution": {
+    "protocol": "bittorrent",
+    "infohash_v1": "0000000000000000000000000000000000000000",
+    "infohash_v2": null,
+    "torrent_url": "torrents/openttd-14.1-linux-x86_64.torrent",
+    "magnet_uri": "magnet:?xt=urn:btih:0000000000000000000000000000000000000000&dn=OpenTTD-14.1",
+    "web_seeds": [
+      "https://cdn.openttd.org/openttd-releases/14.1/"
+    ],
+    "total_size_bytes": 34603008,
+    "critical_files": [
+      {
+        "path": "openttd",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ]
+  },
+  "launch": {
+    "executable": "openttd",
+    "args": [],
+    "working_dir": ".",
+    "env": {},
+    "prerequisites": [],
+    "linux_compat": {
+      "runtime": "native",
+      "min_proton": null
+    },
+    "save_paths": [
+      {
+        "os": "linux",
+        "path": "~/.local/share/openttd/save"
+      }
+    ]
+  },
+  "attestations": []
+}

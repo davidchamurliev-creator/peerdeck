@@ -1,0 +1,15 @@
+/target
+**/target
+/apps/desktop/node_modules
+/apps/desktop/dist
+/apps/desktop/src-tauri/gen
+.DS_Store
+._*
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.key.json
+peerdeck-updater.key
+run-win-dev.cmd
