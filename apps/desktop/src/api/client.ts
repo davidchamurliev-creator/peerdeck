@@ -3,18 +3,33 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AddLocalGameRequest,
   AppSettings,
+  ArtworkCandidate,
+  BulkScanResult,
   CatalogEntryView,
   DaemonStatus,
   DownloadView,
   FolderScanResult,
   GameDetailView,
+  GameModView,
+  GameProperties,
+  GameTrophiesView,
   InstalledGameView,
   LaunchResult,
+  LibraryFolderView,
+  PeerdeckCircleView,
+  SaveBackupView,
+  SaveSyncResult,
+  ScreenshotView,
   ShareInfo,
+  SocialStateView,
   SourceView,
   SyncResult,
+  TrophyView,
+  UpdateLocalGameRequest,
+  UploadPeerView,
   VerifyResult
 } from "../types/opendepot";
+import { buildDemoArtworkSvg } from "../utils/format";
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
@@ -31,42 +46,160 @@ interface DemoStore {
   downloads: DownloadView[];
   settings: AppSettings;
   shareInfo: ShareInfo;
+  libraryFolders: LibraryFolderView[];
+  propertiesByGame: Record<string, GameProperties>;
+  uploadPeers: UploadPeerView[];
+  saveBackupsByGame: Record<string, SaveBackupView[]>;
+  trophiesByGame: Record<string, GameTrophiesView>;
+  screenshotsByGame: Record<string, ScreenshotView[]>;
+  modsByGame: Record<string, GameModView[]>;
+  social: SocialStateView;
+  autostartEnabled: boolean;
 }
 
 function createInitialDemoStore(): DemoStore {
+  const starlightCover = buildDemoArtworkSvg(
+    "Starlight Foundry",
+    "Orbital Automation",
+    "#091f3e",
+    "#0f4c75",
+    "#38bdf8",
+    false
+  );
+  const starlightHero = buildDemoArtworkSvg(
+    "Starlight Foundry",
+    "Asteroid Belt Logistics",
+    "#081a34",
+    "#0e4166",
+    "#38bdf8",
+    true
+  );
+  const vectorCover = buildDemoArtworkSvg(
+    "Vector Drift Zero",
+    "Anti-Gravity Racer",
+    "#181048",
+    "#3b2191",
+    "#818cf8",
+    false
+  );
+  const vectorHero = buildDemoArtworkSvg(
+    "Vector Drift Zero",
+    "Vulkan 144Hz Arcade",
+    "#140e3d",
+    "#2f1a7a",
+    "#818cf8",
+    true
+  );
+  const hollowCover = buildDemoArtworkSvg(
+    "Hollow Signal",
+    "Deep Sea Sonar Mystery",
+    "#062e30",
+    "#0c5e61",
+    "#2dd4bf",
+    false
+  );
+  const hollowHero = buildDemoArtworkSvg(
+    "Hollow Signal",
+    "Abyssal Research Rigs",
+    "#052527",
+    "#094c4f",
+    "#2dd4bf",
+    true
+  );
+  const obsidianCover = buildDemoArtworkSvg(
+    "Obsidian Protocol",
+    "Tactical Infiltration",
+    "#2b0c1c",
+    "#6b1538",
+    "#fb7185",
+    false
+  );
+  const obsidianHero = buildDemoArtworkSvg(
+    "Obsidian Protocol",
+    "Security Grid Sandbox",
+    "#230916",
+    "#57102c",
+    "#fb7185",
+    true
+  );
+  const aetherCover = buildDemoArtworkSvg(
+    "Aether Cartographer",
+    "Sky Archipelago Atlas",
+    "#0e2747",
+    "#1d4ed8",
+    "#60a5fa",
+    false
+  );
+  const aetherHero = buildDemoArtworkSvg(
+    "Aether Cartographer",
+    "Airship Exploration",
+    "#0b1e38",
+    "#173fa8",
+    "#60a5fa",
+    true
+  );
+  const cinderCover = buildDemoArtworkSvg(
+    "Cinder Tactics",
+    "Isometric Voxel Squad",
+    "#33180b",
+    "#853512",
+    "#fb923c",
+    false
+  );
+  const chronosCover = buildDemoArtworkSvg(
+    "Chronos Breaker",
+    "Time Rewind Platformer",
+    "#220c3d",
+    "#5b21b6",
+    "#c084fc",
+    false
+  );
+  const verdantCover = buildDemoArtworkSvg(
+    "Verdant Colony",
+    "Watershed City Builder",
+    "#0b2e22",
+    "#166534",
+    "#4ade80",
+    false
+  );
+
   const sources: SourceView[] = [
     {
       source_id: "src-indie-commons",
       name: "Indie Commons Collective",
-      description: "Community-audited open source and DRM-free indie releases verified by multi-curator quorum.",
+      description:
+        "Community-audited open source and DRM-free indie releases verified by multi-curator quorum.",
       seq: 142,
       expires_at: "2027-06-01T00:00:00Z",
       https_mirrors: [
         "https://catalog.indiecommons.org/opendepot/v1",
         "https://mirror-eu.indiecommons.org/opendepot/v1"
       ],
-      dht_public_key: "ed25519:7f4c91b2a80e6312d45a7c09e2f18a4bc6903f12d4e8a901c7b3e5f29a1d4408",
+      dht_public_key:
+        "ed25519:7f4c91b2a80e6312d45a7c09e2f18a4bc6903f12d4e8a901c7b3e5f29a1d4408",
       iroh_node_id: null,
       quorum_required: 2,
       curators_total: 3,
       last_synced_at: "2026-12-17T06:15:00Z",
       transport_used: "HTTPS",
-      entry_count: 6
+      entry_count: 5
     },
     {
       source_id: "src-libre-arcade",
       name: "Libre Arcade Guild",
-      description: "Fast-paced open-engine action, strategy, and simulation builds mirrored via DHT BEP 44.",
+      description:
+        "Fast-paced open-engine action, strategy, and simulation builds mirrored via DHT BEP 44.",
       seq: 89,
       expires_at: "2027-04-15T00:00:00Z",
       https_mirrors: ["https://feeds.librearcade.net/manifest"],
-      dht_public_key: "ed25519:3a9d22f0c814be7290a3d551e4c8b7f21094e6a3b1c82d7f009a5c3e1b4d8812",
+      dht_public_key:
+        "ed25519:3a9d22f0c814be7290a3d551e4c8b7f21094e6a3b1c82d7f009a5c3e1b4d8812",
       iroh_node_id: null,
       quorum_required: 2,
       curators_total: 4,
       last_synced_at: "2026-12-17T05:42:00Z",
       transport_used: "DHT BEP 44",
-      entry_count: 4
+      entry_count: 3
     }
   ];
 
@@ -78,10 +211,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Starlight Foundry",
       version: "1.4.2",
       platform: "macOS, Linux, Windows",
-      summary: "Orbital logistics and factory automation set across drifting asteroid belts with deterministic co-op simulation.",
+      summary:
+        "Orbital logistics and factory automation set across drifting asteroid belts with deterministic co-op simulation.",
       genres: ["Strategy", "Simulation", "Automation"],
       license: "MIT / CC-BY-SA-4.0",
-      cover_url: null,
+      cover_url: starlightCover,
+      hero_url: starlightHero,
       total_size_bytes: 1_940_000_000,
       trust_status: "verified",
       valid_attestations: 3,
@@ -96,27 +231,40 @@ function createInitialDemoStore(): DemoStore {
         "https://cdn-us.indiecommons.org/seeds/starlight-foundry-1.4.2/",
         "https://cdn-eu.indiecommons.org/seeds/starlight-foundry-1.4.2/"
       ],
-      save_paths: ["~/.local/share/starlight-foundry/saves", "~/Library/Application Support/StarlightFoundry"],
+      save_paths: ["~/.local/share/starlight-foundry/saves"],
       attestations: [
         {
           key_id: "ed25519:a10b94f1c2e7",
           curator_label: "Elena Vance",
           checked_at: "2026-12-10T14:22:00Z",
-          checks: ["Reproducible build hash", "Sandbox smoke test", "No outbound telemetry", "License audit"],
+          checks: [
+            "Reproducible build hash",
+            "Sandbox smoke test",
+            "No outbound telemetry",
+            "License audit"
+          ],
           notes: "Verified deterministic Linux and macOS artifacts against tag v1.4.2."
         },
         {
           key_id: "ed25519:d492e803a7b5",
           curator_label: "Koji Sato",
           checked_at: "2026-12-11T09:05:00Z",
-          checks: ["Reproducible build hash", "Binary signature check", "Offline launch check"],
+          checks: [
+            "Reproducible build hash",
+            "Binary signature check",
+            "Offline launch check"
+          ],
           notes: "Clean binary diff and full save migration test passed."
         },
         {
           key_id: "ed25519:f771c32b90e4",
           curator_label: "Maren Lindqvist",
           checked_at: "2026-12-11T19:40:00Z",
-          checks: ["Sandbox smoke test", "Shader cache check", "No outbound telemetry"],
+          checks: [
+            "Sandbox smoke test",
+            "Shader cache check",
+            "No outbound telemetry"
+          ],
           notes: null
         }
       ],
@@ -130,10 +278,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Hollow Signal",
       version: "2.1.0",
       platform: "macOS, Linux, Windows",
-      summary: "Atmospheric deep-sea sonar mystery where you decode drifting beacons and repair abandoned research rigs.",
+      summary:
+        "Atmospheric deep-sea sonar mystery where you decode drifting beacons and repair abandoned research rigs.",
       genres: ["Adventure", "Puzzle", "Sci-Fi"],
       license: "Apache-2.0",
-      cover_url: null,
+      cover_url: hollowCover,
+      hero_url: hollowHero,
       total_size_bytes: 3_420_000_000,
       trust_status: "verified",
       valid_attestations: 2,
@@ -151,7 +301,11 @@ function createInitialDemoStore(): DemoStore {
           key_id: "ed25519:a10b94f1c2e7",
           curator_label: "Elena Vance",
           checked_at: "2026-12-08T11:10:00Z",
-          checks: ["Reproducible build hash", "Sandbox smoke test", "No outbound telemetry"],
+          checks: [
+            "Reproducible build hash",
+            "Sandbox smoke test",
+            "No outbound telemetry"
+          ],
           notes: "Audio DSP module verified clean."
         },
         {
@@ -172,10 +326,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Vector Drift Zero",
       version: "0.9.8",
       platform: "Linux, Windows",
-      summary: "High-speed anti-gravity arcade racer built on an open Vulkan engine with ghost replays and track editor.",
+      summary:
+        "High-speed anti-gravity arcade racer built on an open Vulkan engine with ghost replays and track editor.",
       genres: ["Racing", "Arcade", "Action"],
       license: "GPL-3.0",
-      cover_url: null,
+      cover_url: vectorCover,
+      hero_url: vectorHero,
       total_size_bytes: 860_000_000,
       trust_status: "verified",
       valid_attestations: 3,
@@ -193,7 +349,11 @@ function createInitialDemoStore(): DemoStore {
           key_id: "ed25519:19be44c0a812",
           curator_label: "Tomasz Kowalski",
           checked_at: "2026-12-02T08:45:00Z",
-          checks: ["Reproducible build hash", "Vulkan validation pass", "No outbound telemetry"],
+          checks: [
+            "Reproducible build hash",
+            "Vulkan validation pass",
+            "No outbound telemetry"
+          ],
           notes: "Frame pacing tested at 144Hz."
         },
         {
@@ -221,10 +381,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Cinder Tactics",
       version: "1.2.0",
       platform: "macOS, Linux, Windows",
-      summary: "Turn-based isometric squad roguelike with destructible voxel terrain and moddable campaign scripts.",
+      summary:
+        "Turn-based isometric squad roguelike with destructible voxel terrain and moddable campaign scripts.",
       genres: ["RPG", "Strategy", "Roguelike"],
       license: "BSD-3-Clause",
-      cover_url: null,
+      cover_url: cinderCover,
+      hero_url: null,
       total_size_bytes: 1_280_000_000,
       trust_status: "insufficient_quorum",
       valid_attestations: 1,
@@ -258,10 +420,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Obsidian Protocol",
       version: "3.0.1",
       platform: "macOS, Linux, Windows",
-      summary: "Tactical stealth infiltration sandbox with procedural security grids and co-op mission scripting.",
+      summary:
+        "Tactical stealth infiltration sandbox with procedural security grids and co-op mission scripting.",
       genres: ["Stealth", "Action", "Strategy"],
       license: "MIT",
-      cover_url: null,
+      cover_url: obsidianCover,
+      hero_url: obsidianHero,
       total_size_bytes: 2_650_000_000,
       trust_status: "revoked",
       valid_attestations: 2,
@@ -290,7 +454,8 @@ function createInitialDemoStore(): DemoStore {
           notes: "Superseded by security revocation advisory #44."
         }
       ],
-      revocation_reason: "Critical vulnerability in bundled Lua networking plugin (CVE-2026-48102). Launch blocked until patched build 3.0.2 is published.",
+      revocation_reason:
+        "Critical vulnerability in bundled Lua networking plugin (CVE-2026-48102). Launch blocked until patched build 3.0.2 is published.",
       warnings: [
         "This release has been revoked by Libre Arcade Guild curators and cannot be launched."
       ]
@@ -302,10 +467,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Aether Cartographer",
       version: "1.0.5",
       platform: "macOS, Linux, Windows",
-      summary: "Chart floating sky archipelagos by airship, trade wind currents, and build a shared atlas.",
+      summary:
+        "Chart floating sky archipelagos by airship, trade wind currents, and build a shared atlas.",
       genres: ["Adventure", "Exploration", "Simulation"],
       license: "CC0 / MIT",
-      cover_url: null,
+      cover_url: aetherCover,
+      hero_url: aetherHero,
       total_size_bytes: 2_180_000_000,
       trust_status: "verified",
       valid_attestations: 3,
@@ -323,7 +490,11 @@ function createInitialDemoStore(): DemoStore {
           key_id: "ed25519:a10b94f1c2e7",
           curator_label: "Elena Vance",
           checked_at: "2026-12-01T15:12:00Z",
-          checks: ["Reproducible build hash", "Sandbox smoke test", "No outbound telemetry"],
+          checks: [
+            "Reproducible build hash",
+            "Sandbox smoke test",
+            "No outbound telemetry"
+          ],
           notes: "Verified clean across all desktop targets."
         },
         {
@@ -351,10 +522,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Chronos Breaker",
       version: "1.6.4",
       platform: "macOS, Linux, Windows",
-      summary: "Precision action platformer with rewindable ghost clones and community speedrun leaderboards.",
+      summary:
+        "Precision action platformer with rewindable ghost clones and community speedrun leaderboards.",
       genres: ["Action", "Platformer", "Arcade"],
       license: "MIT",
-      cover_url: null,
+      cover_url: chronosCover,
+      hero_url: null,
       total_size_bytes: 540_000_000,
       trust_status: "verified",
       valid_attestations: 2,
@@ -393,10 +566,12 @@ function createInitialDemoStore(): DemoStore {
       title: "Verdant Colony",
       version: "0.8.4",
       platform: "macOS, Linux, Windows",
-      summary: "Ecological terraforming city builder focused on watershed physics, soil biomes, and solar microgrids.",
+      summary:
+        "Ecological terraforming city builder focused on watershed physics, soil biomes, and solar microgrids.",
       genres: ["Simulation", "Strategy", "City Builder"],
       license: "GPL-3.0",
-      cover_url: null,
+      cover_url: verdantCover,
+      hero_url: null,
       total_size_bytes: 1_620_000_000,
       trust_status: "verified",
       valid_attestations: 2,
@@ -430,45 +605,95 @@ function createInitialDemoStore(): DemoStore {
     }
   ];
 
+  const libraryFolders: LibraryFolderView[] = [
+    {
+      folder_id: "folder-c-main",
+      label: "C:\\ NVMe System",
+      path: "C:/Games/Peerdeck",
+      is_default: true,
+      total_bytes: 1_000_000_000_000,
+      free_bytes: 312_000_000_000,
+      peerdeck_bytes: 2_800_000_000,
+      other_bytes: 685_200_000_000,
+      game_count: 2
+    },
+    {
+      folder_id: "folder-e-games",
+      label: "E:\\ Game Vault SSD",
+      path: "E:/Games/Peerdeck",
+      is_default: false,
+      total_bytes: 2_000_000_000_000,
+      free_bytes: 1_340_000_000_000,
+      peerdeck_bytes: 2_650_000_000,
+      other_bytes: 657_350_000_000,
+      game_count: 1
+    }
+  ];
+
   const installed: InstalledGameView[] = [
     {
       source_id: "src-indie-commons",
       game_id: "starlight-foundry",
       title: "Starlight Foundry",
       version: "1.4.2",
-      install_path: "~/Games/Peerdeck/starlight-foundry",
+      install_path: "C:/Games/Peerdeck/starlight-foundry",
       size_bytes: 1_940_000_000,
       playtime_seconds: 51_480,
       last_played_at: "2026-12-16T22:14:00Z",
       trust_status: "verified",
       revocation_reason: null,
-      cover_url: null
+      cover_url: starlightCover,
+      hero_url: starlightHero,
+      platform: "Windows, Linux, macOS",
+      folder_id: "folder-c-main",
+      is_local_share: true,
+      trophies_unlocked: 7,
+      trophies_total: 12,
+      favorite: true,
+      collections: ["Co-op Night", "Automation"]
     },
     {
       source_id: "src-libre-arcade",
       game_id: "vector-drift-zero",
       title: "Vector Drift Zero",
       version: "0.9.8",
-      install_path: "~/Games/Peerdeck/vector-drift-zero",
+      install_path: "C:/Games/Peerdeck/vector-drift-zero",
       size_bytes: 860_000_000,
       playtime_seconds: 16_920,
       last_played_at: "2026-12-15T19:45:00Z",
       trust_status: "verified",
       revocation_reason: null,
-      cover_url: null
+      cover_url: vectorCover,
+      hero_url: vectorHero,
+      platform: "Windows, Linux",
+      folder_id: "folder-c-main",
+      is_local_share: false,
+      trophies_unlocked: 4,
+      trophies_total: 10,
+      favorite: true,
+      collections: ["Arcade"]
     },
     {
       source_id: "src-libre-arcade",
       game_id: "obsidian-protocol",
       title: "Obsidian Protocol",
       version: "3.0.1",
-      install_path: "~/Games/Peerdeck/obsidian-protocol",
+      install_path: "E:/Games/Peerdeck/obsidian-protocol",
       size_bytes: 2_650_000_000,
       playtime_seconds: 9_300,
       last_played_at: "2026-12-01T14:10:00Z",
       trust_status: "revoked",
-      revocation_reason: "Critical vulnerability in bundled Lua networking plugin (CVE-2026-48102). Launch blocked until patched build 3.0.2 is published.",
-      cover_url: null
+      revocation_reason:
+        "Critical vulnerability in bundled Lua networking plugin (CVE-2026-48102). Launch blocked until patched build 3.0.2 is published.",
+      cover_url: obsidianCover,
+      hero_url: obsidianHero,
+      platform: "Windows, Linux, macOS",
+      folder_id: "folder-e-games",
+      is_local_share: false,
+      trophies_unlocked: 2,
+      trophies_total: 8,
+      favorite: false,
+      collections: ["Backlog"]
     }
   ];
 
@@ -486,7 +711,9 @@ function createInitialDemoStore(): DemoStore {
       download_speed_bps: 18_400_000,
       upload_speed_bps: 2_150_000,
       peers: 28,
-      error_message: null
+      error_message: null,
+      connection_type: "internet_direct",
+      target_folder_id: "folder-e-games"
     },
     {
       download_id: "dl-starlight-seed",
@@ -499,16 +726,450 @@ function createInitialDemoStore(): DemoStore {
       downloaded_bytes: 1_940_000_000,
       total_bytes: 1_940_000_000,
       download_speed_bps: 0,
-      upload_speed_bps: 1_480_000,
+      upload_speed_bps: 9_480_000,
       peers: 11,
-      error_message: null
+      error_message: null,
+      connection_type: "lan_direct",
+      target_folder_id: "folder-c-main"
     }
   ];
 
+  const uploadPeers: UploadPeerView[] = [
+    {
+      peer_id: "iroh:a41f8e20c7",
+      display_name: "Alex (Living Room Deck)",
+      game_id: "starlight-foundry",
+      game_title: "Starlight Foundry",
+      connection_type: "lan_direct",
+      upload_speed_bps: 8_120_000,
+      uploaded_bytes: 1_140_000_000
+    },
+    {
+      peer_id: "iroh:d98b12f3a1",
+      display_name: "Mina",
+      game_id: "hollow-signal",
+      game_title: "Hollow Signal",
+      connection_type: "internet_direct",
+      upload_speed_bps: 2_150_000,
+      uploaded_bytes: 420_000_000
+    },
+    {
+      peer_id: "iroh:77c04e19b2",
+      display_name: "Sora",
+      game_id: "starlight-foundry",
+      game_title: "Starlight Foundry",
+      connection_type: "encrypted_relay",
+      upload_speed_bps: 1_360_000,
+      uploaded_bytes: 195_000_000
+    }
+  ];
+
+  const propertiesByGame: Record<string, GameProperties> = {
+    "starlight-foundry": {
+      source_id: "src-indie-commons",
+      game_id: "starlight-foundry",
+      title: "Starlight Foundry",
+      version: "1.4.2",
+      summary:
+        "Orbital logistics and factory automation set across drifting asteroid belts with deterministic co-op simulation.",
+      executable: "bin/starlight-foundry",
+      custom_executable: null,
+      launch_options: "--high-fps --skip-intro",
+      env_vars: "MANGOHUD=1",
+      proton_version: "Native",
+      save_folder_path: "~/.local/share/starlight-foundry/saves",
+      notes:
+        "# Orbital Refinery Checklist\n- Route ice harvesters to Sector 4\n- Balance tritium smelters before expanding Dock B\n- Sync save with Mina before Friday co-op session",
+      favorite: true,
+      collections: ["Co-op Night", "Automation"],
+      cover_url: starlightCover,
+      hero_url: starlightHero,
+      is_local_share: true
+    },
+    "vector-drift-zero": {
+      source_id: "src-libre-arcade",
+      game_id: "vector-drift-zero",
+      title: "Vector Drift Zero",
+      version: "0.9.8",
+      summary:
+        "High-speed anti-gravity arcade racer built on an open Vulkan engine with ghost replays and track editor.",
+      executable: "vector-drift-zero",
+      custom_executable: null,
+      launch_options: "--vulkan --vsync=off",
+      env_vars: "",
+      proton_version: "Proton Experimental",
+      save_folder_path: "~/.local/share/vector-drift-zero/replays",
+      notes: "Neo Tokyo Apex corner brake point at 120m marker.",
+      favorite: true,
+      collections: ["Arcade"],
+      cover_url: vectorCover,
+      hero_url: vectorHero,
+      is_local_share: false
+    },
+    "obsidian-protocol": {
+      source_id: "src-libre-arcade",
+      game_id: "obsidian-protocol",
+      title: "Obsidian Protocol",
+      version: "3.0.1",
+      summary:
+        "Tactical stealth infiltration sandbox with procedural security grids and co-op mission scripting.",
+      executable: "bin/obsidian-protocol",
+      custom_executable: null,
+      launch_options: "",
+      env_vars: "",
+      proton_version: "Native",
+      save_folder_path: "~/.local/share/obsidian-protocol/saves",
+      notes: "",
+      favorite: false,
+      collections: ["Backlog"],
+      cover_url: obsidianCover,
+      hero_url: obsidianHero,
+      is_local_share: false
+    }
+  };
+
+  const saveBackupsByGame: Record<string, SaveBackupView[]> = {
+    "starlight-foundry": [
+      {
+        backup_id: "bak-sf-5",
+        game_id: "starlight-foundry",
+        created_at: "2026-12-16T22:14:00Z",
+        size_bytes: 18_420_000,
+        device_name: "Main Desktop",
+        file_count: 14
+      },
+      {
+        backup_id: "bak-sf-4",
+        game_id: "starlight-foundry",
+        created_at: "2026-12-15T20:02:00Z",
+        size_bytes: 17_910_000,
+        device_name: "Steam Deck",
+        file_count: 14
+      },
+      {
+        backup_id: "bak-sf-3",
+        game_id: "starlight-foundry",
+        created_at: "2026-12-13T18:45:00Z",
+        size_bytes: 16_300_000,
+        device_name: "Main Desktop",
+        file_count: 12
+      }
+    ],
+    "vector-drift-zero": [
+      {
+        backup_id: "bak-vd-2",
+        game_id: "vector-drift-zero",
+        created_at: "2026-12-15T19:45:00Z",
+        size_bytes: 4_120_000,
+        device_name: "Main Desktop",
+        file_count: 8
+      }
+    ]
+  };
+
+  const trophiesByGame: Record<string, GameTrophiesView> = {
+    "starlight-foundry": {
+      game_id: "starlight-foundry",
+      unlocked_count: 7,
+      total_count: 12,
+      trophies: [
+        {
+          trophy_id: "sf-plat",
+          title: "Architect of the Belt",
+          description: "Unlock every Starlight Foundry trophy across all sectors.",
+          tier: "platinum",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 7,
+          progress_target: 11,
+          rarity_percent: 2.4
+        },
+        {
+          trophy_id: "sf-gold-1",
+          title: "Zero-Bottleneck Megastructure",
+          description: "Sustain 10,000 units per minute for 30 continuous minutes.",
+          tier: "gold",
+          unlocked: true,
+          unlocked_at: "2026-12-16T21:50:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 8.6
+        },
+        {
+          trophy_id: "sf-silver-1",
+          title: "Solar Lattice",
+          description: "Link 50 orbital solar arrays into a unified relay grid.",
+          tier: "silver",
+          unlocked: true,
+          unlocked_at: "2026-12-14T16:12:00Z",
+          progress_current: 50,
+          progress_target: 50,
+          rarity_percent: 24.1
+        },
+        {
+          trophy_id: "sf-bronze-1",
+          title: "First Smelt",
+          description: "Process your first asteroid iron vein in Sector 1.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-12-09T19:04:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 91.5
+        },
+        {
+          trophy_id: "sf-silver-2",
+          title: "Co-op Logistics",
+          description: "Complete a multi-station rail transfer with a Circle friend.",
+          tier: "silver",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 3,
+          progress_target: 5,
+          rarity_percent: 18.9
+        }
+      ]
+    },
+    "vector-drift-zero": {
+      game_id: "vector-drift-zero",
+      unlocked_count: 4,
+      total_count: 10,
+      trophies: [
+        {
+          trophy_id: "vd-gold-1",
+          title: "Mach Ghost",
+          description: "Beat the developer ghost on Neon Ring without wall contact.",
+          tier: "gold",
+          unlocked: true,
+          unlocked_at: "2026-12-15T19:30:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 6.2
+        },
+        {
+          trophy_id: "vd-bronze-1",
+          title: "Slipstream Rookie",
+          description: "Finish your first Grand Prix cup in the top 3.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-12-12T17:10:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 78.0
+        }
+      ]
+    }
+  };
+
+  const screenshotsByGame: Record<string, ScreenshotView[]> = {
+    "starlight-foundry": [
+      {
+        screenshot_id: "ss-sf-1",
+        game_id: "starlight-foundry",
+        file_path: "C:/Games/Peerdeck/screenshots/starlight-1.png",
+        preview_url: buildDemoArtworkSvg(
+          "Sector 4 Refinery",
+          "Captured 2560x1440",
+          "#071c33",
+          "#104870",
+          "#38bdf8",
+          true
+        ),
+        captured_at: "2026-12-16T21:40:00Z",
+        width: 2560,
+        height: 1440,
+        size_bytes: 3_240_000,
+        caption: "Main tritium loop running at 100 percent efficiency"
+      },
+      {
+        screenshot_id: "ss-sf-2",
+        game_id: "starlight-foundry",
+        file_path: "C:/Games/Peerdeck/screenshots/starlight-2.png",
+        preview_url: buildDemoArtworkSvg(
+          "Eclipse Over Dock B",
+          "Captured 2560x1440",
+          "#0c1438",
+          "#2d2478",
+          "#818cf8",
+          true
+        ),
+        captured_at: "2026-12-15T23:12:00Z",
+        width: 2560,
+        height: 1440,
+        size_bytes: 2_890_000,
+        caption: "Solar array eclipse transition"
+      }
+    ],
+    "vector-drift-zero": [
+      {
+        screenshot_id: "ss-vd-1",
+        game_id: "vector-drift-zero",
+        file_path: "C:/Games/Peerdeck/screenshots/vector-1.png",
+        preview_url: buildDemoArtworkSvg(
+          "Neon Ring Final Lap",
+          "Captured 3840x2160",
+          "#190c3d",
+          "#4c1d95",
+          "#c084fc",
+          true
+        ),
+        captured_at: "2026-12-15T19:33:00Z",
+        width: 3840,
+        height: 2160,
+        size_bytes: 4_120_000,
+        caption: "Photo finish at 812 km/h"
+      }
+    ]
+  };
+
+  const modsByGame: Record<string, GameModView[]> = {
+    "starlight-foundry": [
+      {
+        mod_id: "mod-blueprint-pack",
+        name: "Orbital Megabase Blueprints",
+        version: "2.3.1",
+        author: "KojiSato",
+        description: "Adds 48 tileable smelter, rail intersection, and solar relay blueprints.",
+        size_bytes: 42_000_000,
+        enabled: true,
+        installed: true,
+        updated_at: "2026-12-11T10:00:00Z"
+      },
+      {
+        mod_id: "mod-high-contrast-hud",
+        name: "Telemetry HUD Pro",
+        version: "1.1.0",
+        author: "MarenL",
+        description: "Crisp 4K throughput charts and power grid alerts.",
+        size_bytes: 8_400_000,
+        enabled: true,
+        installed: true,
+        updated_at: "2026-12-14T15:20:00Z"
+      },
+      {
+        mod_id: "mod-deep-belt",
+        name: "Deep Belt Expansion",
+        version: "0.9.4",
+        author: "IndieCommons",
+        description: "New outer-rim ice asteroids and cryo-thruster tech tree.",
+        size_bytes: 186_000_000,
+        enabled: false,
+        installed: true,
+        updated_at: "2026-12-16T08:10:00Z"
+      }
+    ],
+    "vector-drift-zero": [
+      {
+        mod_id: "mod-synth-ost",
+        name: "Midnight Synthwave Trackpack",
+        version: "1.0.2",
+        author: "DevonB",
+        description: "12 lossless adaptive soundtrack mixes reactive to boost velocity.",
+        size_bytes: 124_000_000,
+        enabled: true,
+        installed: true,
+        updated_at: "2026-12-10T18:00:00Z"
+      }
+    ]
+  };
+
+  const social: SocialStateView = {
+    display_name: "David",
+    node_id: "9f3a1c84d2e07b6154a90c2e8f1b73d5",
+    friend_code:
+      "iroh:9f3a1c84d2e07b6154a90c2e8f1b73d5642a0e8c91f4b7d2a3e5c6810f2d4b9a",
+    friends: [
+      {
+        node_id: "a41f8e20c78349b1",
+        display_name: "Alex",
+        share_code: "iroh:a41f8e20c78349b1920e4a1f8c3d7b2190a4e8c2",
+        status: "playing",
+        current_game: "Hollywood Animal",
+        last_seen_at: "2026-12-18T01:20:00Z",
+        shared_games_count: 14,
+        connection_type: "lan_direct"
+      },
+      {
+        node_id: "d98b12f3a10467e2",
+        display_name: "Mina",
+        share_code: "iroh:d98b12f3a10467e2819b2c4d6e8f0a1234567890",
+        status: "playing",
+        current_game: "Starlight Foundry",
+        last_seen_at: "2026-12-18T01:24:00Z",
+        shared_games_count: 9,
+        connection_type: "internet_direct"
+      },
+      {
+        node_id: "77c04e19b28531d9",
+        display_name: "Sora",
+        share_code: "iroh:77c04e19b28531d945f2c8a1e7b309d41234abcd",
+        status: "online",
+        current_game: null,
+        last_seen_at: "2026-12-18T01:15:00Z",
+        shared_games_count: 6,
+        connection_type: "encrypted_relay"
+      },
+      {
+        node_id: "12f9b8c7d6e543a1",
+        display_name: "Marcus",
+        share_code: "iroh:12f9b8c7d6e543a109f8e7d6c5b4a3210fedcba9",
+        status: "offline",
+        current_game: null,
+        last_seen_at: "2026-12-17T18:40:00Z",
+        shared_games_count: 11,
+        connection_type: "internet_direct"
+      }
+    ],
+    circle: {
+      circle_id: "circle-friday-squad",
+      name: "Friday Night Squad",
+      invite_code: "peerdeck-circle:friday9f3a1c84d2e07b61",
+      max_members: 6,
+      members: [
+        {
+          node_id: "9f3a1c84d2e07b6154a90c2e8f1b73d5",
+          display_name: "David",
+          role: "host",
+          status: "online",
+          current_game: null,
+          joined_at: "2026-11-20T18:00:00Z"
+        },
+        {
+          node_id: "a41f8e20c78349b1",
+          display_name: "Alex",
+          role: "member",
+          status: "playing",
+          current_game: "Hollywood Animal",
+          joined_at: "2026-11-21T19:15:00Z"
+        },
+        {
+          node_id: "d98b12f3a10467e2",
+          display_name: "Mina",
+          role: "member",
+          status: "playing",
+          current_game: "Starlight Foundry",
+          joined_at: "2026-11-22T20:00:00Z"
+        },
+        {
+          node_id: "77c04e19b28531d9",
+          display_name: "Sora",
+          role: "member",
+          status: "online",
+          current_game: null,
+          joined_at: "2026-12-01T14:30:00Z"
+        }
+      ]
+    }
+  };
+
   const settings: AppSettings = {
-    install_dir: "~/Games/Peerdeck",
+    install_dir: "C:/Games/Peerdeck",
     seed_after_download: true,
-    upload_limit_kbps: 4096,
+    upload_limit_kbps: 0,
+    download_limit_kbps: 0,
+    pause_downloads_while_playing: true,
+    steamgriddb_api_key: "",
+    autostart_minimized: true,
     unload_webview_on_close: true,
     prefer_dht_fallback: true
   };
@@ -526,7 +1187,23 @@ function createInitialDemoStore(): DemoStore {
     shared_games_count: 1
   };
 
-  return { sources, games, installed, downloads, settings, shareInfo };
+  return {
+    sources,
+    games,
+    installed,
+    downloads,
+    settings,
+    shareInfo,
+    libraryFolders,
+    propertiesByGame,
+    uploadPeers,
+    saveBackupsByGame,
+    trophiesByGame,
+    screenshotsByGame,
+    modsByGame,
+    social,
+    autostartEnabled: true
+  };
 }
 
 let demoStore: DemoStore | null = null;
@@ -550,6 +1227,7 @@ function toCatalogEntry(detail: GameDetailView): CatalogEntryView {
     genres: detail.genres,
     license: detail.license,
     cover_url: detail.cover_url,
+    hero_url: detail.hero_url ?? null,
     total_size_bytes: detail.total_size_bytes,
     trust_status: detail.trust_status,
     valid_attestations: detail.valid_attestations,
@@ -758,10 +1436,15 @@ export async function listInstalledGames(): Promise<InstalledGameView[]> {
 
 export async function installGame(
   sourceId: string,
-  gameId: string
+  gameId: string,
+  targetFolderId?: string | null
 ): Promise<DownloadView> {
   if (isTauriRuntime()) {
-    return invoke<DownloadView>("install_game", { sourceId, gameId });
+    return invoke<DownloadView>("install_game", {
+      sourceId,
+      gameId,
+      targetFolderId: targetFolderId ?? null
+    });
   }
   const store = getDemoStore();
   const existing = store.downloads.find(
@@ -779,6 +1462,10 @@ export async function installGame(
   if (game.revoked || game.trust_status === "revoked") {
     throw new Error("Cannot install a revoked release");
   }
+  const chosenFolder =
+    store.libraryFolders.find((f) => f.folder_id === targetFolderId) ??
+    store.libraryFolders.find((f) => f.is_default) ??
+    store.libraryFolders[0];
   const download: DownloadView = {
     download_id: `dl-${game.game_id}-${Date.now()}`,
     source_id: game.source_id,
@@ -789,10 +1476,12 @@ export async function installGame(
     progress_percent: 12,
     downloaded_bytes: Math.floor(game.total_size_bytes * 0.12),
     total_bytes: game.total_size_bytes,
-    download_speed_bps: 14_200_000,
-    upload_speed_bps: 840_000,
+    download_speed_bps: 22_400_000,
+    upload_speed_bps: 1_100_000,
     peers: 19,
-    error_message: null
+    error_message: null,
+    connection_type: "internet_direct",
+    target_folder_id: chosenFolder?.folder_id ?? null
   };
   store.downloads = [download, ...store.downloads];
   return download;
@@ -806,9 +1495,20 @@ export async function uninstallGame(
     return invoke<void>("uninstall_game", { sourceId, gameId });
   }
   const store = getDemoStore();
+  const target = store.installed.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
   store.installed = store.installed.filter(
     (item) => !(item.source_id === sourceId && item.game_id === gameId)
   );
+  if (target?.folder_id) {
+    const folder = store.libraryFolders.find((f) => f.folder_id === target.folder_id);
+    if (folder) {
+      folder.peerdeck_bytes = Math.max(0, folder.peerdeck_bytes - target.size_bytes);
+      folder.free_bytes += target.size_bytes;
+      folder.game_count = Math.max(0, folder.game_count - 1);
+    }
+  }
   const game = store.games.find(
     (item) => item.source_id === sourceId && item.game_id === gameId
   );
@@ -836,7 +1536,9 @@ export async function launchGame(
       game_id: gameId,
       launched: false,
       pid: null,
-      message: game.revocation_reason ?? "Launch blocked because this release has been revoked."
+      message:
+        game.revocation_reason ??
+        "Launch blocked because this release has been revoked."
     };
   }
   game.last_played_at = new Date().toISOString();
@@ -867,6 +1569,36 @@ export async function verifyGameFiles(
     missing_files: [],
     message: `All 184 files matched BLAKE3 manifest hashes for ${game?.title ?? gameId}.`
   };
+}
+
+export async function verifyAllGameFiles(
+  sourceId: string,
+  gameId: string
+): Promise<VerifyResult> {
+  if (isTauriRuntime()) {
+    return invoke<VerifyResult>("verify_all_game_files", { sourceId, gameId });
+  }
+  const store = getDemoStore();
+  const game = store.installed.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  return {
+    game_id: gameId,
+    ok: true,
+    files_checked: 428,
+    corrupted_files: [],
+    missing_files: [],
+    message: `Deep BLAKE3 check verified all 428 files for ${game?.title ?? gameId}.`
+  };
+}
+
+export async function openGameFolder(
+  sourceId: string,
+  gameId: string
+): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("open_game_folder", { sourceId, gameId });
+  }
 }
 
 export async function listDownloads(): Promise<DownloadView[]> {
@@ -976,11 +1708,36 @@ export async function subscribeLibrary(
   return () => {};
 }
 
+export async function subscribeTrophyUnlocked(
+  handler: (payload: { gameTitle: string; trophy: TrophyView }) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<{
+      gameTitle?: string;
+      game_title?: string;
+      trophy: TrophyView;
+    }>("trophy-unlocked", (event) => {
+      handler({
+        gameTitle: event.payload.gameTitle ?? event.payload.game_title ?? "Game",
+        trophy: event.payload.trophy
+      });
+    });
+  }
+  return () => {};
+}
+
 export async function pickFolder(): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>("pick_folder");
   }
-  return "C:/Games/CyberDrifter";
+  return "E:/Games/CyberDrifter";
+}
+
+export async function pickImageFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("pick_image_file");
+  }
+  return "C:/Users/David/Pictures/custom-cover.png";
 }
 
 export async function scanGameFolder(folderPath: string): Promise<FolderScanResult> {
@@ -990,10 +1747,11 @@ export async function scanGameFolder(folderPath: string): Promise<FolderScanResu
   const clean = folderPath.trim().replace(/\\/g, "/");
   const segments = clean.split("/").filter(Boolean);
   const title = segments[segments.length - 1] || "Local Game";
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "") || "local-game";
+  const slug =
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "local-game";
   return {
     folder_path: clean,
     suggested_title: title,
@@ -1002,6 +1760,45 @@ export async function scanGameFolder(folderPath: string): Promise<FolderScanResu
     total_size_bytes: 4_850_000_000,
     file_count: 312,
     executables: [`${title}.exe`, "Binaries/Win64/Game-Shipping.exe"]
+  };
+}
+
+export async function scanGamesRoot(rootPath: string): Promise<BulkScanResult> {
+  if (isTauriRuntime()) {
+    return invoke<BulkScanResult>("scan_games_root", { rootPath });
+  }
+  const base = rootPath.trim().replace(/\\/g, "/").replace(/\/+$/, "") || "E:/Games";
+  return {
+    root_path: base,
+    games: [
+      {
+        folder_path: `${base}/Hollywood Animal`,
+        suggested_title: "Hollywood Animal",
+        suggested_game_id: "hollywood-animal",
+        platform: "windows-x64",
+        total_size_bytes: 6_420_000_000,
+        file_count: 842,
+        executables: ["HollywoodAnimal.exe", "CrashReporter.exe"]
+      },
+      {
+        folder_path: `${base}/CyberDrifter`,
+        suggested_title: "CyberDrifter",
+        suggested_game_id: "cyberdrifter",
+        platform: "windows-x64",
+        total_size_bytes: 4_850_000_000,
+        file_count: 312,
+        executables: ["CyberDrifter.exe", "Binaries/Win64/CyberDrifter-Shipping.exe"]
+      },
+      {
+        folder_path: `${base}/Solaris Tactics`,
+        suggested_title: "Solaris Tactics",
+        suggested_game_id: "solaris-tactics",
+        platform: "windows-x64",
+        total_size_bytes: 2_910_000_000,
+        file_count: 218,
+        executables: ["SolarisTactics.exe"]
+      }
+    ]
   };
 }
 
@@ -1029,7 +1826,7 @@ export async function addLocalGame(
         quorum_required: 1,
         curators_total: 1,
         last_synced_at: new Date().toISOString(),
-        transport_used: "HTTPS",
+        transport_used: "Internet P2P",
         entry_count: 1
       },
       ...store.sources
@@ -1037,6 +1834,31 @@ export async function addLocalGame(
   }
 
   const nowIso = new Date().toISOString();
+  const autoCover =
+    request.cover_url ??
+    (request.auto_fetch_artwork !== false
+      ? buildDemoArtworkSvg(
+          request.title,
+          "Local Share",
+          "#0b2342",
+          "#174c82",
+          "#38bdf8",
+          false
+        )
+      : null);
+  const autoHero =
+    request.hero_url ??
+    (request.auto_fetch_artwork !== false
+      ? buildDemoArtworkSvg(
+          request.title,
+          "Local Library Release",
+          "#081a33",
+          "#133d6b",
+          "#38bdf8",
+          true
+        )
+      : null);
+
   const created: GameDetailView = {
     source_id: sourceId,
     source_name: sourceName,
@@ -1047,7 +1869,8 @@ export async function addLocalGame(
     summary: request.summary || `Shared from local library on ${store.shareInfo.lan_ip}`,
     genres: request.genres.length > 0 ? request.genres : ["Local"],
     license: "Local Share",
-    cover_url: null,
+    cover_url: autoCover,
+    hero_url: autoHero,
     total_size_bytes: 4_850_000_000,
     trust_status: "verified",
     valid_attestations: 1,
@@ -1091,12 +1914,39 @@ export async function addLocalGame(
       last_played_at: null,
       trust_status: "verified",
       revocation_reason: null,
-      cover_url: null
+      cover_url: autoCover,
+      hero_url: autoHero,
+      platform: "Windows",
+      folder_id: store.libraryFolders[0]?.folder_id ?? null,
+      is_local_share: true,
+      trophies_unlocked: 0,
+      trophies_total: 8,
+      favorite: false,
+      collections: []
     },
     ...store.installed.filter(
       (g) => !(g.source_id === sourceId && g.game_id === created.game_id)
     )
   ];
+  store.propertiesByGame[created.game_id] = {
+    source_id: sourceId,
+    game_id: created.game_id,
+    title: created.title,
+    version: created.version,
+    summary: created.summary,
+    executable: created.executable,
+    custom_executable: null,
+    launch_options: "",
+    env_vars: "",
+    proton_version: "Native",
+    save_folder_path: `${request.folder_path}/saves`,
+    notes: "",
+    favorite: false,
+    collections: [],
+    cover_url: autoCover,
+    hero_url: autoHero,
+    is_local_share: true
+  };
   store.downloads = [
     {
       download_id: `seed-${created.game_id}-${created.version}`,
@@ -1111,7 +1961,8 @@ export async function addLocalGame(
       download_speed_bps: 0,
       upload_speed_bps: 0,
       peers: 0,
-      error_message: null
+      error_message: null,
+      connection_type: "lan_direct"
     },
     ...store.downloads.filter((d) => d.game_id !== created.game_id)
   ];
@@ -1121,6 +1972,58 @@ export async function addLocalGame(
     shared_games_count: store.shareInfo.shared_games_count + 1
   };
   return toCatalogEntry(created);
+}
+
+export async function unshareLocalGame(gameId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("unshare_local_game", { gameId });
+  }
+  const store = getDemoStore();
+  store.installed = store.installed.map((item) =>
+    item.game_id === gameId ? { ...item, is_local_share: false } : item
+  );
+  if (store.propertiesByGame[gameId]) {
+    store.propertiesByGame[gameId].is_local_share = false;
+  }
+  store.shareInfo.shared_games_count = Math.max(
+    0,
+    store.shareInfo.shared_games_count - 1
+  );
+}
+
+export async function updateLocalGame(
+  request: UpdateLocalGameRequest
+): Promise<CatalogEntryView> {
+  if (isTauriRuntime()) {
+    return invoke<CatalogEntryView>("update_local_game", { request });
+  }
+  const store = getDemoStore();
+  const game = store.games.find((g) => g.game_id === request.game_id);
+  if (game) {
+    game.title = request.title;
+    game.version = request.version;
+    game.executable = request.executable;
+    game.genres = request.genres;
+    game.summary = request.summary;
+  }
+  store.installed = store.installed.map((item) =>
+    item.game_id === request.game_id
+      ? { ...item, title: request.title, version: request.version }
+      : item
+  );
+  if (store.propertiesByGame[request.game_id]) {
+    store.propertiesByGame[request.game_id] = {
+      ...store.propertiesByGame[request.game_id],
+      title: request.title,
+      version: request.version,
+      executable: request.executable,
+      summary: request.summary
+    };
+  }
+  if (game) {
+    return toCatalogEntry(game);
+  }
+  throw new Error("Local game not found");
 }
 
 export async function getShareInfo(): Promise<ShareInfo> {
@@ -1137,4 +2040,784 @@ export async function startLocalSharing(): Promise<ShareInfo> {
   const store = getDemoStore();
   store.shareInfo = { ...store.shareInfo, active: true };
   return { ...store.shareInfo };
+}
+
+export async function listLibraryFolders(): Promise<LibraryFolderView[]> {
+  if (isTauriRuntime()) {
+    return invoke<LibraryFolderView[]>("list_library_folders");
+  }
+  return getDemoStore().libraryFolders.map((item) => ({ ...item }));
+}
+
+export async function addLibraryFolder(
+  label: string,
+  path: string
+): Promise<LibraryFolderView> {
+  if (isTauriRuntime()) {
+    return invoke<LibraryFolderView>("add_library_folder", { label, path });
+  }
+  const store = getDemoStore();
+  const created: LibraryFolderView = {
+    folder_id: `folder-${Date.now()}`,
+    label: label.trim() || path,
+    path: path.trim(),
+    is_default: store.libraryFolders.length === 0,
+    total_bytes: 1_000_000_000_000,
+    free_bytes: 740_000_000_000,
+    peerdeck_bytes: 0,
+    other_bytes: 260_000_000_000,
+    game_count: 0
+  };
+  store.libraryFolders = [...store.libraryFolders, created];
+  return created;
+}
+
+export async function removeLibraryFolder(folderId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("remove_library_folder", { folderId });
+  }
+  const store = getDemoStore();
+  store.libraryFolders = store.libraryFolders.filter(
+    (item) => item.folder_id !== folderId
+  );
+}
+
+export async function setDefaultLibraryFolder(
+  folderId: string
+): Promise<LibraryFolderView[]> {
+  if (isTauriRuntime()) {
+    return invoke<LibraryFolderView[]>("set_default_library_folder", { folderId });
+  }
+  const store = getDemoStore();
+  store.libraryFolders = store.libraryFolders.map((item) => ({
+    ...item,
+    is_default: item.folder_id === folderId
+  }));
+  const chosen = store.libraryFolders.find((f) => f.folder_id === folderId);
+  if (chosen) {
+    store.settings.install_dir = chosen.path;
+  }
+  return store.libraryFolders.map((item) => ({ ...item }));
+}
+
+export async function moveInstalledGame(
+  sourceId: string,
+  gameId: string,
+  targetFolderId: string
+): Promise<InstalledGameView> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledGameView>("move_installed_game", {
+      sourceId,
+      gameId,
+      targetFolderId
+    });
+  }
+  const store = getDemoStore();
+  const game = store.installed.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  const targetFolder = store.libraryFolders.find(
+    (f) => f.folder_id === targetFolderId
+  );
+  if (!game || !targetFolder) {
+    throw new Error("Game or target drive not found");
+  }
+  const prevFolder = store.libraryFolders.find(
+    (f) => f.folder_id === game.folder_id
+  );
+  if (prevFolder && prevFolder.folder_id !== targetFolder.folder_id) {
+    prevFolder.peerdeck_bytes = Math.max(0, prevFolder.peerdeck_bytes - game.size_bytes);
+    prevFolder.free_bytes += game.size_bytes;
+    prevFolder.game_count = Math.max(0, prevFolder.game_count - 1);
+    targetFolder.peerdeck_bytes += game.size_bytes;
+    targetFolder.free_bytes = Math.max(0, targetFolder.free_bytes - game.size_bytes);
+    targetFolder.game_count += 1;
+  }
+  game.folder_id = targetFolder.folder_id;
+  game.install_path = `${targetFolder.path.replace(/\/+$/, "")}/${game.game_id}`;
+  return { ...game };
+}
+
+export async function getGameProperties(
+  sourceId: string,
+  gameId: string
+): Promise<GameProperties> {
+  if (isTauriRuntime()) {
+    return invoke<GameProperties>("get_game_properties", { sourceId, gameId });
+  }
+  const store = getDemoStore();
+  const existing = store.propertiesByGame[gameId];
+  if (existing) {
+    return { ...existing, collections: [...existing.collections] };
+  }
+  const installed = store.installed.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  const catalog = store.games.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  const created: GameProperties = {
+    source_id: sourceId,
+    game_id: gameId,
+    title: installed?.title ?? catalog?.title ?? gameId,
+    version: installed?.version ?? catalog?.version ?? "1.0.0",
+    summary: catalog?.summary ?? "",
+    executable: catalog?.executable ?? `${gameId}.exe`,
+    custom_executable: null,
+    launch_options: "",
+    env_vars: "",
+    proton_version: "Native",
+    save_folder_path: catalog?.save_paths[0] ?? "",
+    notes: "",
+    favorite: installed?.favorite ?? false,
+    collections: installed?.collections ?? [],
+    cover_url: installed?.cover_url ?? catalog?.cover_url ?? null,
+    hero_url: installed?.hero_url ?? catalog?.hero_url ?? null,
+    is_local_share: installed?.is_local_share ?? false
+  };
+  store.propertiesByGame[gameId] = created;
+  return { ...created };
+}
+
+export async function updateGameProperties(
+  properties: GameProperties
+): Promise<GameProperties> {
+  if (isTauriRuntime()) {
+    return invoke<GameProperties>("update_game_properties", { properties });
+  }
+  const store = getDemoStore();
+  store.propertiesByGame[properties.game_id] = {
+    ...properties,
+    collections: [...properties.collections]
+  };
+  store.installed = store.installed.map((item) =>
+    item.source_id === properties.source_id && item.game_id === properties.game_id
+      ? {
+          ...item,
+          title: properties.title,
+          favorite: properties.favorite,
+          collections: [...properties.collections],
+          cover_url: properties.cover_url,
+          hero_url: properties.hero_url
+        }
+      : item
+  );
+  return { ...store.propertiesByGame[properties.game_id] };
+}
+
+export async function searchArtwork(query: string): Promise<ArtworkCandidate[]> {
+  if (isTauriRuntime()) {
+    return invoke<ArtworkCandidate[]>("search_artwork", { query });
+  }
+  const clean = query.trim() || "Untitled";
+  return [
+    {
+      id: `steam-${clean}-1`,
+      title: clean,
+      provider: "Steam Store",
+      cover_url: buildDemoArtworkSvg(
+        clean,
+        "Steam Official Poster",
+        "#091f3e",
+        "#155e75",
+        "#38bdf8",
+        false
+      ),
+      hero_url: buildDemoArtworkSvg(
+        clean,
+        "Steam Official Hero",
+        "#07172e",
+        "#0f4c75",
+        "#38bdf8",
+        true
+      ),
+      source_label: "Steam Store HD"
+    },
+    {
+      id: `sgdb-${clean}-2`,
+      title: `${clean} Neon Edition`,
+      provider: "SteamGridDB",
+      cover_url: buildDemoArtworkSvg(
+        clean,
+        "SteamGridDB Alternate",
+        "#1b1045",
+        "#4c1d95",
+        "#a78bfa",
+        false
+      ),
+      hero_url: buildDemoArtworkSvg(
+        clean,
+        "SteamGridDB Wide Hero",
+        "#140b36",
+        "#3b1675",
+        "#a78bfa",
+        true
+      ),
+      source_label: "SteamGridDB Community"
+    },
+    {
+      id: `sgdb-${clean}-3`,
+      title: `${clean} Minimal`,
+      provider: "SteamGridDB",
+      cover_url: buildDemoArtworkSvg(
+        clean,
+        "Clean Typography Grid",
+        "#082b27",
+        "#0f6a5f",
+        "#2dd4bf",
+        false
+      ),
+      hero_url: buildDemoArtworkSvg(
+        clean,
+        "Minimal Panorama",
+        "#051f1c",
+        "#0b5249",
+        "#2dd4bf",
+        true
+      ),
+      source_label: "SteamGridDB Verified"
+    },
+    {
+      id: `sgdb-${clean}-4`,
+      title: `${clean} Dusk`,
+      provider: "SteamGridDB",
+      cover_url: buildDemoArtworkSvg(
+        clean,
+        "Collector Key Art",
+        "#36150b",
+        "#9a3412",
+        "#fb923c",
+        false
+      ),
+      hero_url: buildDemoArtworkSvg(
+        clean,
+        "Collector Wide Key Art",
+        "#290f07",
+        "#7c2d12",
+        "#fb923c",
+        true
+      ),
+      source_label: "SteamGridDB 2K"
+    }
+  ];
+}
+
+export async function applyGameArtwork(
+  sourceId: string,
+  gameId: string,
+  coverUrl?: string | null,
+  heroUrl?: string | null
+): Promise<InstalledGameView | null> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledGameView | null>("apply_game_artwork", {
+      sourceId,
+      gameId,
+      coverUrl: coverUrl ?? null,
+      heroUrl: heroUrl ?? null
+    });
+  }
+  const store = getDemoStore();
+  let updated: InstalledGameView | null = null;
+  store.installed = store.installed.map((item) => {
+    if (item.source_id === sourceId && item.game_id === gameId) {
+      updated = {
+        ...item,
+        cover_url: coverUrl !== undefined ? coverUrl : item.cover_url,
+        hero_url: heroUrl !== undefined ? heroUrl : item.hero_url
+      };
+      return updated;
+    }
+    return item;
+  });
+  store.games = store.games.map((item) => {
+    if (item.source_id === sourceId && item.game_id === gameId) {
+      return {
+        ...item,
+        cover_url: coverUrl !== undefined ? coverUrl : item.cover_url,
+        hero_url: heroUrl !== undefined ? heroUrl : item.hero_url
+      };
+    }
+    return item;
+  });
+  if (store.propertiesByGame[gameId]) {
+    store.propertiesByGame[gameId] = {
+      ...store.propertiesByGame[gameId],
+      cover_url:
+        coverUrl !== undefined ? coverUrl : store.propertiesByGame[gameId].cover_url,
+      hero_url:
+        heroUrl !== undefined ? heroUrl : store.propertiesByGame[gameId].hero_url
+    };
+  }
+  return updated;
+}
+
+export async function uploadCustomArtwork(
+  sourceId: string,
+  gameId: string,
+  kind: "cover" | "hero",
+  filePath: string
+): Promise<{ cover_url: string | null; hero_url: string | null }> {
+  if (isTauriRuntime()) {
+    return invoke<{ cover_url: string | null; hero_url: string | null }>(
+      "upload_custom_artwork",
+      { sourceId, gameId, kind, filePath }
+    );
+  }
+  const store = getDemoStore();
+  const game = store.installed.find((item) => item.game_id === gameId);
+  const generated = buildDemoArtworkSvg(
+    game?.title ?? gameId,
+    `Custom ${kind} (${filePath.split(/[\\/]/).pop() ?? "image"})`,
+    kind === "cover" ? "#0e2245" : "#0b1a36",
+    kind === "cover" ? "#1d4ed8" : "#0e7490",
+    "#38bdf8",
+    kind === "hero"
+  );
+  await applyGameArtwork(
+    sourceId,
+    gameId,
+    kind === "cover" ? generated : undefined,
+    kind === "hero" ? generated : undefined
+  );
+  const props = store.propertiesByGame[gameId];
+  return {
+    cover_url: props?.cover_url ?? (kind === "cover" ? generated : null),
+    hero_url: props?.hero_url ?? (kind === "hero" ? generated : null)
+  };
+}
+
+export async function listActiveUploadPeers(): Promise<UploadPeerView[]> {
+  if (isTauriRuntime()) {
+    return invoke<UploadPeerView[]>("list_active_upload_peers");
+  }
+  return getDemoStore().uploadPeers.map((item) => ({ ...item }));
+}
+
+export async function setBandwidthLimits(
+  downloadKbps: number,
+  uploadKbps: number
+): Promise<AppSettings> {
+  if (isTauriRuntime()) {
+    return invoke<AppSettings>("set_bandwidth_limits", {
+      downloadKbps,
+      uploadKbps
+    });
+  }
+  const store = getDemoStore();
+  store.settings = {
+    ...store.settings,
+    download_limit_kbps: downloadKbps,
+    upload_limit_kbps: uploadKbps
+  };
+  return { ...store.settings };
+}
+
+export async function getAutostartEnabled(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("get_autostart_enabled");
+  }
+  return getDemoStore().autostartEnabled;
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("set_autostart_enabled", { enabled });
+  }
+  const store = getDemoStore();
+  store.autostartEnabled = enabled;
+  store.settings.autostart_minimized = enabled;
+  return enabled;
+}
+
+export async function listSaveBackups(gameId: string): Promise<SaveBackupView[]> {
+  if (isTauriRuntime()) {
+    return invoke<SaveBackupView[]>("list_save_backups", { gameId });
+  }
+  return [...(getDemoStore().saveBackupsByGame[gameId] ?? [])];
+}
+
+export async function syncGameSaves(
+  sourceId: string,
+  gameId: string,
+  remoteNodeId?: string | null
+): Promise<SaveSyncResult> {
+  if (isTauriRuntime()) {
+    return invoke<SaveSyncResult>("sync_game_saves", {
+      sourceId,
+      gameId,
+      remoteNodeId: remoteNodeId ?? null
+    });
+  }
+  const store = getDemoStore();
+  const backups = store.saveBackupsByGame[gameId] ?? [];
+  if (gameId === "starlight-foundry" && backups.length < 4) {
+    return {
+      game_id: gameId,
+      status: "conflict",
+      message: "Newer save detected on Steam Deck. Choose which version to keep.",
+      conflict: {
+        game_id: gameId,
+        local_updated_at: "2026-12-16T22:14:00Z",
+        local_size_bytes: 18_420_000,
+        remote_updated_at: "2026-12-17T00:08:00Z",
+        remote_size_bytes: 19_110_000,
+        remote_device_name: "Steam Deck (P2P)"
+      },
+      backups
+    };
+  }
+  const nextBackup: SaveBackupView = {
+    backup_id: `bak-${gameId}-${Date.now()}`,
+    game_id: gameId,
+    created_at: new Date().toISOString(),
+    size_bytes: 18_950_000,
+    device_name: "Main Desktop",
+    file_count: 15
+  };
+  const updated = [nextBackup, ...backups].slice(0, 5);
+  store.saveBackupsByGame[gameId] = updated;
+  return {
+    game_id: gameId,
+    status: "synced",
+    message: "Saves synchronized over encrypted P2P and rolling backup captured.",
+    conflict: null,
+    backups: updated
+  };
+}
+
+export async function resolveSaveConflict(
+  gameId: string,
+  choice: "local" | "remote"
+): Promise<SaveSyncResult> {
+  if (isTauriRuntime()) {
+    return invoke<SaveSyncResult>("resolve_save_conflict", { gameId, choice });
+  }
+  const store = getDemoStore();
+  const backups = store.saveBackupsByGame[gameId] ?? [];
+  const nextBackup: SaveBackupView = {
+    backup_id: `bak-${gameId}-${Date.now()}`,
+    game_id: gameId,
+    created_at: new Date().toISOString(),
+    size_bytes: choice === "remote" ? 19_110_000 : 18_420_000,
+    device_name: choice === "remote" ? "Steam Deck (P2P)" : "Main Desktop",
+    file_count: 15
+  };
+  const updated = [nextBackup, ...backups].slice(0, 5);
+  store.saveBackupsByGame[gameId] = updated;
+  return {
+    game_id: gameId,
+    status: "synced",
+    message:
+      choice === "remote"
+        ? "Applied remote save snapshot and preserved local copy in backups."
+        : "Kept local save and pushed snapshot to connected P2P peers.",
+    conflict: null,
+    backups: updated
+  };
+}
+
+export async function restoreSaveBackup(
+  gameId: string,
+  backupId: string
+): Promise<SaveSyncResult> {
+  if (isTauriRuntime()) {
+    return invoke<SaveSyncResult>("restore_save_backup", { gameId, backupId });
+  }
+  const backups = getDemoStore().saveBackupsByGame[gameId] ?? [];
+  return {
+    game_id: gameId,
+    status: "synced",
+    message: `Restored backup snapshot ${backupId}.`,
+    conflict: null,
+    backups
+  };
+}
+
+export async function getGameTrophies(
+  sourceId: string,
+  gameId: string
+): Promise<GameTrophiesView> {
+  if (isTauriRuntime()) {
+    return invoke<GameTrophiesView>("get_game_trophies", { sourceId, gameId });
+  }
+  const store = getDemoStore();
+  const existing = store.trophiesByGame[gameId];
+  if (existing) {
+    return {
+      ...existing,
+      trophies: existing.trophies.map((t) => ({ ...t }))
+    };
+  }
+  return {
+    game_id: gameId,
+    unlocked_count: 1,
+    total_count: 6,
+    trophies: [
+      {
+        trophy_id: `${gameId}-bronze-1`,
+        title: "First Launch",
+        description: "Start the game through Peerdeck.",
+        tier: "bronze",
+        unlocked: true,
+        unlocked_at: new Date().toISOString(),
+        progress_current: 1,
+        progress_target: 1,
+        rarity_percent: 88.2
+      },
+      {
+        trophy_id: `${gameId}-silver-1`,
+        title: "Dedicated Explorer",
+        description: "Log 5 hours of playtime.",
+        tier: "silver",
+        unlocked: false,
+        unlocked_at: null,
+        progress_current: 1,
+        progress_target: 5,
+        rarity_percent: 32.4
+      }
+    ]
+  };
+}
+
+export async function listScreenshots(gameId: string): Promise<ScreenshotView[]> {
+  if (isTauriRuntime()) {
+    return invoke<ScreenshotView[]>("list_screenshots", { gameId });
+  }
+  return [...(getDemoStore().screenshotsByGame[gameId] ?? [])];
+}
+
+export async function importScreenshot(
+  gameId: string,
+  filePath: string
+): Promise<ScreenshotView> {
+  if (isTauriRuntime()) {
+    return invoke<ScreenshotView>("import_screenshot", { gameId, filePath });
+  }
+  const store = getDemoStore();
+  const filename = filePath.split(/[\\/]/).pop() ?? "capture.png";
+  const created: ScreenshotView = {
+    screenshot_id: `ss-${gameId}-${Date.now()}`,
+    game_id: gameId,
+    file_path: filePath,
+    preview_url: buildDemoArtworkSvg(
+      filename,
+      "Imported Capture",
+      "#09223d",
+      "#155e75",
+      "#38bdf8",
+      true
+    ),
+    captured_at: new Date().toISOString(),
+    width: 2560,
+    height: 1440,
+    size_bytes: 2_650_000,
+    caption: filename
+  };
+  store.screenshotsByGame[gameId] = [
+    created,
+    ...(store.screenshotsByGame[gameId] ?? [])
+  ];
+  return created;
+}
+
+export async function deleteScreenshot(
+  gameId: string,
+  screenshotId: string
+): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("delete_screenshot", { gameId, screenshotId });
+  }
+  const store = getDemoStore();
+  store.screenshotsByGame[gameId] = (store.screenshotsByGame[gameId] ?? []).filter(
+    (item) => item.screenshot_id !== screenshotId
+  );
+}
+
+export async function listGameMods(
+  sourceId: string,
+  gameId: string
+): Promise<GameModView[]> {
+  if (isTauriRuntime()) {
+    return invoke<GameModView[]>("list_game_mods", { sourceId, gameId });
+  }
+  return (getDemoStore().modsByGame[gameId] ?? []).map((item) => ({ ...item }));
+}
+
+export async function toggleGameMod(
+  sourceId: string,
+  gameId: string,
+  modId: string,
+  enabled: boolean
+): Promise<GameModView> {
+  if (isTauriRuntime()) {
+    return invoke<GameModView>("toggle_game_mod", {
+      sourceId,
+      gameId,
+      modId,
+      enabled
+    });
+  }
+  const store = getDemoStore();
+  const list = store.modsByGame[gameId] ?? [];
+  const mod = list.find((item) => item.mod_id === modId);
+  if (!mod) {
+    throw new Error("Mod not found");
+  }
+  mod.enabled = enabled;
+  return { ...mod };
+}
+
+export async function getSocialState(): Promise<SocialStateView> {
+  if (isTauriRuntime()) {
+    return invoke<SocialStateView>("get_social_state");
+  }
+  const social = getDemoStore().social;
+  return {
+    ...social,
+    friends: social.friends.map((f) => ({ ...f })),
+    circle: social.circle
+      ? {
+          ...social.circle,
+          members: social.circle.members.map((m) => ({ ...m }))
+        }
+      : null
+  };
+}
+
+export async function setDisplayName(name: string): Promise<SocialStateView> {
+  if (isTauriRuntime()) {
+    return invoke<SocialStateView>("set_display_name", { name });
+  }
+  const store = getDemoStore();
+  store.social.display_name = name.trim() || "Player";
+  if (store.social.circle) {
+    store.social.circle.members = store.social.circle.members.map((m) =>
+      m.node_id === store.social.node_id
+        ? { ...m, display_name: store.social.display_name }
+        : m
+    );
+  }
+  return getSocialState();
+}
+
+export async function addFriend(
+  code: string,
+  displayName?: string
+): Promise<SocialStateView> {
+  if (isTauriRuntime()) {
+    return invoke<SocialStateView>("add_friend", {
+      code,
+      displayName: displayName && displayName.trim() ? displayName.trim() : null
+    });
+  }
+  const store = getDemoStore();
+  const cleanCode = code.trim();
+  const nodeId = cleanCode.replace(/^iroh:/, "").slice(0, 16) || `node-${Date.now()}`;
+  const label =
+    displayName && displayName.trim().length > 0
+      ? displayName.trim()
+      : `Peer ${nodeId.slice(0, 6)}`;
+  store.social.friends = [
+    {
+      node_id: nodeId,
+      display_name: label,
+      share_code: cleanCode.startsWith("iroh:") ? cleanCode : `iroh:${cleanCode}`,
+      status: "online",
+      current_game: null,
+      last_seen_at: new Date().toISOString(),
+      shared_games_count: 3,
+      connection_type: "internet_direct"
+    },
+    ...store.social.friends.filter((f) => f.node_id !== nodeId)
+  ];
+  return getSocialState();
+}
+
+export async function removeFriend(nodeId: string): Promise<SocialStateView> {
+  if (isTauriRuntime()) {
+    return invoke<SocialStateView>("remove_friend", { nodeId });
+  }
+  const store = getDemoStore();
+  store.social.friends = store.social.friends.filter((f) => f.node_id !== nodeId);
+  return getSocialState();
+}
+
+export async function createCircle(name: string): Promise<PeerdeckCircleView> {
+  if (isTauriRuntime()) {
+    return invoke<PeerdeckCircleView>("create_circle", { name });
+  }
+  const store = getDemoStore();
+  const circle: PeerdeckCircleView = {
+    circle_id: `circle-${Date.now()}`,
+    name: name.trim() || "My Peerdeck Circle",
+    invite_code: `peerdeck-circle:${Math.random().toString(36).slice(2, 14)}`,
+    max_members: 6,
+    members: [
+      {
+        node_id: store.social.node_id,
+        display_name: store.social.display_name,
+        role: "host",
+        status: "online",
+        current_game: null,
+        joined_at: new Date().toISOString()
+      }
+    ]
+  };
+  store.social.circle = circle;
+  return { ...circle, members: [...circle.members] };
+}
+
+export async function joinCircle(inviteCode: string): Promise<PeerdeckCircleView> {
+  if (isTauriRuntime()) {
+    return invoke<PeerdeckCircleView>("join_circle", { inviteCode });
+  }
+  const store = getDemoStore();
+  const circle: PeerdeckCircleView = {
+    circle_id: `circle-joined-${Date.now()}`,
+    name: "Weekend Co-op Circle",
+    invite_code: inviteCode.trim(),
+    max_members: 6,
+    members: [
+      {
+        node_id: "host-alex",
+        display_name: "Alex",
+        role: "host",
+        status: "playing",
+        current_game: "Hollywood Animal",
+        joined_at: "2026-11-12T10:00:00Z"
+      },
+      {
+        node_id: store.social.node_id,
+        display_name: store.social.display_name,
+        role: "member",
+        status: "online",
+        current_game: null,
+        joined_at: new Date().toISOString()
+      }
+    ]
+  };
+  store.social.circle = circle;
+  return { ...circle, members: [...circle.members] };
+}
+
+export async function leaveCircle(circleId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("leave_circle", { circleId });
+  }
+  const store = getDemoStore();
+  if (store.social.circle?.circle_id === circleId) {
+    store.social.circle = null;
+  }
+}
+
+export async function createCircleInvite(circleId: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("create_circle_invite", { circleId });
+  }
+  const store = getDemoStore();
+  const nextCode = `peerdeck-circle:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  if (store.social.circle && store.social.circle.circle_id === circleId) {
+    store.social.circle.invite_code = nextCode;
+  }
+  return nextCode;
 }

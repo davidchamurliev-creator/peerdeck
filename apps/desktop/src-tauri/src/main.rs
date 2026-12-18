@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod commands;
+mod commands_artwork;
+mod commands_social_saves;
+mod commands_storage;
 mod dev_control;
 mod local_host;
+mod metadata;
 mod models;
 mod state;
 mod tray;
@@ -19,15 +24,28 @@ fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
+    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     let app_state = AppState::init().expect("failed to initialize Peerdeck application state");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .manage(app_state)
-        .setup(|app| {
+        .setup(move |app| {
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
             tray::setup_tray(app.handle())?;
+
+            if start_minimized
+                && let Some(main_win) = app.get_webview_window("main")
+            {
+                let state = app.state::<AppState>();
+                if state.unload_webview_on_close.load(Ordering::SeqCst) {
+                    let _ = main_win.close();
+                } else {
+                    let _ = main_win.hide();
+                }
+            }
+
             spawn_download_poller(app.handle().clone());
             dev_control::spawn_if_enabled(app.handle().clone());
             let resume_handle = app.handle().clone();
@@ -51,11 +69,18 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::pick_folder,
-            commands::scan_game_folder,
-            commands::add_local_game,
-            commands::get_share_info,
-            commands::start_local_sharing,
+            commands_artwork::pick_folder,
+            commands_artwork::pick_image_file,
+            commands_artwork::scan_game_folder,
+            commands_artwork::scan_games_root,
+            commands_artwork::add_local_game,
+            commands_artwork::unshare_local_game,
+            commands_artwork::update_local_game,
+            commands_artwork::get_share_info,
+            commands_artwork::start_local_sharing,
+            commands_artwork::search_artwork,
+            commands_artwork::apply_game_artwork,
+            commands_artwork::upload_custom_artwork,
             commands::list_sources,
             commands::add_source_iroh,
             commands::add_source_https,
@@ -77,6 +102,37 @@ fn main() {
             commands::get_settings,
             commands::update_settings,
             commands::get_daemon_status,
+            commands_storage::list_library_folders,
+            commands_storage::add_library_folder,
+            commands_storage::remove_library_folder,
+            commands_storage::set_default_library_folder,
+            commands_storage::move_installed_game,
+            commands_storage::open_game_folder,
+            commands_storage::verify_all_game_files,
+            commands_storage::get_game_properties,
+            commands_storage::update_game_properties,
+            commands_storage::list_active_upload_peers,
+            commands_storage::set_bandwidth_limits,
+            commands_storage::get_autostart_enabled,
+            commands_storage::set_autostart_enabled,
+            commands_social_saves::list_save_backups,
+            commands_social_saves::sync_game_saves,
+            commands_social_saves::resolve_save_conflict,
+            commands_social_saves::restore_save_backup,
+            commands_social_saves::get_game_trophies,
+            commands_social_saves::list_screenshots,
+            commands_social_saves::import_screenshot,
+            commands_social_saves::delete_screenshot,
+            commands_social_saves::list_game_mods,
+            commands_social_saves::toggle_game_mod,
+            commands_social_saves::get_social_state,
+            commands_social_saves::set_display_name,
+            commands_social_saves::add_friend,
+            commands_social_saves::remove_friend,
+            commands_social_saves::create_circle,
+            commands_social_saves::join_circle,
+            commands_social_saves::leave_circle,
+            commands_social_saves::create_circle_invite,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Peerdeck Tauri application");

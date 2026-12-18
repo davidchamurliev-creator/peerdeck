@@ -1,0 +1,632 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::Utc;
+use opendepot_runner::{
+    RunnerError, move_game_installation, open_in_file_manager, verify_all_files,
+};
+use opendepot_store::{GamePropertiesRecord, LibraryFolderRecord};
+use tauri::{AppHandle, State};
+
+use crate::autostart;
+use crate::models::{
+    AppSettings, GameProperties, InstalledGameView, LibraryFolderView, UploadPeerView, VerifyResult,
+};
+use crate::state::{
+    AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
+    validate_safe_id_segment,
+};
+
+#[tauri::command]
+pub async fn list_library_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<LibraryFolderView>, String> {
+    state.build_library_folder_views()
+}
+
+#[tauri::command]
+pub async fn add_library_folder(
+    state: State<'_, AppState>,
+    label: String,
+    path: String,
+) -> Result<LibraryFolderView, String> {
+    let trimmed_path = path.trim().to_string();
+    if trimmed_path.is_empty() {
+        return Err("library folder path cannot be empty".to_string());
+    }
+    let expanded = expand_tilde_path(&trimmed_path);
+    std::fs::create_dir_all(&expanded)
+        .map_err(|e| format!("unable to create library folder {}: {e}", expanded.display()))?;
+
+    let existing = state
+        .store
+        .list_library_folders()
+        .map_err(|e| e.to_string())?;
+    let folder_id = format!("folder-{}", Utc::now().timestamp_millis());
+    let clean_label = if label.trim().is_empty() {
+        expanded
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| trimmed_path.clone())
+    } else {
+        label.trim().to_string()
+    };
+
+    let record = LibraryFolderRecord {
+        folder_id: folder_id.clone(),
+        label: clean_label,
+        path: expanded.to_string_lossy().to_string(),
+        is_default: existing.is_empty(),
+        added_at: Utc::now(),
+    };
+    state
+        .store
+        .upsert_library_folder(&record)
+        .map_err(|e| e.to_string())?;
+
+    let views = state.build_library_folder_views()?;
+    views
+        .into_iter()
+        .find(|v| v.folder_id == folder_id)
+        .ok_or_else(|| "newly added library folder not found".to_string())
+}
+
+#[tauri::command]
+pub async fn remove_library_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<(), String> {
+    let existing = state
+        .store
+        .list_library_folders()
+        .map_err(|e| e.to_string())?;
+    if existing.len() <= 1 {
+        return Err("cannot remove the last remaining library folder".to_string());
+    }
+    state
+        .store
+        .remove_library_folder(&folder_id)
+        .map_err(|e| e.to_string())?;
+    let remaining = state
+        .store
+        .list_library_folders()
+        .map_err(|e| e.to_string())?;
+    if !remaining.iter().any(|f| f.is_default)
+        && let Some(first) = remaining.first()
+    {
+        let _ = state.store.set_default_library_folder(&first.folder_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_default_library_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<Vec<LibraryFolderView>, String> {
+    let updated = state
+        .store
+        .set_default_library_folder(&folder_id)
+        .map_err(|e| e.to_string())?;
+    if !updated {
+        return Err(format!("library folder not found: {folder_id}"));
+    }
+    let folders = state
+        .store
+        .list_library_folders()
+        .map_err(|e| e.to_string())?;
+    if let Some(chosen) = folders.iter().find(|f| f.folder_id == folder_id) {
+        let mut cfg = state.settings.read().await.clone();
+        cfg.install_dir = chosen.path.clone();
+        let _ = state.save_settings(cfg).await;
+    }
+    state.build_library_folder_views()
+}
+
+#[tauri::command]
+pub async fn move_installed_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    target_folder_id: String,
+) -> Result<InstalledGameView, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let folders = state
+        .store
+        .list_library_folders()
+        .map_err(|e| e.to_string())?;
+    let target_folder = folders
+        .into_iter()
+        .find(|f| f.folder_id == target_folder_id)
+        .ok_or_else(|| format!("target library folder not found: {target_folder_id}"))?;
+
+    validate_safe_id_segment(&installed.game_id)?;
+    let src_path = expand_tilde_path(&installed.install_path);
+    let dst_path = expand_tilde_path(&target_folder.path).join(&installed.game_id);
+
+    let move_result = tokio::task::spawn_blocking(move || {
+        move_game_installation(&src_path, &dst_path)
+    })
+    .await
+    .map_err(|e| format!("move task failed: {e}"))?
+    .map_err(|e| format!("failed to move game files: {e}"))?;
+
+    let new_path_str = move_result.new_path.to_string_lossy().to_string();
+    state
+        .store
+        .update_installed_game_path(&source_id, &game_id, &new_path_str)
+        .map_err(|e| e.to_string())?;
+
+    let views = state.build_installed_views()?;
+    emit_if_window_exists(&app, "library-updated", views.clone());
+    views
+        .into_iter()
+        .find(|v| v.source_id == source_id && v.game_id == game_id)
+        .ok_or_else(|| "moved game not found in installed library".to_string())
+}
+
+#[tauri::command]
+pub async fn open_game_folder(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<(), String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+    let path = expand_tilde_path(&installed.install_path);
+    open_in_file_manager(&path).map_err(|e| format!("failed to open game folder: {e}"))
+}
+
+#[tauri::command]
+pub async fn verify_all_game_files(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<VerifyResult, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let manifest = state
+        .store
+        .get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+
+    let revocations = state
+        .store
+        .get_revocations(&source_id)
+        .map_err(|e| e.to_string())?;
+
+    let install_path = expand_tilde_path(&installed.install_path);
+    let title = installed.title.clone();
+    let gid = game_id.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        verify_all_files(&install_path, &manifest, revocations.as_ref())
+    })
+    .await
+    .map_err(|e| format!("verify task failed: {e}"))?;
+
+    match result {
+        Ok(res) => {
+            if let Some(reason) = res.revocation_reason {
+                return Ok(VerifyResult {
+                    game_id: gid,
+                    ok: false,
+                    files_checked: res.total_files,
+                    corrupted_files: Vec::new(),
+                    missing_files: Vec::new(),
+                    message: format!("Release is revoked: {reason}"),
+                });
+            }
+            let message = if res.ok {
+                format!(
+                    "Full integrity check verified {} files for {}. All hashes match.",
+                    res.verified_files, title
+                )
+            } else {
+                format!(
+                    "Verification failed: {} corrupted, {} missing",
+                    res.corrupted_files.len(),
+                    res.missing_files.len()
+                )
+            };
+            Ok(VerifyResult {
+                game_id: gid,
+                ok: res.ok,
+                files_checked: res.total_files,
+                corrupted_files: res.corrupted_files,
+                missing_files: res.missing_files,
+                message,
+            })
+        }
+        Err(RunnerError::ExecutableNotFound(exec)) => Ok(VerifyResult {
+            game_id: gid,
+            ok: false,
+            files_checked: 0,
+            corrupted_files: Vec::new(),
+            missing_files: vec![exec.clone()],
+            message: format!("Missing game executable: {exec}"),
+        }),
+        Err(err) => Err(format!("full file verification error: {err}")),
+    }
+}
+
+#[tauri::command]
+pub async fn get_game_properties(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<GameProperties, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+
+    let catalog_entry = state
+        .store
+        .search_catalog("", Some(&source_id), None)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|item| item.entry.game_id == game_id)
+        .map(|item| item.entry);
+
+    let manifest = if let Some(ref inst) = installed {
+        state
+            .store
+            .get_manifest(&source_id, &game_id, &inst.version, &inst.platform)
+            .map_err(|e| e.to_string())?
+    } else if let Some(ref cat) = catalog_entry {
+        state
+            .store
+            .get_manifest(&source_id, &game_id, &cat.version, &cat.platform)
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+
+    let stored_props = state
+        .store
+        .get_game_properties(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| GamePropertiesRecord {
+            source_id: source_id.clone(),
+            game_id: game_id.clone(),
+            ..Default::default()
+        });
+
+    let title = installed
+        .as_ref()
+        .map(|g| g.title.clone())
+        .or_else(|| manifest.as_ref().map(|m| m.payload.title.clone()))
+        .or_else(|| catalog_entry.as_ref().map(|c| c.title.clone()))
+        .unwrap_or_else(|| game_id.clone());
+
+    let version = installed
+        .as_ref()
+        .map(|g| g.version.clone())
+        .or_else(|| manifest.as_ref().map(|m| m.payload.version.clone()))
+        .or_else(|| catalog_entry.as_ref().map(|c| c.version.clone()))
+        .unwrap_or_else(|| "1.0.0".to_string());
+
+    let summary = manifest
+        .as_ref()
+        .map(|m| m.payload.metadata.summary.clone())
+        .or_else(|| catalog_entry.as_ref().map(|c| c.summary.clone()))
+        .unwrap_or_default();
+
+    let executable = manifest
+        .as_ref()
+        .map(|m| m.payload.launch.executable.clone())
+        .unwrap_or_default();
+
+    let default_save_folder = stored_props
+        .save_dir_override
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            manifest.as_ref().and_then(|m| {
+                let paths =
+                    opendepot_runner::resolve_save_paths(m, crate::state::current_os_name());
+                paths.first().map(|p| p.to_string_lossy().to_string())
+            })
+        })
+        .or_else(|| {
+            opendepot_saves::detect_known_save_dir(&game_id, &title, crate::state::current_os_name())
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .unwrap_or_default();
+
+    let raw_cover = stored_props
+        .custom_cover_path
+        .as_deref()
+        .or_else(|| manifest.as_ref().and_then(|m| m.payload.metadata.cover_url.as_deref()))
+        .or_else(|| catalog_entry.as_ref().and_then(|c| c.cover_url.as_deref()));
+
+    let raw_hero = stored_props
+        .custom_hero_path
+        .as_deref()
+        .or_else(|| manifest.as_ref().and_then(|m| m.payload.metadata.hero_url.as_deref()))
+        .or_else(|| catalog_entry.as_ref().and_then(|c| c.hero_url.as_deref()));
+
+    let source_mirrors: Vec<String> = state
+        .store
+        .get_source(&source_id)
+        .ok()
+        .flatten()
+        .map(|s| s.document.payload.transports.https_mirrors)
+        .unwrap_or_default();
+
+    let is_local_share = state
+        .local_host
+        .load_local_games()
+        .map(|list| list.iter().any(|g| g.game_id == game_id))
+        .unwrap_or(false);
+
+    Ok(GameProperties {
+        source_id,
+        game_id,
+        title,
+        version,
+        summary,
+        executable,
+        custom_executable: stored_props.custom_executable,
+        launch_options: stored_props.launch_args,
+        env_vars: format_env_map(&stored_props.env),
+        proton_version: stored_props.proton_version,
+        save_folder_path: default_save_folder,
+        notes: stored_props.note_markdown,
+        favorite: stored_props.favorite,
+        collections: stored_props.collections,
+        cover_url: state.resolve_artwork_display_url_with_mirrors(raw_cover, &source_mirrors),
+        hero_url: state.resolve_artwork_display_url_with_mirrors(raw_hero, &source_mirrors),
+        is_local_share,
+    })
+}
+
+#[tauri::command]
+pub async fn update_game_properties(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    properties: GameProperties,
+) -> Result<GameProperties, String> {
+    let existing = state
+        .store
+        .get_game_properties(&properties.source_id, &properties.game_id)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| GamePropertiesRecord {
+            source_id: properties.source_id.clone(),
+            game_id: properties.game_id.clone(),
+            ..Default::default()
+        });
+
+    let save_dir_override = {
+        let trimmed = properties.save_folder_path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    let custom_executable = properties
+        .custom_executable
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let proton_version = properties
+        .proton_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let custom_cover_path = match properties.cover_url.as_deref().map(str::trim) {
+        Some(v) if v.starts_with("data:") => existing.custom_cover_path.clone(),
+        Some(v) if !v.is_empty() => Some(v.to_string()),
+        _ => existing.custom_cover_path.clone(),
+    };
+    let custom_hero_path = match properties.hero_url.as_deref().map(str::trim) {
+        Some(v) if v.starts_with("data:") => existing.custom_hero_path.clone(),
+        Some(v) if !v.is_empty() => Some(v.to_string()),
+        _ => existing.custom_hero_path.clone(),
+    };
+
+    let record = GamePropertiesRecord {
+        source_id: properties.source_id.clone(),
+        game_id: properties.game_id.clone(),
+        launch_args: properties.launch_options.trim().to_string(),
+        env: parse_env_vars(&properties.env_vars),
+        custom_executable,
+        custom_cover_path,
+        custom_hero_path,
+        proton_version,
+        save_dir_override,
+        favorite: properties.favorite,
+        hidden: existing.hidden,
+        collections: properties
+            .collections
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect(),
+        note_markdown: properties.notes.clone(),
+    };
+
+    state
+        .store
+        .upsert_game_properties(&record)
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+
+    get_game_properties(state, properties.source_id, properties.game_id).await
+}
+
+#[tauri::command]
+pub async fn list_active_upload_peers(
+    state: State<'_, AppState>,
+) -> Result<Vec<UploadPeerView>, String> {
+    let maybe_node = state.iroh.lock().await.clone();
+    let Some(node) = maybe_node else {
+        return Ok(Vec::new());
+    };
+    let active = node.active_upload_peers().await;
+    let friends = {
+        let social = state.social_store.lock().await;
+        social.list_friends()
+    };
+    let local_games = state.local_host.load_local_games().unwrap_or_default();
+
+    let views = active
+        .into_iter()
+        .map(|peer| {
+            let display_name = friends
+                .iter()
+                .find(|f| f.node_id == peer.peer_node_id)
+                .map(|f| f.display_name.clone())
+                .unwrap_or_else(|| {
+                    let prefix: String = peer.peer_node_id.chars().take(10).collect();
+                    format!("Peer {prefix}")
+                });
+            let game_title = local_games
+                .iter()
+                .find(|g| g.game_id == peer.game_id)
+                .map(|g| g.title.clone())
+                .unwrap_or_else(|| peer.game_id.clone());
+            UploadPeerView {
+                peer_id: format!("iroh:{}", peer.peer_node_id),
+                display_name,
+                game_id: peer.game_id,
+                game_title,
+                connection_type: map_connection_type(&peer.connection_kind),
+                upload_speed_bps: peer.speed_bps,
+                uploaded_bytes: peer.bytes_sent,
+            }
+        })
+        .collect();
+    Ok(views)
+}
+
+#[tauri::command]
+pub async fn set_bandwidth_limits(
+    state: State<'_, AppState>,
+    download_kbps: u64,
+    upload_kbps: u64,
+) -> Result<AppSettings, String> {
+    let mut cfg = state.settings.read().await.clone();
+    cfg.download_limit_kbps = download_kbps;
+    cfg.upload_limit_kbps = upload_kbps;
+    state.save_settings(cfg).await
+}
+
+#[tauri::command]
+pub async fn get_autostart_enabled() -> Result<bool, String> {
+    Ok(autostart::is_autostart_enabled())
+}
+
+#[tauri::command]
+pub async fn set_autostart_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    autostart::set_autostart_enabled(enabled, true)?;
+    let mut cfg = state.settings.read().await.clone();
+    cfg.autostart_minimized = enabled;
+    let _ = state.save_settings(cfg).await;
+    Ok(autostart::is_autostart_enabled())
+}
+
+pub fn parse_env_vars(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for part in raw.split(['\n', ';']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+pub fn format_env_map(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_launch_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+pub fn resolve_target_install_root(
+    state: &AppState,
+    default_install_dir: &str,
+    target_folder_id: Option<&str>,
+) -> std::path::PathBuf {
+    if let Some(folder_id) = target_folder_id
+        && let Ok(folders) = state.store.list_library_folders()
+        && let Some(folder) = folders.into_iter().find(|f| f.folder_id == folder_id)
+    {
+        return expand_tilde_path(&folder.path);
+    }
+    if let Ok(folders) = state.store.list_library_folders()
+        && let Some(default_folder) = folders.into_iter().find(|f| f.is_default)
+    {
+        return expand_tilde_path(&default_folder.path);
+    }
+    let _ = Path::new(default_install_dir);
+    expand_tilde_path(default_install_dir)
+}

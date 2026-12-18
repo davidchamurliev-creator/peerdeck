@@ -128,6 +128,8 @@ impl TestFixture {
                 license: "GPL-2.0".to_string(),
                 external_ids: ExternalIds::default(),
                 cover_url: None,
+                hero_url: None,
+                logo_url: None,
             },
             distribution: DistributionInfo {
                 protocol: "bittorrent".to_string(),
@@ -139,6 +141,7 @@ impl TestFixture {
                 web_seeds: Vec::new(),
                 total_size_bytes: 1024,
                 critical_files,
+                files_manifest: Vec::new(),
             },
             launch: LaunchConfig {
                 executable: "bin/game".to_string(),
@@ -149,6 +152,7 @@ impl TestFixture {
                 linux_compat: None,
                 save_paths: Vec::new(),
             },
+            mods: Vec::new(),
         }
     }
 
@@ -182,6 +186,7 @@ impl TestFixture {
                 genres: vec!["fps".to_string()],
                 license: "GPL-2.0".to_string(),
                 cover_url: None,
+                hero_url: None,
                 total_size_bytes: 1024,
                 manifest_path: "manifests/open-arena/1.2.3.json".to_string(),
                 manifest_sha256: sha256_bytes(b"manifest"),

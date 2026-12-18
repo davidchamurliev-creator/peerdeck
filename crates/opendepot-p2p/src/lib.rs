@@ -12,7 +12,8 @@ pub use dht::DhtBep44Client;
 pub use engine::{ContentEngine, RqbitEngine};
 pub use error::P2pError;
 pub use iroh_transport::{
-    IrohDownloadProgress, IrohFileEntry, IrohNode, OPENDEPOT_IROH_ALPN,
+    ActiveUploadPeer, AppChannelHandler, IrohDeltaSummary, IrohDownloadProgress, IrohFileEntry,
+    IrohHashedFileEntry, IrohNode, OPENDEPOT_IROH_ALPN,
 };
 pub use sync::{HttpsCatalogTransport, HybridCatalogSync};
 pub use torrent::create_torrent_from_path;

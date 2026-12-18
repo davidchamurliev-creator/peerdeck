@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 
 use crate::commands;
+use crate::commands_artwork;
 use crate::models::AddLocalGameRequest;
 use crate::state::AppState;
 
@@ -36,6 +37,8 @@ struct AddSourceIrohBody {
 struct InstallGameBody {
     source_id: String,
     game_id: String,
+    #[serde(default)]
+    target_folder_id: Option<String>,
 }
 
 pub fn spawn_if_enabled(app: AppHandle) {
@@ -88,7 +91,7 @@ async fn health_handler() -> Json<Value> {
 async fn share_info_handler(
     AxumState(app): AxumState<AppHandle>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let info = commands::get_share_info(app.state::<AppState>())
+    let info = commands_artwork::get_share_info(app.state::<AppState>())
         .await
         .map_err(err_response)?;
     Ok(Json(serde_json::to_value(info).unwrap_or_default()))
@@ -124,7 +127,7 @@ async fn downloads_handler(
 async fn scan_folder_handler(
     Json(body): Json<ScanFolderBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let result = commands::scan_game_folder(body.folder_path)
+    let result = commands_artwork::scan_game_folder(body.folder_path)
         .await
         .map_err(err_response)?;
     Ok(Json(serde_json::to_value(result).unwrap_or_default()))
@@ -134,7 +137,7 @@ async fn add_local_game_handler(
     AxumState(app): AxumState<AppHandle>,
     Json(body): Json<AddLocalGameRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let entry = commands::add_local_game(app.clone(), app.state::<AppState>(), body)
+    let entry = commands_artwork::add_local_game(app.clone(), app.state::<AppState>(), body)
         .await
         .map_err(err_response)?;
     Ok(Json(serde_json::to_value(entry).unwrap_or_default()))
@@ -169,6 +172,7 @@ async fn install_game_handler(
         app.state::<AppState>(),
         body.source_id,
         body.game_id,
+        body.target_folder_id,
     )
     .await
     .map_err(err_response)?;

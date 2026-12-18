@@ -122,12 +122,35 @@ pub struct GameMetadata {
     #[serde(default)]
     pub external_ids: ExternalIds,
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub hero_url: Option<String>,
+    #[serde(default)]
+    pub logo_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CriticalFile {
     pub path: String,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHashEntry {
+    pub path: String,
+    pub size: u64,
+    pub blake3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModPackageRef {
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub target_subdir: String,
+    pub infohash_v1: Option<String>,
+    pub iroh_node_id: Option<String>,
+    pub total_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,6 +166,8 @@ pub struct DistributionInfo {
     pub web_seeds: Vec<String>,
     pub total_size_bytes: u64,
     pub critical_files: Vec<CriticalFile>,
+    #[serde(default)]
+    pub files_manifest: Vec<FileHashEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -206,6 +231,8 @@ pub struct ManifestPayload {
     pub metadata: GameMetadata,
     pub distribution: DistributionInfo,
     pub launch: LaunchConfig,
+    #[serde(default)]
+    pub mods: Vec<ModPackageRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -294,6 +321,8 @@ pub struct CatalogEntry {
     pub genres: Vec<String>,
     pub license: String,
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub hero_url: Option<String>,
     pub total_size_bytes: u64,
     pub manifest_path: String,
     pub manifest_sha256: String,

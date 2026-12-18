@@ -10,249 +10,29 @@ use opendepot_p2p::{
     P2pError,
 };
 use opendepot_runner::{
-    RunnerError, launch_and_track_playtime, uninstall_game_dir, verify_installed_files,
+    LaunchOverrides, RunnerError, launch_and_track_with_overrides, uninstall_game_dir,
+    verify_installed_files,
 };
+use opendepot_saves::{DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup};
+use opendepot_social::PresenceActivity;
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, TrustStatus};
 use opendepot_store::{DownloadRecord, InstalledGameRecord};
 use opendepot_trust::evaluate_manifest;
 use tauri::{AppHandle, Manager, State};
 use tracing::{error, info, warn};
 
-use crate::local_host::{probe_lan_peers, scan_game_folder_blocking};
+use crate::autostart;
+use crate::commands_social_saves::resolve_save_dir_for_game;
+use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
+use crate::local_host::probe_lan_peers;
 use crate::models::{
-    AddLocalGameRequest, AppSettings, AttestationView, CatalogEntryView, DaemonStatus,
-    DownloadView, FolderScanResult, GameDetailView, InstalledGameView, LaunchResult, ShareInfo,
-    SourceView, SyncResult, VerifyResult,
+    AppSettings, AttestationView, CatalogEntryView, DaemonStatus, DownloadView, GameDetailView,
+    InstalledGameView, LaunchResult, SourceView, SyncResult, VerifyResult,
 };
 use crate::state::{
     AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, emit_if_window_exists,
-    expand_tilde_path, is_iroh_transport_label, source_to_view,
+    is_iroh_transport_label, map_connection_type, source_to_view, validate_safe_id_segment,
 };
-
-#[tauri::command]
-pub async fn pick_folder() -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = tokio::process::Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose folder with prompt \"Select game folder\")",
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("failed to open macOS folder picker: {e}"))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if raw.is_empty() {
-            return Ok(None);
-        }
-        let cleaned = if raw.len() > 1 {
-            raw.trim_end_matches('/').to_string()
-        } else {
-            raw
-        };
-        Ok(Some(cleaned))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let script = "[System.Reflection.Assembly]::LoadWithPartialName('System.windows.forms') | Out-Null; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select game folder'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
-        let output = tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .await
-            .map_err(|e| format!("failed to open Windows folder picker: {e}"))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if raw.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(raw))
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let output = tokio::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--directory",
-                "--title=Select game folder",
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("failed to open Linux folder picker: {e}"))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if raw.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(raw))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        Ok(None)
-    }
-}
-
-#[tauri::command]
-pub async fn scan_game_folder(folder_path: String) -> Result<FolderScanResult, String> {
-    let trimmed = folder_path.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("folder path cannot be empty".to_string());
-    }
-    let path = expand_tilde_path(&trimmed);
-    tokio::task::spawn_blocking(move || scan_game_folder_blocking(&path))
-        .await
-        .map_err(|e| format!("folder scan task failed: {e}"))?
-}
-
-#[tauri::command]
-pub async fn add_local_game(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    request: AddLocalGameRequest,
-) -> Result<CatalogEntryView, String> {
-    let expanded_folder = expand_tilde_path(request.folder_path.trim());
-    let normalized_request = AddLocalGameRequest {
-        folder_path: expanded_folder.to_string_lossy().to_string(),
-        ..request
-    };
-
-    let iroh_node = match state.ensure_iroh_node().await {
-        Ok(node) => Some(node),
-        Err(err) => {
-            warn!(error = %err, "iroh node unavailable while adding local game");
-            None
-        }
-    };
-
-    let engine = state.ensure_engine().await?;
-    let (bundle, shared_game, progress) = state
-        .local_host
-        .add_and_share_game(&engine, &normalized_request)
-        .await?;
-
-    if let Some(ref node) = iroh_node {
-        node.set_catalog_source_dir(state.local_host.source_dir().to_path_buf())
-            .await;
-        node.register_shared_game(
-            shared_game.game_id.clone(),
-            shared_game.version.clone(),
-            PathBuf::from(&shared_game.folder_path),
-        )
-        .await;
-    }
-
-    let source_doc = bundle.source.clone();
-    let sync_result = state.verify_and_ingest_bundle(bundle, None)?;
-
-    let installed_record = InstalledGameRecord {
-        source_id: sync_result.source_id.clone(),
-        game_id: shared_game.game_id.clone(),
-        version: shared_game.version.clone(),
-        platform: shared_game.platform.clone(),
-        title: shared_game.title.clone(),
-        install_path: shared_game.folder_path.clone(),
-        size_bytes: shared_game.total_size_bytes,
-        playtime_seconds: 0,
-        last_played_at: None,
-        installed_at: Utc::now(),
-    };
-    state
-        .store
-        .upsert_installed_game(&installed_record)
-        .map_err(|e| e.to_string())?;
-
-    let download_id = format!("seed-{}-{}", shared_game.game_id, shared_game.version);
-    let download_record = DownloadRecord {
-        download_id: download_id.clone(),
-        source_id: sync_result.source_id.clone(),
-        game_id: shared_game.game_id.clone(),
-        title: shared_game.title.clone(),
-        version: shared_game.version.clone(),
-        platform: shared_game.platform.clone(),
-        infohash: progress.infohash,
-        state: "seeding".to_string(),
-        progress_percent: 100.0,
-        downloaded_bytes: shared_game.total_size_bytes,
-        total_bytes: shared_game.total_size_bytes,
-        install_path: shared_game.folder_path.clone(),
-        error_message: None,
-        updated_at: Utc::now(),
-    };
-    state
-        .store
-        .upsert_download(&download_record)
-        .map_err(|e| e.to_string())?;
-
-    {
-        let mut guard = state.downloads.write().await;
-        guard.insert(
-            download_id,
-            TrackedDownload {
-                record: download_record,
-                download_speed_bps: progress.download_speed_bps,
-                upload_speed_bps: progress.upload_speed_bps,
-                peers: progress.peers,
-            },
-        );
-    }
-
-    if let Ok(source_views) = state.build_source_views() {
-        emit_if_window_exists(&app, "sources-updated", source_views);
-    }
-    if let Ok(installed_views) = state.build_installed_views() {
-        emit_if_window_exists(&app, "library-updated", installed_views);
-    }
-    let dl_views = state.build_download_views().await;
-    emit_if_window_exists(&app, "downloads-updated", dl_views);
-
-    let entry = find_catalog_entry(&state, &sync_result.source_id, &shared_game.game_id)?;
-    let manifest = state
-        .store
-        .get_manifest(
-            &sync_result.source_id,
-            &entry.game_id,
-            &entry.version,
-            &entry.platform,
-        )
-        .map_err(|e| e.to_string())?;
-    let mut installed_keys = HashSet::new();
-    installed_keys.insert((sync_result.source_id.clone(), shared_game.game_id.clone()));
-
-    Ok(catalog_entry_to_view(
-        &source_doc,
-        &entry,
-        manifest.as_ref(),
-        None,
-        &installed_keys,
-    ))
-}
-
-#[tauri::command]
-pub async fn get_share_info(state: State<'_, AppState>) -> Result<ShareInfo, String> {
-    Ok(state.local_host.share_info())
-}
-
-#[tauri::command]
-pub async fn start_local_sharing(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<ShareInfo, String> {
-    let _ = state.ensure_iroh_node().await;
-    let engine = state.ensure_engine().await?;
-    let p2p_port = engine.listen_port().unwrap_or(0);
-    let _ = state.local_host.ensure_source_ready(p2p_port).await?;
-    let _ = state.resume_local_sharing(&app).await;
-    Ok(state.local_host.share_info())
-}
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -463,6 +243,7 @@ pub async fn list_catalog(
             .map_err(|e| e.to_string())?;
 
         views.push(catalog_entry_to_view(
+            &state,
             &stored_source.document,
             &stored_entry.entry,
             manifest.as_ref(),
@@ -514,6 +295,7 @@ pub async fn get_game_detail(
     }
 
     let entry_view = catalog_entry_to_view(
+        &state,
         &stored_source.document,
         &catalog_entry,
         Some(&manifest),
@@ -614,6 +396,7 @@ pub async fn install_game(
     state: State<'_, AppState>,
     source_id: String,
     game_id: String,
+    target_folder_id: Option<String>,
 ) -> Result<DownloadView, String> {
     let stored_source = state
         .store
@@ -677,6 +460,7 @@ pub async fn install_game(
                 d.record.source_id == source_id
                     && d.record.game_id == game_id
                     && d.record.state != "error"
+                    && d.record.state != "completed"
             })
             .map(|d| d.to_view())
     };
@@ -684,17 +468,37 @@ pub async fn install_game(
         return Ok(existing);
     }
 
-    let install_root = {
+    let existing_installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+
+    let default_install_dir = {
         let cfg = state.settings.read().await;
-        expand_tilde_path(&cfg.install_dir)
+        cfg.install_dir.clone()
     };
-    let install_dir = install_root.join(&manifest.payload.game_id);
+    let install_root = resolve_target_install_root(
+        &state,
+        &default_install_dir,
+        target_folder_id.as_deref(),
+    );
+    validate_safe_id_segment(&manifest.payload.game_id)?;
+    let install_dir = if target_folder_id.is_none()
+        && let Some(ref existing) = existing_installed
+    {
+        PathBuf::from(&existing.install_path)
+    } else {
+        install_root.join(&manifest.payload.game_id)
+    };
+    let use_delta = existing_installed.is_some() || dir_has_any_file(&install_dir);
+
     tokio::fs::create_dir_all(&install_dir)
         .await
         .map_err(|e| format!("failed to create install directory: {e}"))?;
 
     let mirrors = &stored_source.document.payload.transports.https_mirrors;
-    let source_used_iroh = is_iroh_transport_label(stored_source.sync_state.transport_used.as_deref());
+    let source_used_iroh =
+        is_iroh_transport_label(stored_source.sync_state.transport_used.as_deref());
     let iroh_target = manifest
         .payload
         .distribution
@@ -739,11 +543,17 @@ pub async fn install_game(
             .upsert_download(&record)
             .map_err(|e| e.to_string())?;
 
+        let initial_conn = Some(map_connection_type(
+            &iroh_node.connection_kind_for_peer(&node_id),
+        ));
+
         let tracked = TrackedDownload {
             record: record.clone(),
             download_speed_bps: 0,
             upload_speed_bps: 0,
             peers: 1,
+            connection_type: initial_conn,
+            target_folder_id: target_folder_id.clone(),
         };
         let view = tracked.to_view();
 
@@ -759,6 +569,7 @@ pub async fn install_game(
             record,
             manifest,
             revocations,
+            use_delta,
         )
         .await;
 
@@ -771,6 +582,14 @@ pub async fn install_game(
     if !initial_peers.is_empty() {
         info!(peers = ?initial_peers, "discovered LAN P2P peers from source mirror");
     }
+
+    let connection_type = if !initial_peers.is_empty() {
+        Some("lan_direct".to_string())
+    } else if !manifest.payload.distribution.web_seeds.is_empty() {
+        Some("http_seed".to_string())
+    } else {
+        Some("internet_direct".to_string())
+    };
 
     let engine = state.ensure_engine().await?;
     let progress =
@@ -816,6 +635,8 @@ pub async fn install_game(
         download_speed_bps: progress.download_speed_bps,
         upload_speed_bps: progress.upload_speed_bps,
         peers: progress.peers,
+        connection_type,
+        target_folder_id,
     };
     let view = tracked.to_view();
 
@@ -958,6 +779,33 @@ pub async fn launch_game(
         });
     }
 
+    let props = state
+        .store
+        .get_game_properties(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let overrides = match props {
+        Some(p) => LaunchOverrides {
+            extra_args: parse_launch_args(&p.launch_args),
+            extra_env: p.env,
+            custom_executable: p.custom_executable,
+            proton_version: p.proton_version,
+        },
+        None => LaunchOverrides::default(),
+    };
+
+    let pause_during_play = state.settings.read().await.pause_downloads_while_playing;
+    if pause_during_play {
+        pause_active_downloads_for_gameplay(&app, &state).await;
+    }
+
+    state
+        .broadcast_presence(PresenceActivity::Playing {
+            game_id: game_id.clone(),
+            game_title: installed.title.clone(),
+            started_at: Utc::now(),
+        })
+        .await;
+
     let _ = state
         .store
         .add_playtime(&source_id, &game_id, 0, Utc::now());
@@ -969,9 +817,17 @@ pub async fn launch_game(
     let version_for_msg = installed.version.clone();
 
     tauri::async_runtime::spawn(async move {
-        match launch_and_track_playtime(&install_path, &manifest, revocations.as_ref()).await {
+        let outcome = launch_and_track_with_overrides(
+            &install_path,
+            &manifest,
+            revocations.as_ref(),
+            &overrides,
+        )
+        .await;
+
+        let st = app_handle.state::<AppState>();
+        match outcome {
             Ok(elapsed_secs) => {
-                let st = app_handle.state::<AppState>();
                 if let Err(err) =
                     st.store
                         .add_playtime(&src_for_task, &game_for_task, elapsed_secs, Utc::now())
@@ -986,11 +842,15 @@ pub async fn launch_game(
                     elapsed_secs,
                     "game session ended and playtime recorded"
                 );
+                auto_backup_game_saves(&st, &src_for_task, &game_for_task).await;
             }
             Err(err) => {
                 error!(game_id = %game_for_task, error = %err, "game execution failed");
             }
         }
+
+        st.broadcast_presence(PresenceActivity::Online).await;
+        resume_downloads_after_gameplay(&app_handle, &st).await;
     });
 
     Ok(LaunchResult {
@@ -1186,6 +1046,7 @@ pub async fn resume_download(
             updated_record,
             manifest,
             revocations,
+            false,
         )
         .await;
 
@@ -1267,6 +1128,12 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let prev_autostart = state.settings.read().await.autostart_minimized;
+    if settings.autostart_minimized != prev_autostart
+        && let Err(err) = autostart::set_autostart_enabled(settings.autostart_minimized, true)
+    {
+        warn!(error = %err, "failed to update OS autostart setting");
+    }
     state.save_settings(settings).await
 }
 
@@ -1283,6 +1150,155 @@ pub async fn get_daemon_status(state: State<'_, AppState>) -> Result<DaemonStatu
     })
 }
 
+async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) {
+    let active_ids: Vec<(String, String)> = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .filter(|d| d.record.state == "downloading")
+            .map(|d| (d.record.download_id.clone(), d.record.infohash.clone()))
+            .collect()
+    };
+    if active_ids.is_empty() {
+        return;
+    }
+
+    let maybe_engine = state.engine.lock().await.clone();
+    let mut paused_ids = Vec::new();
+    for (dl_id, infohash) in active_ids {
+        if infohash.starts_with("iroh:") {
+            let mut cancels = state.iroh_cancels.write().await;
+            if let Some(flag) = cancels.remove(&dl_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        } else if let Some(ref engine) = maybe_engine {
+            let _ = engine.pause(&infohash).await;
+        }
+        {
+            let mut guard = state.downloads.write().await;
+            if let Some(tracked) = guard.get_mut(&dl_id) {
+                tracked.record.state = "paused".to_string();
+                tracked.download_speed_bps = 0;
+                tracked.peers = 0;
+                tracked.record.updated_at = Utc::now();
+                let _ = state.store.upsert_download(&tracked.record);
+            }
+        }
+        paused_ids.push(dl_id);
+    }
+
+    {
+        let mut paused_guard = state.paused_for_gameplay.write().await;
+        paused_guard.extend(paused_ids);
+    }
+    let views = state.build_download_views().await;
+    emit_if_window_exists(app, "downloads-updated", views);
+}
+
+async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
+    let ids_to_resume: Vec<String> = {
+        let mut guard = state.paused_for_gameplay.write().await;
+        std::mem::take(&mut *guard)
+    };
+    if ids_to_resume.is_empty() {
+        return;
+    }
+
+    for dl_id in ids_to_resume {
+        let maybe_record = {
+            let guard = state.downloads.read().await;
+            guard
+                .get(&dl_id)
+                .filter(|d| d.record.state == "paused")
+                .map(|d| d.record.clone())
+        };
+        let Some(record) = maybe_record else {
+            continue;
+        };
+
+        if let Some(node_id) = record.infohash.strip_prefix("iroh:").map(str::to_string) {
+            let Ok(Some(manifest)) = state.store.get_manifest(
+                &record.source_id,
+                &record.game_id,
+                &record.version,
+                &record.platform,
+            ) else {
+                continue;
+            };
+            let revocations = state.store.get_revocations(&record.source_id).ok().flatten();
+            let Ok(iroh_node) = state.ensure_iroh_node().await else {
+                continue;
+            };
+            let updated_rec = {
+                let mut guard = state.downloads.write().await;
+                if let Some(tracked) = guard.get_mut(&dl_id) {
+                    tracked.record.state = "downloading".to_string();
+                    tracked.peers = 1;
+                    tracked.record.updated_at = Utc::now();
+                    let _ = state.store.upsert_download(&tracked.record);
+                    tracked.record.clone()
+                } else {
+                    continue;
+                }
+            };
+            spawn_iroh_download(
+                app.clone(),
+                iroh_node,
+                node_id,
+                updated_rec,
+                manifest,
+                revocations,
+                false,
+            )
+            .await;
+        } else if let Ok(engine) = state.ensure_engine().await
+            && engine.resume(&record.infohash).await.is_ok()
+        {
+            let mut guard = state.downloads.write().await;
+            if let Some(tracked) = guard.get_mut(&dl_id) {
+                tracked.record.state = "downloading".to_string();
+                tracked.record.updated_at = Utc::now();
+                let _ = state.store.upsert_download(&tracked.record);
+            }
+        }
+    }
+
+    let views = state.build_download_views().await;
+    emit_if_window_exists(app, "downloads-updated", views);
+}
+
+async fn auto_backup_game_saves(state: &AppState, source_id: &str, game_id: &str) {
+    let Some(save_dir) = resolve_save_dir_for_game(&state.store, source_id, game_id) else {
+        return;
+    };
+    if !save_dir.is_dir() {
+        return;
+    }
+    let device_id = state
+        .local_host
+        .iroh_node_id()
+        .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+    let device_name = {
+        let guard = state.social_store.lock().await;
+        guard.self_profile().display_name.clone()
+    };
+    let backup_root = state.saves_backup_dir.clone();
+    let gid = game_id.to_string();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let snap = create_save_snapshot(&gid, &save_dir, &device_id, &device_name)?;
+        if snap.meta.file_count > 0 {
+            let _ = store_rolling_backup(&backup_root, &gid, &snap, DEFAULT_MAX_BACKUPS)?;
+        }
+        Ok::<(), opendepot_saves::SavesError>(())
+    })
+    .await;
+
+    if let Ok(Err(err)) = res {
+        warn!(game_id = %game_id, error = %err, "auto save snapshot after gameplay skipped");
+    }
+}
+
 async fn spawn_iroh_download(
     app: AppHandle,
     iroh_node: IrohNode,
@@ -1290,6 +1306,7 @@ async fn spawn_iroh_download(
     record: DownloadRecord,
     manifest: ManifestDocument,
     revocations: Option<RevocationList>,
+    use_delta: bool,
 ) {
     let download_id = record.download_id.clone();
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1329,6 +1346,7 @@ async fn spawn_iroh_download(
                     tracked.record.progress_percent = pct;
                     tracked.download_speed_bps = prog.speed_bps;
                     tracked.peers = 1;
+                    tracked.connection_type = Some(map_connection_type(&prog.connection_kind));
                     tracked.record.updated_at = Utc::now();
                     updated = true;
                 }
@@ -1342,16 +1360,31 @@ async fn spawn_iroh_download(
 
     tauri::async_runtime::spawn(async move {
         let install_dir = PathBuf::from(&record.install_path);
-        let outcome = iroh_node
-            .download_game(
-                &node_id,
-                &record.game_id,
-                &record.version,
-                &install_dir,
-                Arc::clone(&cancel_flag),
-                progress_cb,
-            )
-            .await;
+        let outcome: Result<(u64, Option<String>), P2pError> = if use_delta {
+            iroh_node
+                .download_game_delta(
+                    &node_id,
+                    &record.game_id,
+                    &record.version,
+                    &install_dir,
+                    Arc::clone(&cancel_flag),
+                    progress_cb,
+                )
+                .await
+                .map(|summary| (summary.total_bytes, Some(summary.connection_kind)))
+        } else {
+            iroh_node
+                .download_game(
+                    &node_id,
+                    &record.game_id,
+                    &record.version,
+                    &install_dir,
+                    Arc::clone(&cancel_flag),
+                    progress_cb,
+                )
+                .await
+                .map(|bytes| (bytes, None))
+        };
 
         let state = app.state::<AppState>();
         {
@@ -1360,7 +1393,7 @@ async fn spawn_iroh_download(
         }
 
         match outcome {
-            Ok(final_bytes) => {
+            Ok((final_bytes, maybe_conn)) => {
                 {
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
@@ -1368,6 +1401,9 @@ async fn spawn_iroh_download(
                         tracked.record.downloaded_bytes = final_bytes;
                         if final_bytes > 0 {
                             tracked.record.total_bytes = final_bytes;
+                        }
+                        if let Some(ref conn) = maybe_conn {
+                            tracked.connection_type = Some(map_connection_type(conn));
                         }
                         tracked.record.progress_percent = 100.0;
                         tracked.download_speed_bps = 0;
@@ -1484,6 +1520,15 @@ async fn spawn_iroh_download(
             }
         }
     });
+}
+
+fn dir_has_any_file(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false)
 }
 
 fn find_catalog_entry(

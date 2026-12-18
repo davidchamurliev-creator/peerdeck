@@ -14,9 +14,9 @@ use chrono::{Duration as ChronoDuration, Utc};
 use ed25519_dalek::SigningKey;
 use mainline::Testnet;
 use opendepot_p2p::{
-    ContentEngine, DhtBep44Client, HttpsCatalogTransport, HybridCatalogSync, IrohDownloadProgress,
-    IrohNode, P2pError, RqbitEngine, compress_catalog, create_torrent_from_path,
-    decompress_catalog,
+    ActiveUploadPeer, AppChannelHandler, ContentEngine, DhtBep44Client, HttpsCatalogTransport,
+    HybridCatalogSync, IrohDownloadProgress, IrohNode, P2pError, RqbitEngine, compress_catalog,
+    create_torrent_from_path, decompress_catalog,
 };
 use opendepot_spec::{
     Attestation, AttestationPayload, CatalogDocument, CatalogEntry, CatalogPayload, CheckRecord,
@@ -111,6 +111,8 @@ fn sample_bundle_documents(
                 license: "GPL-2.0".to_string(),
                 external_ids: ExternalIds::default(),
                 cover_url: None,
+                hero_url: None,
+                logo_url: None,
             },
             distribution: DistributionInfo {
                 protocol: "bittorrent".to_string(),
@@ -125,6 +127,7 @@ fn sample_bundle_documents(
                     path: "bin/openarena".to_string(),
                     sha256: "b".repeat(64),
                 }],
+                files_manifest: vec![],
             },
             launch: LaunchConfig {
                 executable: "bin/openarena".to_string(),
@@ -135,6 +138,7 @@ fn sample_bundle_documents(
                 linux_compat: None,
                 save_paths: vec![],
             },
+            mods: vec![],
         },
         attestations: vec![Attestation {
             payload: AttestationPayload {
@@ -169,6 +173,7 @@ fn sample_bundle_documents(
                 genres: vec!["fps".to_string(), "arena".to_string()],
                 license: "GPL-2.0".to_string(),
                 cover_url: None,
+                hero_url: None,
                 total_size_bytes: 1024,
                 manifest_path: "manifests/open-arena.json".to_string(),
                 manifest_sha256,
@@ -809,6 +814,303 @@ async fn iroh_end_to_end_catalog_and_game_transfer_with_resume() {
         )
         .await;
     assert!(matches!(missing_res, Err(P2pError::Iroh(_))));
+
+    client.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_delta_update_skips_unchanged_and_overwrites_modified() {
+    let provider_dir = TempDir::new().unwrap();
+    let dest_dir = TempDir::new().unwrap();
+
+    let assets_src = provider_dir.path().join("assets");
+    let assets_dst = dest_dir.path().join("assets");
+    std::fs::create_dir_all(&assets_src).unwrap();
+    std::fs::create_dir_all(&assets_dst).unwrap();
+
+    let unchanged_large: Vec<u8> = (0..180_000u32)
+        .map(|i| ((i.wrapping_mul(73).wrapping_add(11)) & 0xff) as u8)
+        .collect();
+    let unchanged_cfg = br#"{"quality":"ultra"}"#.to_vec();
+    let same_size_old = vec![0x11u8; 4096];
+    let same_size_new = vec![0x22u8; 4096];
+    let resized_old = b"old-short".to_vec();
+    let resized_new = b"new-much-longer-updated-binary-content".to_vec();
+    let brand_new = b"brand-new-level-data".to_vec();
+
+    std::fs::write(assets_src.join("textures.pak"), &unchanged_large).unwrap();
+    std::fs::write(provider_dir.path().join("config.json"), &unchanged_cfg).unwrap();
+    std::fs::write(assets_src.join("shader.bin"), &same_size_new).unwrap();
+    std::fs::write(assets_src.join("engine.bin"), &resized_new).unwrap();
+    std::fs::write(assets_src.join("dlc.dat"), &brand_new).unwrap();
+
+    std::fs::write(assets_dst.join("textures.pak"), &unchanged_large).unwrap();
+    std::fs::write(dest_dir.path().join("config.json"), &unchanged_cfg).unwrap();
+    std::fs::write(assets_dst.join("shader.bin"), &same_size_old).unwrap();
+    std::fs::write(assets_dst.join("engine.bin"), &resized_old).unwrap();
+
+    let provider = IrohNode::start_local(None).await.unwrap();
+    let client = IrohNode::start_local(None).await.unwrap();
+    client.add_peer_addr(provider.endpoint_addr());
+
+    provider
+        .register_shared_game(
+            "delta-game".to_string(),
+            "2.0.0".to_string(),
+            provider_dir.path().to_path_buf(),
+        )
+        .await;
+
+    let progress_events = Arc::new(Mutex::new(Vec::<IrohDownloadProgress>::new()));
+    let progress_sink = progress_events.clone();
+
+    let summary = client
+        .download_game_delta(
+            &provider.share_code(),
+            "delta-game",
+            "2.0.0",
+            dest_dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            move |p| {
+                if let Ok(mut guard) = progress_sink.lock() {
+                    guard.push(p);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    let expected_saved = (unchanged_large.len() + unchanged_cfg.len()) as u64;
+    let expected_downloaded = (same_size_new.len() + resized_new.len() + brand_new.len()) as u64;
+    let expected_total = expected_saved + expected_downloaded;
+
+    assert_eq!(summary.skipped_unchanged_files, 2);
+    assert_eq!(summary.saved_bytes, expected_saved);
+    assert_eq!(summary.downloaded_bytes, expected_downloaded);
+    assert_eq!(summary.total_bytes, expected_total);
+    assert_eq!(summary.connection_kind, "lan_direct");
+
+    assert_eq!(
+        std::fs::read(assets_dst.join("textures.pak")).unwrap(),
+        unchanged_large
+    );
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("config.json")).unwrap(),
+        unchanged_cfg
+    );
+    assert_eq!(
+        std::fs::read(assets_dst.join("shader.bin")).unwrap(),
+        same_size_new
+    );
+    assert_eq!(
+        std::fs::read(assets_dst.join("engine.bin")).unwrap(),
+        resized_new
+    );
+    assert_eq!(
+        std::fs::read(assets_dst.join("dlc.dat")).unwrap(),
+        brand_new
+    );
+
+    {
+        let events = progress_events.lock().unwrap();
+        assert!(!events.is_empty());
+        let last = events.last().unwrap();
+        assert_eq!(last.downloaded_bytes, expected_total);
+        assert_eq!(last.total_bytes, expected_total);
+        assert_eq!(last.skipped_unchanged_files, 2);
+        assert_eq!(last.saved_delta_bytes, expected_saved);
+        assert_eq!(last.connection_kind, "lan_direct");
+    }
+
+    let patched_cfg = br#"{"quality":"medium"}"#.to_vec();
+    std::fs::write(provider_dir.path().join("config.json"), &patched_cfg).unwrap();
+    provider
+        .register_shared_game(
+            "delta-game".to_string(),
+            "2.0.0".to_string(),
+            provider_dir.path().to_path_buf(),
+        )
+        .await;
+
+    let second_summary = client
+        .download_game_delta(
+            &provider.share_code(),
+            "delta-game",
+            "2.0.0",
+            dest_dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(second_summary.skipped_unchanged_files, 4);
+    assert_eq!(second_summary.downloaded_bytes, patched_cfg.len() as u64);
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("config.json")).unwrap(),
+        patched_cfg
+    );
+
+    client.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_app_channel_rpc_roundtrip() {
+    let provider = IrohNode::start_local(None).await.unwrap();
+    let client = IrohNode::start_local(None).await.unwrap();
+    client.add_peer_addr(provider.endpoint_addr());
+
+    let expected_client_id = client.node_id();
+    let observed_peer = Arc::new(Mutex::new(String::new()));
+    let observed_peer_clone = observed_peer.clone();
+
+    let handler: AppChannelHandler = Arc::new(move |peer_id: String, mut payload: Vec<u8>| {
+        let sink = observed_peer_clone.clone();
+        Box::pin(async move {
+            if let Ok(mut guard) = sink.lock() {
+                *guard = peer_id;
+            }
+            payload.reverse();
+            Ok(payload)
+        })
+    });
+
+    provider
+        .register_channel_handler("saves-sync".to_string(), handler)
+        .await;
+
+    let err_handler: AppChannelHandler = Arc::new(|_peer_id: String, _payload: Vec<u8>| {
+        Box::pin(async move { Err("save conflict detected".to_string()) })
+    });
+    provider
+        .register_channel_handler("failing-channel".to_string(), err_handler)
+        .await;
+
+    let input = b"save-snapshot-payload-v1".to_vec();
+    let reply = client
+        .send_channel_rpc(&provider.share_code(), "saves-sync", input.clone())
+        .await
+        .unwrap();
+
+    let mut expected = input;
+    expected.reverse();
+    assert_eq!(reply, expected);
+    assert_eq!(*observed_peer.lock().unwrap(), expected_client_id);
+
+    let unknown_res = client
+        .send_channel_rpc(&provider.share_code(), "does-not-exist", b"ping".to_vec())
+        .await;
+    assert!(matches!(unknown_res, Err(P2pError::Iroh(_))));
+
+    let failed_res = client
+        .send_channel_rpc(&provider.share_code(), "failing-channel", b"data".to_vec())
+        .await;
+    assert!(matches!(failed_res, Err(P2pError::Iroh(_))));
+
+    client.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_bandwidth_throttling_and_active_upload_peers() {
+    let provider_dir = TempDir::new().unwrap();
+    let dest_dir = TempDir::new().unwrap();
+
+    let payload: Vec<u8> = (0..180_000u32)
+        .map(|i| ((i.wrapping_mul(17).wrapping_add(5)) & 0xff) as u8)
+        .collect();
+    std::fs::write(provider_dir.path().join("blob.bin"), &payload).unwrap();
+
+    let provider = IrohNode::start_local(None).await.unwrap();
+    let client = IrohNode::start_local(None).await.unwrap();
+    client.add_peer_addr(provider.endpoint_addr());
+
+    provider
+        .register_shared_game(
+            "throttled-game".to_string(),
+            "1.0.0".to_string(),
+            provider_dir.path().to_path_buf(),
+        )
+        .await;
+
+    provider.set_upload_limit_kbps(300);
+    client.set_download_limit_kbps(400);
+    assert_eq!(provider.upload_limit_kbps(), 300);
+    assert_eq!(client.download_limit_kbps(), 400);
+
+    let provider_for_poll = provider.clone();
+    let stop_poll = Arc::new(AtomicBool::new(false));
+    let stop_poll_clone = stop_poll.clone();
+    let observed_uploads = Arc::new(Mutex::new(Vec::<ActiveUploadPeer>::new()));
+    let observed_sink = observed_uploads.clone();
+
+    let poll_task = tokio::spawn(async move {
+        while !stop_poll_clone.load(Ordering::SeqCst) {
+            let peers = provider_for_poll.active_upload_peers().await;
+            if !peers.is_empty()
+                && let Ok(mut guard) = observed_sink.lock()
+            {
+                guard.extend(peers);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let downloaded = client
+        .download_game(
+            &provider.share_code(),
+            "throttled-game",
+            "1.0.0",
+            dest_dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    stop_poll.store(true, Ordering::SeqCst);
+    poll_task.await.unwrap();
+
+    assert_eq!(downloaded, payload.len() as u64);
+    assert_eq!(
+        std::fs::read(dest_dir.path().join("blob.bin")).unwrap(),
+        payload
+    );
+    assert!(elapsed >= Duration::from_millis(300));
+
+    {
+        let snapshots = observed_uploads.lock().unwrap();
+        assert!(!snapshots.is_empty());
+        let sample = snapshots
+            .iter()
+            .find(|p| p.bytes_sent > 0)
+            .unwrap_or(&snapshots[0]);
+        assert_eq!(sample.peer_node_id, client.node_id());
+        assert_eq!(sample.game_id, "throttled-game");
+        assert_eq!(sample.connection_kind, "lan_direct");
+        assert!(sample.started_at_unix > 0);
+    }
+
+    assert_eq!(
+        client.connection_kind_for_peer(&provider.share_code()),
+        "lan_direct"
+    );
+    assert_eq!(
+        provider.connection_kind_for_peer(&client.node_id()),
+        "lan_direct"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(provider.active_upload_peers().await.is_empty());
+
+    provider.set_upload_limit_kbps(0);
+    client.set_download_limit_kbps(0);
+    assert_eq!(provider.upload_limit_kbps(), 0);
+    assert_eq!(client.download_limit_kbps(), 0);
 
     client.shutdown().await;
     provider.shutdown().await;

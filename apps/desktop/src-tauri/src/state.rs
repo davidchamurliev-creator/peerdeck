@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -9,12 +10,18 @@ use directories::ProjectDirs;
 use opendepot_p2p::{
     ContentEngine, DhtBep44Client, FetchedSourceBundle, HybridCatalogSync, IrohNode, RqbitEngine,
 };
-use opendepot_runner::verify_installed_files;
+use opendepot_runner::{inspect_drive_space, verify_installed_files};
+use opendepot_saves::{SaveSnapshotBundle, load_game_trophies, summarize_trophies};
+use opendepot_social::{
+    PresenceActivity, PresenceHeartbeatPayload, SocialStore, generate_signing_key, sign_presence,
+    signing_key_from_hex,
+};
 use opendepot_spec::{
     CatalogEntry, DhtBep44Config, ManifestDocument, RevocationList, SourceDocument, TrustStatus,
+    validate_safe_relative_path,
 };
 use opendepot_store::{
-    DownloadRecord, InstalledGameRecord, SourceSyncState, Store, StoredSource,
+    DownloadRecord, InstalledGameRecord, LibraryFolderRecord, SourceSyncState, Store, StoredSource,
 };
 use opendepot_trust::{
     canonical_json_bytes, evaluate_manifest, sha256_bytes, verify_catalog, verify_revocations,
@@ -24,9 +31,13 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{error, info, warn};
 
+use crate::commands_social_saves::{
+    CHANNEL_PRESENCE, CHANNEL_SAVES, make_presence_channel_handler, make_saves_channel_handler,
+};
 use crate::local_host::LocalHost;
 use crate::models::{
-    AppSettings, CatalogEntryView, DownloadView, InstalledGameView, SourceView, SyncResult,
+    AppSettings, CatalogEntryView, DownloadView, InstalledGameView, LibraryFolderView, SourceView,
+    SyncResult,
 };
 
 const SETTINGS_KEY: &str = "app_settings";
@@ -37,6 +48,8 @@ pub struct TrackedDownload {
     pub download_speed_bps: u64,
     pub upload_speed_bps: u64,
     pub peers: usize,
+    pub connection_type: Option<String>,
+    pub target_folder_id: Option<String>,
 }
 
 impl TrackedDownload {
@@ -55,13 +68,26 @@ impl TrackedDownload {
             upload_speed_bps: self.upload_speed_bps,
             peers: self.peers,
             error_message: self.record.error_message.clone(),
+            connection_type: self.connection_type.clone(),
+            target_folder_id: self.target_folder_id.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingSaveConflict {
+    pub save_dir: PathBuf,
+    pub remote_node_id: Option<String>,
+    pub local_bundle: SaveSnapshotBundle,
+    pub remote_bundle: SaveSnapshotBundle,
 }
 
 pub struct AppState {
     pub store: Arc<Store>,
     pub catalog_cache_dir: PathBuf,
+    pub saves_backup_dir: PathBuf,
+    pub trophies_dir: PathBuf,
+    pub screenshots_dir: PathBuf,
     pub local_host: LocalHost,
     pub engine: AsyncMutex<Option<RqbitEngine>>,
     pub iroh: AsyncMutex<Option<IrohNode>>,
@@ -69,6 +95,11 @@ pub struct AppState {
     pub dht_client: StdMutex<Option<DhtBep44Client>>,
     pub downloads: RwLock<HashMap<String, TrackedDownload>>,
     pub settings: RwLock<AppSettings>,
+    pub social_store: Arc<AsyncMutex<SocialStore>>,
+    pub social_signing_key: opendepot_social::SigningKey,
+    pub current_activity: Arc<RwLock<PresenceActivity>>,
+    pub pending_save_conflicts: Arc<RwLock<HashMap<String, PendingSaveConflict>>>,
+    pub paused_for_gameplay: RwLock<Vec<String>>,
     pub unload_webview_on_close: AtomicBool,
     pub allow_exit: AtomicBool,
     pub tray_active: AtomicBool,
@@ -77,8 +108,15 @@ pub struct AppState {
 impl AppState {
     pub fn init() -> Result<Self, String> {
         let (data_dir, cache_dir) = resolve_app_dirs();
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+        let saves_backup_dir = data_dir.join("saves-backups");
+        let trophies_dir = data_dir.join("trophies");
+        let screenshots_dir = data_dir.join("screenshots");
+        fs::create_dir_all(&saves_backup_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&trophies_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&screenshots_dir).map_err(|e| e.to_string())?;
 
         let db_path = data_dir.join("opendepot.db");
         let store = Arc::new(Store::open(&db_path).map_err(|e| e.to_string())?);
@@ -87,6 +125,8 @@ impl AppState {
         let default_install_dir = data_dir.join("games").to_string_lossy().to_string();
         let settings = load_settings(&store, default_install_dir)?;
         let unload_webview_on_close = settings.unload_webview_on_close;
+
+        ensure_default_library_folder_in_store(&store, &settings.install_dir)?;
 
         let mut downloads_map = HashMap::new();
         if let Ok(saved) = store.list_downloads() {
@@ -98,6 +138,8 @@ impl AppState {
                         download_speed_bps: 0,
                         upload_speed_bps: 0,
                         peers: 0,
+                        connection_type: None,
+                        target_folder_id: None,
                     },
                 );
             }
@@ -111,9 +153,22 @@ impl AppState {
             }
         };
 
+        let social_signing_key = load_or_create_social_key(&local_host.keys_dir().join("iroh.key"))?;
+        let default_node_id = hex::encode(social_signing_key.verifying_key().to_bytes());
+        let default_display_name = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .unwrap_or_else(|_| "Player".to_string());
+        let social_path = data_dir.join("social_state.json");
+        let social_store = SocialStore::load_or_init(&social_path, &default_node_id, &default_display_name)
+            .map_err(|e| format!("failed to initialize social store: {e}"))?;
+
         Ok(Self {
             store,
             catalog_cache_dir: cache_dir.join("catalogs"),
+            saves_backup_dir,
+            trophies_dir,
+            screenshots_dir,
             local_host,
             engine: AsyncMutex::new(None),
             iroh: AsyncMutex::new(None),
@@ -121,6 +176,11 @@ impl AppState {
             dht_client: StdMutex::new(dht_client),
             downloads: RwLock::new(downloads_map),
             settings: RwLock::new(settings),
+            social_store: Arc::new(AsyncMutex::new(social_store)),
+            social_signing_key,
+            current_activity: Arc::new(RwLock::new(PresenceActivity::Online)),
+            pending_save_conflicts: Arc::new(RwLock::new(HashMap::new())),
+            paused_for_gameplay: RwLock::new(Vec::new()),
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
             allow_exit: AtomicBool::new(false),
             tray_active: AtomicBool::new(false),
@@ -162,9 +222,89 @@ impl AppState {
         self.local_host.set_iroh_node_id(node_id.clone());
         node.set_catalog_source_dir(self.local_host.source_dir().to_path_buf())
             .await;
+
+        let (dl_limit, ul_limit) = {
+            let cfg = self.settings.read().await;
+            (cfg.download_limit_kbps, cfg.upload_limit_kbps)
+        };
+        node.set_download_limit_kbps(dl_limit);
+        node.set_upload_limit_kbps(ul_limit);
+
+        let presence_handler = make_presence_channel_handler(Arc::clone(&self.social_store));
+        node.register_channel_handler(CHANNEL_PRESENCE.to_string(), presence_handler)
+            .await;
+
+        let saves_handler = make_saves_channel_handler(
+            Arc::clone(&self.store),
+            self.saves_backup_dir.clone(),
+            Arc::clone(&self.social_store),
+            node_id.clone(),
+        );
+        node.register_channel_handler(CHANNEL_SAVES.to_string(), saves_handler)
+            .await;
+
         info!(node_id = %node_id, "Internet P2P iroh node online");
         *guard = Some(node.clone());
         Ok(node)
+    }
+
+    pub async fn apply_bandwidth_limits_live(&self, download_kbps: u64, upload_kbps: u64) {
+        let maybe_node = self.iroh.lock().await.clone();
+        if let Some(node) = maybe_node {
+            node.set_download_limit_kbps(download_kbps);
+            node.set_upload_limit_kbps(upload_kbps);
+        }
+    }
+
+    pub async fn broadcast_presence(&self, activity: PresenceActivity) {
+        {
+            let mut act_guard = self.current_activity.write().await;
+            *act_guard = activity.clone();
+        }
+        let maybe_node = self.iroh.lock().await.clone();
+        let Some(node) = maybe_node else {
+            return;
+        };
+        let (display_name, friend_node_ids) = {
+            let social = self.social_store.lock().await;
+            let name = social.self_profile().display_name.clone();
+            let ids: Vec<String> = social
+                .list_friends()
+                .into_iter()
+                .map(|f| f.node_id)
+                .collect();
+            (name, ids)
+        };
+        if friend_node_ids.is_empty() {
+            return;
+        }
+        let shared_count = self
+            .local_host
+            .load_local_games()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        let payload = PresenceHeartbeatPayload {
+            node_id: node.node_id(),
+            display_name,
+            activity,
+            shared_games_count: shared_count,
+            timestamp: Utc::now(),
+        };
+        let Ok(signed) = sign_presence(payload, &self.social_signing_key) else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&signed) else {
+            return;
+        };
+        for friend_id in friend_node_ids {
+            let node_clone = node.clone();
+            let payload_bytes = bytes.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = node_clone
+                    .send_channel_rpc(&friend_id, CHANNEL_PRESENCE, payload_bytes)
+                    .await;
+            });
+        }
     }
 
     pub async fn resume_local_sharing(&self, app: &AppHandle) -> Result<(), String> {
@@ -221,7 +361,7 @@ impl AppState {
                 resumed += 1;
                 continue;
             }
-            let Ok(torrent_bytes) = std::fs::read(&torrent_path) else {
+            let Ok(torrent_bytes) = fs::read(&torrent_path) else {
                 continue;
             };
             match engine
@@ -255,6 +395,8 @@ impl AppState {
                             download_speed_bps: progress.download_speed_bps,
                             upload_speed_bps: progress.upload_speed_bps,
                             peers: progress.peers,
+                            connection_type: Some("lan_direct".to_string()),
+                            target_folder_id: None,
                         },
                     );
                     resumed += 1;
@@ -310,9 +452,48 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         self.unload_webview_on_close
             .store(next.unload_webview_on_close, Ordering::SeqCst);
+        self.apply_bandwidth_limits_live(next.download_limit_kbps, next.upload_limit_kbps)
+            .await;
         let mut guard = self.settings.write().await;
         *guard = next.clone();
         Ok(next)
+    }
+
+    pub fn resolve_artwork_display_url(&self, raw: Option<&str>) -> Option<String> {
+        self.resolve_artwork_display_url_with_mirrors(raw, &[])
+    }
+
+    pub fn resolve_artwork_display_url_with_mirrors(
+        &self,
+        raw: Option<&str>,
+        mirrors: &[String],
+    ) -> Option<String> {
+        let value = raw.map(str::trim).filter(|s| !s.is_empty())?;
+        if value.starts_with("http://")
+            || value.starts_with("https://")
+            || value.starts_with("data:")
+        {
+            return Some(value.to_string());
+        }
+        let expanded = expand_tilde_path(value);
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.local_host.source_dir().join(value)
+        };
+        if candidate.is_file() {
+            return file_to_data_url(&candidate);
+        }
+        if !Path::new(value).is_absolute() && validate_safe_relative_path(value).is_ok() {
+            for mirror in mirrors {
+                let base = mirror.trim().trim_end_matches('/');
+                if base.starts_with("http://") || base.starts_with("https://") {
+                    let rel = value.trim_start_matches('/');
+                    return Some(format!("{base}/{rel}"));
+                }
+            }
+        }
+        None
     }
 
     pub fn verify_and_ingest_bundle(
@@ -382,6 +563,7 @@ impl AppState {
             manifest
                 .validate_structure()
                 .map_err(|e| format!("invalid manifest {manifest_path}: {e}"))?;
+            validate_safe_id_segment(&manifest.payload.game_id)?;
             if let Some(expected_hash) = expected_hashes.get(manifest_path.as_str()) {
                 let raw_canonical = canonical_json_bytes(manifest).map_err(|e| e.to_string())?;
                 let actual_canonical = sha256_bytes(&raw_canonical);
@@ -543,11 +725,70 @@ impl AppState {
         Ok(views)
     }
 
+    pub fn build_library_folder_views(&self) -> Result<Vec<LibraryFolderView>, String> {
+        let folders = self
+            .store
+            .list_library_folders()
+            .map_err(|e| e.to_string())?;
+        let installed = self
+            .store
+            .list_installed_games()
+            .map_err(|e| e.to_string())?;
+
+        let mut views = Vec::with_capacity(folders.len());
+        for folder in folders {
+            let folder_path = expand_tilde_path(&folder.path);
+            let (total_bytes, free_bytes) = inspect_drive_space(&folder_path);
+            let mut peerdeck_bytes = 0u64;
+            let mut game_count = 0usize;
+            for game in &installed {
+                if is_path_under_folder(&game.install_path, &folder.path) {
+                    peerdeck_bytes = peerdeck_bytes.saturating_add(game.size_bytes);
+                    game_count += 1;
+                }
+            }
+            let used_bytes = total_bytes.saturating_sub(free_bytes);
+            let other_bytes = used_bytes.saturating_sub(peerdeck_bytes);
+            views.push(LibraryFolderView {
+                folder_id: folder.folder_id,
+                label: folder.label,
+                path: folder.path,
+                is_default: folder.is_default,
+                total_bytes,
+                free_bytes,
+                peerdeck_bytes,
+                other_bytes,
+                game_count,
+            });
+        }
+        Ok(views)
+    }
+
     pub fn build_installed_views(&self) -> Result<Vec<InstalledGameView>, String> {
         let records = self
             .store
             .list_installed_games()
             .map_err(|e| e.to_string())?;
+        let folders = self
+            .store
+            .list_library_folders()
+            .unwrap_or_default();
+        let all_props = self
+            .store
+            .list_all_game_properties()
+            .unwrap_or_default();
+        let props_map: HashMap<(String, String), _> = all_props
+            .into_iter()
+            .map(|p| ((p.source_id.clone(), p.game_id.clone()), p))
+            .collect();
+        let shared_ids: HashSet<String> = self
+            .local_host
+            .load_local_games()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| g.game_id)
+            .collect();
+
         let now = Utc::now();
         let mut views = Vec::with_capacity(records.len());
 
@@ -565,31 +806,69 @@ impl AppState {
                 .get_manifest(&rec.source_id, &rec.game_id, &rec.version, &rec.platform)
                 .map_err(|e| e.to_string())?;
 
-            let (trust_status, revocation_reason, cover_url) = match (source, manifest) {
-                (Some(src), Some(doc)) => {
-                    let report =
-                        evaluate_manifest(&src.document, &doc, revocations.as_ref(), now);
-                    (
-                        report.status,
-                        report.revocation_reason,
-                        doc.payload.metadata.cover_url,
-                    )
-                }
-                _ => {
-                    let rev_reason = find_revocation_reason(
-                        revocations.as_ref(),
-                        &rec.game_id,
-                        &rec.version,
-                        &rec.platform,
-                    );
-                    let status = if rev_reason.is_some() {
-                        TrustStatus::Revoked
-                    } else {
-                        TrustStatus::Verified
-                    };
-                    (status, rev_reason, None)
-                }
-            };
+            let source_mirrors: Vec<String> = source
+                .as_ref()
+                .map(|s| s.document.payload.transports.https_mirrors.clone())
+                .unwrap_or_default();
+
+            let (trust_status, revocation_reason, manifest_cover, manifest_hero) =
+                match (source, manifest) {
+                    (Some(src), Some(doc)) => {
+                        let report =
+                            evaluate_manifest(&src.document, &doc, revocations.as_ref(), now);
+                        (
+                            report.status,
+                            report.revocation_reason,
+                            doc.payload.metadata.cover_url,
+                            doc.payload.metadata.hero_url,
+                        )
+                    }
+                    _ => {
+                        let rev_reason = find_revocation_reason(
+                            revocations.as_ref(),
+                            &rec.game_id,
+                            &rec.version,
+                            &rec.platform,
+                        );
+                        let status = if rev_reason.is_some() {
+                            TrustStatus::Revoked
+                        } else {
+                            TrustStatus::Verified
+                        };
+                        (status, rev_reason, None, None)
+                    }
+                };
+
+            let props = props_map.get(&(rec.source_id.clone(), rec.game_id.clone()));
+            let raw_cover = props
+                .and_then(|p| p.custom_cover_path.as_deref())
+                .or(manifest_cover.as_deref());
+            let raw_hero = props
+                .and_then(|p| p.custom_hero_path.as_deref())
+                .or(manifest_hero.as_deref());
+
+            let cover_url =
+                self.resolve_artwork_display_url_with_mirrors(raw_cover, &source_mirrors);
+            let hero_url =
+                self.resolve_artwork_display_url_with_mirrors(raw_hero, &source_mirrors);
+
+            let folder_id = folders
+                .iter()
+                .find(|f| is_path_under_folder(&rec.install_path, &f.path))
+                .map(|f| f.folder_id.clone());
+
+            let (trophies_unlocked, trophies_total) = load_game_trophies(
+                Path::new(&rec.install_path),
+                &self.trophies_dir,
+                &rec.game_id,
+            )
+            .map(|st| {
+                let sum = summarize_trophies(&st);
+                (sum.unlocked, sum.total)
+            })
+            .unwrap_or((0, 0));
+
+            let is_local_share = shared_ids.contains(&rec.game_id);
 
             views.push(InstalledGameView {
                 source_id: rec.source_id,
@@ -603,6 +882,14 @@ impl AppState {
                 trust_status,
                 revocation_reason,
                 cover_url,
+                hero_url,
+                platform: Some(rec.platform),
+                folder_id,
+                is_local_share,
+                trophies_unlocked,
+                trophies_total,
+                favorite: props.map(|p| p.favorite).unwrap_or(false),
+                collections: props.map(|p| p.collections.clone()).unwrap_or_default(),
             });
         }
 
@@ -618,6 +905,19 @@ impl AppState {
     }
 }
 
+pub fn map_connection_type(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("lan") {
+        "lan_direct".to_string()
+    } else if lower.contains("relay") {
+        "encrypted_relay".to_string()
+    } else if lower.contains("http") {
+        "http_seed".to_string()
+    } else {
+        "internet_direct".to_string()
+    }
+}
+
 pub fn is_iroh_transport_label(raw: Option<&str>) -> bool {
     match raw {
         Some(value) => {
@@ -628,6 +928,22 @@ pub fn is_iroh_transport_label(raw: Option<&str>) -> bool {
     }
 }
 
+pub fn is_path_under_folder(install_path: &str, folder_path: &str) -> bool {
+    let inst = expand_tilde_path(install_path);
+    let fold = expand_tilde_path(folder_path);
+    if inst.starts_with(&fold) {
+        return true;
+    }
+    let inst_norm = inst.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let fold_norm = fold
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    !fold_norm.is_empty()
+        && (inst_norm == fold_norm || inst_norm.starts_with(&format!("{fold_norm}/")))
+}
+
 pub fn source_to_view(source: &StoredSource, entry_count: usize) -> SourceView {
     let payload = &source.document.payload;
     let transport_used = source
@@ -635,7 +951,9 @@ pub fn source_to_view(source: &StoredSource, entry_count: usize) -> SourceView {
         .transport_used
         .clone()
         .unwrap_or_else(|| {
-            if payload.transports.iroh_node_id.is_some() && payload.transports.https_mirrors.is_empty() {
+            if payload.transports.iroh_node_id.is_some()
+                && payload.transports.https_mirrors.is_empty()
+            {
                 "Internet P2P".to_string()
             } else if payload.transports.https_mirrors.is_empty() {
                 "DHT BEP 44".to_string()
@@ -666,6 +984,7 @@ pub fn source_to_view(source: &StoredSource, entry_count: usize) -> SourceView {
 }
 
 pub fn catalog_entry_to_view(
+    state: &AppState,
     source: &SourceDocument,
     entry: &CatalogEntry,
     manifest: Option<&ManifestDocument>,
@@ -714,6 +1033,13 @@ pub fn catalog_entry_to_view(
     let installed =
         installed_keys.contains(&(source.payload.source_id.clone(), entry.game_id.clone()));
 
+    let raw_cover = manifest
+        .and_then(|m| m.payload.metadata.cover_url.as_deref())
+        .or(entry.cover_url.as_deref());
+    let raw_hero = manifest
+        .and_then(|m| m.payload.metadata.hero_url.as_deref())
+        .or(entry.hero_url.as_deref());
+
     CatalogEntryView {
         source_id: source.payload.source_id.clone(),
         source_name: source.payload.name.clone(),
@@ -724,7 +1050,14 @@ pub fn catalog_entry_to_view(
         summary: entry.summary.clone(),
         genres: entry.genres.clone(),
         license: entry.license.clone(),
-        cover_url: entry.cover_url.clone(),
+        cover_url: state.resolve_artwork_display_url_with_mirrors(
+            raw_cover,
+            &source.payload.transports.https_mirrors,
+        ),
+        hero_url: state.resolve_artwork_display_url_with_mirrors(
+            raw_hero,
+            &source.payload.transports.https_mirrors,
+        ),
         total_size_bytes: entry.total_size_bytes,
         trust_status,
         valid_attestations,
@@ -815,6 +1148,204 @@ pub fn expand_tilde_path(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
+}
+
+pub fn current_os_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "unknown"
+    }
+}
+
+pub fn validate_safe_id_segment(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed != value
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.ends_with('.')
+        || trimmed.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
+    {
+        return Err(format!("invalid game_id path segment: {value}"));
+    }
+    validate_safe_relative_path(trimmed)
+        .map_err(|_| format!("invalid game_id path segment: {value}"))?;
+    Ok(())
+}
+
+pub fn file_to_data_url(path: &Path) -> Option<String> {
+    file_to_data_url_and_dimensions(path).map(|(url, _, _)| url)
+}
+
+pub fn file_to_data_url_and_dimensions(path: &Path) -> Option<(String, u32, u32)> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+        return None;
+    }
+    let mime = if bytes.len() >= 8
+        && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        "image/png"
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            "avif" => "image/avif",
+            _ => return None,
+        }
+    };
+    let (width, height) = probe_image_dimensions(&bytes).unwrap_or((0, 0));
+    Some((
+        format!("data:{mime};base64,{}", encode_base64(&bytes)),
+        width,
+        height,
+    ))
+}
+
+pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24
+        && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        && &bytes[12..16] == b"IHDR"
+    {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((width, height));
+    }
+
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut idx = 2usize;
+        while idx + 4 <= bytes.len() {
+            if bytes[idx] != 0xFF {
+                idx += 1;
+                continue;
+            }
+            while idx < bytes.len() && bytes[idx] == 0xFF {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            let marker = bytes[idx];
+            idx += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            if idx + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[idx], bytes[idx + 1]]) as usize;
+            if seg_len < 2 || idx + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0 | 0xC1
+                    | 0xC2
+                    | 0xC3
+                    | 0xC5
+                    | 0xC6
+                    | 0xC7
+                    | 0xC9
+                    | 0xCA
+                    | 0xCB
+                    | 0xCD
+                    | 0xCE
+                    | 0xCF
+            ) && seg_len >= 7
+            {
+                let height = u16::from_be_bytes([bytes[idx + 3], bytes[idx + 4]]) as u32;
+                let width = u16::from_be_bytes([bytes[idx + 5], bytes[idx + 6]]) as u32;
+                return Some((width, height));
+            }
+            idx += seg_len;
+        }
+    }
+
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8X" => {
+                let width =
+                    1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                let height =
+                    1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                return Some((width, height));
+            }
+            b"VP8 " if bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A => {
+                let width = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                let height = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                return Some((width, height));
+            }
+            b"VP8L" if bytes[20] == 0x2F => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let width = (bits & 0x3FFF) + 1;
+                let height = ((bits >> 14) & 0x3FFF) + 1;
+                return Some((width, height));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 pub fn emit_if_window_exists<S: serde::Serialize + Clone>(
@@ -926,7 +1457,8 @@ pub fn spawn_download_poller(app: AppHandle) {
                                     last_played_at: None,
                                     installed_at: Utc::now(),
                                 };
-                                if let Err(err) = state.store.upsert_installed_game(&installed_rec) {
+                                if let Err(err) = state.store.upsert_installed_game(&installed_rec)
+                                {
                                     error!(error = %err, "failed to persist installed game");
                                 } else {
                                     library_changed = true;
@@ -1021,6 +1553,57 @@ fn resolve_app_dirs() -> (PathBuf, PathBuf) {
     (fallback.join("data"), fallback.join("cache"))
 }
 
+fn ensure_default_library_folder_in_store(
+    store: &Store,
+    default_install_dir: &str,
+) -> Result<(), String> {
+    let existing = store.list_library_folders().map_err(|e| e.to_string())?;
+    if !existing.is_empty() {
+        return Ok(());
+    }
+    let record = LibraryFolderRecord {
+        folder_id: "folder-default".to_string(),
+        label: "Primary Library".to_string(),
+        path: default_install_dir.to_string(),
+        is_default: true,
+        added_at: Utc::now(),
+    };
+    store
+        .upsert_library_folder(&record)
+        .map_err(|e| e.to_string())
+}
+
+fn load_or_create_social_key(path: &Path) -> Result<opendepot_social::SigningKey, String> {
+    if path.is_file() {
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        return signing_key_from_hex(&raw).map_err(|e| e.to_string());
+    }
+    let key = generate_signing_key();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let hex_str = hex::encode(key.to_bytes());
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(hex_str.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, hex_str).map_err(|e| e.to_string())?;
+    }
+    Ok(key)
+}
+
 fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettings, String> {
     if let Some(raw) = store
         .get_setting(SETTINGS_KEY)
@@ -1033,6 +1616,10 @@ fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettin
         install_dir: default_install_dir,
         seed_after_download: true,
         upload_limit_kbps: 4096,
+        download_limit_kbps: 0,
+        pause_downloads_while_playing: true,
+        steamgriddb_api_key: None,
+        autostart_minimized: false,
         unload_webview_on_close: true,
         prefer_dht_fallback: true,
     })

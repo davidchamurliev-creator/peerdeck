@@ -30,6 +30,7 @@ pub struct CatalogEntryView {
     pub genres: Vec<String>,
     pub license: String,
     pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
     pub total_size_bytes: u64,
     pub trust_status: TrustStatus,
     pub valid_attestations: usize,
@@ -75,6 +76,14 @@ pub struct InstalledGameView {
     pub trust_status: TrustStatus,
     pub revocation_reason: Option<String>,
     pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub platform: Option<String>,
+    pub folder_id: Option<String>,
+    pub is_local_share: bool,
+    pub trophies_unlocked: usize,
+    pub trophies_total: usize,
+    pub favorite: bool,
+    pub collections: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +101,8 @@ pub struct DownloadView {
     pub upload_speed_bps: u64,
     pub peers: usize,
     pub error_message: Option<String>,
+    pub connection_type: Option<String>,
+    pub target_folder_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +110,14 @@ pub struct AppSettings {
     pub install_dir: String,
     pub seed_after_download: bool,
     pub upload_limit_kbps: u64,
+    #[serde(default)]
+    pub download_limit_kbps: u64,
+    #[serde(default)]
+    pub pause_downloads_while_playing: bool,
+    #[serde(default)]
+    pub steamgriddb_api_key: Option<String>,
+    #[serde(default)]
+    pub autostart_minimized: bool,
     pub unload_webview_on_close: bool,
     pub prefer_dht_fallback: bool,
 }
@@ -160,6 +179,39 @@ pub struct AddLocalGameRequest {
     pub executable: String,
     pub genres: Vec<String>,
     pub summary: String,
+    #[serde(default)]
+    pub auto_fetch_artwork: Option<bool>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub hero_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateLocalGameRequest {
+    pub game_id: String,
+    pub title: String,
+    pub version: String,
+    pub executable: String,
+    pub genres: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkScanGameCandidate {
+    pub folder_path: String,
+    pub suggested_title: String,
+    pub suggested_game_id: String,
+    pub platform: String,
+    pub total_size_bytes: u64,
+    pub file_count: usize,
+    pub executables: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkScanResult {
+    pub root_path: String,
+    pub games: Vec<BulkScanGameCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,4 +225,181 @@ pub struct ShareInfo {
     pub p2p_port: u16,
     pub source_id: String,
     pub shared_games_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryFolderView {
+    pub folder_id: String,
+    pub label: String,
+    pub path: String,
+    pub is_default: bool,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub peerdeck_bytes: u64,
+    pub other_bytes: u64,
+    pub game_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameProperties {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub version: String,
+    pub summary: String,
+    pub executable: String,
+    pub custom_executable: Option<String>,
+    pub launch_options: String,
+    pub env_vars: String,
+    pub proton_version: Option<String>,
+    pub save_folder_path: String,
+    pub notes: String,
+    pub favorite: bool,
+    pub collections: Vec<String>,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub is_local_share: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtworkCandidateView {
+    pub id: String,
+    pub title: String,
+    pub provider: String,
+    pub cover_url: String,
+    pub hero_url: Option<String>,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtworkUrlsResult {
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadPeerView {
+    pub peer_id: String,
+    pub display_name: String,
+    pub game_id: String,
+    pub game_title: String,
+    pub connection_type: String,
+    pub upload_speed_bps: u64,
+    pub uploaded_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveBackupView {
+    pub backup_id: String,
+    pub game_id: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    pub device_name: String,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveConflictView {
+    pub game_id: String,
+    pub local_updated_at: String,
+    pub local_size_bytes: u64,
+    pub remote_updated_at: String,
+    pub remote_size_bytes: u64,
+    pub remote_device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveSyncResult {
+    pub game_id: String,
+    pub status: String,
+    pub message: String,
+    pub conflict: Option<SaveConflictView>,
+    pub backups: Vec<SaveBackupView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrophyView {
+    pub trophy_id: String,
+    pub title: String,
+    pub description: String,
+    pub tier: String,
+    pub unlocked: bool,
+    pub unlocked_at: Option<String>,
+    pub progress_current: u64,
+    pub progress_target: u64,
+    pub rarity_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameTrophiesView {
+    pub game_id: String,
+    pub unlocked_count: usize,
+    pub total_count: usize,
+    pub trophies: Vec<TrophyView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotView {
+    pub screenshot_id: String,
+    pub game_id: String,
+    pub file_path: String,
+    pub preview_url: String,
+    pub captured_at: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub caption: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameModView {
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub size_bytes: u64,
+    pub enabled: bool,
+    pub installed: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FriendView {
+    pub node_id: String,
+    pub display_name: String,
+    pub share_code: String,
+    pub status: String,
+    pub current_game: Option<String>,
+    pub last_seen_at: Option<String>,
+    pub shared_games_count: usize,
+    pub connection_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CircleMemberView {
+    pub node_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub status: String,
+    pub current_game: Option<String>,
+    pub joined_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerdeckCircleView {
+    pub circle_id: String,
+    pub name: String,
+    pub invite_code: String,
+    pub max_members: usize,
+    pub members: Vec<CircleMemberView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialStateView {
+    pub display_name: String,
+    pub node_id: String,
+    pub friend_code: String,
+    pub friends: Vec<FriendView>,
+    pub circle: Option<PeerdeckCircleView>,
 }

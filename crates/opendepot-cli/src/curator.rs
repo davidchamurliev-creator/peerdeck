@@ -134,6 +134,9 @@ pub async fn cmd_pack(args: PackArgs) -> Result<()> {
     let source_path = args.out_source.join("source.json");
     let source: SourceDocument = read_json_file(&source_path)?;
 
+    validate_safe_path_segment("game_id", &args.game_id)?;
+    validate_safe_path_segment("version", &args.version)?;
+    validate_safe_path_segment("platform", &args.platform)?;
     validate_safe_relative_path(&args.executable)?;
     validate_safe_relative_path(&args.working_dir)?;
 
@@ -191,6 +194,8 @@ pub async fn cmd_pack(args: PackArgs) -> Result<()> {
                 license: args.license,
                 external_ids: ExternalIds::default(),
                 cover_url: args.cover_url,
+                hero_url: None,
+                logo_url: None,
             },
             distribution: DistributionInfo {
                 protocol: "bittorrent".to_string(),
@@ -202,6 +207,7 @@ pub async fn cmd_pack(args: PackArgs) -> Result<()> {
                 web_seeds: args.web_seeds,
                 total_size_bytes: created.total_size_bytes,
                 critical_files,
+                files_manifest: Vec::new(),
             },
             launch: LaunchConfig {
                 executable: args.executable,
@@ -212,6 +218,7 @@ pub async fn cmd_pack(args: PackArgs) -> Result<()> {
                 linux_compat: None,
                 save_paths: Vec::new(),
             },
+            mods: Vec::new(),
         },
         attestations: Vec::new(),
     };
@@ -378,6 +385,7 @@ pub async fn cmd_catalog_build(args: CatalogBuildArgs) -> Result<()> {
             genres: manifest.payload.metadata.genres,
             license: manifest.payload.metadata.license,
             cover_url: manifest.payload.metadata.cover_url,
+            hero_url: manifest.payload.metadata.hero_url,
             total_size_bytes: manifest.payload.distribution.total_size_bytes,
             manifest_path: manifest_rel,
             manifest_sha256,
@@ -713,6 +721,29 @@ fn load_catalog_from_source_dir(source_dir: &Path) -> Result<CatalogDocument> {
     read_json_file(&json_path)
 }
 
+fn validate_safe_path_segment(field: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || value.trim() != value
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.ends_with('.')
+        || value.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
+    {
+        bail!("invalid {field} path segment: {value}");
+    }
+    validate_safe_relative_path(value)
+        .with_context(|| format!("invalid {field} path segment: {value}"))?;
+    Ok(())
+}
+
 fn stage_catalog_bundle(source_dir: &Path, dst: &Path) -> Result<()> {
     for filename in [
         "source.json",
@@ -721,7 +752,7 @@ fn stage_catalog_bundle(source_dir: &Path, dst: &Path) -> Result<()> {
         "catalog.json.zst",
     ] {
         let src_file = source_dir.join(filename);
-        if src_file.is_file() {
+        if fs::symlink_metadata(&src_file).is_ok_and(|m| m.file_type().is_file()) {
             fs::copy(&src_file, dst.join(filename)).with_context(|| {
                 format!("failed to copy {} to staging dir", src_file.display())
             })?;
@@ -729,7 +760,7 @@ fn stage_catalog_bundle(source_dir: &Path, dst: &Path) -> Result<()> {
     }
 
     let manifests_src = source_dir.join("manifests");
-    if manifests_src.is_dir() {
+    if fs::symlink_metadata(&manifests_src).is_ok_and(|m| m.file_type().is_dir()) {
         copy_dir_recursive(&manifests_src, &dst.join("manifests"))?;
     }
     Ok(())
@@ -743,15 +774,37 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     entries.sort();
 
     for path in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
         let name = path
             .file_name()
             .ok_or_else(|| anyhow!("missing filename for {}", path.display()))?;
         let target = dst.join(name);
-        if path.is_dir() {
+        if file_type.is_dir() {
             copy_dir_recursive(&path, &target)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             fs::copy(&path, &target)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_traversal_in_pack_path_segments() {
+        assert!(validate_safe_path_segment("game_id", "tiny-sim").is_ok());
+        assert!(validate_safe_path_segment("version", "1.0.0").is_ok());
+        assert!(validate_safe_path_segment("platform", "linux-x86_64").is_ok());
+        assert!(validate_safe_path_segment("game_id", "../escape").is_err());
+        assert!(validate_safe_path_segment("version", "1.0/../../evil").is_err());
+        assert!(validate_safe_path_segment("game_id", "bad\\name").is_err());
+        assert!(validate_safe_path_segment("game_id", "").is_err());
+        assert!(validate_safe_path_segment("game_id", "..").is_err());
+    }
 }

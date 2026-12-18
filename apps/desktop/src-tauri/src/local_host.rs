@@ -48,6 +48,20 @@ pub struct LocalSharedGame {
     pub manifest_rel_path: String,
     pub infohash: String,
     pub total_size_bytes: u64,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub hero_url: Option<String>,
+}
+
+pub struct LocalGameMetadataPatch {
+    pub title: Option<String>,
+    pub version: Option<String>,
+    pub executable: Option<String>,
+    pub genres: Option<Vec<String>>,
+    pub summary: Option<String>,
+    pub cover_url: Option<Option<String>>,
+    pub hero_url: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,7 +181,7 @@ impl LocalHost {
         }
     }
 
-    fn read_existing_source_id(&self) -> Option<String> {
+    pub fn read_existing_source_id(&self) -> Option<String> {
         let path = self.source_dir.join("source.json");
         let bytes = fs::read(path).ok()?;
         let doc: SourceDocument = serde_json::from_slice(&bytes).ok()?;
@@ -184,6 +198,7 @@ impl LocalHost {
 
         fs::create_dir_all(self.source_dir.join("manifests")).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.source_dir.join("torrents")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(self.source_dir.join("assets")).map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.keys_dir).map_err(|e| e.to_string())?;
 
         let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PREFERRED_HTTP_PORT)).await {
@@ -241,6 +256,8 @@ impl LocalHost {
         &self,
         engine: &RqbitEngine,
         request: &AddLocalGameRequest,
+        cover_url_override: Option<String>,
+        hero_url_override: Option<String>,
     ) -> Result<(FetchedSourceBundle, LocalSharedGame, DownloadProgress), String> {
         let p2p_port = engine.listen_port().unwrap_or(0);
         let (share_url, source, curator_kp) = self.ensure_source_ready(p2p_port).await?;
@@ -313,6 +330,9 @@ impl LocalHost {
             request.summary.trim().to_string()
         };
 
+        let cover_url = cover_url_override.or_else(|| request.cover_url.clone());
+        let hero_url = hero_url_override.or_else(|| request.hero_url.clone());
+
         let now = Utc::now();
         let manifest_payload = ManifestPayload {
             schema_version: SCHEMA_VERSION,
@@ -327,7 +347,9 @@ impl LocalHost {
                 genres,
                 license: "Local Share".to_string(),
                 external_ids: ExternalIds::default(),
-                cover_url: None,
+                cover_url: cover_url.clone(),
+                hero_url: hero_url.clone(),
+                logo_url: None,
             },
             distribution: DistributionInfo {
                 protocol: "bittorrent".to_string(),
@@ -342,6 +364,7 @@ impl LocalHost {
                     path: clean_executable.clone(),
                     sha256: exec_sha256,
                 }],
+                files_manifest: Vec::new(),
             },
             launch: LaunchConfig {
                 executable: clean_executable,
@@ -352,6 +375,7 @@ impl LocalHost {
                 linux_compat: None,
                 save_paths: Vec::new(),
             },
+            mods: Vec::new(),
         };
 
         let curator_sk = signing_key_from_hex(&curator_kp.secret_key)
@@ -396,6 +420,8 @@ impl LocalHost {
             manifest_rel_path,
             infohash: created.infohash_v1.clone(),
             total_size_bytes: created.total_size_bytes,
+            cover_url,
+            hero_url,
         };
 
         let mut local_games = self.load_local_games()?;
@@ -419,6 +445,160 @@ impl LocalHost {
                 .map_err(|e| format!("failed to read local catalog bundle: {e}"))?;
 
         Ok((bundle, shared_record, progress))
+    }
+
+    pub async fn unshare_game(
+        &self,
+        game_id: &str,
+    ) -> Result<(Option<LocalSharedGame>, Option<FetchedSourceBundle>), String> {
+        let mut local_games = self.load_local_games()?;
+        let pos = local_games.iter().position(|g| g.game_id == game_id);
+        let Some(idx) = pos else {
+            return Ok((None, None));
+        };
+        let removed = local_games.remove(idx);
+        self.save_local_games(&local_games)?;
+
+        let source_path = self.source_dir.join("source.json");
+        if source_path.exists() {
+            let (root_kp, curator_kp) = self.load_or_create_keys()?;
+            let p2p_port = self.p2p_port.load(Ordering::SeqCst);
+            let share_url = self.ensure_server_started(p2p_port).await?;
+            let source = self.ensure_source_document(&root_kp, &curator_kp, &share_url)?;
+            self.rebuild_and_sign_catalog(&source, &curator_kp)?;
+            let bundle = self.load_local_bundle()?;
+            return Ok((Some(removed), Some(bundle)));
+        }
+
+        Ok((Some(removed), None))
+    }
+
+    pub async fn update_game_metadata(
+        &self,
+        game_id: &str,
+        patch: LocalGameMetadataPatch,
+    ) -> Result<Option<(FetchedSourceBundle, LocalSharedGame)>, String> {
+        let mut local_games = self.load_local_games()?;
+        let Some(idx) = local_games.iter().position(|g| g.game_id == game_id) else {
+            return Ok(None);
+        };
+
+        let existing = local_games[idx].clone();
+        let manifest_abs = self.source_dir.join(&existing.manifest_rel_path);
+        let raw = fs::read(&manifest_abs)
+            .map_err(|e| format!("failed to read local manifest: {e}"))?;
+        let mut manifest: ManifestDocument = serde_json::from_slice(&raw)
+            .map_err(|e| format!("failed to parse local manifest: {e}"))?;
+
+        if let Some(title) = patch.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            manifest.payload.title = title;
+        }
+        if let Some(version) = patch.version.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            manifest.payload.version = version;
+        }
+        if let Some(exec_raw) = patch.executable.map(|s| s.trim().replace('\\', "/")).filter(|s| !s.is_empty()) {
+            validate_safe_relative_path(&exec_raw)
+                .map_err(|e| format!("invalid executable path: {e}"))?;
+            let folder = PathBuf::from(&existing.folder_path);
+            let exec_full = fs::canonicalize(folder.join(&exec_raw))
+                .map_err(|_| format!("executable not found inside folder: {exec_raw}"))?;
+            let canonical_folder = fs::canonicalize(&folder)
+                .map_err(|e| format!("invalid game folder: {e}"))?;
+            if !exec_full.starts_with(&canonical_folder) || !exec_full.is_file() {
+                return Err("executable must be a file inside the game folder".to_string());
+            }
+            let hash_target = exec_full.clone();
+            let sha = tokio::task::spawn_blocking(move || sha256_file(&hash_target))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("failed to hash executable: {e}"))?;
+            manifest.payload.launch.executable = exec_raw.clone();
+            manifest.payload.distribution.critical_files = vec![CriticalFile {
+                path: exec_raw,
+                sha256: sha,
+            }];
+        }
+        if let Some(genres) = patch.genres {
+            let cleaned: Vec<String> = genres
+                .into_iter()
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                manifest.payload.metadata.genres = cleaned;
+            }
+        }
+        if let Some(summary) = patch.summary {
+            let trimmed = summary.trim();
+            if !trimmed.is_empty() {
+                manifest.payload.metadata.summary = trimmed.to_string();
+            }
+        }
+        if let Some(cover_opt) = patch.cover_url {
+            manifest.payload.metadata.cover_url = cover_opt;
+        }
+        if let Some(hero_opt) = patch.hero_url {
+            manifest.payload.metadata.hero_url = hero_opt;
+        }
+        if manifest.payload.distribution.iroh_node_id.is_none() {
+            manifest.payload.distribution.iroh_node_id = self.iroh_node_id();
+        }
+
+        let (root_kp, curator_kp) = self.load_or_create_keys()?;
+        let curator_sk = signing_key_from_hex(&curator_kp.secret_key)
+            .map_err(|e| format!("invalid curator signing key: {e}"))?;
+        let attestation = create_attestation(
+            &manifest.payload,
+            AttestationPayload {
+                key_id: curator_kp.key_id.clone(),
+                checked_at: Utc::now(),
+                checks: vec![CheckRecord {
+                    tool: "opendepot-local-sha256".to_string(),
+                    version: Some("0.1.0".to_string()),
+                    result: "verified".to_string(),
+                }],
+                notes: Some("Updated from local library".to_string()),
+            },
+            &curator_sk,
+        )
+        .map_err(|e| format!("failed to sign updated manifest: {e}"))?;
+        manifest.attestations = vec![attestation];
+
+        let new_manifest_rel = format!(
+            "manifests/{}/{}.json",
+            manifest.payload.game_id, manifest.payload.version
+        );
+        let new_manifest_abs = self.source_dir.join(&new_manifest_rel);
+        if let Some(parent) = new_manifest_abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        fs::write(&new_manifest_abs, &manifest_bytes)
+            .map_err(|e| format!("failed to write updated manifest: {e}"))?;
+
+        let updated_shared = LocalSharedGame {
+            game_id: manifest.payload.game_id.clone(),
+            version: manifest.payload.version.clone(),
+            platform: manifest.payload.platform.clone(),
+            title: manifest.payload.title.clone(),
+            folder_path: existing.folder_path,
+            torrent_rel_path: existing.torrent_rel_path,
+            manifest_rel_path: new_manifest_rel,
+            infohash: existing.infohash,
+            total_size_bytes: existing.total_size_bytes,
+            cover_url: manifest.payload.metadata.cover_url.clone(),
+            hero_url: manifest.payload.metadata.hero_url.clone(),
+        };
+        local_games[idx] = updated_shared.clone();
+        self.save_local_games(&local_games)?;
+
+        let p2p_port = self.p2p_port.load(Ordering::SeqCst);
+        let share_url = self.ensure_server_started(p2p_port).await?;
+        let source = self.ensure_source_document(&root_kp, &curator_kp, &share_url)?;
+        self.rebuild_and_sign_catalog(&source, &curator_kp)?;
+
+        let bundle = self.load_local_bundle()?;
+        Ok(Some((bundle, updated_shared)))
     }
 
     pub fn load_local_bundle(&self) -> Result<FetchedSourceBundle, String> {
@@ -575,6 +755,7 @@ impl LocalHost {
                 genres: manifest.payload.metadata.genres,
                 license: manifest.payload.metadata.license,
                 cover_url: manifest.payload.metadata.cover_url,
+                hero_url: manifest.payload.metadata.hero_url,
                 total_size_bytes: manifest.payload.distribution.total_size_bytes,
                 manifest_path: item.manifest_rel_path.clone(),
                 manifest_sha256,
@@ -654,12 +835,19 @@ async fn serve_static_file(
 }
 
 fn content_type_for_path(rel: &str) -> &'static str {
-    if rel.ends_with(".json") {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".json") {
         "application/json"
-    } else if rel.ends_with(".zst") {
+    } else if lower.ends_with(".zst") {
         "application/zstd"
-    } else if rel.ends_with(".torrent") {
+    } else if lower.ends_with(".torrent") {
         "application/x-bittorrent"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
     } else {
         "application/octet-stream"
     }

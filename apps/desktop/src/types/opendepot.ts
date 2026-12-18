@@ -15,6 +15,12 @@ export type DownloadState =
   | "completed"
   | "error";
 
+export type ConnectionType =
+  | "lan_direct"
+  | "internet_direct"
+  | "encrypted_relay"
+  | "http_seed";
+
 export interface SourceView {
   source_id: string;
   name: string;
@@ -42,6 +48,7 @@ export interface CatalogEntryView {
   genres: string[];
   license: string;
   cover_url: string | null;
+  hero_url?: string | null;
   total_size_bytes: number;
   trust_status: TrustStatus;
   valid_attestations: number;
@@ -82,6 +89,14 @@ export interface InstalledGameView {
   trust_status: TrustStatus;
   revocation_reason: string | null;
   cover_url: string | null;
+  hero_url?: string | null;
+  platform?: string;
+  folder_id?: string | null;
+  is_local_share?: boolean;
+  trophies_unlocked?: number;
+  trophies_total?: number;
+  favorite?: boolean;
+  collections?: string[];
 }
 
 export interface DownloadView {
@@ -98,12 +113,18 @@ export interface DownloadView {
   upload_speed_bps: number;
   peers: number;
   error_message: string | null;
+  connection_type?: ConnectionType;
+  target_folder_id?: string | null;
 }
 
 export interface AppSettings {
   install_dir: string;
   seed_after_download: boolean;
   upload_limit_kbps: number;
+  download_limit_kbps?: number;
+  pause_downloads_while_playing?: boolean;
+  steamgriddb_api_key?: string | null;
+  autostart_minimized?: boolean;
   unload_webview_on_close: boolean;
   prefer_dht_fallback: boolean;
 }
@@ -159,6 +180,33 @@ export interface AddLocalGameRequest {
   executable: string;
   genres: string[];
   summary: string;
+  auto_fetch_artwork?: boolean;
+  cover_url?: string | null;
+  hero_url?: string | null;
+}
+
+export interface UpdateLocalGameRequest {
+  game_id: string;
+  title: string;
+  version: string;
+  executable: string;
+  genres: string[];
+  summary: string;
+}
+
+export interface BulkScanGameCandidate {
+  folder_path: string;
+  suggested_title: string;
+  suggested_game_id: string;
+  platform: string;
+  total_size_bytes: number;
+  file_count: number;
+  executables: string[];
+}
+
+export interface BulkScanResult {
+  root_path: string;
+  games: BulkScanGameCandidate[];
 }
 
 export interface ShareInfo {
@@ -173,9 +221,173 @@ export interface ShareInfo {
   shared_games_count: number;
 }
 
-export type NavSection =
-  | "discover"
-  | "library"
-  | "downloads"
-  | "sources"
-  | "settings";
+export interface LibraryFolderView {
+  folder_id: string;
+  label: string;
+  path: string;
+  is_default: boolean;
+  total_bytes: number;
+  free_bytes: number;
+  peerdeck_bytes: number;
+  other_bytes: number;
+  game_count: number;
+}
+
+export interface GameProperties {
+  source_id: string;
+  game_id: string;
+  title: string;
+  version: string;
+  summary: string;
+  executable: string;
+  custom_executable: string | null;
+  launch_options: string;
+  env_vars: string;
+  proton_version: string | null;
+  save_folder_path: string;
+  notes: string;
+  favorite: boolean;
+  collections: string[];
+  cover_url: string | null;
+  hero_url: string | null;
+  is_local_share: boolean;
+}
+
+export interface ArtworkCandidate {
+  id: string;
+  title: string;
+  provider: string;
+  cover_url: string;
+  hero_url: string | null;
+  source_label: string;
+}
+
+export interface UploadPeerView {
+  peer_id: string;
+  display_name: string;
+  game_id: string;
+  game_title: string;
+  connection_type: ConnectionType;
+  upload_speed_bps: number;
+  uploaded_bytes: number;
+}
+
+export interface SaveBackupView {
+  backup_id: string;
+  game_id: string;
+  created_at: string;
+  size_bytes: number;
+  device_name: string;
+  file_count: number;
+}
+
+export interface SaveConflictView {
+  game_id: string;
+  local_updated_at: string;
+  local_size_bytes: number;
+  remote_updated_at: string;
+  remote_size_bytes: number;
+  remote_device_name: string;
+}
+
+export interface SaveSyncResult {
+  game_id: string;
+  status: "synced" | "conflict" | "no_changes" | "error";
+  message: string;
+  conflict: SaveConflictView | null;
+  backups: SaveBackupView[];
+}
+
+export type TrophyTier = "bronze" | "silver" | "gold" | "platinum";
+
+export interface TrophyView {
+  trophy_id: string;
+  title: string;
+  description: string;
+  tier: TrophyTier;
+  unlocked: boolean;
+  unlocked_at: string | null;
+  progress_current: number;
+  progress_target: number;
+  rarity_percent: number;
+}
+
+export interface GameTrophiesView {
+  game_id: string;
+  unlocked_count: number;
+  total_count: number;
+  trophies: TrophyView[];
+}
+
+export interface ScreenshotView {
+  screenshot_id: string;
+  game_id: string;
+  file_path: string;
+  preview_url: string;
+  captured_at: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  caption: string;
+}
+
+export interface GameModView {
+  mod_id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  size_bytes: number;
+  enabled: boolean;
+  installed: boolean;
+  updated_at: string;
+}
+
+export type FriendPresenceStatus = "online" | "playing" | "away" | "offline";
+
+export interface FriendView {
+  node_id: string;
+  display_name: string;
+  share_code: string;
+  status: FriendPresenceStatus;
+  current_game: string | null;
+  last_seen_at: string | null;
+  shared_games_count: number;
+  connection_type: ConnectionType;
+}
+
+export interface CircleMemberView {
+  node_id: string;
+  display_name: string;
+  role: "host" | "member";
+  status: FriendPresenceStatus;
+  current_game: string | null;
+  joined_at: string;
+}
+
+export interface PeerdeckCircleView {
+  circle_id: string;
+  name: string;
+  invite_code: string;
+  max_members: number;
+  members: CircleMemberView[];
+}
+
+export interface SocialStateView {
+  display_name: string;
+  node_id: string;
+  friend_code: string;
+  friends: FriendView[];
+  circle: PeerdeckCircleView | null;
+}
+
+export type NavSection = "library" | "store" | "storage" | "friends";
+
+export type PropertiesTab =
+  | "general"
+  | "artwork"
+  | "saves"
+  | "trophies"
+  | "screenshots"
+  | "mods"
+  | "notes";

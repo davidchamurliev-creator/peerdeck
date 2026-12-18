@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, SourceDocument, TrustSummary};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -78,6 +79,44 @@ pub struct DownloadRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryFolderRecord {
+    pub folder_id: String,
+    pub label: String,
+    pub path: String,
+    pub is_default: bool,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct GamePropertiesRecord {
+    pub source_id: String,
+    pub game_id: String,
+    pub launch_args: String,
+    pub env: BTreeMap<String, String>,
+    pub custom_executable: Option<String>,
+    pub custom_cover_path: Option<String>,
+    pub custom_hero_path: Option<String>,
+    pub proton_version: Option<String>,
+    pub save_dir_override: Option<String>,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub collections: Vec<String>,
+    pub note_markdown: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstalledModRecord {
+    pub source_id: String,
+    pub game_id: String,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub target_subdir: String,
+    pub enabled: bool,
+    pub install_path: String,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -114,6 +153,7 @@ impl Store {
         let conn = self.lock_conn()?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS sources (
@@ -145,6 +185,7 @@ impl Store {
                 genres_json TEXT NOT NULL,
                 license TEXT NOT NULL,
                 cover_url TEXT,
+                hero_url TEXT,
                 total_size_bytes INTEGER NOT NULL,
                 manifest_path TEXT NOT NULL,
                 manifest_sha256 TEXT NOT NULL,
@@ -205,8 +246,46 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS library_folders (
+                folder_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                added_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS game_properties (
+                source_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                launch_args TEXT NOT NULL DEFAULT '',
+                env_json TEXT NOT NULL DEFAULT '{}',
+                custom_executable TEXT,
+                custom_cover_path TEXT,
+                custom_hero_path TEXT,
+                proton_version TEXT,
+                save_dir_override TEXT,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                collections_json TEXT NOT NULL DEFAULT '[]',
+                note_markdown TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (source_id, game_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS installed_mods (
+                source_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                mod_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                target_subdir TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                install_path TEXT NOT NULL,
+                PRIMARY KEY (source_id, game_id, mod_id)
             );",
         )?;
+        ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
         Ok(())
     }
 
@@ -470,9 +549,9 @@ impl Store {
             let mut insert_entry = tx.prepare(
                 "INSERT INTO catalog_entries (
                     source_id, game_id, version, platform, title, summary,
-                    genres_json, license, cover_url, total_size_bytes,
+                    genres_json, license, cover_url, hero_url, total_size_bytes,
                     manifest_path, manifest_sha256, trust_summary_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             let mut insert_fts = tx.prepare(
                 "INSERT INTO catalog_fts (
@@ -493,6 +572,7 @@ impl Store {
                     genres_json,
                     entry.license,
                     entry.cover_url,
+                    entry.hero_url,
                     u64_to_i64(entry.total_size_bytes),
                     entry.manifest_path,
                     entry.manifest_sha256,
@@ -524,7 +604,7 @@ impl Store {
         let mut results = if trimmed.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT source_id, game_id, version, platform, title, summary,
-                        genres_json, license, cover_url, total_size_bytes,
+                        genres_json, license, cover_url, hero_url, total_size_bytes,
                         manifest_path, manifest_sha256, trust_summary_json
                  FROM catalog_entries
                  WHERE (?1 IS NULL OR source_id = ?1)
@@ -654,6 +734,22 @@ impl Store {
         Ok(updated > 0)
     }
 
+    pub fn update_installed_game_path(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        new_path: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE installed_games
+             SET install_path = ?1
+             WHERE source_id = ?2 AND game_id = ?3",
+            params![new_path, source_id, game_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn remove_installed_game(
         &self,
         source_id: &str,
@@ -771,6 +867,256 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn upsert_library_folder(&self, record: &LibraryFolderRecord) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if record.is_default {
+            tx.execute(
+                "UPDATE library_folders SET is_default = 0 WHERE folder_id != ?1",
+                params![record.folder_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO library_folders (folder_id, label, path, is_default, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(folder_id) DO UPDATE SET
+                 label = excluded.label,
+                 path = excluded.path,
+                 is_default = excluded.is_default",
+            params![
+                record.folder_id,
+                record.label,
+                record.path,
+                bool_to_i64(record.is_default),
+                record.added_at.to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_library_folders(&self) -> Result<Vec<LibraryFolderRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, label, path, is_default, added_at
+             FROM library_folders
+             ORDER BY is_default DESC, label COLLATE NOCASE ASC, folder_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_library_folder_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn remove_library_folder(&self, folder_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM library_folders WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn set_default_library_folder(&self, folder_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM library_folders WHERE folder_id = ?1",
+                params![folder_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        tx.execute("UPDATE library_folders SET is_default = 0", [])?;
+        tx.execute(
+            "UPDATE library_folders SET is_default = 1 WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn upsert_game_properties(&self, record: &GamePropertiesRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let env_json = serde_json::to_string(&record.env)?;
+        let collections_json = serde_json::to_string(&record.collections)?;
+        conn.execute(
+            "INSERT INTO game_properties (
+                source_id, game_id, launch_args, env_json, custom_executable,
+                custom_cover_path, custom_hero_path, proton_version, save_dir_override,
+                favorite, hidden, collections_json, note_markdown
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(source_id, game_id) DO UPDATE SET
+                launch_args = excluded.launch_args,
+                env_json = excluded.env_json,
+                custom_executable = excluded.custom_executable,
+                custom_cover_path = excluded.custom_cover_path,
+                custom_hero_path = excluded.custom_hero_path,
+                proton_version = excluded.proton_version,
+                save_dir_override = excluded.save_dir_override,
+                favorite = excluded.favorite,
+                hidden = excluded.hidden,
+                collections_json = excluded.collections_json,
+                note_markdown = excluded.note_markdown",
+            params![
+                record.source_id,
+                record.game_id,
+                record.launch_args,
+                env_json,
+                record.custom_executable,
+                record.custom_cover_path,
+                record.custom_hero_path,
+                record.proton_version,
+                record.save_dir_override,
+                bool_to_i64(record.favorite),
+                bool_to_i64(record.hidden),
+                collections_json,
+                record.note_markdown
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_game_properties(
+        &self,
+        source_id: &str,
+        game_id: &str,
+    ) -> Result<Option<GamePropertiesRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, game_id, launch_args, env_json, custom_executable,
+                    custom_cover_path, custom_hero_path, proton_version, save_dir_override,
+                    favorite, hidden, collections_json, note_markdown
+             FROM game_properties
+             WHERE source_id = ?1 AND game_id = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![source_id, game_id], map_game_properties_row)
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_all_game_properties(&self) -> Result<Vec<GamePropertiesRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, game_id, launch_args, env_json, custom_executable,
+                    custom_cover_path, custom_hero_path, proton_version, save_dir_override,
+                    favorite, hidden, collections_json, note_markdown
+             FROM game_properties
+             ORDER BY source_id ASC, game_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_game_properties_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn upsert_installed_mod(&self, record: &InstalledModRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO installed_mods (
+                source_id, game_id, mod_id, name, version,
+                target_subdir, enabled, install_path
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(source_id, game_id, mod_id) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                target_subdir = excluded.target_subdir,
+                enabled = excluded.enabled,
+                install_path = excluded.install_path",
+            params![
+                record.source_id,
+                record.game_id,
+                record.mod_id,
+                record.name,
+                record.version,
+                record.target_subdir,
+                bool_to_i64(record.enabled),
+                record.install_path
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_installed_mods(
+        &self,
+        source_id: &str,
+        game_id: &str,
+    ) -> Result<Vec<InstalledModRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, game_id, mod_id, name, version,
+                    target_subdir, enabled, install_path
+             FROM installed_mods
+             WHERE source_id = ?1 AND game_id = ?2
+             ORDER BY name COLLATE NOCASE ASC, mod_id ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, game_id], map_installed_mod_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn set_mod_enabled(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        mod_id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE installed_mods
+             SET enabled = ?1
+             WHERE source_id = ?2 AND game_id = ?3 AND mod_id = ?4",
+            params![bool_to_i64(enabled), source_id, game_id, mod_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn remove_installed_mod(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        mod_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM installed_mods
+             WHERE source_id = ?1 AND game_id = ?2 AND mod_id = ?3",
+            params![source_id, game_id, mod_id],
+        )?;
+        Ok(deleted > 0)
+    }
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<(), StoreError> {
+    let exists = {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name.eq_ignore_ascii_case(column) {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if exists {
+        return Ok(());
+    }
+    let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
+    conn.execute(&alter, [])?;
+    Ok(())
 }
 
 fn run_fts5_query(
@@ -780,7 +1126,7 @@ fn run_fts5_query(
 ) -> Result<Vec<StoredCatalogEntry>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT e.source_id, e.game_id, e.version, e.platform, e.title, e.summary,
-                e.genres_json, e.license, e.cover_url, e.total_size_bytes,
+                e.genres_json, e.license, e.cover_url, e.hero_url, e.total_size_bytes,
                 e.manifest_path, e.manifest_sha256, e.trust_summary_json
          FROM catalog_fts f
          JOIN catalog_entries e
@@ -805,7 +1151,7 @@ fn run_like_query(
     let pattern = format!("%{escaped}%");
     let mut stmt = conn.prepare(
         "SELECT source_id, game_id, version, platform, title, summary,
-                genres_json, license, cover_url, total_size_bytes,
+                genres_json, license, cover_url, hero_url, total_size_bytes,
                 manifest_path, manifest_sha256, trust_summary_json
          FROM catalog_entries
          WHERE (
@@ -909,10 +1255,11 @@ fn map_catalog_row(
     let genres_json: String = row.get(6)?;
     let license: String = row.get(7)?;
     let cover_url: Option<String> = row.get(8)?;
-    let total_size_bytes: i64 = row.get(9)?;
-    let manifest_path: String = row.get(10)?;
-    let manifest_sha256: String = row.get(11)?;
-    let trust_summary_json: String = row.get(12)?;
+    let hero_url: Option<String> = row.get(9)?;
+    let total_size_bytes: i64 = row.get(10)?;
+    let manifest_path: String = row.get(11)?;
+    let manifest_sha256: String = row.get(12)?;
+    let trust_summary_json: String = row.get(13)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
@@ -928,6 +1275,7 @@ fn map_catalog_row(
                 genres,
                 license,
                 cover_url,
+                hero_url,
                 total_size_bytes: i64_to_u64(total_size_bytes),
                 manifest_path,
                 manifest_sha256,
@@ -1003,6 +1351,96 @@ fn map_download_row(
             updated_at: parse_timestamp(&updated_at)?,
         })
     })())
+}
+
+fn map_library_folder_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<LibraryFolderRecord, StoreError>> {
+    let folder_id: String = row.get(0)?;
+    let label: String = row.get(1)?;
+    let path: String = row.get(2)?;
+    let is_default: i64 = row.get(3)?;
+    let added_at: String = row.get(4)?;
+
+    Ok((|| {
+        Ok(LibraryFolderRecord {
+            folder_id,
+            label,
+            path,
+            is_default: i64_to_bool(is_default),
+            added_at: parse_timestamp(&added_at)?,
+        })
+    })())
+}
+
+fn map_game_properties_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<GamePropertiesRecord, StoreError>> {
+    let source_id: String = row.get(0)?;
+    let game_id: String = row.get(1)?;
+    let launch_args: String = row.get(2)?;
+    let env_json: String = row.get(3)?;
+    let custom_executable: Option<String> = row.get(4)?;
+    let custom_cover_path: Option<String> = row.get(5)?;
+    let custom_hero_path: Option<String> = row.get(6)?;
+    let proton_version: Option<String> = row.get(7)?;
+    let save_dir_override: Option<String> = row.get(8)?;
+    let favorite: i64 = row.get(9)?;
+    let hidden: i64 = row.get(10)?;
+    let collections_json: String = row.get(11)?;
+    let note_markdown: String = row.get(12)?;
+
+    Ok((|| {
+        let env: BTreeMap<String, String> = serde_json::from_str(&env_json)?;
+        let collections: Vec<String> = serde_json::from_str(&collections_json)?;
+        Ok(GamePropertiesRecord {
+            source_id,
+            game_id,
+            launch_args,
+            env,
+            custom_executable,
+            custom_cover_path,
+            custom_hero_path,
+            proton_version,
+            save_dir_override,
+            favorite: i64_to_bool(favorite),
+            hidden: i64_to_bool(hidden),
+            collections,
+            note_markdown,
+        })
+    })())
+}
+
+fn map_installed_mod_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<InstalledModRecord, StoreError>> {
+    let source_id: String = row.get(0)?;
+    let game_id: String = row.get(1)?;
+    let mod_id: String = row.get(2)?;
+    let name: String = row.get(3)?;
+    let version: String = row.get(4)?;
+    let target_subdir: String = row.get(5)?;
+    let enabled: i64 = row.get(6)?;
+    let install_path: String = row.get(7)?;
+
+    Ok(Ok(InstalledModRecord {
+        source_id,
+        game_id,
+        mod_id,
+        name,
+        version,
+        target_subdir,
+        enabled: i64_to_bool(enabled),
+        install_path,
+    }))
+}
+
+fn bool_to_i64(val: bool) -> i64 {
+    i64::from(val)
+}
+
+fn i64_to_bool(val: i64) -> bool {
+    val != 0
 }
 
 fn u64_to_i64(val: u64) -> i64 {
@@ -1083,6 +1521,7 @@ mod tests {
             genres: genres.iter().map(|s| s.to_string()).collect(),
             license: "MIT".to_string(),
             cover_url: Some("https://mirror.example/cover.png".to_string()),
+            hero_url: Some("https://mirror.example/hero.png".to_string()),
             total_size_bytes: 1_048_576,
             manifest_path: format!("manifests/{game_id}.json"),
             manifest_sha256: "0123456789abcdef".to_string(),
@@ -1112,6 +1551,8 @@ mod tests {
                     license: "MIT".to_string(),
                     external_ids: ExternalIds::default(),
                     cover_url: None,
+                    hero_url: None,
+                    logo_url: None,
                 },
                 distribution: DistributionInfo {
                     protocol: "bittorrent".to_string(),
@@ -1126,6 +1567,7 @@ mod tests {
                         path: "bin/game".to_string(),
                         sha256: "b".repeat(64),
                     }],
+                    files_manifest: vec![],
                 },
                 launch: LaunchConfig {
                     executable: "bin/game".to_string(),
@@ -1136,6 +1578,7 @@ mod tests {
                     linux_compat: None,
                     save_paths: vec![],
                 },
+                mods: vec![],
             },
             attestations: vec![],
         }
@@ -1417,5 +1860,361 @@ mod tests {
 
         assert!(store.remove_download("dl-1").unwrap());
         assert!(store.get_download("dl-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn hero_url_persistence_and_legacy_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE catalog_entries (
+                    source_id TEXT NOT NULL,
+                    game_id TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    genres_json TEXT NOT NULL,
+                    license TEXT NOT NULL,
+                    cover_url TEXT,
+                    total_size_bytes INTEGER NOT NULL,
+                    manifest_path TEXT NOT NULL,
+                    manifest_sha256 TEXT NOT NULL,
+                    trust_summary_json TEXT NOT NULL,
+                    PRIMARY KEY (source_id, game_id, version, platform)
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        store
+            .replace_catalog_entries(
+                "src-1",
+                &[sample_catalog_entry(
+                    "hero-game",
+                    "Hero Game",
+                    "Has hero banner art",
+                    &["Adventure"],
+                )],
+            )
+            .unwrap();
+
+        let listed = store.search_catalog("", None, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].entry.hero_url.as_deref(),
+            Some("https://mirror.example/hero.png")
+        );
+
+        let fts_found = store.search_catalog("Hero", None, None).unwrap();
+        assert_eq!(fts_found.len(), 1);
+        assert_eq!(
+            fts_found[0].entry.hero_url.as_deref(),
+            Some("https://mirror.example/hero.png")
+        );
+    }
+
+    #[test]
+    fn library_folders_crud_and_default_selection() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let primary = LibraryFolderRecord {
+            folder_id: "folder-main".to_string(),
+            label: "Main SSD".to_string(),
+            path: "/games/ssd".to_string(),
+            is_default: true,
+            added_at: now,
+        };
+        let secondary = LibraryFolderRecord {
+            folder_id: "folder-hdd".to_string(),
+            label: "Archive HDD".to_string(),
+            path: "/games/hdd".to_string(),
+            is_default: false,
+            added_at: now + Duration::seconds(5),
+        };
+
+        store.upsert_library_folder(&primary).unwrap();
+        store.upsert_library_folder(&secondary).unwrap();
+
+        let folders = store.list_library_folders().unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].folder_id, "folder-main");
+        assert!(folders[0].is_default);
+        assert!(!folders[1].is_default);
+
+        assert!(!store.set_default_library_folder("missing").unwrap());
+        assert!(store.set_default_library_folder("folder-hdd").unwrap());
+
+        let switched = store.list_library_folders().unwrap();
+        assert_eq!(switched[0].folder_id, "folder-hdd");
+        assert!(switched[0].is_default);
+        assert_eq!(switched[1].folder_id, "folder-main");
+        assert!(!switched[1].is_default);
+
+        assert!(store.remove_library_folder("folder-main").unwrap());
+        assert!(!store.remove_library_folder("folder-main").unwrap());
+        assert_eq!(store.list_library_folders().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn game_properties_crud_and_list_all() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(
+            store
+                .get_game_properties("src-1", "game-a")
+                .unwrap()
+                .is_none()
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("MANGOHUD".to_string(), "1".to_string());
+        env.insert("DXVK_HUD".to_string(), "fps".to_string());
+
+        let props = GamePropertiesRecord {
+            source_id: "src-1".to_string(),
+            game_id: "game-a".to_string(),
+            launch_args: "--fullscreen --skip-intro".to_string(),
+            env: env.clone(),
+            custom_executable: Some("bin/custom-launch".to_string()),
+            custom_cover_path: Some("/art/cover.jpg".to_string()),
+            custom_hero_path: Some("/art/hero.jpg".to_string()),
+            proton_version: Some("GE-Proton9-10".to_string()),
+            save_dir_override: Some("/saves/game-a".to_string()),
+            favorite: true,
+            hidden: false,
+            collections: vec!["RPG".to_string(), "Co-op".to_string()],
+            note_markdown: "Finished act 1".to_string(),
+        };
+        store.upsert_game_properties(&props).unwrap();
+
+        let fetched = store
+            .get_game_properties("src-1", "game-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched, props);
+
+        let second = GamePropertiesRecord {
+            source_id: "src-2".to_string(),
+            game_id: "game-b".to_string(),
+            hidden: true,
+            ..GamePropertiesRecord::default()
+        };
+        store.upsert_game_properties(&second).unwrap();
+
+        let all = store.list_all_game_properties().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].game_id, "game-a");
+        assert_eq!(all[1].game_id, "game-b");
+        assert!(all[1].hidden);
+    }
+
+    #[test]
+    fn installed_mods_crud_and_toggle() {
+        let store = Store::open_in_memory().unwrap();
+        let mod_a = InstalledModRecord {
+            source_id: "src-1".to_string(),
+            game_id: "game-a".to_string(),
+            mod_id: "hd-textures".to_string(),
+            name: "HD Textures".to_string(),
+            version: "2.1.0".to_string(),
+            target_subdir: "mods/textures".to_string(),
+            enabled: true,
+            install_path: "/games/game-a/mods/textures".to_string(),
+        };
+        let mod_b = InstalledModRecord {
+            source_id: "src-1".to_string(),
+            game_id: "game-a".to_string(),
+            mod_id: "ai-overhaul".to_string(),
+            name: "AI Overhaul".to_string(),
+            version: "1.0.0".to_string(),
+            target_subdir: "mods/ai".to_string(),
+            enabled: true,
+            install_path: "/games/game-a/mods/ai".to_string(),
+        };
+
+        store.upsert_installed_mod(&mod_a).unwrap();
+        store.upsert_installed_mod(&mod_b).unwrap();
+
+        let list = store.list_installed_mods("src-1", "game-a").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].mod_id, "ai-overhaul");
+        assert_eq!(list[1].mod_id, "hd-textures");
+
+        assert!(
+            store
+                .set_mod_enabled("src-1", "game-a", "hd-textures", false)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_mod_enabled("src-1", "game-a", "missing-mod", false)
+                .unwrap()
+        );
+
+        let updated = store.list_installed_mods("src-1", "game-a").unwrap();
+        let hd = updated.iter().find(|m| m.mod_id == "hd-textures").unwrap();
+        assert!(!hd.enabled);
+
+        assert!(
+            store
+                .remove_installed_mod("src-1", "game-a", "ai-overhaul")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove_installed_mod("src-1", "game-a", "ai-overhaul")
+                .unwrap()
+        );
+        assert_eq!(store.list_installed_mods("src-1", "game-a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn installed_game_path_update() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = InstalledGameRecord {
+            source_id: "src-1".to_string(),
+            game_id: "game-move".to_string(),
+            version: "1.0.0".to_string(),
+            platform: "linux-x86_64".to_string(),
+            title: "Moveable Game".to_string(),
+            install_path: "/drive-a/game-move".to_string(),
+            size_bytes: 1024,
+            playtime_seconds: 60,
+            last_played_at: None,
+            installed_at: Utc::now(),
+        };
+        store.upsert_installed_game(&rec).unwrap();
+
+        assert!(
+            store
+                .update_installed_game_path("src-1", "game-move", "/drive-b/game-move")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_installed_game_path("src-1", "nonexistent", "/drive-b/none")
+                .unwrap()
+        );
+
+        let loaded = store
+            .get_installed_game("src-1", "game-move")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.install_path, "/drive-b/game-move");
+        assert_eq!(loaded.playtime_seconds, 60);
+    }
+
+    #[test]
+    fn legacy_migration_is_idempotent_across_reopens() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy-reopen.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE catalog_entries (
+                    source_id TEXT NOT NULL,
+                    game_id TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    genres_json TEXT NOT NULL,
+                    license TEXT NOT NULL,
+                    cover_url TEXT,
+                    total_size_bytes INTEGER NOT NULL,
+                    manifest_path TEXT NOT NULL,
+                    manifest_sha256 TEXT NOT NULL,
+                    trust_summary_json TEXT NOT NULL,
+                    PRIMARY KEY (source_id, game_id, version, platform)
+                );",
+            )
+            .unwrap();
+        }
+
+        let first = Store::open(&db_path).unwrap();
+        first
+            .replace_catalog_entries(
+                "src-1",
+                &[sample_catalog_entry(
+                    "reopen-game",
+                    "Reopen Game",
+                    "Migration idempotency test",
+                    &["RPG"],
+                )],
+            )
+            .unwrap();
+        drop(first);
+
+        let second = Store::open(&db_path).unwrap();
+        let listed = second.search_catalog("Reopen", None, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].entry.hero_url.as_deref(),
+            Some("https://mirror.example/hero.png")
+        );
+    }
+
+    #[test]
+    fn replace_catalog_entries_rolls_back_on_error() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .replace_catalog_entries(
+                "src-1",
+                &[sample_catalog_entry(
+                    "original",
+                    "Original Game",
+                    "Must survive failed replacement",
+                    &["Strategy"],
+                )],
+            )
+            .unwrap();
+
+        let dup_a = sample_catalog_entry("dup", "Duplicate A", "First copy", &["Action"]);
+        let dup_b = sample_catalog_entry("dup", "Duplicate B", "Second copy", &["Action"]);
+        let err = store.replace_catalog_entries("src-1", &[dup_a, dup_b]);
+        assert!(err.is_err());
+
+        let remaining = store.search_catalog("Original", Some("src-1"), None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].entry.game_id, "original");
+
+        let leaked = store.search_catalog("Duplicate", Some("src-1"), None).unwrap();
+        assert!(leaked.is_empty());
+    }
+
+    #[test]
+    fn library_folder_transactions_preserve_existing_default_on_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let primary = LibraryFolderRecord {
+            folder_id: "folder-1".to_string(),
+            label: "Primary".to_string(),
+            path: "/games/primary".to_string(),
+            is_default: true,
+            added_at: now,
+        };
+        store.upsert_library_folder(&primary).unwrap();
+
+        assert!(!store.set_default_library_folder("does-not-exist").unwrap());
+        let after_missing = store.list_library_folders().unwrap();
+        assert_eq!(after_missing.len(), 1);
+        assert!(after_missing[0].is_default);
+
+        let conflicting = LibraryFolderRecord {
+            folder_id: "folder-2".to_string(),
+            label: "Conflicting Path".to_string(),
+            path: "/games/primary".to_string(),
+            is_default: true,
+            added_at: now,
+        };
+        assert!(store.upsert_library_folder(&conflicting).is_err());
+
+        let after_conflict = store.list_library_folders().unwrap();
+        assert_eq!(after_conflict.len(), 1);
+        assert_eq!(after_conflict[0].folder_id, "folder-1");
+        assert!(after_conflict[0].is_default);
     }
 }

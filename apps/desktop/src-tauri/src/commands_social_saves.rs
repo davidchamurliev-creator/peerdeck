@@ -1,0 +1,1552 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use opendepot_p2p::{AppChannelHandler, IrohNode};
+use opendepot_saves::{
+    DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, TrophyTier,
+    compare_snapshots, create_save_snapshot, delete_screenshot as saves_delete_screenshot,
+    detect_known_save_dir, import_screenshot as saves_import_screenshot, list_backups,
+    list_screenshots as saves_list_screenshots, load_game_trophies, restore_save_snapshot,
+    store_rolling_backup,
+};
+use opendepot_social::{
+    CIRCLE_ROLE_OWNER, DEFAULT_MAX_PRESENCE_AGE_SECS, MAX_CIRCLE_MEMBERS, PresenceActivity,
+    SignedPresenceHeartbeat, SocialStore, encode_circle_invite,
+};
+use opendepot_store::{InstalledModRecord, Store};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, State};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::models::{
+    CircleMemberView, FriendView, GameModView, GameTrophiesView, PeerdeckCircleView,
+    SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView, SocialStateView, TrophyView,
+};
+use crate::state::{
+    AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
+    file_to_data_url_and_dimensions, map_connection_type, validate_safe_id_segment,
+};
+
+pub const CHANNEL_PRESENCE: &str = "peerdeck-presence";
+pub const CHANNEL_SAVES: &str = "peerdeck-saves";
+
+const CIRCLE_INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum SaveRpcRequest {
+    GetLatestSave { game_id: String },
+    PushSave { bundle: SaveSnapshotBundle },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum SaveRpcResponse {
+    LatestSave { bundle: Option<SaveSnapshotBundle> },
+    PushAck { blake3: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct SidecarMeta {
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    blake3: String,
+    #[serde(default)]
+    size_bytes: u64,
+}
+
+pub fn is_authorized_save_peer(
+    social_store: &SocialStore,
+    remote_peer: &str,
+    local_node_id: &str,
+) -> bool {
+    let peer = remote_peer.trim();
+    if peer.is_empty() {
+        return false;
+    }
+    if peer.eq_ignore_ascii_case(local_node_id.trim())
+        || peer.eq_ignore_ascii_case(social_store.self_profile().node_id.trim())
+    {
+        return true;
+    }
+    if social_store
+        .list_friends()
+        .iter()
+        .any(|f| f.node_id.trim().eq_ignore_ascii_case(peer))
+    {
+        return true;
+    }
+    social_store.list_circles().iter().any(|c| {
+        c.owner_node_id.trim().eq_ignore_ascii_case(peer)
+            || c.members
+                .iter()
+                .any(|m| m.node_id.trim().eq_ignore_ascii_case(peer))
+    })
+}
+
+pub fn make_presence_channel_handler(social_store: Arc<AsyncMutex<SocialStore>>) -> AppChannelHandler {
+    Arc::new(move |remote_peer, payload| {
+        let store = Arc::clone(&social_store);
+        Box::pin(async move {
+            let heartbeat: SignedPresenceHeartbeat = serde_json::from_slice(&payload)
+                .map_err(|e| format!("invalid presence payload: {e}"))?;
+            if !heartbeat
+                .payload
+                .node_id
+                .trim()
+                .eq_ignore_ascii_case(remote_peer.trim())
+            {
+                return Err(
+                    "presence sender node_id does not match authenticated peer".to_string()
+                );
+            }
+            let mut guard = store.lock().await;
+            guard
+                .apply_verified_presence(
+                    &heartbeat,
+                    Utc::now(),
+                    DEFAULT_MAX_PRESENCE_AGE_SECS,
+                )
+                .map_err(|e| format!("presence rejected: {e}"))?;
+            Ok(b"{\"ok\":true}".to_vec())
+        })
+    })
+}
+
+pub fn make_saves_channel_handler(
+    store: Arc<Store>,
+    saves_backup_dir: PathBuf,
+    social_store: Arc<AsyncMutex<SocialStore>>,
+    local_node_id: String,
+) -> AppChannelHandler {
+    Arc::new(move |remote_peer, payload| {
+        let store = Arc::clone(&store);
+        let backup_root = saves_backup_dir.clone();
+        let social_store = Arc::clone(&social_store);
+        let device_id = local_node_id.clone();
+        Box::pin(async move {
+            let (authorized, device_name) = {
+                let guard = social_store.lock().await;
+                let allowed = is_authorized_save_peer(&guard, &remote_peer, &device_id);
+                (allowed, guard.self_profile().display_name.clone())
+            };
+            if !authorized {
+                return Err("unauthorized peer for save sync".to_string());
+            }
+
+            let request: SaveRpcRequest = serde_json::from_slice(&payload)
+                .map_err(|e| format!("invalid save rpc payload: {e}"))?;
+
+            match request {
+                SaveRpcRequest::GetLatestSave { game_id } => {
+                    validate_safe_id_segment(&game_id)?;
+                    let save_dir = resolve_save_dir_by_game_id(&store, &game_id);
+                    let bundle = tokio::task::spawn_blocking(move || {
+                        if let Some(dir) = save_dir
+                            && dir.is_dir()
+                            && let Ok(snap) =
+                                create_save_snapshot(&game_id, &dir, &device_id, &device_name)
+                            && snap.meta.file_count > 0
+                        {
+                            return Ok::<Option<SaveSnapshotBundle>, String>(Some(snap));
+                        }
+                        load_latest_backup_bundle(&backup_root, &game_id)
+                    })
+                    .await
+                    .map_err(|e| format!("save snapshot task failed: {e}"))??;
+
+                    let response = SaveRpcResponse::LatestSave { bundle };
+                    serde_json::to_vec(&response).map_err(|e| e.to_string())
+                }
+                SaveRpcRequest::PushSave { bundle } => {
+                    let game_id = bundle.meta.game_id.clone();
+                    validate_safe_id_segment(&game_id)?;
+                    let blake3 = bundle.meta.blake3.clone();
+                    let save_dir = resolve_save_dir_by_game_id(&store, &game_id);
+                    let store_for_hash = Arc::clone(&store);
+                    let bundle_clone = bundle.clone();
+
+                    tokio::task::spawn_blocking(move || {
+                        if let Some(dir) = save_dir {
+                            restore_save_snapshot(
+                                &bundle_clone,
+                                &dir,
+                                &backup_root,
+                                &device_id,
+                                &device_name,
+                            )
+                            .map_err(|e| format!("failed to apply pushed save: {e}"))?;
+                        }
+                        store_rolling_backup(
+                            &backup_root,
+                            &game_id,
+                            &bundle_clone,
+                            DEFAULT_MAX_BACKUPS,
+                        )
+                        .map_err(|e| format!("failed to store incoming save backup: {e}"))?;
+                        let _ = set_last_synced_hash(&store_for_hash, &game_id, &bundle_clone.meta.blake3);
+                        Ok::<(), String>(())
+                    })
+                    .await
+                    .map_err(|e| format!("save push task failed: {e}"))??;
+
+                    let response = SaveRpcResponse::PushAck { blake3 };
+                    serde_json::to_vec(&response).map_err(|e| e.to_string())
+                }
+            }
+        })
+    })
+}
+
+pub fn resolve_save_dir_for_game(
+    store: &Store,
+    source_id: &str,
+    game_id: &str,
+) -> Option<PathBuf> {
+    if let Ok(Some(props)) = store.get_game_properties(source_id, game_id)
+        && let Some(ref override_path) = props.save_dir_override
+    {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_env_and_tilde(trimmed));
+        }
+    }
+
+    let current_os = current_os_name();
+    let mut title = game_id.to_string();
+
+    if let Ok(Some(installed)) = store.get_installed_game(source_id, game_id) {
+        title = installed.title.clone();
+        if let Ok(Some(manifest)) = store.get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        ) {
+            for rule in &manifest.payload.launch.save_paths {
+                if rule.os.eq_ignore_ascii_case(current_os)
+                    || rule.os == "*"
+                    || (current_os == "macos" && rule.os.eq_ignore_ascii_case("darwin"))
+                {
+                    let trimmed = rule.path.trim();
+                    if !trimmed.is_empty() {
+                        return Some(expand_env_and_tilde(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    detect_known_save_dir(game_id, &title, current_os)
+}
+
+fn resolve_save_dir_by_game_id(store: &Store, game_id: &str) -> Option<PathBuf> {
+    if let Ok(installed_list) = store.list_installed_games()
+        && let Some(found) = installed_list.into_iter().find(|g| g.game_id == game_id)
+        && let Some(dir) = resolve_save_dir_for_game(store, &found.source_id, game_id)
+    {
+        return Some(dir);
+    }
+    if let Ok(props_list) = store.list_all_game_properties()
+        && let Some(found) = props_list.into_iter().find(|p| p.game_id == game_id)
+        && let Some(ref override_path) = found.save_dir_override
+    {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_env_and_tilde(trimmed));
+        }
+    }
+    detect_known_save_dir(game_id, game_id, current_os_name())
+}
+
+fn expand_env_and_tilde(raw: &str) -> PathBuf {
+    let mut expanded = raw.trim().to_string();
+    for (token, env_key) in [
+        ("%APPDATA%", "APPDATA"),
+        ("%LOCALAPPDATA%", "LOCALAPPDATA"),
+        ("%USERPROFILE%", "USERPROFILE"),
+        ("$HOME", "HOME"),
+        ("${HOME}", "HOME"),
+    ] {
+        if expanded.contains(token)
+            && let Ok(val) = std::env::var(env_key)
+        {
+            expanded = expanded.replace(token, &val);
+        }
+    }
+    expand_tilde_path(&expanded)
+}
+
+fn save_sync_hash_key(game_id: &str) -> String {
+    format!("save_sync_hash:{game_id}")
+}
+
+fn get_last_synced_hash(store: &Store, game_id: &str) -> Option<String> {
+    store
+        .get_setting(&save_sync_hash_key(game_id))
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn set_last_synced_hash(store: &Store, game_id: &str, hash: &str) -> Result<(), String> {
+    store
+        .set_setting(&save_sync_hash_key(game_id), hash)
+        .map_err(|e| e.to_string())
+}
+
+fn build_backup_views(backup_root: &Path, game_id: &str) -> Result<Vec<SaveBackupView>, String> {
+    let entries = list_backups(backup_root, game_id).map_err(|e| e.to_string())?;
+    let game_dir = backup_root.join(game_id);
+    let mut views = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let sidecar_path = game_dir.join(format!("{}.meta.json", entry.backup_id));
+        let device_name = fs::read(&sidecar_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<SidecarMeta>(&raw).ok())
+            .map(|m| m.device_name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "This PC".to_string());
+        views.push(SaveBackupView {
+            backup_id: entry.backup_id,
+            game_id: game_id.to_string(),
+            created_at: entry.created_at.to_rfc3339(),
+            size_bytes: entry.size_bytes,
+            device_name,
+            file_count: 1,
+        });
+    }
+    Ok(views)
+}
+
+fn load_latest_backup_bundle(
+    backup_root: &Path,
+    game_id: &str,
+) -> Result<Option<SaveSnapshotBundle>, String> {
+    let entries = list_backups(backup_root, game_id).map_err(|e| e.to_string())?;
+    let Some(latest) = entries.first() else {
+        return Ok(None);
+    };
+    load_backup_bundle_by_id(backup_root, game_id, &latest.backup_id).map(Some)
+}
+
+fn load_backup_bundle_by_id(
+    backup_root: &Path,
+    game_id: &str,
+    backup_id: &str,
+) -> Result<SaveSnapshotBundle, String> {
+    let entries = list_backups(backup_root, game_id).map_err(|e| e.to_string())?;
+    let entry = entries
+        .into_iter()
+        .find(|e| e.backup_id == backup_id)
+        .ok_or_else(|| format!("save backup not found: {backup_id}"))?;
+    let archive_tar_zst = fs::read(&entry.file_path)
+        .map_err(|e| format!("failed to read backup archive: {e}"))?;
+    let sidecar_path = backup_root
+        .join(game_id)
+        .join(format!("{}.meta.json", entry.backup_id));
+    let sidecar = fs::read(&sidecar_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<SidecarMeta>(&raw).ok());
+
+    let meta = SaveSnapshotMeta {
+        game_id: game_id.to_string(),
+        device_id: sidecar
+            .as_ref()
+            .map(|s| s.device_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local".to_string()),
+        device_name: sidecar
+            .as_ref()
+            .map(|s| s.device_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "This PC".to_string()),
+        updated_at: entry.created_at,
+        blake3: sidecar
+            .as_ref()
+            .map(|s| s.blake3.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(entry.blake3),
+        file_count: 1,
+        uncompressed_bytes: sidecar.map(|s| s.size_bytes).unwrap_or(entry.size_bytes),
+        compressed_bytes: archive_tar_zst.len() as u64,
+    };
+
+    Ok(SaveSnapshotBundle {
+        meta,
+        archive_tar_zst,
+    })
+}
+
+#[tauri::command]
+pub async fn list_save_backups(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<Vec<SaveBackupView>, String> {
+    let root = state.saves_backup_dir.clone();
+    tokio::task::spawn_blocking(move || build_backup_views(&root, &game_id))
+        .await
+        .map_err(|e| format!("list backups task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn sync_game_saves(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    remote_node_id: Option<String>,
+) -> Result<SaveSyncResult, String> {
+    let save_dir = resolve_save_dir_for_game(&state.store, &source_id, &game_id);
+    let device_id = state
+        .local_host
+        .iroh_node_id()
+        .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+    let device_name = {
+        let guard = state.social_store.lock().await;
+        guard.self_profile().display_name.clone()
+    };
+
+    let local_bundle = if let Some(ref dir) = save_dir
+        && dir.is_dir()
+    {
+        let dir_clone = dir.clone();
+        let gid = game_id.clone();
+        let did = device_id.clone();
+        let dname = device_name.clone();
+        let snap = tokio::task::spawn_blocking(move || {
+            create_save_snapshot(&gid, &dir_clone, &did, &dname)
+        })
+        .await
+        .map_err(|e| format!("snapshot task failed: {e}"))?
+        .map_err(|e| format!("failed to snapshot save folder: {e}"))?;
+        if snap.meta.file_count > 0 {
+            Some(snap)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let target_remote = remote_node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(remote_code) = target_remote {
+        let iroh_node = state.ensure_iroh_node().await?;
+        let req_bytes = serde_json::to_vec(&SaveRpcRequest::GetLatestSave {
+            game_id: game_id.clone(),
+        })
+        .map_err(|e| e.to_string())?;
+        let resp_bytes = iroh_node
+            .send_channel_rpc(&remote_code, CHANNEL_SAVES, req_bytes)
+            .await
+            .map_err(|e| format!("failed to contact peer for save sync: {e}"))?;
+        let remote_bundle = match serde_json::from_slice::<SaveRpcResponse>(&resp_bytes)
+            .map_err(|e| format!("invalid remote save response: {e}"))?
+        {
+            SaveRpcResponse::LatestSave { bundle } => bundle,
+            SaveRpcResponse::PushAck { .. } => None,
+        };
+
+        let last_hash = get_last_synced_hash(&state.store, &game_id);
+        let decision = compare_snapshots(
+            local_bundle.as_ref().map(|b| &b.meta),
+            remote_bundle.as_ref().map(|b| &b.meta),
+            last_hash.as_deref(),
+        );
+
+        let backup_root = state.saves_backup_dir.clone();
+        let result = match decision {
+            SaveSyncDecision::UpToDate => {
+                if let Some(ref local) = local_bundle {
+                    let b_root = backup_root.clone();
+                    let gid = game_id.clone();
+                    let b = local.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_rolling_backup(&b_root, &gid, &b, DEFAULT_MAX_BACKUPS)
+                    })
+                    .await;
+                    let _ = set_last_synced_hash(&state.store, &game_id, &local.meta.blake3);
+                }
+                let backups = build_backup_views(&backup_root, &game_id)?;
+                SaveSyncResult {
+                    game_id: game_id.clone(),
+                    status: "no_changes".to_string(),
+                    message: "Saves are already up to date with peer.".to_string(),
+                    conflict: None,
+                    backups,
+                }
+            }
+            SaveSyncDecision::PushLocal => {
+                let local = local_bundle
+                    .ok_or_else(|| "no local save files found to push".to_string())?;
+                let push_payload = serde_json::to_vec(&SaveRpcRequest::PushSave {
+                    bundle: local.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+                iroh_node
+                    .send_channel_rpc(&remote_code, CHANNEL_SAVES, push_payload)
+                    .await
+                    .map_err(|e| format!("failed to push save to peer: {e}"))?;
+                let b_root = backup_root.clone();
+                let gid = game_id.clone();
+                let b = local.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store_rolling_backup(&b_root, &gid, &b, DEFAULT_MAX_BACKUPS)
+                })
+                .await;
+                set_last_synced_hash(&state.store, &game_id, &local.meta.blake3)?;
+                let backups = build_backup_views(&backup_root, &game_id)?;
+                SaveSyncResult {
+                    game_id: game_id.clone(),
+                    status: "synced".to_string(),
+                    message: "Uploaded newer local saves to peer.".to_string(),
+                    conflict: None,
+                    backups,
+                }
+            }
+            SaveSyncDecision::PullRemote => {
+                let remote = remote_bundle
+                    .ok_or_else(|| "remote peer had no save files to pull".to_string())?;
+                let target_dir = save_dir.ok_or_else(|| {
+                    "configure a save folder path in Game Properties before pulling saves"
+                        .to_string()
+                })?;
+                let b_root = backup_root.clone();
+                let remote_clone = remote.clone();
+                let did = device_id.clone();
+                let dname = device_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    restore_save_snapshot(&remote_clone, &target_dir, &b_root, &did, &dname)
+                })
+                .await
+                .map_err(|e| format!("restore task failed: {e}"))?
+                .map_err(|e| format!("failed to restore remote save: {e}"))?;
+                set_last_synced_hash(&state.store, &game_id, &remote.meta.blake3)?;
+                let backups = build_backup_views(&backup_root, &game_id)?;
+                SaveSyncResult {
+                    game_id: game_id.clone(),
+                    status: "synced".to_string(),
+                    message: format!(
+                        "Downloaded and applied saves from {}.",
+                        remote.meta.device_name
+                    ),
+                    conflict: None,
+                    backups,
+                }
+            }
+            SaveSyncDecision::Conflict { local, remote } => {
+                let local_b = local_bundle
+                    .ok_or_else(|| "local save bundle missing during conflict".to_string())?;
+                let remote_b = remote_bundle
+                    .ok_or_else(|| "remote save bundle missing during conflict".to_string())?;
+                let target_dir = save_dir.ok_or_else(|| {
+                    "save folder path is required to resolve conflict".to_string()
+                })?;
+                let conflict_view = SaveConflictView {
+                    game_id: game_id.clone(),
+                    local_updated_at: local.updated_at.to_rfc3339(),
+                    local_size_bytes: local.uncompressed_bytes,
+                    remote_updated_at: remote.updated_at.to_rfc3339(),
+                    remote_size_bytes: remote.uncompressed_bytes,
+                    remote_device_name: remote.device_name.clone(),
+                };
+                {
+                    let mut guard = state.pending_save_conflicts.write().await;
+                    guard.insert(
+                        game_id.clone(),
+                        PendingSaveConflict {
+                            save_dir: target_dir,
+                            remote_node_id: Some(remote_code),
+                            local_bundle: local_b,
+                            remote_bundle: remote_b,
+                        },
+                    );
+                }
+                let backups = build_backup_views(&backup_root, &game_id)?;
+                SaveSyncResult {
+                    game_id: game_id.clone(),
+                    status: "conflict".to_string(),
+                    message: "Both local and remote saves changed since last sync.".to_string(),
+                    conflict: Some(conflict_view),
+                    backups,
+                }
+            }
+        };
+
+        let _ = app;
+        return Ok(result);
+    }
+
+    let Some(local) = local_bundle else {
+        let backups = build_backup_views(&state.saves_backup_dir, &game_id)?;
+        return Ok(SaveSyncResult {
+            game_id,
+            status: "no_changes".to_string(),
+            message: "No save files found yet for this game.".to_string(),
+            conflict: None,
+            backups,
+        });
+    };
+
+    let backup_root = state.saves_backup_dir.clone();
+    let gid = game_id.clone();
+    let local_clone = local.clone();
+    tokio::task::spawn_blocking(move || {
+        store_rolling_backup(&backup_root, &gid, &local_clone, DEFAULT_MAX_BACKUPS)
+    })
+    .await
+    .map_err(|e| format!("backup task failed: {e}"))?
+    .map_err(|e| format!("failed to store save backup: {e}"))?;
+
+    set_last_synced_hash(&state.store, &game_id, &local.meta.blake3)?;
+    let backups = build_backup_views(&state.saves_backup_dir, &game_id)?;
+
+    Ok(SaveSyncResult {
+        game_id,
+        status: "synced".to_string(),
+        message: format!(
+            "Created local save backup ({} files).",
+            local.meta.file_count
+        ),
+        conflict: None,
+        backups,
+    })
+}
+
+#[tauri::command]
+pub async fn resolve_save_conflict(
+    state: State<'_, AppState>,
+    game_id: String,
+    choice: String,
+) -> Result<SaveSyncResult, String> {
+    let pending = {
+        let mut guard = state.pending_save_conflicts.write().await;
+        guard.remove(&game_id)
+    }
+    .ok_or_else(|| format!("no pending save conflict for {game_id}"))?;
+
+    let device_id = state
+        .local_host
+        .iroh_node_id()
+        .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+    let device_name = {
+        let guard = state.social_store.lock().await;
+        guard.self_profile().display_name.clone()
+    };
+    let backup_root = state.saves_backup_dir.clone();
+
+    match choice.trim() {
+        "local" | "keep_local" => {
+            if let Some(ref remote_code) = pending.remote_node_id {
+                let iroh_node = state.ensure_iroh_node().await?;
+                let payload = serde_json::to_vec(&SaveRpcRequest::PushSave {
+                    bundle: pending.local_bundle.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+                iroh_node
+                    .send_channel_rpc(remote_code, CHANNEL_SAVES, payload)
+                    .await
+                    .map_err(|e| format!("failed to push local save to peer: {e}"))?;
+            }
+            let b_root = backup_root.clone();
+            let gid = game_id.clone();
+            let bundle = pending.local_bundle.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_rolling_backup(&b_root, &gid, &bundle, DEFAULT_MAX_BACKUPS)
+            })
+            .await;
+            set_last_synced_hash(&state.store, &game_id, &pending.local_bundle.meta.blake3)?;
+            let backups = build_backup_views(&backup_root, &game_id)?;
+            Ok(SaveSyncResult {
+                game_id,
+                status: "synced".to_string(),
+                message: "Kept local saves and uploaded them to peer.".to_string(),
+                conflict: None,
+                backups,
+            })
+        }
+        "remote" | "use_remote" => {
+            let b_root = backup_root.clone();
+            let remote_bundle = pending.remote_bundle.clone();
+            let target_dir = pending.save_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                restore_save_snapshot(&remote_bundle, &target_dir, &b_root, &device_id, &device_name)
+            })
+            .await
+            .map_err(|e| format!("restore conflict task failed: {e}"))?
+            .map_err(|e| format!("failed to restore remote saves: {e}"))?;
+            set_last_synced_hash(&state.store, &game_id, &pending.remote_bundle.meta.blake3)?;
+            let backups = build_backup_views(&backup_root, &game_id)?;
+            Ok(SaveSyncResult {
+                game_id,
+                status: "synced".to_string(),
+                message: "Applied remote saves after backing up local files.".to_string(),
+                conflict: None,
+                backups,
+            })
+        }
+        other => Err(format!("invalid conflict resolution choice: {other}")),
+    }
+}
+
+#[tauri::command]
+pub async fn restore_save_backup(
+    state: State<'_, AppState>,
+    game_id: String,
+    backup_id: String,
+) -> Result<SaveSyncResult, String> {
+    let save_dir = resolve_save_dir_by_game_id(&state.store, &game_id)
+        .ok_or_else(|| "save folder not configured for this game".to_string())?;
+    let device_id = state
+        .local_host
+        .iroh_node_id()
+        .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+    let device_name = {
+        let guard = state.social_store.lock().await;
+        guard.self_profile().display_name.clone()
+    };
+    let backup_root = state.saves_backup_dir.clone();
+    let gid = game_id.clone();
+    let bid = backup_id.clone();
+
+    let restored_hash = tokio::task::spawn_blocking(move || {
+        let bundle = load_backup_bundle_by_id(&backup_root, &gid, &bid)?;
+        restore_save_snapshot(&bundle, &save_dir, &backup_root, &device_id, &device_name)
+            .map_err(|e| format!("failed to restore backup: {e}"))?;
+        Ok::<String, String>(bundle.meta.blake3)
+    })
+    .await
+    .map_err(|e| format!("restore backup task failed: {e}"))??;
+
+    set_last_synced_hash(&state.store, &game_id, &restored_hash)?;
+    let backups = build_backup_views(&state.saves_backup_dir, &game_id)?;
+
+    Ok(SaveSyncResult {
+        game_id,
+        status: "synced".to_string(),
+        message: format!("Restored backup {backup_id}."),
+        conflict: None,
+        backups,
+    })
+}
+
+#[tauri::command]
+pub async fn get_game_trophies(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<GameTrophiesView, String> {
+    let install_dir = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .map(|g| PathBuf::from(g.install_path))
+        .unwrap_or_else(|| state.trophies_dir.join("_uninstalled"));
+    let trophies_dir = state.trophies_dir.clone();
+    let gid = game_id.clone();
+
+    let trophy_state = tokio::task::spawn_blocking(move || {
+        load_game_trophies(&install_dir, &trophies_dir, &gid)
+    })
+    .await
+    .map_err(|e| format!("trophy load task failed: {e}"))?
+    .map_err(|e| format!("failed to load trophies: {e}"))?;
+
+    let progress_map: HashMap<String, _> = trophy_state
+        .progress
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+
+    let mut trophies = Vec::with_capacity(trophy_state.definitions.len());
+    let mut unlocked_count = 0usize;
+
+    for def in trophy_state.definitions {
+        let prog = progress_map.get(&def.id);
+        let unlocked = prog.map(|p| p.unlocked).unwrap_or(false);
+        if unlocked {
+            unlocked_count += 1;
+        }
+        let tier_str = match def.tier {
+            TrophyTier::Bronze => "bronze",
+            TrophyTier::Silver => "silver",
+            TrophyTier::Gold => "gold",
+            TrophyTier::Platinum => "platinum",
+        };
+        let rarity_percent = match def.tier {
+            TrophyTier::Bronze => 48.0,
+            TrophyTier::Silver => 24.0,
+            TrophyTier::Gold => 11.0,
+            TrophyTier::Platinum => 3.5,
+        };
+        trophies.push(TrophyView {
+            trophy_id: def.id,
+            title: def.title,
+            description: def.description,
+            tier: tier_str.to_string(),
+            unlocked,
+            unlocked_at: prog.and_then(|p| p.unlocked_at.map(|ts| ts.to_rfc3339())),
+            progress_current: prog
+                .and_then(|p| p.progress_current)
+                .unwrap_or(if unlocked { 1 } else { 0 }),
+            progress_target: prog.and_then(|p| p.progress_target).unwrap_or(1),
+            rarity_percent,
+        });
+    }
+
+    let total_count = trophies.len();
+    Ok(GameTrophiesView {
+        game_id,
+        unlocked_count,
+        total_count,
+        trophies,
+    })
+}
+
+#[tauri::command]
+pub async fn list_screenshots(
+    state: State<'_, AppState>,
+    game_id: Option<String>,
+) -> Result<Vec<ScreenshotView>, String> {
+    let root = state.screenshots_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let entries = saves_list_screenshots(&root, game_id.as_deref())
+            .map_err(|e| format!("failed to list screenshots: {e}"))?;
+        let views = entries
+            .into_iter()
+            .map(|entry| {
+                let (preview_url, width, height) =
+                    file_to_data_url_and_dimensions(Path::new(&entry.file_path))
+                        .unwrap_or_else(|| (String::new(), 0, 0));
+                ScreenshotView {
+                    screenshot_id: entry.id,
+                    game_id: entry.game_id,
+                    file_path: entry.file_path,
+                    preview_url,
+                    captured_at: entry.captured_at.to_rfc3339(),
+                    width,
+                    height,
+                    size_bytes: entry.size_bytes,
+                    caption: entry.caption.unwrap_or_default(),
+                }
+            })
+            .collect();
+        Ok::<Vec<ScreenshotView>, String>(views)
+    })
+    .await
+    .map_err(|e| format!("list screenshots task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn import_screenshot(
+    state: State<'_, AppState>,
+    game_id: String,
+    file_path: String,
+) -> Result<ScreenshotView, String> {
+    let root = state.screenshots_dir.clone();
+    let src = expand_tilde_path(file_path.trim());
+    tokio::task::spawn_blocking(move || {
+        let entry = saves_import_screenshot(&root, &game_id, &src, None)
+            .map_err(|e| format!("failed to import screenshot: {e}"))?;
+        let (preview_url, width, height) =
+            file_to_data_url_and_dimensions(Path::new(&entry.file_path))
+                .unwrap_or_else(|| (String::new(), 0, 0));
+        Ok::<ScreenshotView, String>(ScreenshotView {
+            screenshot_id: entry.id,
+            game_id: entry.game_id,
+            file_path: entry.file_path,
+            preview_url,
+            captured_at: entry.captured_at.to_rfc3339(),
+            width,
+            height,
+            size_bytes: entry.size_bytes,
+            caption: entry.caption.unwrap_or_default(),
+        })
+    })
+    .await
+    .map_err(|e| format!("import screenshot task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_screenshot(
+    state: State<'_, AppState>,
+    game_id: String,
+    screenshot_id: String,
+) -> Result<(), String> {
+    let root = state.screenshots_dir.clone();
+    tokio::task::spawn_blocking(move || saves_delete_screenshot(&root, &game_id, &screenshot_id))
+        .await
+        .map_err(|e| format!("delete screenshot task failed: {e}"))?
+        .map_err(|e| format!("failed to delete screenshot: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_game_mods(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<Vec<GameModView>, String> {
+    build_game_mod_views(&state, &source_id, &game_id)
+}
+
+#[tauri::command]
+pub async fn toggle_game_mod(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    mod_id: String,
+    enabled: bool,
+) -> Result<GameModView, String> {
+    let updated = state
+        .store
+        .set_mod_enabled(&source_id, &game_id, &mod_id, enabled)
+        .map_err(|e| e.to_string())?;
+
+    if !updated {
+        let installed_game = state
+            .store
+            .get_installed_game(&source_id, &game_id)
+            .map_err(|e| e.to_string())?;
+        let manifest_mod = if let Some(ref game) = installed_game {
+            state
+                .store
+                .get_manifest(&game.source_id, &game.game_id, &game.version, &game.platform)
+                .map_err(|e| e.to_string())?
+                .and_then(|m| {
+                    m.payload
+                        .mods
+                        .into_iter()
+                        .find(|entry| entry.mod_id == mod_id)
+                })
+        } else {
+            None
+        };
+
+        if let Some(m) = manifest_mod {
+            let install_path = installed_game
+                .map(|g| PathBuf::from(g.install_path).join(&m.target_subdir))
+                .unwrap_or_else(|| PathBuf::from(&m.target_subdir))
+                .to_string_lossy()
+                .to_string();
+            let record = InstalledModRecord {
+                source_id: source_id.clone(),
+                game_id: game_id.clone(),
+                mod_id: m.mod_id,
+                name: m.name,
+                version: m.version,
+                target_subdir: m.target_subdir,
+                enabled,
+                install_path,
+            };
+            state
+                .store
+                .upsert_installed_mod(&record)
+                .map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("mod not found: {mod_id}"));
+        }
+    }
+
+    build_game_mod_views(&state, &source_id, &game_id)?
+        .into_iter()
+        .find(|m| m.mod_id == mod_id)
+        .ok_or_else(|| format!("mod not found after update: {mod_id}"))
+}
+
+fn build_game_mod_views(
+    state: &AppState,
+    source_id: &str,
+    game_id: &str,
+) -> Result<Vec<GameModView>, String> {
+    let installed_mods = state
+        .store
+        .list_installed_mods(source_id, game_id)
+        .map_err(|e| e.to_string())?;
+    let mut installed_map: HashMap<String, InstalledModRecord> = installed_mods
+        .into_iter()
+        .map(|m| (m.mod_id.clone(), m))
+        .collect();
+
+    let mut views = Vec::new();
+    let now_str = Utc::now().to_rfc3339();
+
+    if let Ok(Some(installed)) = state.store.get_installed_game(source_id, game_id)
+        && let Ok(Some(manifest)) = state.store.get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        )
+    {
+        let updated_at = manifest.payload.release_date.to_rfc3339();
+        for mod_ref in manifest.payload.mods {
+            let installed_rec = installed_map.remove(&mod_ref.mod_id);
+            views.push(GameModView {
+                mod_id: mod_ref.mod_id,
+                name: mod_ref.name,
+                version: mod_ref.version,
+                author: "Source Package".to_string(),
+                description: mod_ref.description,
+                size_bytes: mod_ref.total_size_bytes,
+                enabled: installed_rec.as_ref().map(|r| r.enabled).unwrap_or(false),
+                installed: installed_rec.is_some(),
+                updated_at: updated_at.clone(),
+            });
+        }
+    }
+
+    for (_, rec) in installed_map {
+        views.push(GameModView {
+            mod_id: rec.mod_id,
+            name: rec.name,
+            version: rec.version,
+            author: "Local Mod".to_string(),
+            description: format!("Target folder: {}", rec.target_subdir),
+            size_bytes: 0,
+            enabled: rec.enabled,
+            installed: true,
+            updated_at: now_str.clone(),
+        });
+    }
+
+    views.sort_by_key(|a| a.name.to_lowercase());
+    Ok(views)
+}
+
+#[tauri::command]
+pub async fn get_social_state(state: State<'_, AppState>) -> Result<SocialStateView, String> {
+    build_social_state_view(&state).await
+}
+
+#[tauri::command]
+pub async fn set_display_name(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<SocialStateView, String> {
+    {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .set_self_display_name(&name)
+            .map_err(|e| e.to_string())?;
+    }
+    let activity = state.current_activity.read().await.clone();
+    state.broadcast_presence(activity).await;
+    let view = build_social_state_view(&state).await?;
+    emit_if_window_exists(&app, "social-updated", view.clone());
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn add_friend(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+    display_name: Option<String>,
+) -> Result<SocialStateView, String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Err("friend code cannot be empty".to_string());
+    }
+    let normalized_node_id = IrohNode::parse_node_id(trimmed)
+        .unwrap_or_else(|_| trimmed.strip_prefix("iroh:").unwrap_or(trimmed).to_string());
+    let fallback_label = display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let short: String = normalized_node_id.chars().take(8).collect();
+            format!("Peer {short}")
+        });
+    {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .add_friend(&normalized_node_id, &fallback_label, None)
+            .map_err(|e| e.to_string())?;
+    }
+    let activity = state.current_activity.read().await.clone();
+    state.broadcast_presence(activity).await;
+    let view = build_social_state_view(&state).await?;
+    emit_if_window_exists(&app, "social-updated", view.clone());
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn remove_friend(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<SocialStateView, String> {
+    {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .remove_friend(&node_id)
+            .map_err(|e| e.to_string())?;
+    }
+    let view = build_social_state_view(&state).await?;
+    emit_if_window_exists(&app, "social-updated", view.clone());
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn create_circle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<PeerdeckCircleView, String> {
+    let created = {
+        let mut guard = state.social_store.lock().await;
+        guard.create_circle(&name).map_err(|e| e.to_string())?
+    };
+    let view = build_social_state_view(&state).await?;
+    emit_if_window_exists(&app, "social-updated", view.clone());
+    build_circle_view(&state, &created.circle_id)
+        .await?
+        .ok_or_else(|| "created circle not found".to_string())
+}
+
+#[tauri::command]
+pub async fn join_circle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    invite_code: String,
+) -> Result<PeerdeckCircleView, String> {
+    let joined = {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .join_circle_from_invite(&invite_code, Utc::now())
+            .map_err(|e| e.to_string())?
+    };
+    let view = build_social_state_view(&state).await?;
+    emit_if_window_exists(&app, "social-updated", view.clone());
+    build_circle_view(&state, &joined.circle_id)
+        .await?
+        .ok_or_else(|| "joined circle not found".to_string())
+}
+
+#[tauri::command]
+pub async fn leave_circle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    circle_id: String,
+) -> Result<(), String> {
+    {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .leave_circle(&circle_id)
+            .map_err(|e| e.to_string())?;
+    }
+    let view = build_social_state_view(&state).await?;
+    emit_if_window_exists(&app, "social-updated", view);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn create_circle_invite(
+    state: State<'_, AppState>,
+    circle_id: String,
+) -> Result<String, String> {
+    let guard = state.social_store.lock().await;
+    let invite = guard
+        .create_circle_invite(&circle_id, CIRCLE_INVITE_TTL_SECS)
+        .map_err(|e| e.to_string())?;
+    encode_circle_invite(&invite).map_err(|e| e.to_string())
+}
+
+async fn build_social_state_view(state: &AppState) -> Result<SocialStateView, String> {
+    let iroh_opt = state.iroh.lock().await.clone();
+    let iroh_node_id = state.local_host.iroh_node_id();
+    let current_activity = state.current_activity.read().await.clone();
+
+    let (profile, friends_raw, circles_raw, circle_invite) = {
+        let guard = state.social_store.lock().await;
+        let profile = guard.self_profile().clone();
+        let friends = guard.list_friends();
+        let circles = guard.list_circles();
+        let invite = circles
+            .first()
+            .and_then(|c| guard.create_circle_invite(&c.circle_id, CIRCLE_INVITE_TTL_SECS).ok())
+            .and_then(|inv| encode_circle_invite(&inv).ok())
+            .unwrap_or_default();
+        (profile, friends, circles, invite)
+    };
+
+    let effective_node_id = iroh_node_id.unwrap_or_else(|| profile.node_id.clone());
+    let friend_code = format!("iroh:{effective_node_id}");
+
+    let mut friend_status_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut friends = Vec::with_capacity(friends_raw.len());
+
+    for f in friends_raw {
+        let (status, current_game) = map_activity_status(&f.activity);
+        friend_status_map.insert(f.node_id.clone(), (status.clone(), current_game.clone()));
+        let conn_kind = if let Some(ref node) = iroh_opt {
+            map_connection_type(&node.connection_kind_for_peer(&f.node_id))
+        } else {
+            "encrypted_relay".to_string()
+        };
+        friends.push(FriendView {
+            share_code: format!("iroh:{}", f.node_id),
+            node_id: f.node_id,
+            display_name: f.display_name,
+            status,
+            current_game,
+            last_seen_at: f.last_seen_at.map(|ts| ts.to_rfc3339()),
+            shared_games_count: f.shared_games_count,
+            connection_type: conn_kind,
+        });
+    }
+
+    let (self_status, self_game) = map_activity_status(&current_activity);
+    let circle = circles_raw.into_iter().next().map(|c| {
+        let members = c
+            .members
+            .into_iter()
+            .map(|m| {
+                let is_self = m.node_id == profile.node_id || m.node_id == effective_node_id;
+                let (status, current_game) = if is_self {
+                    (self_status.clone(), self_game.clone())
+                } else {
+                    friend_status_map
+                        .get(&m.node_id)
+                        .cloned()
+                        .unwrap_or_else(|| ("offline".to_string(), None))
+                };
+                let role = if m.role == CIRCLE_ROLE_OWNER {
+                    "host".to_string()
+                } else {
+                    "member".to_string()
+                };
+                CircleMemberView {
+                    node_id: m.node_id,
+                    display_name: m.display_name,
+                    role,
+                    status,
+                    current_game,
+                    joined_at: m.joined_at.to_rfc3339(),
+                }
+            })
+            .collect();
+        PeerdeckCircleView {
+            circle_id: c.circle_id,
+            name: c.name,
+            invite_code: circle_invite,
+            max_members: MAX_CIRCLE_MEMBERS,
+            members,
+        }
+    });
+
+    Ok(SocialStateView {
+        display_name: profile.display_name,
+        node_id: effective_node_id,
+        friend_code,
+        friends,
+        circle,
+    })
+}
+
+async fn build_circle_view(
+    state: &AppState,
+    circle_id: &str,
+) -> Result<Option<PeerdeckCircleView>, String> {
+    let iroh_node_id = state.local_host.iroh_node_id();
+    let current_activity = state.current_activity.read().await.clone();
+
+    let (profile, friends_raw, circle_opt, invite_code) = {
+        let guard = state.social_store.lock().await;
+        let profile = guard.self_profile().clone();
+        let friends = guard.list_friends();
+        let circle = guard.get_circle(circle_id);
+        let invite = circle
+            .as_ref()
+            .and_then(|c| guard.create_circle_invite(&c.circle_id, CIRCLE_INVITE_TTL_SECS).ok())
+            .and_then(|inv| encode_circle_invite(&inv).ok())
+            .unwrap_or_default();
+        (profile, friends, circle, invite)
+    };
+
+    let Some(c) = circle_opt else {
+        return Ok(None);
+    };
+
+    let effective_node_id = iroh_node_id.unwrap_or_else(|| profile.node_id.clone());
+    let mut friend_status_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for f in friends_raw {
+        friend_status_map.insert(f.node_id, map_activity_status(&f.activity));
+    }
+    let (self_status, self_game) = map_activity_status(&current_activity);
+
+    let members = c
+        .members
+        .into_iter()
+        .map(|m| {
+            let is_self = m.node_id == profile.node_id || m.node_id == effective_node_id;
+            let (status, current_game) = if is_self {
+                (self_status.clone(), self_game.clone())
+            } else {
+                friend_status_map
+                    .get(&m.node_id)
+                    .cloned()
+                    .unwrap_or_else(|| ("offline".to_string(), None))
+            };
+            let role = if m.role == CIRCLE_ROLE_OWNER {
+                "host".to_string()
+            } else {
+                "member".to_string()
+            };
+            CircleMemberView {
+                node_id: m.node_id,
+                display_name: m.display_name,
+                role,
+                status,
+                current_game,
+                joined_at: m.joined_at.to_rfc3339(),
+            }
+        })
+        .collect();
+
+    Ok(Some(PeerdeckCircleView {
+        circle_id: c.circle_id,
+        name: c.name,
+        invite_code,
+        max_members: MAX_CIRCLE_MEMBERS,
+        members,
+    }))
+}
+
+fn map_activity_status(activity: &PresenceActivity) -> (String, Option<String>) {
+    match activity {
+        PresenceActivity::Online => ("online".to_string(), None),
+        PresenceActivity::Playing { game_title, .. } => {
+            ("playing".to_string(), Some(game_title.clone()))
+        }
+        PresenceActivity::Away => ("away".to_string(), None),
+        PresenceActivity::Offline => ("offline".to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::probe_image_dimensions;
+    use opendepot_social::{PresenceHeartbeatPayload, generate_signing_key, sign_presence};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("peerdeck-{prefix}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn saves_channel_rejects_unauthorized_peer_and_allows_friend_and_circle_member() {
+        let root = unique_temp_dir("saves-auth");
+        let db_path = root.join("test.db");
+        let backup_root = root.join("backups");
+        let save_dir = root.join("game-saves");
+        fs::create_dir_all(&backup_root).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::write(save_dir.join("slot1.sav"), b"local-progress-v1").unwrap();
+
+        let store = Arc::new(Store::open(&db_path).unwrap());
+        store
+            .upsert_game_properties(&opendepot_store::GamePropertiesRecord {
+                source_id: "src-local".to_string(),
+                game_id: "starlight".to_string(),
+                save_dir_override: Some(save_dir.to_string_lossy().to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let social_path = root.join("social.json");
+        let mut social = SocialStore::load_or_init(&social_path, "local-owner-id", "Host").unwrap();
+        social
+            .add_friend("friend-node-01", "Alice", None)
+            .unwrap();
+        let circle = social.create_circle("Squad").unwrap();
+        social
+            .add_circle_member(&circle.circle_id, "circle-member-02", "Bob", None)
+            .unwrap();
+
+        let social_store = Arc::new(AsyncMutex::new(social));
+        let handler = make_saves_channel_handler(
+            Arc::clone(&store),
+            backup_root.clone(),
+            Arc::clone(&social_store),
+            "local-owner-id".to_string(),
+        );
+
+        let get_req = serde_json::to_vec(&SaveRpcRequest::GetLatestSave {
+            game_id: "starlight".to_string(),
+        })
+        .unwrap();
+
+        let stranger_get = (handler)("stranger-peer-99".to_string(), get_req.clone()).await;
+        assert!(stranger_get.is_err());
+
+        let friend_get = (handler)("friend-node-01".to_string(), get_req.clone()).await;
+        assert!(friend_get.is_ok());
+        let decoded_friend: SaveRpcResponse = serde_json::from_slice(&friend_get.unwrap()).unwrap();
+        let fetched_bundle = match decoded_friend {
+            SaveRpcResponse::LatestSave { bundle } => bundle.expect("friend should receive save"),
+            SaveRpcResponse::PushAck { .. } => panic!("unexpected push ack"),
+        };
+        assert_eq!(fetched_bundle.meta.game_id, "starlight");
+
+        let circle_get = (handler)("circle-member-02".to_string(), get_req).await;
+        assert!(circle_get.is_ok());
+
+        let push_req = serde_json::to_vec(&SaveRpcRequest::PushSave {
+            bundle: fetched_bundle,
+        })
+        .unwrap();
+        let stranger_push = (handler)("stranger-peer-99".to_string(), push_req.clone()).await;
+        assert!(stranger_push.is_err());
+
+        let friend_push = (handler)("friend-node-01".to_string(), push_req).await;
+        assert!(friend_push.is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn presence_channel_verifies_ed25519_and_blocks_spoofing() {
+        let root = unique_temp_dir("presence-auth");
+        let social_path = root.join("social.json");
+        let friend_key = generate_signing_key();
+        let friend_node_id = hex::encode(friend_key.verifying_key().to_bytes());
+        let attacker_key = generate_signing_key();
+        let attacker_node_id = hex::encode(attacker_key.verifying_key().to_bytes());
+
+        let mut social = SocialStore::load_or_init(&social_path, "self-node", "Host").unwrap();
+        social.add_friend(&friend_node_id, "Alice", None).unwrap();
+        let social_store = Arc::new(AsyncMutex::new(social));
+
+        let handler = make_presence_channel_handler(Arc::clone(&social_store));
+
+        let spoofed_hb = sign_presence(
+            PresenceHeartbeatPayload {
+                node_id: friend_node_id.clone(),
+                display_name: "EvilSpoofer".to_string(),
+                activity: PresenceActivity::Online,
+                shared_games_count: 99,
+                timestamp: Utc::now(),
+            },
+            &attacker_key,
+        )
+        .unwrap();
+        let spoof_res = (handler)(
+            attacker_node_id.clone(),
+            serde_json::to_vec(&spoofed_hb).unwrap(),
+        )
+        .await;
+        assert!(spoof_res.is_err());
+
+        let unknown_hb = sign_presence(
+            PresenceHeartbeatPayload {
+                node_id: attacker_node_id.clone(),
+                display_name: "Stranger".to_string(),
+                activity: PresenceActivity::Online,
+                shared_games_count: 1,
+                timestamp: Utc::now(),
+            },
+            &attacker_key,
+        )
+        .unwrap();
+        let unknown_res = (handler)(
+            attacker_node_id.clone(),
+            serde_json::to_vec(&unknown_hb).unwrap(),
+        )
+        .await;
+        assert!(unknown_res.is_err());
+
+        let mut tampered_hb = sign_presence(
+            PresenceHeartbeatPayload {
+                node_id: friend_node_id.clone(),
+                display_name: "Alice".to_string(),
+                activity: PresenceActivity::Online,
+                shared_games_count: 3,
+                timestamp: Utc::now(),
+            },
+            &friend_key,
+        )
+        .unwrap();
+        tampered_hb.payload.display_name = "TamperedAlice".to_string();
+        let tampered_res = (handler)(
+            friend_node_id.clone(),
+            serde_json::to_vec(&tampered_hb).unwrap(),
+        )
+        .await;
+        assert!(tampered_res.is_err());
+
+        let valid_hb = sign_presence(
+            PresenceHeartbeatPayload {
+                node_id: friend_node_id.clone(),
+                display_name: "Alice Online".to_string(),
+                activity: PresenceActivity::Playing {
+                    game_id: "hollow".to_string(),
+                    game_title: "Hollow Signal".to_string(),
+                    started_at: Utc::now(),
+                },
+                shared_games_count: 4,
+                timestamp: Utc::now(),
+            },
+            &friend_key,
+        )
+        .unwrap();
+        let valid_res = (handler)(
+            friend_node_id.clone(),
+            serde_json::to_vec(&valid_hb).unwrap(),
+        )
+        .await;
+        assert!(valid_res.is_ok());
+
+        let guard = social_store.lock().await;
+        let friend = guard.get_friend(&friend_node_id).unwrap();
+        assert_eq!(friend.display_name, "Alice Online");
+        assert_eq!(friend.shared_games_count, 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probes_png_jpeg_and_webp_dimensions() {
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(probe_image_dimensions(&png), Some((1920, 1080)));
+
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x05, 0xA0, 0x0A, 0x00, 0x03, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(probe_image_dimensions(&jpeg), Some((2560, 1440)));
+
+        let mut webp = b"RIFF\x00\x00\x00\x00WEBPVP8X".to_vec();
+        webp.extend_from_slice(&[0u8; 8]);
+        let w_minus_1: u32 = 1280 - 1;
+        let h_minus_1: u32 = 720 - 1;
+        webp.push((w_minus_1 & 0xFF) as u8);
+        webp.push(((w_minus_1 >> 8) & 0xFF) as u8);
+        webp.push(((w_minus_1 >> 16) & 0xFF) as u8);
+        webp.push((h_minus_1 & 0xFF) as u8);
+        webp.push(((h_minus_1 >> 8) & 0xFF) as u8);
+        webp.push(((h_minus_1 >> 16) & 0xFF) as u8);
+        assert_eq!(probe_image_dimensions(&webp), Some((1280, 720)));
+    }
+}
