@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import * as api from "./api/client";
 import { AddGameModal } from "./components/AddGameModal";
@@ -14,8 +14,14 @@ import {
   HomeView,
   LIBRARY_TILE_ID,
   STORE_TILE_ID,
+  WELCOME_TILE_ID,
+  type LocalOverlayHandlers,
   type UnifiedGameItem
 } from "./components/HomeView";
+import {
+  loadWelcomeHubConfig,
+  type WelcomeBackdropMode
+} from "./components/WelcomeHubPanel";
 import { HostView } from "./components/HostView";
 import {
   InstallDialog,
@@ -86,8 +92,22 @@ export function App() {
   const [section, setSection] = useState<NavSection>("games");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedTileId, setSelectedTileId] = useState<string>(STORE_TILE_ID);
+  const [selectedTileId, setSelectedTileId] = useState<string>(WELCOME_TILE_ID);
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [selectionInitialized, setSelectionInitialized] = useState(false);
+  const [hubExpanded, setHubExpanded] = useState(false);
+  const [hubRefreshVersion, setHubRefreshVersion] = useState(0);
+  const [welcomeBackdrop, setWelcomeBackdrop] = useState<WelcomeBackdropMode>(
+    () => loadWelcomeHubConfig(1).backdrop
+  );
+  const hubScrollRef = useRef<HTMLDivElement | null>(null);
+  const localOverlayRef = useRef<LocalOverlayHandlers | null>(null);
+  const registerLocalOverlay = useCallback(
+    (handlers: LocalOverlayHandlers | null) => {
+      localOverlayRef.current = handlers;
+    },
+    []
+  );
 
   const [sources, setSources] = useState<SourceView[]>([]);
   const [catalog, setCatalog] = useState<CatalogEntryView[]>([]);
@@ -179,15 +199,20 @@ export function App() {
     setUploadPeers(nextPeers);
     setSocial(nextSocial);
     setAutostartEnabled(nextAutostart);
+    setHubRefreshVersion((v) => v + 1);
   }, []);
 
   useEffect(() => {
-    refreshAll().catch((error) => {
-      pushToast(
-        "error",
-        error instanceof Error ? error.message : "Failed to initialize Peerdeck state."
-      );
-    });
+    refreshAll()
+      .catch((error) => {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Failed to initialize Peerdeck state."
+        );
+      })
+      .finally(() => {
+        setInitialLoaded(true);
+      });
   }, [refreshAll, pushToast]);
 
   useEffect(() => {
@@ -279,15 +304,32 @@ export function App() {
   const homeTiles = useMemo(() => buildHomeTiles(unifiedGames), [unifiedGames]);
 
   useEffect(() => {
-    if (!selectionInitialized && (unifiedGames.length > 0 || sources.length > 0)) {
-      setSelectedTileId(unifiedGames[0]?.key ?? STORE_TILE_ID);
+    if (!initialLoaded) {
+      return;
+    }
+    if (!selectionInitialized) {
+      setSelectedTileId(
+        sources.length > 0 || unifiedGames.length > 0
+          ? WELCOME_TILE_ID
+          : STORE_TILE_ID
+      );
       setSelectionInitialized(true);
       return;
     }
     if (!homeTiles.some((tile) => tile.id === selectedTileId)) {
-      setSelectedTileId(unifiedGames[0]?.key ?? STORE_TILE_ID);
+      setSelectedTileId(
+        unifiedGames[0]?.key ??
+          (sources.length > 0 ? WELCOME_TILE_ID : STORE_TILE_ID)
+      );
     }
-  }, [homeTiles, selectedTileId, selectionInitialized, unifiedGames, sources.length]);
+  }, [
+    initialLoaded,
+    homeTiles,
+    selectedTileId,
+    selectionInitialized,
+    unifiedGames,
+    sources.length
+  ]);
 
   const activeTile = useMemo(
     () => homeTiles.find((tile) => tile.id === selectedTileId) ?? homeTiles[0],
@@ -546,6 +588,7 @@ export function App() {
         );
         await api.updateGameProperties({ ...existing, notes: nextNotes });
         setPinnedNotes((prev) => (prev ? { ...prev, notes: nextNotes } : null));
+        setHubRefreshVersion((v) => v + 1);
         pushToast("success", `Saved notes for ${pinnedNotes.gameTitle}.`);
       } catch (error) {
         pushToast(
@@ -721,6 +764,8 @@ export function App() {
       setAllGamesOpen(false);
     } else if (searchOpen) {
       setSearchOpen(false);
+    } else if (hubExpanded) {
+      setHubExpanded(false);
     }
   }, [
     installTarget,
@@ -733,11 +778,12 @@ export function App() {
     downloadsOpen,
     storeOpen,
     allGamesOpen,
-    searchOpen
+    searchOpen,
+    hubExpanded
   ]);
 
   useEffect(() => {
-    if (!anyOverlayOpen && !searchOpen) {
+    if (!anyOverlayOpen && !searchOpen && !hubExpanded) {
       return;
     }
     const handleEscape = (event: KeyboardEvent) => {
@@ -748,23 +794,32 @@ export function App() {
     };
     window.addEventListener("keydown", handleEscape);
     return () => window.removeEventListener("keydown", handleEscape);
-  }, [anyOverlayOpen, searchOpen, closeTopOverlay]);
+  }, [anyOverlayOpen, searchOpen, hubExpanded, closeTopOverlay]);
 
-  useGamepad({
+  const gamepadStatus = useGamepad({
     onPrevTab: () => {
-      if (anyOverlayOpen) {
+      if (anyOverlayOpen || localOverlayRef.current) {
         return;
       }
+      setHubExpanded(false);
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onNextTab: () => {
-      if (anyOverlayOpen) {
+      if (anyOverlayOpen || localOverlayRef.current) {
         return;
       }
+      setHubExpanded(false);
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onLeft: () => {
-      if (anyOverlayOpen || section !== "games" || homeTiles.length === 0) {
+      if (anyOverlayOpen) {
+        return;
+      }
+      if (localOverlayRef.current) {
+        localOverlayRef.current.onPrev?.();
+        return;
+      }
+      if (hubExpanded || section !== "games" || homeTiles.length === 0) {
         return;
       }
       const idx = homeTiles.findIndex((t) => t.id === selectedTileId);
@@ -772,15 +827,58 @@ export function App() {
       setSelectedTileId(homeTiles[nextIdx].id);
     },
     onRight: () => {
-      if (anyOverlayOpen || section !== "games" || homeTiles.length === 0) {
+      if (anyOverlayOpen) {
+        return;
+      }
+      if (localOverlayRef.current) {
+        localOverlayRef.current.onNext?.();
+        return;
+      }
+      if (hubExpanded || section !== "games" || homeTiles.length === 0) {
         return;
       }
       const idx = homeTiles.findIndex((t) => t.id === selectedTileId);
       const nextIdx = Math.min(homeTiles.length - 1, (idx < 0 ? 0 : idx) + 1);
       setSelectedTileId(homeTiles[nextIdx].id);
     },
+    onDown: () => {
+      if (anyOverlayOpen || localOverlayRef.current || searchOpen || section !== "games") {
+        return;
+      }
+      if (activeTile?.kind !== "game") {
+        return;
+      }
+      if (!hubExpanded) {
+        setHubExpanded(true);
+      } else {
+        hubScrollRef.current?.scrollBy({ top: 240, behavior: "smooth" });
+      }
+    },
+    onUp: () => {
+      if (
+        anyOverlayOpen ||
+        localOverlayRef.current ||
+        searchOpen ||
+        section !== "games" ||
+        !hubExpanded
+      ) {
+        return;
+      }
+      const node = hubScrollRef.current;
+      if (!node || node.scrollTop <= 8) {
+        setHubExpanded(false);
+      } else {
+        node.scrollBy({ top: -240, behavior: "smooth" });
+      }
+    },
     onConfirm: () => {
-      if (anyOverlayOpen || section !== "games" || !activeTile) {
+      if (
+        anyOverlayOpen ||
+        localOverlayRef.current ||
+        hubExpanded ||
+        section !== "games" ||
+        !activeTile
+      ) {
         return;
       }
       if (activeTile.id === STORE_TILE_ID) {
@@ -810,7 +908,17 @@ export function App() {
         }
       }
     },
-    onBack: closeTopOverlay
+    onBack: () => {
+      if (anyOverlayOpen) {
+        closeTopOverlay();
+        return;
+      }
+      if (localOverlayRef.current) {
+        localOverlayRef.current.dismiss();
+        return;
+      }
+      closeTopOverlay();
+    }
   });
 
   const hasActiveDownloads = useMemo(
@@ -838,22 +946,37 @@ export function App() {
     );
   }, [detailGame, downloads]);
 
+  const isWelcomeTile = section === "games" && activeTile?.kind === "welcome";
+  const latestPlayedGame = allUnifiedGames[0] ?? null;
   const showGameBackdrop = section === "games" && activeHeroGame !== null;
-  const heroArtUrl = showGameBackdrop
-    ? activeHeroGame?.heroUrl || activeHeroGame?.coverUrl || null
+  const showWelcomeGameArt =
+    isWelcomeTile && welcomeBackdrop === "latest_game" && latestPlayedGame !== null;
+  const showWelcomeMist = isWelcomeTile && welcomeBackdrop === "minimal_mist";
+  const backdropTargetGame = showGameBackdrop
+    ? activeHeroGame
+    : showWelcomeGameArt
+      ? latestPlayedGame
+      : null;
+  const heroArtUrl = backdropTargetGame
+    ? backdropTargetGame.heroUrl || backdropTargetGame.coverUrl || null
     : null;
-  const fallbackHero = getCoverGradient(activeHeroGame?.title ?? "Peerdeck");
+  const fallbackHero = getCoverGradient(backdropTargetGame?.title ?? "Peerdeck");
+  const isHubBackdrop = showGameBackdrop && hubExpanded;
 
   return (
     <div className="ps-shell">
-      <div className="ps-backdrop-layer" aria-hidden="true">
-        {showGameBackdrop && (
+      <div
+        className={`ps-backdrop-layer ${isHubBackdrop ? "hub-expanded" : ""} ${showWelcomeGameArt ? "welcome-art" : ""}`}
+        aria-hidden="true"
+      >
+        {backdropTargetGame && (
           <div
             className="ps-backdrop-image"
             style={{ background: fallbackHero.heroBackground }}
           />
         )}
         <SafeImage src={heroArtUrl} alt="" className="ps-backdrop-image" />
+        {showWelcomeMist && <div className="ps-backdrop-mist" />}
         <div className="ps-backdrop-scrim-side" />
         <div className="ps-backdrop-scrim-bottom" />
       </div>
@@ -862,6 +985,7 @@ export function App() {
         activeSection={section}
         onSelectSection={(next) => {
           setSection(next);
+          setHubExpanded(false);
           setStoreOpen(false);
           setAllGamesOpen(false);
         }}
@@ -872,6 +996,7 @@ export function App() {
             const next = !prev;
             if (next) {
               setSection("games");
+              setHubExpanded(false);
             }
             return next;
           });
@@ -895,12 +1020,28 @@ export function App() {
             tiles={homeTiles}
             selectedTileId={selectedTileId}
             onSelectTileId={setSelectedTileId}
+            hubExpanded={hubExpanded}
+            onSetHubExpanded={setHubExpanded}
+            hubRefreshVersion={hubRefreshVersion}
+            hubScrollRef={hubScrollRef}
+            onRegisterLocalOverlay={registerLocalOverlay}
             sources={sources}
+            catalog={catalog}
             catalogCount={catalog.length}
+            installedGames={installedGames}
+            libraryFolders={libraryFolders}
             downloads={downloads}
+            uploadPeers={uploadPeers}
+            social={social}
+            updater={updater}
+            gamepadStatus={gamepadStatus}
+            pinnedNotesGameId={pinnedNotes?.gameId ?? null}
             keyboardEnabled={!anyOverlayOpen && !searchOpen}
+            onWelcomeBackdropChange={setWelcomeBackdrop}
             onOpenStore={() => setStoreOpen(true)}
             onOpenAllGames={() => setAllGamesOpen(true)}
+            onOpenDownloads={() => setDownloadsOpen(true)}
+            onOpenFriends={() => setFriendsOpen(true)}
             onLaunchGame={handleLaunch}
             onDownloadGame={handleDownloadUnified}
             onPauseDownload={handlePauseDownload}
@@ -913,6 +1054,7 @@ export function App() {
             onVerifyGame={handleVerifyAll}
             onOpenTrustDetail={openGameDetail}
             onUninstallGame={handleUninstallGame}
+            onTogglePinNotes={handleTogglePinNotes}
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}
@@ -958,6 +1100,7 @@ export function App() {
         onClose={() => setAllGamesOpen(false)}
         onSelectGame={(game) => {
           setSection("games");
+          setHubExpanded(false);
           setSearchQuery("");
           setSelectedTileId(game.key);
         }}
@@ -1179,14 +1322,18 @@ export function App() {
         game={propertiesTarget?.game ?? null}
         initialTab={propertiesTarget?.tab ?? "general"}
         pinnedNotesGameId={pinnedNotes?.gameId ?? null}
-        onClose={() => setPropertiesTarget(null)}
+        onClose={() => {
+          setPropertiesTarget(null);
+          setHubRefreshVersion((v) => v + 1);
+        }}
         onUpdated={refreshAll}
         onTogglePinNotes={(game, notes) => handleTogglePinNotes(game, notes)}
-        onNotesSaved={(gameId, nextNotes) =>
+        onNotesSaved={(gameId, nextNotes) => {
           setPinnedNotes((prev) =>
             prev && prev.gameId === gameId ? { ...prev, notes: nextNotes } : prev
-          )
-        }
+          );
+          setHubRefreshVersion((v) => v + 1);
+        }}
         onTriggerTrophyToast={showTrophyToast}
         onNotify={pushToast}
       />

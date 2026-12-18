@@ -1431,7 +1431,7 @@ export async function listInstalledGames(): Promise<InstalledGameView[]> {
   if (isTauriRuntime()) {
     return invoke<InstalledGameView[]>("list_installed_games");
   }
-  return [...getDemoStore().installed];
+  return getDemoStore().installed.map((item) => ({ ...item }));
 }
 
 export async function installGame(

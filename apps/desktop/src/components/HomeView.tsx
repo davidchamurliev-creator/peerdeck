@@ -3,7 +3,10 @@ import {
   ArrowDownToLine,
   Award,
   Camera,
+  CheckCircle2,
+  ChevronDown,
   CloudUpload,
+  Compass,
   FileText,
   HardDrive,
   LayoutGrid,
@@ -16,22 +19,38 @@ import {
   ShieldCheck,
   ShoppingBag,
   Trash2,
-  CheckCircle2,
   X
 } from "lucide-react";
+import type { GamepadStatus } from "../hooks/useGamepad";
+import type { UpdaterController } from "../hooks/useUpdater";
 import type {
   CatalogEntryView,
   DownloadView,
   InstalledGameView,
+  LibraryFolderView,
   PropertiesTab,
-  SourceView
+  SocialStateView,
+  SourceView,
+  UploadPeerView
 } from "../types/opendepot";
 import { getCoverGradient } from "../utils/format";
 import { connectSmartSource } from "../utils/sources";
+import { GameHubSection } from "./GameHubSection";
 import { SafeImage } from "./SafeImage";
+import {
+  WelcomeHubPanel,
+  type WelcomeBackdropMode
+} from "./WelcomeHubPanel";
 
 export const STORE_TILE_ID = "__store__";
+export const WELCOME_TILE_ID = "__welcome__";
 export const LIBRARY_TILE_ID = "__library__";
+
+export interface LocalOverlayHandlers {
+  dismiss: () => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+}
 
 export interface UnifiedGameItem {
   key: string;
@@ -44,17 +63,44 @@ export interface UnifiedGameItem {
   sizeBytes: number;
   installed: boolean;
   revoked: boolean;
+  lastPlayedAt: string | null;
+  playtimeSeconds: number;
   installedRecord: InstalledGameView | null;
   catalogRecord: CatalogEntryView | null;
 }
 
 export type HomeTile =
   | { kind: "store"; id: typeof STORE_TILE_ID }
+  | { kind: "welcome"; id: typeof WELCOME_TILE_ID }
   | { kind: "game"; id: string; game: UnifiedGameItem }
   | { kind: "library"; id: typeof LIBRARY_TILE_ID };
 
 export function getGameKey(sourceId: string, gameId: string): string {
   return `${sourceId}::${gameId}`;
+}
+
+function parseTimestamp(iso: string | null): number {
+  if (!iso) {
+    return 0;
+  }
+  const value = Date.parse(iso);
+  return Number.isFinite(value) ? value : 0;
+}
+
+export function sortUnifiedGames(games: UnifiedGameItem[]): UnifiedGameItem[] {
+  return [...games].sort((a, b) => {
+    if (a.installed !== b.installed) {
+      return a.installed ? -1 : 1;
+    }
+    if (a.installed && b.installed) {
+      const aTime = parseTimestamp(a.lastPlayedAt);
+      const bTime = parseTimestamp(b.lastPlayedAt);
+      if (aTime !== bTime) {
+        return bTime - aTime;
+      }
+    }
+    return a.title.localeCompare(b.title);
+  });
 }
 
 export function buildUnifiedGames(
@@ -85,6 +131,8 @@ export function buildUnifiedGames(
       sizeBytes: inst.size_bytes || catalog?.total_size_bytes || 0,
       installed: true,
       revoked: inst.trust_status === "revoked" || Boolean(catalog?.revoked),
+      lastPlayedAt: inst.last_played_at ?? null,
+      playtimeSeconds: inst.playtime_seconds ?? 0,
       installedRecord: inst,
       catalogRecord: catalog
     });
@@ -107,22 +155,27 @@ export function buildUnifiedGames(
       sizeBytes: entry.total_size_bytes,
       installed: false,
       revoked: entry.revoked || entry.trust_status === "revoked",
+      lastPlayedAt: null,
+      playtimeSeconds: 0,
       installedRecord: null,
       catalogRecord: entry
     });
   }
 
+  const sorted = sortUnifiedGames(unified);
   const q = searchQuery.trim().toLowerCase();
   if (!q) {
-    return unified;
+    return sorted;
   }
-  return unified.filter((item) => item.title.toLowerCase().includes(q));
+  return sorted.filter((item) => item.title.toLowerCase().includes(q));
 }
 
 export function buildHomeTiles(games: UnifiedGameItem[]): HomeTile[] {
+  const sorted = sortUnifiedGames(games);
   return [
     { kind: "store", id: STORE_TILE_ID },
-    ...games.map((game): HomeTile => ({ kind: "game", id: game.key, game })),
+    { kind: "welcome", id: WELCOME_TILE_ID },
+    ...sorted.map((game): HomeTile => ({ kind: "game", id: game.key, game })),
     { kind: "library", id: LIBRARY_TILE_ID }
   ];
 }
@@ -131,12 +184,28 @@ interface HomeViewProps {
   tiles: HomeTile[];
   selectedTileId: string;
   onSelectTileId: (id: string) => void;
+  hubExpanded: boolean;
+  onSetHubExpanded: (expanded: boolean) => void;
+  hubRefreshVersion: number;
+  hubScrollRef: React.RefObject<HTMLDivElement | null>;
+  onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   sources: SourceView[];
+  catalog: CatalogEntryView[];
   catalogCount: number;
+  installedGames: InstalledGameView[];
+  libraryFolders: LibraryFolderView[];
   downloads: DownloadView[];
+  uploadPeers: UploadPeerView[];
+  social: SocialStateView | null;
+  updater: UpdaterController;
+  gamepadStatus: GamepadStatus;
+  pinnedNotesGameId: string | null;
   keyboardEnabled: boolean;
+  onWelcomeBackdropChange: (mode: WelcomeBackdropMode) => void;
   onOpenStore: () => void;
   onOpenAllGames: () => void;
+  onOpenDownloads: () => void;
+  onOpenFriends: () => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
@@ -146,6 +215,7 @@ interface HomeViewProps {
   onVerifyGame: (game: InstalledGameView) => Promise<void>;
   onOpenTrustDetail: (sourceId: string, gameId: string) => Promise<void>;
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
+  onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
@@ -156,12 +226,28 @@ export function HomeView({
   tiles,
   selectedTileId,
   onSelectTileId,
+  hubExpanded,
+  onSetHubExpanded,
+  hubRefreshVersion,
+  hubScrollRef,
+  onRegisterLocalOverlay,
   sources,
+  catalog,
   catalogCount,
+  installedGames,
+  libraryFolders,
   downloads,
+  uploadPeers,
+  social,
+  updater,
+  gamepadStatus,
+  pinnedNotesGameId,
   keyboardEnabled,
+  onWelcomeBackdropChange,
   onOpenStore,
   onOpenAllGames,
+  onOpenDownloads,
+  onOpenFriends,
   onLaunchGame,
   onDownloadGame,
   onPauseDownload,
@@ -171,6 +257,7 @@ export function HomeView({
   onVerifyGame,
   onOpenTrustDetail,
   onUninstallGame,
+  onTogglePinNotes,
   onAddIroh,
   onAddHttps,
   onAddDht,
@@ -188,15 +275,23 @@ export function HomeView({
     tiles.findIndex((tile) => tile.id === selectedTileId)
   );
   const activeTile = tiles[selectedIndex] ?? tiles[0];
+  const activeGame = activeTile?.kind === "game" ? activeTile.game : null;
+  const isHubOpen = hubExpanded && activeGame !== null;
 
   useEffect(() => {
     setMenuOpen(false);
     if (activeTile?.kind !== "store") {
       setQuickConnectOpen(false);
     }
-  }, [selectedTileId, activeTile?.kind]);
+    if (activeTile?.kind !== "game" && hubExpanded) {
+      onSetHubExpanded(false);
+    }
+  }, [selectedTileId, activeTile?.kind, hubExpanded, onSetHubExpanded]);
 
   useEffect(() => {
+    if (isHubOpen) {
+      return;
+    }
     const node = tileRefs.current[activeTile?.id];
     if (node) {
       node.scrollIntoView({
@@ -205,12 +300,15 @@ export function HomeView({
         block: "nearest"
       });
     }
-  }, [activeTile?.id]);
+  }, [activeTile?.id, isHubOpen]);
 
   useEffect(() => {
     if (!menuOpen) {
       return;
     }
+    onRegisterLocalOverlay({
+      dismiss: () => setMenuOpen(false)
+    });
     const handleOutsideClick = (event: MouseEvent) => {
       if (
         menuContainerRef.current &&
@@ -219,20 +317,29 @@ export function HomeView({
         setMenuOpen(false);
       }
     };
-    const handleMenuEscape = (event: KeyboardEvent) => {
+    const handleMenuKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         setMenuOpen(false);
+      } else if (
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
       }
     };
     window.addEventListener("mousedown", handleOutsideClick);
-    window.addEventListener("keydown", handleMenuEscape, true);
+    window.addEventListener("keydown", handleMenuKey, true);
     return () => {
       window.removeEventListener("mousedown", handleOutsideClick);
-      window.removeEventListener("keydown", handleMenuEscape, true);
+      window.removeEventListener("keydown", handleMenuKey, true);
+      onRegisterLocalOverlay(null);
     };
-  }, [menuOpen]);
+  }, [menuOpen, onRegisterLocalOverlay]);
 
   const findActiveDownload = useCallback(
     (sourceId: string, gameId: string): DownloadView | undefined =>
@@ -252,6 +359,9 @@ export function HomeView({
     (tile: HomeTile) => {
       if (tile.kind === "store") {
         onOpenStore();
+        return;
+      }
+      if (tile.kind === "welcome") {
         return;
       }
       if (tile.kind === "library") {
@@ -303,6 +413,23 @@ export function HomeView({
       ) {
         return;
       }
+
+      if (isHubOpen) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          hubScrollRef.current?.scrollBy({ top: 240, behavior: "smooth" });
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          const node = hubScrollRef.current;
+          if (!node || node.scrollTop <= 8) {
+            onSetHubExpanded(false);
+          } else {
+            node.scrollBy({ top: -240, behavior: "smooth" });
+          }
+        }
+        return;
+      }
+
       if (event.key === "ArrowLeft") {
         event.preventDefault();
         const prevIndex = Math.max(0, selectedIndex - 1);
@@ -317,14 +444,44 @@ export function HomeView({
         if (nextTile) {
           onSelectTileId(nextTile.id);
         }
+      } else if (event.key === "ArrowDown" && activeGame && !menuOpen) {
+        event.preventDefault();
+        onSetHubExpanded(true);
       } else if (event.key === "Enter" && !menuOpen && activeTile) {
+        if (activeTile.kind === "welcome") {
+          return;
+        }
         event.preventDefault();
         activateTile(activeTile);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [keyboardEnabled, menuOpen, selectedIndex, tiles, onSelectTileId, activeTile, activateTile]);
+  }, [
+    keyboardEnabled,
+    isHubOpen,
+    hubScrollRef,
+    onSetHubExpanded,
+    menuOpen,
+    selectedIndex,
+    tiles,
+    onSelectTileId,
+    activeTile,
+    activeGame,
+    activateTile
+  ]);
+
+  const handleHomeWheel = useCallback(
+    (event: React.WheelEvent<HTMLElement>) => {
+      if (isHubOpen || menuOpen || !activeGame) {
+        return;
+      }
+      if (event.deltaY > 14 && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) {
+        onSetHubExpanded(true);
+      }
+    },
+    [isHubOpen, menuOpen, activeGame, onSetHubExpanded]
+  );
 
   const handleQuickConnect = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -350,14 +507,19 @@ export function HomeView({
     }
   };
 
-  const activeGame = activeTile?.kind === "game" ? activeTile.game : null;
   const activeGameDownload = activeGame
     ? findActiveDownload(activeGame.sourceId, activeGame.gameId)
     : undefined;
 
+  const isWelcomeActive = activeTile?.kind === "welcome";
+
   return (
-    <section className="ps-home" aria-label="Games Home">
-      <div className="ps-rail-wrap">
+    <section
+      className={`ps-home ${isHubOpen ? "hub-expanded" : ""} ${isWelcomeActive ? "welcome-active" : ""}`}
+      aria-label="Games Home"
+      onWheel={handleHomeWheel}
+    >
+      <div className={`ps-rail-wrap ${isHubOpen ? "collapsed" : ""}`}>
         <div className="ps-tile-rail" role="listbox" aria-label="Game strip">
           {tiles.map((tile) => {
             const isSelected = tile.id === activeTile?.id;
@@ -386,6 +548,28 @@ export function HomeView({
                     </div>
                   </button>
                   {isSelected && <span className="ps-tile-caption">Store</span>}
+                </div>
+              );
+            }
+
+            if (tile.kind === "welcome") {
+              return (
+                <div key={tile.id} className="ps-rail-slot">
+                  <button
+                    ref={(el) => {
+                      tileRefs.current[tile.id] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`ps-tile ${isSelected ? "selected" : ""}`}
+                    onClick={() => onSelectTileId(tile.id)}
+                  >
+                    <div className="ps-tile-system">
+                      <Compass size={isSelected ? 40 : 32} strokeWidth={1.6} />
+                    </div>
+                  </button>
+                  {isSelected && <span className="ps-tile-caption">Welcome</span>}
                 </div>
               );
             }
@@ -463,7 +647,9 @@ export function HomeView({
                     <span className="ps-tile-progress-bar" aria-hidden="true">
                       <span
                         className="ps-tile-progress-fill"
-                        style={{ width: `${Math.min(100, Math.max(4, dl.progress_percent))}%` }}
+                        style={{
+                          width: `${Math.min(100, Math.max(4, dl.progress_percent))}%`
+                        }}
                       />
                     </span>
                   )}
@@ -474,48 +660,71 @@ export function HomeView({
         </div>
       </div>
 
-      <div className="ps-hero-anchor">
-        {activeTile?.kind === "store" && (
-          <>
-            <h1 className="ps-hero-title">Store</h1>
-            {sources.length === 0 ? (
-              <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
-                <input
-                  className="ps-inline-input"
-                  value={connectInput}
-                  onChange={(event) => setConnectInput(event.target.value)}
-                  placeholder="Paste a link or friend code..."
-                  aria-label="Source link or share code"
-                />
-                <button
-                  type="submit"
-                  className="ps-cta-primary"
-                  disabled={connecting || !connectInput.trim()}
-                >
-                  {connecting ? "Connecting..." : "Connect"}
-                </button>
-              </form>
-            ) : (
+      {isWelcomeActive && (
+        <WelcomeHubPanel
+          libraryFolders={libraryFolders}
+          social={social}
+          installedGames={installedGames}
+          downloads={downloads}
+          uploadPeers={uploadPeers}
+          updater={updater}
+          gamepadStatus={gamepadStatus}
+          sources={sources}
+          catalog={catalog}
+          catalogCount={catalogCount}
+          onBackdropChange={onWelcomeBackdropChange}
+          onRegisterLocalOverlay={onRegisterLocalOverlay}
+          onOpenStorageSettings={onOpenStorageSettings}
+          onOpenFriends={onOpenFriends}
+          onOpenDownloads={onOpenDownloads}
+          onOpenStore={onOpenStore}
+          onOpenProperties={onOpenProperties}
+          onAddIroh={onAddIroh}
+          onAddHttps={onAddHttps}
+          onAddDht={onAddDht}
+          onNotify={onNotify}
+        />
+      )}
+
+      {isHubOpen && activeGame && (
+        <GameHubSection
+          game={activeGame}
+          activeDownload={activeGameDownload}
+          social={social}
+          pinnedNotesGameId={pinnedNotesGameId}
+          hubRefreshVersion={hubRefreshVersion}
+          scrollRef={hubScrollRef}
+          onRegisterLocalOverlay={onRegisterLocalOverlay}
+          onCollapse={() => onSetHubExpanded(false)}
+          onLaunchGame={onLaunchGame}
+          onDownloadGame={onDownloadGame}
+          onPauseDownload={onPauseDownload}
+          onResumeDownload={onResumeDownload}
+          onOpenProperties={onOpenProperties}
+          onOpenStorageSettings={onOpenStorageSettings}
+          onOpenFriends={onOpenFriends}
+          onVerifyGame={onVerifyGame}
+          onOpenTrustDetail={onOpenTrustDetail}
+          onUninstallGame={onUninstallGame}
+          onTogglePinNotes={onTogglePinNotes}
+          onNotify={onNotify}
+        />
+      )}
+
+      {!isWelcomeActive && !isHubOpen && (
+        <div className="ps-home-lower">
+          <div className="ps-hero-anchor">
+            {activeTile?.kind === "store" && (
               <>
-                <p className="ps-hero-subtitle">
-                  {catalogCount} {catalogCount === 1 ? "game" : "games"} ready from{" "}
-                  {sources.length} {sources.length === 1 ? "source" : "sources"}
-                </p>
-                {quickConnectOpen ? (
+                <h1 className="ps-hero-title">Store</h1>
+                {sources.length === 0 ? (
                   <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
                     <input
                       className="ps-inline-input"
                       value={connectInput}
                       onChange={(event) => setConnectInput(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          setQuickConnectOpen(false);
-                        }
-                      }}
                       placeholder="Paste a link or friend code..."
                       aria-label="Source link or share code"
-                      autoFocus
                     />
                     <button
                       type="submit"
@@ -524,310 +733,361 @@ export function HomeView({
                     >
                       {connecting ? "Connecting..." : "Connect"}
                     </button>
-                    <button
-                      type="button"
-                      className="ps-circle-btn"
-                      onClick={() => setQuickConnectOpen(false)}
-                      aria-label="Cancel"
-                    >
-                      <X size={18} />
-                    </button>
                   </form>
                 ) : (
-                  <div className="ps-hero-actions">
-                    <button
-                      type="button"
-                      className="ps-cta-primary"
-                      onClick={onOpenStore}
-                    >
-                      Open Store
-                    </button>
-                    <button
-                      type="button"
-                      className="ps-circle-btn"
-                      onClick={() => setQuickConnectOpen(true)}
-                      aria-label="Connect another source"
-                      title="Connect source"
-                    >
-                      <Plus size={20} strokeWidth={1.8} />
-                    </button>
-                  </div>
+                  <>
+                    <p className="ps-hero-subtitle">
+                      {catalogCount} {catalogCount === 1 ? "game" : "games"} ready from{" "}
+                      {sources.length} {sources.length === 1 ? "source" : "sources"}
+                    </p>
+                    {quickConnectOpen ? (
+                      <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
+                        <input
+                          className="ps-inline-input"
+                          value={connectInput}
+                          onChange={(event) => setConnectInput(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              setQuickConnectOpen(false);
+                            }
+                          }}
+                          placeholder="Paste a link or friend code..."
+                          aria-label="Source link or share code"
+                          autoFocus
+                        />
+                        <button
+                          type="submit"
+                          className="ps-cta-primary"
+                          disabled={connecting || !connectInput.trim()}
+                        >
+                          {connecting ? "Connecting..." : "Connect"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ps-circle-btn"
+                          onClick={() => setQuickConnectOpen(false)}
+                          aria-label="Cancel"
+                        >
+                          <X size={18} />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="ps-hero-actions">
+                        <button
+                          type="button"
+                          className="ps-cta-primary"
+                          onClick={onOpenStore}
+                        >
+                          Open Store
+                        </button>
+                        <button
+                          type="button"
+                          className="ps-circle-btn"
+                          onClick={() => setQuickConnectOpen(true)}
+                          aria-label="Connect another source"
+                          title="Connect source"
+                        >
+                          <Plus size={20} strokeWidth={1.8} />
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </>
             )}
-          </>
-        )}
 
-        {activeTile?.kind === "library" && (
-          <>
-            <h1 className="ps-hero-title">Game Library</h1>
-            <div className="ps-hero-actions">
-              <button
-                type="button"
-                className="ps-cta-primary"
-                onClick={onOpenAllGames}
-              >
-                Open Library
-              </button>
-            </div>
-          </>
-        )}
+            {activeTile?.kind === "library" && (
+              <>
+                <h1 className="ps-hero-title">Game Library</h1>
+                <div className="ps-hero-actions">
+                  <button
+                    type="button"
+                    className="ps-cta-primary"
+                    onClick={onOpenAllGames}
+                  >
+                    Open Library
+                  </button>
+                </div>
+              </>
+            )}
 
-        {activeGame && (
-          <>
-            <h1 className="ps-hero-title">{activeGame.title}</h1>
-            <div className="ps-hero-actions" ref={menuContainerRef}>
-              {activeGame.revoked ? (
-                <button type="button" className="ps-cta-unavailable" disabled>
-                  Unavailable
-                </button>
-              ) : activeGameDownload ? (
-                <button
-                  type="button"
-                  className="ps-cta-progress"
-                  onClick={() => {
-                    if (activeGameDownload.state === "paused") {
-                      onResumeDownload(activeGameDownload.download_id);
-                    } else {
-                      onPauseDownload(activeGameDownload.download_id);
-                    }
-                  }}
-                >
-                  <span
-                    className="ps-cta-progress-fill"
-                    style={{
-                      width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
-                    }}
-                  />
-                  <span className="ps-cta-progress-content">
-                    {activeGameDownload.state === "paused" ? (
-                      <Play size={16} />
-                    ) : (
-                      <Pause size={16} />
-                    )}
-                    <span>
-                      {activeGameDownload.state === "paused"
-                        ? `Paused ${Math.round(activeGameDownload.progress_percent)}%`
-                        : `Downloading ${Math.round(activeGameDownload.progress_percent)}%`}
-                    </span>
-                  </span>
-                </button>
-              ) : activeGame.installed ? (
-                <button
-                  type="button"
-                  className="ps-cta-primary"
-                  onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
-                >
-                  Play
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="ps-cta-primary"
-                  onClick={() => onDownloadGame(activeGame)}
-                >
-                  Download
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="ps-circle-btn"
-                onClick={() => setMenuOpen((prev) => !prev)}
-                aria-label="More options"
-                aria-expanded={menuOpen}
-              >
-                <MoreHorizontal size={20} strokeWidth={1.8} />
-              </button>
-
-              {menuOpen && (
-                <div className="ps-context-menu" role="menu">
-                  {activeGame.installedRecord ? (
-                    <>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenProperties(activeGame.installedRecord!, "general");
+            {activeGame && (
+              <>
+                <h1 className="ps-hero-title">{activeGame.title}</h1>
+                <div className="ps-hero-actions" ref={menuContainerRef}>
+                  {activeGame.revoked ? (
+                    <button type="button" className="ps-cta-unavailable" disabled>
+                      Unavailable
+                    </button>
+                  ) : activeGameDownload ? (
+                    <button
+                      type="button"
+                      className="ps-cta-progress"
+                      onClick={() => {
+                        if (activeGameDownload.state === "paused") {
+                          onResumeDownload(activeGameDownload.download_id);
+                        } else {
+                          onPauseDownload(activeGameDownload.download_id);
+                        }
+                      }}
+                    >
+                      <span
+                        className="ps-cta-progress-fill"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
                         }}
-                      >
-                        <Settings2 size={16} strokeWidth={1.7} />
-                        <span>Properties</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenProperties(activeGame.installedRecord!, "saves");
-                        }}
-                      >
-                        <CloudUpload size={16} strokeWidth={1.7} />
-                        <span>Saves</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenProperties(activeGame.installedRecord!, "trophies");
-                        }}
-                      >
-                        <Award size={16} strokeWidth={1.7} />
-                        <span>Trophies</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenProperties(activeGame.installedRecord!, "screenshots");
-                        }}
-                      >
-                        <Camera size={16} strokeWidth={1.7} />
-                        <span>Screenshots</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenProperties(activeGame.installedRecord!, "notes");
-                        }}
-                      >
-                        <FileText size={16} strokeWidth={1.7} />
-                        <span>Notes</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenProperties(activeGame.installedRecord!, "mods");
-                        }}
-                      >
-                        <Puzzle size={16} strokeWidth={1.7} />
-                        <span>Mods</span>
-                      </button>
-                      <div className="ps-context-divider" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenStorageSettings();
-                        }}
-                      >
-                        <HardDrive size={16} strokeWidth={1.7} />
-                        <span>Storage and Move</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onVerifyGame(activeGame.installedRecord!);
-                        }}
-                      >
-                        <CheckCircle2 size={16} strokeWidth={1.7} />
-                        <span>Verify Files</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenTrustDetail(activeGame.sourceId, activeGame.gameId);
-                        }}
-                      >
-                        <ShieldCheck size={16} strokeWidth={1.7} />
-                        <span>Trust and Security</span>
-                      </button>
-                      <div className="ps-context-divider" />
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item danger"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onUninstallGame(activeGame.sourceId, activeGame.gameId);
-                        }}
-                      >
-                        <Trash2 size={16} strokeWidth={1.7} />
-                        <span>Uninstall</span>
-                      </button>
-                    </>
+                      />
+                      <span className="ps-cta-progress-content">
+                        {activeGameDownload.state === "paused" ? (
+                          <Play size={16} />
+                        ) : (
+                          <Pause size={16} />
+                        )}
+                        <span>
+                          {activeGameDownload.state === "paused"
+                            ? `Paused ${Math.round(activeGameDownload.progress_percent)}%`
+                            : `Downloading ${Math.round(activeGameDownload.progress_percent)}%`}
+                        </span>
+                      </span>
+                    </button>
+                  ) : activeGame.installed ? (
+                    <button
+                      type="button"
+                      className="ps-cta-primary"
+                      onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
+                    >
+                      Play
+                    </button>
                   ) : (
-                    <>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="ps-context-item"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onOpenTrustDetail(activeGame.sourceId, activeGame.gameId);
-                        }}
-                      >
-                        <ShieldCheck size={16} strokeWidth={1.7} />
-                        <span>Trust and Security</span>
-                      </button>
-                      {!activeGame.revoked && activeGameDownload ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="ps-context-item"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            if (activeGameDownload.state === "paused") {
-                              onResumeDownload(activeGameDownload.download_id);
-                            } else {
-                              onPauseDownload(activeGameDownload.download_id);
-                            }
-                          }}
-                        >
-                          {activeGameDownload.state === "paused" ? (
-                            <Play size={16} strokeWidth={1.7} />
-                          ) : (
-                            <Pause size={16} strokeWidth={1.7} />
-                          )}
-                          <span>
-                            {activeGameDownload.state === "paused"
-                              ? "Resume Download"
-                              : "Pause Download"}
-                          </span>
-                        </button>
-                      ) : !activeGame.revoked ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="ps-context-item"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            onDownloadGame(activeGame);
-                          }}
-                        >
-                          <ArrowDownToLine size={16} strokeWidth={1.7} />
-                          <span>Download</span>
-                        </button>
-                      ) : null}
-                    </>
+                    <button
+                      type="button"
+                      className="ps-cta-primary"
+                      onClick={() => onDownloadGame(activeGame)}
+                    >
+                      Download
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="ps-circle-btn"
+                    onClick={() => setMenuOpen((prev) => !prev)}
+                    aria-label="More options"
+                    aria-expanded={menuOpen}
+                  >
+                    <MoreHorizontal size={20} strokeWidth={1.8} />
+                  </button>
+
+                  {menuOpen && (
+                    <div className="ps-context-menu" role="menu">
+                      {activeGame.installedRecord ? (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenProperties(activeGame.installedRecord!, "general");
+                            }}
+                          >
+                            <Settings2 size={16} strokeWidth={1.7} />
+                            <span>Properties</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenProperties(activeGame.installedRecord!, "saves");
+                            }}
+                          >
+                            <CloudUpload size={16} strokeWidth={1.7} />
+                            <span>Saves</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenProperties(activeGame.installedRecord!, "trophies");
+                            }}
+                          >
+                            <Award size={16} strokeWidth={1.7} />
+                            <span>Trophies</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenProperties(activeGame.installedRecord!, "screenshots");
+                            }}
+                          >
+                            <Camera size={16} strokeWidth={1.7} />
+                            <span>Screenshots</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenProperties(activeGame.installedRecord!, "notes");
+                            }}
+                          >
+                            <FileText size={16} strokeWidth={1.7} />
+                            <span>Notes</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenProperties(activeGame.installedRecord!, "mods");
+                            }}
+                          >
+                            <Puzzle size={16} strokeWidth={1.7} />
+                            <span>Mods</span>
+                          </button>
+                          <div className="ps-context-divider" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenStorageSettings();
+                            }}
+                          >
+                            <HardDrive size={16} strokeWidth={1.7} />
+                            <span>Storage and Move</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onVerifyGame(activeGame.installedRecord!);
+                            }}
+                          >
+                            <CheckCircle2 size={16} strokeWidth={1.7} />
+                            <span>Verify Files</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenTrustDetail(activeGame.sourceId, activeGame.gameId);
+                            }}
+                          >
+                            <ShieldCheck size={16} strokeWidth={1.7} />
+                            <span>Trust and Security</span>
+                          </button>
+                          <div className="ps-context-divider" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item danger"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onUninstallGame(activeGame.sourceId, activeGame.gameId);
+                            }}
+                          >
+                            <Trash2 size={16} strokeWidth={1.7} />
+                            <span>Uninstall</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="ps-context-item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onOpenTrustDetail(activeGame.sourceId, activeGame.gameId);
+                            }}
+                          >
+                            <ShieldCheck size={16} strokeWidth={1.7} />
+                            <span>Trust and Security</span>
+                          </button>
+                          {!activeGame.revoked && activeGameDownload ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="ps-context-item"
+                              onClick={() => {
+                                setMenuOpen(false);
+                                if (activeGameDownload.state === "paused") {
+                                  onResumeDownload(activeGameDownload.download_id);
+                                } else {
+                                  onPauseDownload(activeGameDownload.download_id);
+                                }
+                              }}
+                            >
+                              {activeGameDownload.state === "paused" ? (
+                                <Play size={16} strokeWidth={1.7} />
+                              ) : (
+                                <Pause size={16} strokeWidth={1.7} />
+                              )}
+                              <span>
+                                {activeGameDownload.state === "paused"
+                                  ? "Resume Download"
+                                  : "Pause Download"}
+                              </span>
+                            </button>
+                          ) : !activeGame.revoked ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="ps-context-item"
+                              onClick={() => {
+                                setMenuOpen(false);
+                                onDownloadGame(activeGame);
+                              }}
+                            >
+                              <ArrowDownToLine size={16} strokeWidth={1.7} />
+                              <span>Download</span>
+                            </button>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
+              </>
+            )}
+          </div>
+
+          {activeGame && (
+            <button
+              type="button"
+              className="ps-hub-peek"
+              onClick={() => onSetHubExpanded(true)}
+              aria-label="Open Game Hub"
+            >
+              <div className="ps-hub-peek-cards" aria-hidden="true">
+                <span className="ps-hub-peek-card" />
+                <span className="ps-hub-peek-card" />
+                <span className="ps-hub-peek-card wide" />
+              </div>
+              <span className="ps-hub-peek-hint">
+                <ChevronDown size={15} strokeWidth={1.8} />
+                <span>Game Hub</span>
+              </span>
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

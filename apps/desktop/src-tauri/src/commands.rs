@@ -809,6 +809,9 @@ pub async fn launch_game(
     let _ = state
         .store
         .add_playtime(&source_id, &game_id, 0, Utc::now());
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
 
     let app_handle = app.clone();
     let src_for_task = source_id.clone();

@@ -38,6 +38,51 @@ export function formatPlaytime(seconds: number): string {
   return `${hours} hr ${mins} min`;
 }
 
+export function formatHubPlaytime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return "Not played yet";
+  }
+  const totalMinutes = Math.floor(seconds / 60);
+  if (totalMinutes < 60) {
+    return `${Math.max(1, totalMinutes)} min`;
+  }
+  const hours = seconds / 3600;
+  return `${hours.toFixed(1)} hrs`;
+}
+
+export function formatRelativeDate(iso: string | null): string {
+  if (!iso) {
+    return "Never";
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  const diffMs = Date.now() - date.getTime();
+  if (diffMs < 0) {
+    return formatDateOnly(iso);
+  }
+  const diffMinutes = Math.floor(diffMs / 60000);
+  if (diffMinutes < 2) {
+    return "Just now";
+  }
+  if (diffMinutes < 60) {
+    return `${diffMinutes} min ago`;
+  }
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) {
+    return diffHours === 1 ? "1 hr ago" : `${diffHours} hrs ago`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) {
+    return "Yesterday";
+  }
+  if (diffDays < 7) {
+    return `${diffDays} days ago`;
+  }
+  return formatDateOnly(iso);
+}
+
 export function formatDateTime(iso: string | null): string {
   if (!iso) {
     return "Never";

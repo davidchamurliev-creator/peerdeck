@@ -1,0 +1,1026 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  ArrowDownToLine,
+  Award,
+  Battery,
+  BatteryCharging,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Gamepad2,
+  HardDrive,
+  RotateCcw,
+  ShoppingBag,
+  SlidersHorizontal,
+  Users,
+  X
+} from "lucide-react";
+import * as api from "../api/client";
+import type { GamepadStatus } from "../hooks/useGamepad";
+import type { UpdaterController } from "../hooks/useUpdater";
+import type {
+  CatalogEntryView,
+  DownloadView,
+  InstalledGameView,
+  LibraryFolderView,
+  PropertiesTab,
+  ScreenshotView,
+  SocialStateView,
+  SourceView,
+  TrophyTier,
+  UploadPeerView
+} from "../types/opendepot";
+import { formatBytes, formatDateTime, formatSpeed } from "../utils/format";
+import { connectSmartSource } from "../utils/sources";
+import type { LocalOverlayHandlers } from "./HomeView";
+import { SafeImage } from "./SafeImage";
+
+export const WELCOME_HUB_STORAGE_KEY = "peerdeck.welcomeHub.v1";
+
+export type WelcomeWidgetId =
+  | "storage"
+  | "friends"
+  | "trophies"
+  | "downloads"
+  | "media"
+  | "controller"
+  | "store";
+
+export type WelcomeBackdropMode = "obsidian" | "latest_game" | "minimal_mist";
+
+export interface WelcomeHubConfig {
+  order: WelcomeWidgetId[];
+  enabled: Record<WelcomeWidgetId, boolean>;
+  backdrop: WelcomeBackdropMode;
+}
+
+const ALL_WIDGET_IDS: WelcomeWidgetId[] = [
+  "storage",
+  "friends",
+  "trophies",
+  "downloads",
+  "media",
+  "controller",
+  "store"
+];
+
+const WIDGET_LABELS: Record<WelcomeWidgetId, string> = {
+  storage: "Storage",
+  friends: "Friends Online",
+  trophies: "Trophies",
+  downloads: "Downloads and Network",
+  media: "Media Gallery",
+  controller: "Controller and System",
+  store: "Quick Store and Sources"
+};
+
+const BACKDROP_OPTIONS: ReadonlyArray<{ id: WelcomeBackdropMode; label: string }> = [
+  { id: "obsidian", label: "Obsidian" },
+  { id: "latest_game", label: "Latest Game Art" },
+  { id: "minimal_mist", label: "Minimal Mist" }
+];
+
+export function createDefaultWelcomeHubConfig(sourcesCount: number): WelcomeHubConfig {
+  return {
+    order: [...ALL_WIDGET_IDS],
+    enabled: {
+      storage: true,
+      friends: true,
+      trophies: true,
+      downloads: true,
+      media: true,
+      controller: true,
+      store: sourcesCount <= 1
+    },
+    backdrop: "obsidian"
+  };
+}
+
+export function loadWelcomeHubConfig(sourcesCount: number): WelcomeHubConfig {
+  const fallback = createDefaultWelcomeHubConfig(sourcesCount);
+  if (typeof window === "undefined") {
+    return fallback;
+  }
+  try {
+    const raw = window.localStorage.getItem(WELCOME_HUB_STORAGE_KEY);
+    if (!raw) {
+      return fallback;
+    }
+    const parsed = JSON.parse(raw) as Partial<WelcomeHubConfig>;
+    const savedOrder = Array.isArray(parsed.order)
+      ? parsed.order.filter((id): id is WelcomeWidgetId =>
+          ALL_WIDGET_IDS.includes(id as WelcomeWidgetId)
+        )
+      : [];
+    const order: WelcomeWidgetId[] = [
+      ...savedOrder,
+      ...ALL_WIDGET_IDS.filter((id) => !savedOrder.includes(id))
+    ];
+    const enabled = { ...fallback.enabled };
+    if (parsed.enabled && typeof parsed.enabled === "object") {
+      for (const id of ALL_WIDGET_IDS) {
+        if (typeof parsed.enabled[id] === "boolean") {
+          enabled[id] = parsed.enabled[id];
+        }
+      }
+    }
+    const backdrop: WelcomeBackdropMode =
+      parsed.backdrop === "obsidian" ||
+      parsed.backdrop === "latest_game" ||
+      parsed.backdrop === "minimal_mist"
+        ? parsed.backdrop
+        : fallback.backdrop;
+    return { order, enabled, backdrop };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveWelcomeHubConfig(config: WelcomeHubConfig): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(WELCOME_HUB_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    return;
+  }
+}
+
+interface BatteryManagerLike {
+  level: number;
+  charging: boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+interface NavigatorWithBattery extends Navigator {
+  getBattery?: () => Promise<BatteryManagerLike>;
+}
+
+interface GalleryShot extends ScreenshotView {
+  gameTitle: string;
+  installedGame: InstalledGameView;
+}
+
+interface WelcomeHubPanelProps {
+  libraryFolders: LibraryFolderView[];
+  social: SocialStateView | null;
+  installedGames: InstalledGameView[];
+  downloads: DownloadView[];
+  uploadPeers: UploadPeerView[];
+  updater: UpdaterController;
+  gamepadStatus: GamepadStatus;
+  sources: SourceView[];
+  catalog: CatalogEntryView[];
+  catalogCount: number;
+  onBackdropChange: (mode: WelcomeBackdropMode) => void;
+  onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
+  onOpenStorageSettings: () => void;
+  onOpenFriends: () => void;
+  onOpenDownloads: () => void;
+  onOpenStore: () => void;
+  onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
+  onAddIroh: (code: string) => Promise<void>;
+  onAddHttps: (url: string) => Promise<void>;
+  onAddDht: (publicKey: string, salt?: string) => Promise<void>;
+  onNotify: (tone: "info" | "success" | "error", message: string) => void;
+}
+
+function cleanControllerName(raw: string | null): string {
+  if (!raw) {
+    return "Keyboard and Mouse";
+  }
+  const cleaned = raw.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned || raw;
+}
+
+export function WelcomeHubPanel({
+  libraryFolders,
+  social,
+  installedGames,
+  downloads,
+  uploadPeers,
+  updater,
+  gamepadStatus,
+  sources,
+  catalog,
+  catalogCount,
+  onBackdropChange,
+  onRegisterLocalOverlay,
+  onOpenStorageSettings,
+  onOpenFriends,
+  onOpenDownloads,
+  onOpenStore,
+  onOpenProperties,
+  onAddIroh,
+  onAddHttps,
+  onAddDht,
+  onNotify
+}: WelcomeHubPanelProps) {
+  const [config, setConfig] = useState<WelcomeHubConfig>(() =>
+    loadWelcomeHubConfig(sources.length)
+  );
+  const [editing, setEditing] = useState(false);
+  const [tierCounts, setTierCounts] = useState<Record<TrophyTier, number>>({
+    platinum: 0,
+    gold: 0,
+    silver: 0,
+    bronze: 0
+  });
+  const [recentShots, setRecentShots] = useState<GalleryShot[]>([]);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [battery, setBattery] = useState<{ percent: number; charging: boolean } | null>(
+    null
+  );
+  const [quickLink, setQuickLink] = useState("");
+  const [connecting, setConnecting] = useState(false);
+
+  const sortedInstalled = useMemo(() => {
+    return [...installedGames].sort((a, b) => {
+      const aTime = a.last_played_at ? Date.parse(a.last_played_at) : 0;
+      const bTime = b.last_played_at ? Date.parse(b.last_played_at) : 0;
+      const aValid = Number.isFinite(aTime) ? aTime : 0;
+      const bValid = Number.isFinite(bTime) ? bTime : 0;
+      if (aValid !== bValid) {
+        return bValid - aValid;
+      }
+      return a.title.localeCompare(b.title);
+    });
+  }, [installedGames]);
+
+  const topInstalledGame = sortedInstalled[0] ?? null;
+
+  useEffect(() => {
+    onBackdropChange(config.backdrop);
+  }, [config.backdrop, onBackdropChange]);
+
+  const updateConfig = (updaterFn: (prev: WelcomeHubConfig) => WelcomeHubConfig) => {
+    setConfig((prev) => {
+      const next = updaterFn(prev);
+      saveWelcomeHubConfig(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    let active = true;
+    const targets = sortedInstalled.filter((game) => (game.trophies_unlocked ?? 0) > 0);
+    if (targets.length === 0) {
+      setTierCounts({ platinum: 0, gold: 0, silver: 0, bronze: 0 });
+      return;
+    }
+    Promise.allSettled(
+      targets.map((game) => api.getGameTrophies(game.source_id, game.game_id))
+    ).then((results) => {
+      if (!active) {
+        return;
+      }
+      const next: Record<TrophyTier, number> = {
+        platinum: 0,
+        gold: 0,
+        silver: 0,
+        bronze: 0
+      };
+      for (const result of results) {
+        if (result.status !== "fulfilled") {
+          continue;
+        }
+        for (const trophy of result.value.trophies) {
+          if (trophy.unlocked) {
+            next[trophy.tier] += 1;
+          }
+        }
+      }
+      setTierCounts(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [sortedInstalled]);
+
+  useEffect(() => {
+    let active = true;
+    const targets = sortedInstalled.slice(0, 4);
+    if (targets.length === 0) {
+      setRecentShots([]);
+      return;
+    }
+    Promise.allSettled(
+      targets.map(async (game) => {
+        const shots = await api.listScreenshots(game.game_id);
+        return shots.map((shot): GalleryShot => ({
+          ...shot,
+          gameTitle: game.title,
+          installedGame: game
+        }));
+      })
+    ).then((results) => {
+      if (!active) {
+        return;
+      }
+      const combined: GalleryShot[] = [];
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          combined.push(...result.value);
+        }
+      }
+      combined.sort((a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at));
+      setRecentShots(combined.slice(0, 3));
+    });
+    return () => {
+      active = false;
+    };
+  }, [sortedInstalled]);
+
+  useEffect(() => {
+    const nav = navigator as NavigatorWithBattery;
+    if (typeof nav.getBattery !== "function") {
+      return;
+    }
+    let active = true;
+    let manager: BatteryManagerLike | null = null;
+    const sync = () => {
+      if (!active || !manager) {
+        return;
+      }
+      setBattery({
+        percent: Math.round(Math.min(1, Math.max(0, manager.level)) * 100),
+        charging: Boolean(manager.charging)
+      });
+    };
+    nav
+      .getBattery()
+      .then((bat) => {
+        if (!active) {
+          return;
+        }
+        manager = bat;
+        sync();
+        bat.addEventListener?.("levelchange", sync);
+        bat.addEventListener?.("chargingchange", sync);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      manager?.removeEventListener?.("levelchange", sync);
+      manager?.removeEventListener?.("chargingchange", sync);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (lightboxIndex === null) {
+      onRegisterLocalOverlay(null);
+      return;
+    }
+    onRegisterLocalOverlay({
+      dismiss: () => setLightboxIndex(null),
+      onPrev: () =>
+        setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1))),
+      onNext: () =>
+        setLightboxIndex((prev) =>
+          prev === null ? null : Math.min(recentShots.length - 1, prev + 1)
+        )
+    });
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLightboxIndex(null);
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        event.stopPropagation();
+        setLightboxIndex((prev) =>
+          prev === null ? null : Math.min(recentShots.length - 1, prev + 1)
+        );
+      } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      onRegisterLocalOverlay(null);
+    };
+  }, [lightboxIndex, recentShots.length, onRegisterLocalOverlay]);
+
+  const storageSummary = useMemo(() => {
+    const totalFree = libraryFolders.reduce((sum, f) => sum + f.free_bytes, 0);
+    const totalCapacity = libraryFolders.reduce((sum, f) => sum + f.total_bytes, 0);
+    return { totalFree, totalCapacity };
+  }, [libraryFolders]);
+
+  const onlineFriends = useMemo(() => {
+    const list = social?.friends ?? [];
+    return list.filter((f) => f.status === "playing" || f.status === "online");
+  }, [social]);
+
+  const trophyTotals = useMemo(() => {
+    let unlocked = 0;
+    let total = 0;
+    for (const game of installedGames) {
+      unlocked += game.trophies_unlocked ?? 0;
+      total += game.trophies_total ?? 0;
+    }
+    const percent = total > 0 ? Math.round((unlocked / total) * 100) : 0;
+    return { unlocked, total, percent };
+  }, [installedGames]);
+
+  const activeDownloads = useMemo(
+    () =>
+      downloads.filter(
+        (d) =>
+          d.state === "downloading" ||
+          d.state === "queued" ||
+          d.state === "verifying" ||
+          d.state === "paused"
+      ),
+    [downloads]
+  );
+
+  const seedingCount = useMemo(
+    () => downloads.filter((d) => d.state === "seeding").length,
+    [downloads]
+  );
+
+  const visibleWidgets = useMemo(
+    () => config.order.filter((id) => config.enabled[id]),
+    [config]
+  );
+
+  const moveWidget = (id: WelcomeWidgetId, direction: -1 | 1) => {
+    updateConfig((prev) => {
+      const idx = prev.order.indexOf(id);
+      if (idx < 0) {
+        return prev;
+      }
+      const nextIdx = idx + direction;
+      if (nextIdx < 0 || nextIdx >= prev.order.length) {
+        return prev;
+      }
+      const nextOrder = [...prev.order];
+      const [moved] = nextOrder.splice(idx, 1);
+      nextOrder.splice(nextIdx, 0, moved);
+      return { ...prev, order: nextOrder };
+    });
+  };
+
+  const toggleWidget = (id: WelcomeWidgetId) => {
+    updateConfig((prev) => ({
+      ...prev,
+      enabled: { ...prev.enabled, [id]: !prev.enabled[id] }
+    }));
+  };
+
+  const handleQuickConnect = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!quickLink.trim()) {
+      return;
+    }
+    setConnecting(true);
+    try {
+      await connectSmartSource(quickLink, {
+        onAddIroh,
+        onAddHttps,
+        onAddDht
+      });
+      setQuickLink("");
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Unable to connect source."
+      );
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const renderWidget = (id: WelcomeWidgetId) => {
+    if (id === "storage") {
+      return (
+        <div
+          key={id}
+          role="button"
+          tabIndex={0}
+          className="ps-welcome-card"
+          onClick={onOpenStorageSettings}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) {
+              return;
+            }
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onOpenStorageSettings();
+            }
+          }}
+        >
+          <div className="ps-welcome-card-head">
+            <HardDrive size={16} strokeWidth={1.7} />
+            <span>Storage</span>
+          </div>
+          <div className="ps-welcome-metric">
+            {libraryFolders.length > 0 ? `${formatBytes(storageSummary.totalFree)} free` : "No drives"}
+          </div>
+          <div className="ps-welcome-bars">
+            {libraryFolders.slice(0, 2).map((folder) => {
+              const total = Math.max(1, folder.total_bytes);
+              const peerPct = Math.min(100, (folder.peerdeck_bytes / total) * 100);
+              const otherPct = Math.min(100 - peerPct, (folder.other_bytes / total) * 100);
+              return (
+                <div key={folder.folder_id} className="ps-welcome-bar-item">
+                  <div className="ps-welcome-bar-meta">
+                    <span>{folder.label}</span>
+                    <span>{formatBytes(folder.free_bytes)} free</span>
+                  </div>
+                  <div className="ps-capacity-track" style={{ margin: "6px 0 0" }}>
+                    <span className="ps-capacity-peerdeck" style={{ width: `${peerPct}%` }} />
+                    <span className="ps-capacity-other" style={{ width: `${otherPct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    if (id === "friends") {
+      return (
+        <div
+          key={id}
+          role="button"
+          tabIndex={0}
+          className="ps-welcome-card"
+          onClick={onOpenFriends}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) {
+              return;
+            }
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onOpenFriends();
+            }
+          }}
+        >
+          <div className="ps-welcome-card-head">
+            <Users size={16} strokeWidth={1.7} />
+            <span>Friends Online</span>
+          </div>
+          <div className="ps-welcome-metric">
+            {onlineFriends.length} {onlineFriends.length === 1 ? "friend" : "friends"} online
+          </div>
+          {onlineFriends.length === 0 ? (
+            <div className="ps-welcome-sub">No friends online right now</div>
+          ) : (
+            <div className="ps-welcome-list">
+              {onlineFriends.slice(0, 3).map((friend) => (
+                <div key={friend.node_id} className="ps-welcome-friend-row">
+                  <span className="ps-welcome-avatar">
+                    {friend.display_name.slice(0, 1).toUpperCase()}
+                  </span>
+                  <div className="ps-welcome-friend-text">
+                    <span className="ps-welcome-friend-name">{friend.display_name}</span>
+                    <span className="ps-welcome-friend-status">
+                      {friend.current_game ? `Playing ${friend.current_game}` : "Online"}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (id === "trophies") {
+      const canOpenTrophies = topInstalledGame !== null;
+      return (
+        <div
+          key={id}
+          role={canOpenTrophies ? "button" : undefined}
+          tabIndex={canOpenTrophies ? 0 : undefined}
+          className={`ps-welcome-card ${canOpenTrophies ? "" : "static"}`}
+          onClick={
+            canOpenTrophies
+              ? () => onOpenProperties(topInstalledGame, "trophies")
+              : undefined
+          }
+          onKeyDown={
+            canOpenTrophies
+              ? (e) => {
+                  if (e.target !== e.currentTarget) {
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenProperties(topInstalledGame, "trophies");
+                  }
+                }
+              : undefined
+          }
+        >
+          <div className="ps-welcome-card-head">
+            <Award size={16} strokeWidth={1.7} />
+            <span>Trophies</span>
+          </div>
+          <div className="ps-welcome-metric">
+            {trophyTotals.unlocked} / {trophyTotals.total}
+          </div>
+          <div className="ps-progress-track">
+            <div
+              className="ps-progress-fill"
+              style={{ width: `${trophyTotals.percent}%` }}
+            />
+          </div>
+          <div className="ps-welcome-tiers">
+            <span className="ps-trophy-platinum">P {tierCounts.platinum}</span>
+            <span className="ps-trophy-gold">G {tierCounts.gold}</span>
+            <span className="ps-trophy-silver">S {tierCounts.silver}</span>
+            <span className="ps-trophy-bronze">B {tierCounts.bronze}</span>
+            <span className="ps-welcome-sub" style={{ marginLeft: "auto" }}>
+              {trophyTotals.percent}%
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    if (id === "downloads") {
+      const lead = activeDownloads[0] ?? null;
+      return (
+        <div
+          key={id}
+          role="button"
+          tabIndex={0}
+          className="ps-welcome-card"
+          onClick={onOpenDownloads}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) {
+              return;
+            }
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onOpenDownloads();
+            }
+          }}
+        >
+          <div className="ps-welcome-card-head">
+            <ArrowDownToLine size={16} strokeWidth={1.7} />
+            <span>Downloads and Network</span>
+          </div>
+          {lead ? (
+            <>
+              <div className="ps-welcome-metric-sm">{lead.title}</div>
+              <div className="ps-progress-track">
+                <div
+                  className="ps-progress-fill"
+                  style={{ width: `${Math.min(100, Math.max(2, lead.progress_percent))}%` }}
+                />
+              </div>
+              <div className="ps-welcome-sub">
+                {Math.round(lead.progress_percent)}%, {formatSpeed(lead.download_speed_bps)}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="ps-welcome-metric">All clear</div>
+              <div className="ps-welcome-sub">
+                {seedingCount} seeding, {uploadPeers.length}{" "}
+                {uploadPeers.length === 1 ? "peer" : "peers"} connected
+              </div>
+            </>
+          )}
+          {updater.status === "available" && (
+            <div className="ps-welcome-update-note">
+              Update {updater.availableVersion ?? "ready"} available
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (id === "media") {
+      const canOpenMedia = topInstalledGame !== null;
+      return (
+        <div
+          key={id}
+          role={canOpenMedia ? "button" : undefined}
+          tabIndex={canOpenMedia ? 0 : undefined}
+          className={`ps-welcome-card ${canOpenMedia ? "" : "static"}`}
+          onClick={
+            canOpenMedia
+              ? () => onOpenProperties(topInstalledGame, "screenshots")
+              : undefined
+          }
+          onKeyDown={
+            canOpenMedia
+              ? (e) => {
+                  if (e.target !== e.currentTarget) {
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onOpenProperties(topInstalledGame, "screenshots");
+                  }
+                }
+              : undefined
+          }
+        >
+          <div className="ps-welcome-card-head">
+            <Camera size={16} strokeWidth={1.7} />
+            <span>Media Gallery</span>
+          </div>
+          {recentShots.length === 0 ? (
+            <div className="ps-welcome-sub">No captures yet</div>
+          ) : (
+            <div className="ps-welcome-media-strip">
+              {recentShots.map((shot, idx) => (
+                <button
+                  key={shot.screenshot_id}
+                  type="button"
+                  className="ps-welcome-media-thumb"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setLightboxIndex(idx);
+                  }}
+                  title={shot.caption || shot.gameTitle}
+                >
+                  <SafeImage
+                    src={shot.preview_url}
+                    alt={shot.caption || shot.gameTitle}
+                    className="ps-tile-art"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (id === "controller") {
+      return (
+        <div key={id} className="ps-welcome-card static">
+          <div className="ps-welcome-card-head">
+            <Gamepad2 size={16} strokeWidth={1.7} />
+            <span>Controller and System</span>
+          </div>
+          <div className="ps-welcome-metric-sm">
+            {gamepadStatus.connected
+              ? cleanControllerName(gamepadStatus.name)
+              : "Keyboard and Mouse"}
+          </div>
+          <div className="ps-welcome-system-row">
+            <span className="ps-welcome-sub">
+              {gamepadStatus.connected ? "Controller ready" : "Connect DualSense or Xbox pad"}
+            </span>
+            {battery && (
+              <span className="ps-welcome-battery">
+                {battery.charging ? (
+                  <BatteryCharging size={15} strokeWidth={1.7} />
+                ) : (
+                  <Battery size={15} strokeWidth={1.7} />
+                )}
+                <span>{battery.percent}%</span>
+              </span>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={id}
+        role="button"
+        tabIndex={0}
+        className="ps-welcome-card"
+        onClick={onOpenStore}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) {
+            return;
+          }
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpenStore();
+          }
+        }}
+      >
+        <div className="ps-welcome-card-head">
+          <ShoppingBag size={16} strokeWidth={1.7} />
+          <span>Quick Store and Sources</span>
+        </div>
+        <div className="ps-welcome-sub">
+          {catalogCount} {catalogCount === 1 ? "game" : "games"}, {sources.length}{" "}
+          {sources.length === 1 ? "source" : "sources"}
+          {catalog[0] ? `, latest ${catalog[0].title}` : ""}
+        </div>
+        <form
+          className="ps-welcome-connect-form"
+          onSubmit={handleQuickConnect}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
+          <input
+            className="ps-welcome-connect-input"
+            value={quickLink}
+            onChange={(e) => setQuickLink(e.target.value)}
+            placeholder="Paste link or friend code..."
+            aria-label="Paste source link or friend code"
+          />
+          <button
+            type="submit"
+            className="ps-btn ps-btn-primary ps-btn-sm"
+            disabled={connecting || !quickLink.trim()}
+          >
+            {connecting ? "..." : "Add"}
+          </button>
+        </form>
+      </div>
+    );
+  };
+
+  const lightboxShot =
+    lightboxIndex !== null ? recentShots[lightboxIndex] ?? null : null;
+
+  return (
+    <div className="ps-welcome-hub">
+      <div className="ps-welcome-header">
+        <div>
+          <h1 className="ps-welcome-title">
+            {social?.display_name ? `Welcome, ${social.display_name}` : "Welcome"}
+          </h1>
+        </div>
+        <button
+          type="button"
+          className={`ps-welcome-edit-btn ${editing ? "active" : ""}`}
+          onClick={() => setEditing((prev) => !prev)}
+        >
+          <SlidersHorizontal size={15} strokeWidth={1.7} />
+          <span>{editing ? "Done" : "Edit Widgets"}</span>
+        </button>
+      </div>
+
+      {editing && (
+        <div className="ps-welcome-editor">
+          <div className="ps-welcome-editor-row">
+            <span className="ps-welcome-editor-label">Backdrop</span>
+            <div className="ps-welcome-pill-group">
+              {BACKDROP_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className={`ps-welcome-pill ${config.backdrop === option.id ? "active" : ""}`}
+                  onClick={() =>
+                    updateConfig((prev) => ({ ...prev, backdrop: option.id }))
+                  }
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="ps-btn ps-btn-ghost ps-btn-sm"
+              style={{ marginLeft: "auto" }}
+              onClick={() => {
+                const defaults = createDefaultWelcomeHubConfig(sources.length);
+                saveWelcomeHubConfig(defaults);
+                setConfig(defaults);
+              }}
+            >
+              <RotateCcw size={14} strokeWidth={1.7} />
+              <span>Reset</span>
+            </button>
+          </div>
+
+          <div className="ps-welcome-editor-list">
+            {config.order.map((id, idx) => (
+              <div key={id} className="ps-welcome-editor-chip">
+                <button
+                  type="button"
+                  className="ps-welcome-order-btn"
+                  disabled={idx === 0}
+                  onClick={() => moveWidget(id, -1)}
+                  aria-label={`Move ${WIDGET_LABELS[id]} left`}
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <span className="ps-welcome-editor-name">{WIDGET_LABELS[id]}</span>
+                <button
+                  type="button"
+                  className={`ps-switch ${config.enabled[id] ? "on" : ""}`}
+                  role="switch"
+                  aria-checked={config.enabled[id]}
+                  aria-label={`Toggle ${WIDGET_LABELS[id]}`}
+                  onClick={() => toggleWidget(id)}
+                />
+                <button
+                  type="button"
+                  className="ps-welcome-order-btn"
+                  disabled={idx === config.order.length - 1}
+                  onClick={() => moveWidget(id, 1)}
+                  aria-label={`Move ${WIDGET_LABELS[id]} right`}
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {visibleWidgets.length === 0 ? (
+        <div className="ps-welcome-empty">
+          <span>All widgets hidden. Select Edit Widgets to add cards back.</span>
+        </div>
+      ) : (
+        <div className="ps-welcome-grid">
+          {visibleWidgets.map((id) => renderWidget(id))}
+        </div>
+      )}
+
+      {lightboxShot && (
+        <div
+          className="ps-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Screenshot preview"
+          onClick={() => setLightboxIndex(null)}
+        >
+          <img
+            src={lightboxShot.preview_url}
+            alt={lightboxShot.caption || lightboxShot.gameTitle}
+            onClick={(e) => e.stopPropagation()}
+          />
+          <div className="ps-lightbox-bar" onClick={(e) => e.stopPropagation()}>
+            <div className="ps-lightbox-meta">
+              <strong>{lightboxShot.caption || lightboxShot.gameTitle}</strong>
+              <span>
+                {lightboxShot.gameTitle}, {formatDateTime(lightboxShot.captured_at)}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {recentShots.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className="ps-icon-btn"
+                    disabled={lightboxIndex === 0}
+                    onClick={() =>
+                      setLightboxIndex((prev) =>
+                        prev === null ? null : Math.max(0, prev - 1)
+                      )
+                    }
+                    aria-label="Previous screenshot"
+                  >
+                    <ChevronLeft size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ps-icon-btn"
+                    disabled={lightboxIndex === recentShots.length - 1}
+                    onClick={() =>
+                      setLightboxIndex((prev) =>
+                        prev === null
+                          ? null
+                          : Math.min(recentShots.length - 1, prev + 1)
+                      )
+                    }
+                    aria-label="Next screenshot"
+                  >
+                    <ChevronRight size={16} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="ps-btn ps-btn-sm"
+                onClick={() => {
+                  const target = lightboxShot.installedGame;
+                  setLightboxIndex(null);
+                  onOpenProperties(target, "screenshots");
+                }}
+              >
+                Open Gallery
+              </button>
+              <button
+                type="button"
+                className="ps-icon-btn"
+                onClick={() => setLightboxIndex(null)}
+                aria-label="Close preview"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
