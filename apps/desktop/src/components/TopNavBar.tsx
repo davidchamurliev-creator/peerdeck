@@ -1,242 +1,164 @@
-import { useEffect, useState } from "react";
-import {
-  Activity,
-  FolderPlus,
-  Gamepad2,
-  HardDrive,
-  Library,
-  Maximize2,
-  Minimize2,
-  Search,
-  Settings,
-  ShoppingBag,
-  Users,
-  X
-} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowDownToLine, Search, Settings, Users, X } from "lucide-react";
 import type { NavSection } from "../types/opendepot";
-import { formatSpeed } from "../utils/format";
 
 interface TopNavBarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
+  searchOpen: boolean;
   searchQuery: string;
+  onToggleSearch: () => void;
   onChangeSearch: (query: string) => void;
-  onOpenAddGame: () => void;
-  controlCenterOpen: boolean;
-  onToggleControlCenter: () => void;
+  downloadsOpen: boolean;
+  onToggleDownloads: () => void;
+  hasDownloadsIndicator: boolean;
+  friendsOpen: boolean;
+  onOpenFriends: () => void;
+  settingsOpen: boolean;
   onOpenSettings: () => void;
-  activeDownloadCount: number;
-  totalDownloadBps: number;
-  hasUpdateAvailable: boolean;
-  libraryCount: number;
-  friendsOnlineCount: number;
-  gamepadConnected: boolean;
 }
 
-function formatClock(now: Date): string {
-  const hours = String(now.getHours()).padStart(2, "0");
-  const minutes = String(now.getMinutes()).padStart(2, "0");
-  return `${hours}:${minutes}`;
+function formatClock(date: Date): string {
+  return new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).format(date);
 }
 
 export function TopNavBar({
   activeSection,
   onSelectSection,
+  searchOpen,
   searchQuery,
+  onToggleSearch,
   onChangeSearch,
-  onOpenAddGame,
-  controlCenterOpen,
-  onToggleControlCenter,
-  onOpenSettings,
-  activeDownloadCount,
-  totalDownloadBps,
-  hasUpdateAvailable,
-  libraryCount,
-  friendsOnlineCount,
-  gamepadConnected
+  downloadsOpen,
+  onToggleDownloads,
+  hasDownloadsIndicator,
+  friendsOpen,
+  onOpenFriends,
+  settingsOpen,
+  onOpenSettings
 }: TopNavBarProps) {
-  const [clock, setClock] = useState(() => formatClock(new Date()));
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [clockText, setClockText] = useState(() => formatClock(new Date()));
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      setClock(formatClock(new Date()));
+      setClockText(formatClock(new Date()));
     }, 15000);
     return () => window.clearInterval(id);
   }, []);
 
   useEffect(() => {
-    const handleFs = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener("fullscreenchange", handleFs);
-    return () => document.removeEventListener("fullscreenchange", handleFs);
-  }, []);
-
-  const toggleFullscreen = async () => {
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else {
-        await document.documentElement.requestFullscreen();
-      }
-    } catch {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+    if (searchOpen) {
+      window.setTimeout(() => {
+        searchInputRef.current?.focus();
+      }, 20);
     }
-  };
-
-  const tabs: Array<{
-    id: NavSection;
-    label: string;
-    icon: typeof Library;
-    count?: number;
-  }> = [
-    { id: "library", label: "Library", icon: Library, count: libraryCount },
-    { id: "store", label: "Store", icon: ShoppingBag },
-    { id: "storage", label: "Storage", icon: HardDrive },
-    { id: "friends", label: "Friends", icon: Users, count: friendsOnlineCount }
-  ];
+  }, [searchOpen]);
 
   return (
-    <header className="ps-topbar">
-      <div className="ps-topbar-left">
-        <div className="ps-brand">
-          <div className="ps-brand-mark">
-            <Gamepad2 size={18} />
-          </div>
-          <span>Peerdeck</span>
-        </div>
-
-        <nav className="ps-nav-tabs" aria-label="Primary navigation">
-          {tabs.map((tab) => {
-            const Icon = tab.icon;
-            const active = activeSection === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                className={`ps-nav-tab ${active ? "active" : ""}`}
-                onClick={() => onSelectSection(tab.id)}
-              >
-                <Icon size={17} />
-                <span>{tab.label}</span>
-                {typeof tab.count === "number" && tab.count > 0 && (
-                  <span className="ps-nav-count">{tab.count}</span>
-                )}
-              </button>
-            );
-          })}
+    <>
+      <header className="ps-topbar">
+        <nav className="ps-topbar-tabs" aria-label="Primary navigation">
+          <button
+            type="button"
+            className={`ps-topbar-tab ${activeSection === "games" ? "active" : ""}`}
+            onClick={() => onSelectSection("games")}
+          >
+            Games
+          </button>
+          <button
+            type="button"
+            className={`ps-topbar-tab ${activeSection === "host" ? "active" : ""}`}
+            onClick={() => onSelectSection("host")}
+          >
+            Host
+          </button>
         </nav>
-      </div>
 
-      <div className="ps-topbar-right">
-        {searchOpen || searchQuery.length > 0 ? (
-          <div className="ps-search-box">
-            <Search size={15} color="#8fa3bf" />
+        <div className="ps-topbar-right">
+          <button
+            type="button"
+            className={`ps-topbar-icon-btn ${searchOpen || searchQuery.trim() ? "active" : ""}`}
+            onClick={onToggleSearch}
+            aria-label="Search games"
+            title="Search"
+          >
+            <Search size={19} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-topbar-icon-btn ${downloadsOpen ? "active" : ""}`}
+            onClick={onToggleDownloads}
+            aria-label="Downloads"
+            title="Downloads"
+          >
+            <ArrowDownToLine size={19} strokeWidth={1.75} />
+            {hasDownloadsIndicator && <span className="ps-topbar-dot" aria-hidden="true" />}
+          </button>
+
+          <button
+            type="button"
+            className={`ps-topbar-icon-btn ${friendsOpen ? "active" : ""}`}
+            onClick={onOpenFriends}
+            aria-label="Friends"
+            title="Friends"
+          >
+            <Users size={19} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-topbar-icon-btn ${settingsOpen ? "active" : ""}`}
+            onClick={onOpenSettings}
+            aria-label="Settings"
+            title="Settings"
+          >
+            <Settings size={19} strokeWidth={1.75} />
+          </button>
+
+          <span className="ps-topbar-clock" aria-label="Current time">
+            {clockText}
+          </span>
+        </div>
+      </header>
+
+      {searchOpen && (
+        <div className="ps-search-bar-overlay">
+          <div className="ps-search-bar-box" role="search">
+            <Search size={17} strokeWidth={1.75} color="rgba(255,255,255,0.52)" />
             <input
-              type="text"
+              ref={searchInputRef}
+              className="ps-search-bar-input"
               value={searchQuery}
               onChange={(event) => onChangeSearch(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault();
-                  onChangeSearch("");
-                  setSearchOpen(false);
+                  onToggleSearch();
                 }
               }}
-              placeholder="Search games or genres"
-              autoFocus
+              placeholder="Search games..."
+              aria-label="Search games"
             />
-            <button
-              type="button"
-              className="ps-icon-btn"
-              style={{ width: 24, height: 24, border: "none", background: "transparent" }}
-              onClick={() => {
-                onChangeSearch("");
-                setSearchOpen(false);
-              }}
-              aria-label="Close search"
-            >
-              <X size={14} />
-            </button>
+            {searchQuery && (
+              <button
+                type="button"
+                className="ps-topbar-icon-btn"
+                style={{ width: 28, height: 28 }}
+                onClick={() => onChangeSearch("")}
+                aria-label="Clear search"
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
-        ) : (
-          <button
-            type="button"
-            className="ps-icon-btn"
-            onClick={() => setSearchOpen(true)}
-            aria-label="Search games"
-            title="Search games"
-          >
-            <Search size={17} />
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="ps-btn ps-btn-cyan ps-btn-sm"
-          style={{ height: 38, padding: "0 15px" }}
-          onClick={onOpenAddGame}
-        >
-          <FolderPlus size={16} />
-          <span>Add / Scan</span>
-        </button>
-
-        <button
-          type="button"
-          className={`ps-control-pill ${controlCenterOpen ? "active" : ""}`}
-          onClick={onToggleControlCenter}
-          aria-label="Open Control Center"
-        >
-          <Activity size={16} />
-          <span>
-            {activeDownloadCount > 0
-              ? `${activeDownloadCount} active`
-              : "Control Center"}
-          </span>
-          {totalDownloadBps > 0 && (
-            <span style={{ color: "#38bdf8", fontVariantNumeric: "tabular-nums" }}>
-              {formatSpeed(totalDownloadBps)}
-            </span>
-          )}
-          {hasUpdateAvailable && (
-            <span className="ps-update-dot" title="Update ready" />
-          )}
-        </button>
-
-        {gamepadConnected && (
-          <span
-            className="ps-icon-btn glow"
-            title="Controller connected"
-            aria-label="Controller connected"
-          >
-            <Gamepad2 size={17} />
-          </span>
-        )}
-
-        <button
-          type="button"
-          className="ps-icon-btn"
-          onClick={onOpenSettings}
-          aria-label="Open Settings"
-          title="Settings"
-        >
-          <Settings size={17} />
-        </button>
-
-        <button
-          type="button"
-          className="ps-icon-btn"
-          onClick={toggleFullscreen}
-          aria-label="Toggle Fullscreen"
-          title="Toggle Fullscreen"
-        >
-          {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-        </button>
-
-        <span className="ps-clock">{clock}</span>
-      </div>
-    </header>
+        </div>
+      )}
+    </>
   );
 }

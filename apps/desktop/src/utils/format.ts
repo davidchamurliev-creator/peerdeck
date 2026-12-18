@@ -93,14 +93,12 @@ export function formatConnectionLabel(type?: ConnectionType): string {
 }
 
 const COVER_PALETTES: ReadonlyArray<readonly [string, string, string]> = [
-  ["#0a2240", "#124b7a", "#38bdf8"],
-  ["#161b4f", "#2f338f", "#818cf8"],
-  ["#063b36", "#0e6b63", "#2dd4bf"],
-  ["#2a0f4d", "#5b21a8", "#c084fc"],
-  ["#3a190a", "#8c3513", "#fb923c"],
-  ["#0f2454", "#1d4ed8", "#60a5fa"],
-  ["#3b1228", "#881337", "#fb7185"],
-  ["#102e26", "#166534", "#4ade80"]
+  ["#171920", "#262a35", "#d4d8e2"],
+  ["#181a1f", "#2b2f38", "#cfd4de"],
+  ["#15171c", "#232730", "#dcdfe6"],
+  ["#1b1c22", "#2d3039", "#c8cdd8"],
+  ["#16181e", "#252932", "#d8dce6"],
+  ["#191b21", "#2a2e38", "#d0d5df"]
 ];
 
 export function getCoverGradient(seed: string): {
@@ -114,7 +112,7 @@ export function getCoverGradient(seed: string): {
     hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
   }
   const palette = COVER_PALETTES[hash % COVER_PALETTES.length];
-  const angle = 130 + (hash % 35);
+  const angle = 135 + (hash % 30);
   const words = seed
     .replace(/[^a-zA-Z0-9\s]/g, " ")
     .trim()
@@ -126,8 +124,8 @@ export function getCoverGradient(seed: string): {
       : seed.slice(0, 2).toUpperCase();
 
   return {
-    background: `linear-gradient(${angle}deg, ${palette[0]} 0%, ${palette[1]} 58%, ${palette[2]} 145%)`,
-    heroBackground: `radial-gradient(circle at 72% 24%, ${palette[2]}44 0%, ${palette[1]}66 36%, ${palette[0]}dd 72%, #050914 100%)`,
+    background: `linear-gradient(${angle}deg, ${palette[0]} 0%, ${palette[1]} 100%)`,
+    heroBackground: `linear-gradient(135deg, ${palette[1]} 0%, ${palette[0]} 55%, #0a0b0e 100%)`,
     accent: palette[2],
     monogram
   };
@@ -143,33 +141,28 @@ export function buildDemoArtworkSvg(
 ): string {
   const width = wide ? 1280 : 600;
   const height = wide ? 720 : 840;
-  const escapedTitle = title.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const escapedSub = subtitle.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const escapedTitle = title
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const escapedSub = subtitle
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
       <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
         <stop offset="0%" stop-color="${primary}" />
-        <stop offset="55%" stop-color="${secondary}" />
-        <stop offset="100%" stop-color="#050914" />
+        <stop offset="60%" stop-color="${secondary}" />
+        <stop offset="100%" stop-color="#0a0b0e" />
       </linearGradient>
-      <radialGradient id="orb" cx="72%" cy="28%" r="55%">
-        <stop offset="0%" stop-color="${accent}" stop-opacity="0.72" />
-        <stop offset="55%" stop-color="${secondary}" stop-opacity="0.18" />
-        <stop offset="100%" stop-color="#050914" stop-opacity="0" />
-      </radialGradient>
-      <radialGradient id="orb2" cx="22%" cy="76%" r="48%">
-        <stop offset="0%" stop-color="${accent}" stop-opacity="0.35" />
-        <stop offset="100%" stop-color="#050914" stop-opacity="0" />
-      </radialGradient>
     </defs>
     <rect width="${width}" height="${height}" fill="url(#bg)" />
-    <rect width="${width}" height="${height}" fill="url(#orb)" />
-    <rect width="${width}" height="${height}" fill="url(#orb2)" />
-    <circle cx="${Math.round(width * 0.75)}" cy="${Math.round(height * 0.3)}" r="${Math.round(height * 0.28)}" fill="none" stroke="${accent}" stroke-opacity="0.22" stroke-width="2" />
-    <circle cx="${Math.round(width * 0.75)}" cy="${Math.round(height * 0.3)}" r="${Math.round(height * 0.42)}" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5" />
-    <path d="M0 ${Math.round(height * 0.76)} Q ${Math.round(width * 0.45)} ${Math.round(height * 0.62)} ${width} ${Math.round(height * 0.78)} L ${width} ${height} L 0 ${height} Z" fill="#050914" fill-opacity="0.58" />
-    <text x="${Math.round(width * 0.08)}" y="${Math.round(height * (wide ? 0.84 : 0.82))}" fill="#ffffff" fill-opacity="0.92" font-family="system-ui, -apple-system, sans-serif" font-size="${wide ? 54 : 44}" font-weight="800" letter-spacing="-1">${escapedTitle}</text>
-    <text x="${Math.round(width * 0.08)}" y="${Math.round(height * (wide ? 0.91 : 0.88))}" fill="${accent}" fill-opacity="0.92" font-family="system-ui, -apple-system, sans-serif" font-size="${wide ? 22 : 18}" font-weight="600" letter-spacing="3">${escapedSub.toUpperCase()}</text>
+    <circle cx="${Math.round(width * 0.74)}" cy="${Math.round(height * 0.32)}" r="${Math.round(height * 0.26)}" fill="none" stroke="${accent}" stroke-opacity="0.18" stroke-width="2" />
+    <circle cx="${Math.round(width * 0.74)}" cy="${Math.round(height * 0.32)}" r="${Math.round(height * 0.4)}" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1.5" />
+    <path d="M0 ${Math.round(height * 0.75)} Q ${Math.round(width * 0.45)} ${Math.round(height * 0.62)} ${width} ${Math.round(height * 0.78)} L ${width} ${height} L 0 ${height} Z" fill="#0a0b0e" fill-opacity="0.62" />
+    <text x="${Math.round(width * 0.08)}" y="${Math.round(height * (wide ? 0.84 : 0.82))}" fill="#ffffff" fill-opacity="0.92" font-family="system-ui, -apple-system, sans-serif" font-size="${wide ? 54 : 44}" font-weight="300" letter-spacing="-1">${escapedTitle}</text>
+    <text x="${Math.round(width * 0.08)}" y="${Math.round(height * (wide ? 0.91 : 0.88))}" fill="${accent}" fill-opacity="0.72" font-family="system-ui, -apple-system, sans-serif" font-size="${wide ? 20 : 16}" font-weight="400" letter-spacing="3">${escapedSub.toUpperCase()}</text>
   </svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }

@@ -74,7 +74,7 @@ function renderInlineMarkdown(text: string): ReactNode[] {
 function renderSafeMarkdown(markdown: string): ReactNode {
   const trimmed = markdown.trim();
   if (!trimmed) {
-    return <div style={{ color: "#8fa3bf" }}>No notes written yet.</div>;
+    return <div style={{ color: "var(--ps-text-muted)" }}>No notes written yet.</div>;
   }
   const lines = trimmed.split(/\r?\n/);
   const blocks: ReactNode[] = [];
@@ -199,50 +199,54 @@ export function GamePropertiesModal({
     const handleLightboxEsc = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         setLightboxShot(null);
       }
     };
-    window.addEventListener("keydown", handleLightboxEsc);
-    return () => window.removeEventListener("keydown", handleLightboxEsc);
+    window.addEventListener("keydown", handleLightboxEsc, true);
+    return () => window.removeEventListener("keydown", handleLightboxEsc, true);
   }, [lightboxShot]);
 
-  const loadAllForGame = useCallback(async (target: InstalledGameView) => {
-    const reqId = loadRequestId.current + 1;
-    loadRequestId.current = reqId;
-    setLoading(true);
-    try {
-      const [loadedProps, loadedBackups, loadedTrophies, loadedShots, loadedMods] =
-        await Promise.all([
-          api.getGameProperties(target.source_id, target.game_id),
-          api.listSaveBackups(target.game_id).catch(() => []),
-          api.getGameTrophies(target.source_id, target.game_id).catch(() => null),
-          api.listScreenshots(target.game_id).catch(() => []),
-          api.listGameMods(target.source_id, target.game_id).catch(() => [])
-        ]);
-      if (loadRequestId.current !== reqId) {
-        return;
+  const loadAllForGame = useCallback(
+    async (target: InstalledGameView) => {
+      const reqId = loadRequestId.current + 1;
+      loadRequestId.current = reqId;
+      setLoading(true);
+      try {
+        const [loadedProps, loadedBackups, loadedTrophies, loadedShots, loadedMods] =
+          await Promise.all([
+            api.getGameProperties(target.source_id, target.game_id),
+            api.listSaveBackups(target.game_id).catch(() => []),
+            api.getGameTrophies(target.source_id, target.game_id).catch(() => null),
+            api.listScreenshots(target.game_id).catch(() => []),
+            api.listGameMods(target.source_id, target.game_id).catch(() => [])
+          ]);
+        if (loadRequestId.current !== reqId) {
+          return;
+        }
+        setProps(loadedProps);
+        setCollectionsInput((loadedProps.collections ?? []).join(", "));
+        setArtQuery(loadedProps.title);
+        setBackups(loadedBackups);
+        setTrophies(loadedTrophies);
+        setScreenshots(loadedShots);
+        setMods(loadedMods);
+      } catch (error) {
+        if (loadRequestId.current !== reqId) {
+          return;
+        }
+        onNotify(
+          "error",
+          error instanceof Error ? error.message : "Failed to load game properties."
+        );
+      } finally {
+        if (loadRequestId.current === reqId) {
+          setLoading(false);
+        }
       }
-      setProps(loadedProps);
-      setCollectionsInput((loadedProps.collections ?? []).join(", "));
-      setArtQuery(loadedProps.title);
-      setBackups(loadedBackups);
-      setTrophies(loadedTrophies);
-      setScreenshots(loadedShots);
-      setMods(loadedMods);
-    } catch (error) {
-      if (loadRequestId.current !== reqId) {
-        return;
-      }
-      onNotify(
-        "error",
-        error instanceof Error ? error.message : "Failed to load game properties."
-      );
-    } finally {
-      if (loadRequestId.current === reqId) {
-        setLoading(false);
-      }
-    }
-  }, [onNotify]);
+    },
+    [onNotify]
+  );
 
   useEffect(() => {
     if (game) {
@@ -307,7 +311,7 @@ export function GamePropertiesModal({
       await api.unshareLocalGame(props.game_id);
       setProps({ ...props, is_local_share: false });
       await onUpdated();
-      onNotify("info", `${props.title} is no longer shared with friends.`);
+      onNotify("info", `${props.title} is no longer shared.`);
     } catch (error) {
       onNotify(
         "error",
@@ -386,7 +390,7 @@ export function GamePropertiesModal({
           : prev
       );
       await onUpdated();
-      onNotify("success", `Auto-fetched ${top.provider} artwork for ${q}.`);
+      onNotify("success", `Updated artwork for ${q}.`);
     } catch (error) {
       onNotify(
         "error",
@@ -483,7 +487,7 @@ export function GamePropertiesModal({
       }
       const created = await api.importScreenshot(game.game_id, file);
       setScreenshots((prev) => [created, ...prev]);
-      onNotify("success", "Screenshot imported to Media Gallery.");
+      onNotify("success", "Screenshot imported.");
     } catch (error) {
       onNotify(
         "error",
@@ -560,12 +564,7 @@ export function GamePropertiesModal({
       >
         <div className="ps-modal-header">
           <div>
-            <h2 style={{ margin: 0, fontSize: 21, fontWeight: 800 }}>
-              {game.title}
-            </h2>
-            <div style={{ fontSize: 12.5, color: "#8fa3bf", marginTop: 3 }}>
-              Launch configuration, artwork, P2P saves, trophies, media, mods, and notes
-            </div>
+            <h2 className="ps-modal-title">{game.title}</h2>
           </div>
           <button
             type="button"
@@ -577,29 +576,27 @@ export function GamePropertiesModal({
           </button>
         </div>
 
-        <div style={{ padding: "12px 24px 0" }}>
-          <div className="ps-tabs-bar">
-            {tabs.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`ps-tab-btn ${tab === item.id ? "active" : ""}`}
-                  onClick={() => setTab(item.id)}
-                >
-                  <Icon size={14} />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
+        <div className="ps-tabs-bar">
+          {tabs.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`ps-tab-btn ${tab === item.id ? "active" : ""}`}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon size={14} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="ps-modal-body">
           {loading || !props ? (
-            <div style={{ padding: 40, textAlign: "center", color: "#8fa3bf" }}>
-              Loading game properties...
+            <div style={{ padding: 40, textAlign: "center", color: "var(--ps-text-secondary)" }}>
+              Loading properties...
             </div>
           ) : (
             <>
@@ -667,9 +664,9 @@ export function GamePropertiesModal({
                     </div>
                   </div>
 
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignItems: "end" }}>
                     <div className="ps-field">
-                      <label className="ps-label">Compatibility / Proton (Linux)</label>
+                      <label className="ps-label">Compatibility / Proton</label>
                       <select
                         className="ps-select"
                         value={props.proton_version ?? "Native"}
@@ -684,16 +681,14 @@ export function GamePropertiesModal({
                         ))}
                       </select>
                     </div>
-                    <div className="ps-toggle-row" style={{ alignSelf: "end" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 42, padding: "0 4px" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <Star
                           size={16}
-                          color={props.favorite ? "#fbbf24" : "#8fa3bf"}
-                          fill={props.favorite ? "#fbbf24" : "none"}
+                          color={props.favorite ? "#ffffff" : "rgba(255,255,255,0.45)"}
+                          fill={props.favorite ? "#ffffff" : "none"}
                         />
-                        <span style={{ fontWeight: 700, fontSize: 13.5 }}>
-                          Favorite Game
-                        </span>
+                        <span style={{ fontSize: 14, fontWeight: 400 }}>Favorite</span>
                       </div>
                       <button
                         type="button"
@@ -707,22 +702,11 @@ export function GamePropertiesModal({
                   </div>
 
                   {props.is_local_share && (
-                    <div
-                      className="ps-glass-card"
-                      style={{
-                        padding: 16,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12
-                      }}
-                    >
+                    <div className="ps-surface-block" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                       <div>
-                        <div style={{ fontWeight: 700, fontSize: 14.5 }}>
-                          Local Shared Release
-                        </div>
-                        <div style={{ fontSize: 12.5, color: "#8fa3bf", marginTop: 2 }}>
-                          Edits above update your local catalog. Stop sharing at any time without deleting game files.
+                        <div style={{ fontWeight: 500, fontSize: 14.5 }}>Shared from this PC</div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          Stop sharing at any time without deleting local files.
                         </div>
                       </div>
                       <button
@@ -730,7 +714,7 @@ export function GamePropertiesModal({
                         className="ps-btn ps-btn-danger ps-btn-sm"
                         onClick={handleUnshareLocal}
                       >
-                        Unshare Game
+                        Unshare
                       </button>
                     </div>
                   )}
@@ -738,18 +722,16 @@ export function GamePropertiesModal({
               )}
 
               {tab === "artwork" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
                   <div style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 16 }}>
-                    <div className="ps-glass-card" style={{ padding: 10 }}>
-                      <div className="ps-label" style={{ marginBottom: 8 }}>
-                        Cover Poster
-                      </div>
+                    <div>
+                      <div className="ps-label" style={{ marginBottom: 8 }}>Cover</div>
                       <div
                         style={{
-                          height: 210,
-                          borderRadius: 12,
+                          height: 196,
+                          borderRadius: 14,
                           overflow: "hidden",
-                          background: "rgba(255,255,255,0.05)",
+                          background: "var(--ps-tile-bg)",
                           display: "grid",
                           placeItems: "center"
                         }}
@@ -759,7 +741,7 @@ export function GamePropertiesModal({
                           alt="Cover preview"
                           style={{ width: "100%", height: "100%", objectFit: "cover" }}
                           fallback={
-                            <span style={{ fontSize: 12, color: "#8fa3bf" }}>
+                            <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
                               No Cover
                             </span>
                           }
@@ -767,16 +749,14 @@ export function GamePropertiesModal({
                       </div>
                     </div>
 
-                    <div className="ps-glass-card" style={{ padding: 10 }}>
-                      <div className="ps-label" style={{ marginBottom: 8 }}>
-                        Full-Bleed Hero Backdrop
-                      </div>
+                    <div>
+                      <div className="ps-label" style={{ marginBottom: 8 }}>Hero Backdrop</div>
                       <div
                         style={{
-                          height: 210,
-                          borderRadius: 12,
+                          height: 196,
+                          borderRadius: 14,
                           overflow: "hidden",
-                          background: "rgba(255,255,255,0.05)",
+                          background: "var(--ps-tile-bg)",
                           display: "grid",
                           placeItems: "center"
                         }}
@@ -786,7 +766,7 @@ export function GamePropertiesModal({
                           alt="Hero preview"
                           style={{ width: "100%", height: "100%", objectFit: "cover" }}
                           fallback={
-                            <span style={{ fontSize: 12, color: "#8fa3bf" }}>
+                            <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
                               No Hero Art
                             </span>
                           }
@@ -803,9 +783,7 @@ export function GamePropertiesModal({
                       onClick={handleAutoFetchArt}
                     >
                       <Sparkles size={14} />
-                      <span>
-                        {autoFetchingArt ? "Auto-Fetching..." : "Auto-Fetch Best Match"}
-                      </span>
+                      <span>{autoFetchingArt ? "Fetching..." : "Auto-Fetch"}</span>
                     </button>
                     <input
                       className="ps-input"
@@ -822,12 +800,12 @@ export function GamePropertiesModal({
                     />
                     <button
                       type="button"
-                      className="ps-btn ps-btn-cyan"
+                      className="ps-btn"
                       disabled={searchingArt}
                       onClick={handleSearchArt}
                     >
                       <Search size={14} />
-                      <span>{searchingArt ? "Searching..." : "Search Artwork"}</span>
+                      <span>{searchingArt ? "Searching..." : "Search"}</span>
                     </button>
                     <button
                       type="button"
@@ -835,7 +813,7 @@ export function GamePropertiesModal({
                       onClick={() => handleUploadCustomArt("cover")}
                     >
                       <Upload size={14} />
-                      <span>Upload Custom Cover</span>
+                      <span>Cover</span>
                     </button>
                     <button
                       type="button"
@@ -843,7 +821,7 @@ export function GamePropertiesModal({
                       onClick={() => handleUploadCustomArt("hero")}
                     >
                       <ImagePlus size={14} />
-                      <span>Upload Custom Hero</span>
+                      <span>Hero</span>
                     </button>
                   </div>
 
@@ -861,30 +839,22 @@ export function GamePropertiesModal({
                             <SafeImage
                               src={cand.cover_url}
                               alt={cand.title}
-                              style={{ width: "100%", height: 155, objectFit: "cover", display: "block" }}
+                              style={{ width: "100%", height: 150, objectFit: "cover", display: "block" }}
                               fallback={
                                 <div
-                                  style={{
-                                    width: "100%",
-                                    height: 155,
-                                    background: gradient.background,
-                                    display: "grid",
-                                    placeItems: "center",
-                                    fontSize: 28,
-                                    fontWeight: 900,
-                                    color: "rgba(255,255,255,0.85)"
-                                  }}
+                                  className="ps-tile-monogram"
+                                  style={{ height: 150, background: gradient.background }}
                                 >
                                   {gradient.monogram}
                                 </div>
                               }
                             />
                             <div style={{ padding: "8px 10px" }}>
-                              <div style={{ fontSize: 12, fontWeight: 700, color: "#ffffff" }}>
+                              <div style={{ fontSize: 12, fontWeight: 500, color: "#ffffff" }}>
                                 {cand.provider}
                               </div>
-                              <div style={{ fontSize: 11, color: "#8fa3bf" }}>
-                                Click to apply Cover and Hero
+                              <div style={{ fontSize: 11, color: "var(--ps-text-muted)" }}>
+                                Apply cover and hero
                               </div>
                             </div>
                           </button>
@@ -896,7 +866,7 @@ export function GamePropertiesModal({
               )}
 
               {tab === "saves" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
                   <div className="ps-field">
                     <label className="ps-label">Save Folder Path</label>
                     <div style={{ display: "flex", gap: 8 }}>
@@ -910,155 +880,126 @@ export function GamePropertiesModal({
                       />
                       <button
                         type="button"
-                        className="ps-btn ps-btn-cyan"
+                        className="ps-btn ps-btn-primary"
                         disabled={syncingSaves}
                         onClick={handleSyncSaves}
                       >
                         <CloudUpload size={15} />
-                        <span>{syncingSaves ? "Syncing..." : "Sync Saves Now"}</span>
+                        <span>{syncingSaves ? "Syncing..." : "Sync Saves"}</span>
                       </button>
                     </div>
                   </div>
 
                   {saveConflict && (
-                    <div
-                      className="ps-glass-card"
-                      style={{
-                        borderColor: "rgba(251, 191, 36, 0.55)",
-                        background: "rgba(120, 53, 15, 0.28)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 14
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                        <AlertTriangle size={20} color="#fbbf24" />
+                    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                      <div className="ps-alert-warn">
+                        <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
                         <div>
-                          <div style={{ fontWeight: 800, fontSize: 15 }}>
-                            Save Conflict Detected
-                          </div>
-                          <div style={{ fontSize: 12.5, color: "#fde68a" }}>
-                            Choose which save snapshot to keep. The other version is safely archived in Rolling Backups.
+                          <div style={{ fontWeight: 500, fontSize: 14.5 }}>Save Conflict Detected</div>
+                          <div style={{ fontSize: 12.5, opacity: 0.88, marginTop: 2 }}>
+                            Choose which save snapshot to keep. The other version is archived in backups.
                           </div>
                         </div>
                       </div>
 
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-                        <div className="ps-glass-card" style={{ padding: 14 }}>
+                        <div className="ps-surface-block">
                           <div className="ps-label">This PC (Local)</div>
-                          <div style={{ fontWeight: 700, marginTop: 6 }}>
+                          <div style={{ fontWeight: 500, marginTop: 6 }}>
                             {formatDateTime(saveConflict.local_updated_at)}
                           </div>
-                          <div style={{ fontSize: 12.5, color: "#8fa3bf", margin: "4px 0 12px" }}>
-                            Size: {formatBytes(saveConflict.local_size_bytes)}
+                          <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
+                            {formatBytes(saveConflict.local_size_bytes)}
                           </div>
                           <button
                             type="button"
                             className="ps-btn ps-btn-primary ps-btn-sm"
                             onClick={() => handleResolveConflict("local")}
                           >
-                            Keep Local Save
+                            Keep Local
                           </button>
                         </div>
 
-                        <div className="ps-glass-card" style={{ padding: 14 }}>
+                        <div className="ps-surface-block">
                           <div className="ps-label">{saveConflict.remote_device_name}</div>
-                          <div style={{ fontWeight: 700, marginTop: 6 }}>
+                          <div style={{ fontWeight: 500, marginTop: 6 }}>
                             {formatDateTime(saveConflict.remote_updated_at)}
                           </div>
-                          <div style={{ fontSize: 12.5, color: "#8fa3bf", margin: "4px 0 12px" }}>
-                            Size: {formatBytes(saveConflict.remote_size_bytes)}
+                          <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
+                            {formatBytes(saveConflict.remote_size_bytes)}
                           </div>
                           <button
                             type="button"
-                            className="ps-btn ps-btn-cyan ps-btn-sm"
+                            className="ps-btn ps-btn-sm"
                             onClick={() => handleResolveConflict("remote")}
                           >
-                            Use Remote Save
+                            Use Remote
                           </button>
                         </div>
                       </div>
                     </div>
                   )}
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div className="ps-label">
-                      Rolling Backups (Up to 5 Snapshots)
+                  <div>
+                    <div className="ps-label" style={{ marginBottom: 8 }}>
+                      Rolling Backups
                     </div>
                     {backups.length === 0 ? (
-                      <div className="ps-glass-card" style={{ padding: 16, fontSize: 13, color: "#8fa3bf" }}>
-                        No save backups captured yet. Click Sync Saves Now to create your first snapshot.
+                      <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
+                        No save backups captured yet.
                       </div>
                     ) : (
-                      backups.map((bak) => (
-                        <div
-                          key={bak.backup_id}
-                          className="ps-glass-card"
-                          style={{
-                            padding: 14,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 12
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontWeight: 700, fontSize: 14 }}>
-                              {formatDateTime(bak.created_at)}
+                      <div className="ps-row-list">
+                        {backups.map((bak) => (
+                          <div key={bak.backup_id} className="ps-row-item">
+                            <div>
+                              <div style={{ fontWeight: 500, fontSize: 14 }}>
+                                {formatDateTime(bak.created_at)}
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                                {bak.device_name}, {bak.file_count} files, {formatBytes(bak.size_bytes)}
+                              </div>
                             </div>
-                            <div style={{ fontSize: 12, color: "#8fa3bf", marginTop: 2 }}>
-                              {bak.device_name}, {bak.file_count} files, {formatBytes(bak.size_bytes)}
-                            </div>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-sm"
+                              onClick={() => handleRestoreBackup(bak.backup_id)}
+                            >
+                              <RotateCcw size={13} />
+                              <span>Restore</span>
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            className="ps-btn ps-btn-sm"
-                            onClick={() => handleRestoreBackup(bak.backup_id)}
-                          >
-                            <RotateCcw size={13} />
-                            <span>Restore</span>
-                          </button>
-                        </div>
-                      ))
+                        ))}
+                      </div>
                     )}
                   </div>
                 </div>
               )}
 
               {tab === "trophies" && !trophies && (
-                <div className="ps-glass-card" style={{ padding: 20, fontSize: 13.5, color: "#8fa3bf" }}>
+                <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "12px 0" }}>
                   No trophy definitions available for this title yet.
                 </div>
               )}
 
               {tab === "trophies" && trophies && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                  <div
-                    className="ps-glass-card"
-                    style={{
-                      padding: 16,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      flexWrap: "wrap",
-                      gap: 12
-                    }}
-                  >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
                     <div>
-                      <div style={{ fontSize: 18, fontWeight: 800 }}>
-                        {trophies.unlocked_count} / {trophies.total_count} Trophies Unlocked
+                      <div style={{ fontSize: 18, fontWeight: 400 }}>
+                        {trophies.unlocked_count} / {trophies.total_count} Trophies
                       </div>
-                      <div style={{ fontSize: 12.5, color: "#8fa3bf", marginTop: 2 }}>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                         {Math.round(
                           (trophies.unlocked_count / Math.max(1, trophies.total_count)) * 100
                         )}
-                        % Completion
+                        % complete
                       </div>
                     </div>
                     {trophies.trophies[0] && (
                       <button
                         type="button"
-                        className="ps-btn ps-btn-cyan ps-btn-sm"
+                        className="ps-btn ps-btn-sm"
                         onClick={() =>
                           onTriggerTrophyToast(
                             game.title,
@@ -1066,13 +1007,13 @@ export function GamePropertiesModal({
                           )
                         }
                       >
-                        <Sparkles size={14} />
-                        <span>Preview Trophy Toast</span>
+                        <Sparkles size={13} />
+                        <span>Preview Toast</span>
                       </button>
                     )}
                   </div>
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="ps-row-list">
                     {trophies.trophies.map((trophy) => {
                       const pct = Math.min(
                         100,
@@ -1084,51 +1025,42 @@ export function GamePropertiesModal({
                       return (
                         <div
                           key={trophy.trophy_id}
-                          className="ps-glass-card"
-                          style={{
-                            padding: 14,
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 14,
-                            opacity: trophy.unlocked ? 1 : 0.72
-                          }}
+                          className="ps-row-item"
+                          style={{ opacity: trophy.unlocked ? 1 : 0.65 }}
                         >
-                          <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
-                            <Award size={22} />
-                          </div>
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                              <span style={{ fontWeight: 700, fontSize: 14.5 }}>
-                                {trophy.title}
-                              </span>
-                              <span className="ps-pill" style={{ fontSize: 11, textTransform: "capitalize" }}>
-                                {trophy.tier}
-                              </span>
-                              <span style={{ fontSize: 11.5, color: "#8fa3bf" }}>
-                                {trophy.rarity_percent}% rarity
-                              </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 14, flex: 1, minWidth: 0 }}>
+                            <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
+                              <Award size={20} />
                             </div>
-                            <div style={{ fontSize: 12.5, color: "#cbd5e1", marginTop: 3 }}>
-                              {trophy.description}
-                            </div>
-                            {!trophy.unlocked && trophy.progress_target > 1 && (
-                              <div style={{ marginTop: 8 }}>
-                                <div className="ps-progress-track">
-                                  <div
-                                    className="ps-progress-fill"
-                                    style={{ width: `${pct}%` }}
-                                  />
-                                </div>
-                                <div style={{ fontSize: 11, color: "#8fa3bf", marginTop: 3 }}>
-                                  {trophy.progress_current} / {trophy.progress_target}
-                                </div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <span style={{ fontWeight: 500, fontSize: 14.5 }}>
+                                  {trophy.title}
+                                </span>
+                                <span style={{ fontSize: 12, color: "var(--ps-text-muted)", textTransform: "capitalize" }}>
+                                  {trophy.tier}, {trophy.rarity_percent}%
+                                </span>
                               </div>
-                            )}
+                              <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 3 }}>
+                                {trophy.description}
+                              </div>
+                              {!trophy.unlocked && trophy.progress_target > 1 && (
+                                <div style={{ marginTop: 8, maxWidth: 260 }}>
+                                  <div className="ps-progress-track">
+                                    <div
+                                      className="ps-progress-fill"
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--ps-text-muted)", marginTop: 3 }}>
+                                    {trophy.progress_current} / {trophy.progress_target}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 12, color: trophy.unlocked ? "#a7f3d0" : "#8fa3bf", textAlign: "right" }}>
-                            {trophy.unlocked
-                              ? formatDateTime(trophy.unlocked_at)
-                              : "Locked"}
+                          <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", textAlign: "right", flexShrink: 0 }}>
+                            {trophy.unlocked ? formatDateTime(trophy.unlocked_at) : "Locked"}
                           </div>
                         </div>
                       );
@@ -1140,12 +1072,10 @@ export function GamePropertiesModal({
               {tab === "screenshots" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span className="ps-label">
-                      Media Gallery ({screenshots.length} captures)
-                    </span>
+                    <span className="ps-label">Media Gallery ({screenshots.length})</span>
                     <button
                       type="button"
-                      className="ps-btn ps-btn-cyan ps-btn-sm"
+                      className="ps-btn ps-btn-primary ps-btn-sm"
                       onClick={handleImportScreenshot}
                     >
                       <Upload size={14} />
@@ -1154,22 +1084,19 @@ export function GamePropertiesModal({
                   </div>
 
                   {screenshots.length === 0 ? (
-                    <div className="ps-glass-card" style={{ padding: 20, fontSize: 13.5, color: "#8fa3bf" }}>
-                      No screenshots captured yet. Import an image to build your gallery.
+                    <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
+                      No screenshots captured yet.
                     </div>
                   ) : (
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))",
-                        gap: 14
-                      }}
-                    >
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(230px, 1fr))", gap: 14 }}>
                       {screenshots.map((shot) => (
                         <div
                           key={shot.screenshot_id}
-                          className="ps-glass-card"
-                          style={{ padding: 0, overflow: "hidden" }}
+                          style={{
+                            borderRadius: 12,
+                            overflow: "hidden",
+                            background: "rgba(255,255,255,0.045)"
+                          }}
                         >
                           <button
                             type="button"
@@ -1177,7 +1104,7 @@ export function GamePropertiesModal({
                               border: "none",
                               padding: 0,
                               width: "100%",
-                              height: 150,
+                              height: 145,
                               cursor: "pointer",
                               display: "block",
                               background: "transparent"
@@ -1195,8 +1122,7 @@ export function GamePropertiesModal({
                                     height: "100%",
                                     display: "grid",
                                     placeItems: "center",
-                                    background: "rgba(255,255,255,0.05)",
-                                    color: "#8fa3bf",
+                                    color: "var(--ps-text-muted)",
                                     fontSize: 12
                                   }}
                                 >
@@ -1205,34 +1131,18 @@ export function GamePropertiesModal({
                               }
                             />
                           </button>
-                          <div
-                            style={{
-                              padding: "10px 12px",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8
-                            }}
-                          >
+                          <div style={{ padding: "10px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                             <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{
-                                  fontSize: 13,
-                                  fontWeight: 700,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap"
-                                }}
-                              >
+                              <div style={{ fontSize: 13, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 {shot.caption}
                               </div>
-                              <div style={{ fontSize: 11.5, color: "#8fa3bf" }}>
+                              <div style={{ fontSize: 11.5, color: "var(--ps-text-muted)" }}>
                                 {shot.width}x{shot.height}, {formatBytes(shot.size_bytes)}
                               </div>
                             </div>
                             <button
                               type="button"
-                              className="ps-btn ps-btn-danger ps-btn-sm"
+                              className="ps-btn ps-btn-ghost ps-btn-sm"
                               onClick={() => handleDeleteScreenshot(shot.screenshot_id)}
                               aria-label="Delete screenshot"
                             >
@@ -1247,76 +1157,57 @@ export function GamePropertiesModal({
               )}
 
               {tab === "mods" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div className="ps-label">Installed Manifest Mods ({mods.length})</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="ps-label">Manifest Mods ({mods.length})</div>
                   {mods.length === 0 ? (
-                    <div className="ps-glass-card" style={{ padding: 18, fontSize: 13.5, color: "#8fa3bf" }}>
-                      No mods published in this game's manifest yet.
+                    <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
+                      No mods published for this title yet.
                     </div>
                   ) : (
-                    mods.map((mod) => (
-                      <div
-                        key={mod.mod_id}
-                        className="ps-glass-card"
-                        style={{
-                          padding: 15,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 14
-                        }}
-                      >
-                        <div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span style={{ fontWeight: 700, fontSize: 14.5 }}>
-                              {mod.name}
-                            </span>
-                            <span className="ps-pill">v{mod.version}</span>
-                            <span style={{ fontSize: 12, color: "#8fa3bf" }}>
-                              by {mod.author}
-                            </span>
+                    <div className="ps-row-list">
+                      {mods.map((mod) => (
+                        <div key={mod.mod_id} className="ps-row-item">
+                          <div>
+                            <div style={{ fontWeight: 500, fontSize: 14.5 }}>
+                              {mod.name}{" "}
+                              <span style={{ fontWeight: 400, fontSize: 12.5, color: "var(--ps-text-muted)" }}>
+                                v{mod.version}, by {mod.author}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 3 }}>
+                              {mod.description}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "var(--ps-text-muted)", marginTop: 3 }}>
+                              {formatBytes(mod.size_bytes)}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 12.5, color: "#cbd5e1", marginTop: 4 }}>
-                            {mod.description}
-                          </div>
-                          <div style={{ fontSize: 11.5, color: "#8fa3bf", marginTop: 4 }}>
-                            {formatBytes(mod.size_bytes)}
-                          </div>
+                          <button
+                            type="button"
+                            className={`ps-switch ${mod.enabled ? "on" : ""}`}
+                            onClick={() => handleToggleMod(mod)}
+                            aria-label={`Toggle ${mod.name}`}
+                          />
                         </div>
-                        <button
-                          type="button"
-                          className={`ps-switch ${mod.enabled ? "on" : ""}`}
-                          onClick={() => handleToggleMod(mod)}
-                          aria-label={`Toggle ${mod.name}`}
-                        />
-                      </div>
-                    ))
+                      ))}
+                    </div>
                   )}
                 </div>
               )}
 
               {tab === "notes" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      flexWrap: "wrap"
-                    }}
-                  >
-                    <div className="ps-tabs-bar">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", gap: 8 }}>
                       <button
                         type="button"
-                        className={`ps-tab-btn ${!notesPreview ? "active" : ""}`}
+                        className={`ps-btn ps-btn-sm ${!notesPreview ? "ps-btn-primary" : ""}`}
                         onClick={() => setNotesPreview(false)}
                       >
-                        Edit Markdown
+                        Edit
                       </button>
                       <button
                         type="button"
-                        className={`ps-tab-btn ${notesPreview ? "active" : ""}`}
+                        className={`ps-btn ps-btn-sm ${notesPreview ? "ps-btn-primary" : ""}`}
                         onClick={() => setNotesPreview(true)}
                       >
                         Preview
@@ -1325,19 +1216,17 @@ export function GamePropertiesModal({
 
                     <button
                       type="button"
-                      className={`ps-btn ps-btn-sm ${isPinned ? "ps-btn-cyan" : ""}`}
+                      className={`ps-btn ps-btn-sm ${isPinned ? "ps-btn-primary" : ""}`}
                       onClick={() => onTogglePinNotes(game, props.notes)}
                     >
-                      <Pin size={14} />
-                      <span>
-                        {isPinned ? "Unpin Floating Notes" : "Pin Floating Notes"}
-                      </span>
+                      <Pin size={13} />
+                      <span>{isPinned ? "Unpin Notes" : "Pin Floating Notes"}</span>
                     </button>
                   </div>
 
                   {notesPreview ? (
                     <div
-                      className="ps-glass-card selectable"
+                      className="ps-surface-block ps-selectable"
                       style={{ minHeight: 220, lineHeight: 1.65, fontSize: 14 }}
                     >
                       {renderSafeMarkdown(props.notes)}
@@ -1360,7 +1249,7 @@ export function GamePropertiesModal({
         </div>
 
         <div className="ps-modal-footer">
-          <button type="button" className="ps-btn" onClick={onClose}>
+          <button type="button" className="ps-btn ps-btn-ghost" onClick={onClose}>
             Close
           </button>
           {(tab === "general" || tab === "saves" || tab === "notes") && (
@@ -1391,17 +1280,17 @@ export function GamePropertiesModal({
             onClick={(event) => event.stopPropagation()}
             fallback={
               <div
-                className="ps-glass-card"
+                className="ps-surface-block"
                 onClick={(event) => event.stopPropagation()}
-                style={{ padding: 32, color: "#8fa3bf" }}
+                style={{ padding: 32, color: "var(--ps-text-secondary)" }}
               >
                 Unable to load full-resolution screenshot.
               </div>
             }
           />
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <span style={{ fontWeight: 700, fontSize: 15 }}>{lightboxShot.caption}</span>
-            <span style={{ fontSize: 13, color: "#8fa3bf" }}>
+            <span style={{ fontWeight: 500, fontSize: 15 }}>{lightboxShot.caption}</span>
+            <span style={{ fontSize: 13, color: "var(--ps-text-secondary)" }}>
               {lightboxShot.width}x{lightboxShot.height}, {formatDateTime(lightboxShot.captured_at)}
             </span>
             <button
@@ -1409,7 +1298,7 @@ export function GamePropertiesModal({
               className="ps-btn ps-btn-sm"
               onClick={() => setLightboxShot(null)}
             >
-              Close Lightbox
+              Close
             </button>
           </div>
         </div>

@@ -2,19 +2,27 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import * as api from "./api/client";
 import { AddGameModal } from "./components/AddGameModal";
-import { ControlCenterDrawer } from "./components/ControlCenterDrawer";
+import { AllGamesView } from "./components/AllGamesView";
+import { DownloadsDrawer } from "./components/DownloadsDrawer";
 import { FloatingNotesWidget } from "./components/FloatingNotesWidget";
-import { FriendsView } from "./components/FriendsView";
+import { FriendsModal } from "./components/FriendsModal";
 import { GameDetailModal } from "./components/GameDetailModal";
 import { GamePropertiesModal } from "./components/GamePropertiesModal";
+import {
+  buildHomeTiles,
+  buildUnifiedGames,
+  HomeView,
+  LIBRARY_TILE_ID,
+  STORE_TILE_ID,
+  type UnifiedGameItem
+} from "./components/HomeView";
+import { HostView } from "./components/HostView";
 import {
   InstallDialog,
   type InstallDialogTarget
 } from "./components/InstallDialog";
-import { getInstalledKey, LibraryView } from "./components/LibraryView";
 import { SafeImage } from "./components/SafeImage";
-import { SettingsView } from "./components/SettingsView";
-import { StorageView } from "./components/StorageView";
+import { SettingsModal } from "./components/SettingsModal";
 import { StoreView } from "./components/StoreView";
 import { TopNavBar } from "./components/TopNavBar";
 import {
@@ -33,6 +41,7 @@ import type {
   LibraryFolderView,
   NavSection,
   PropertiesTab,
+  SettingsSection,
   ShareInfo,
   SocialStateView,
   SourceView,
@@ -73,12 +82,12 @@ const DEFAULT_DAEMON: DaemonStatus = {
   dht_nodes: 0
 };
 
-const NAV_ORDER: NavSection[] = ["library", "store", "storage", "friends"];
-
 export function App() {
-  const [section, setSection] = useState<NavSection>("library");
+  const [section, setSection] = useState<NavSection>("games");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedLibraryKey, setSelectedLibraryKey] = useState<string | null>(null);
+  const [selectedTileId, setSelectedTileId] = useState<string>(STORE_TILE_ID);
+  const [selectionInitialized, setSelectionInitialized] = useState(false);
 
   const [sources, setSources] = useState<SourceView[]>([]);
   const [catalog, setCatalog] = useState<CatalogEntryView[]>([]);
@@ -93,10 +102,15 @@ export function App() {
   const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
 
-  const [addGameOpen, setAddGameOpen] = useState(false);
-  const [controlCenterOpen, setControlCenterOpen] = useState(false);
-  const [sourcesDrawerOpen, setSourcesDrawerOpen] = useState(false);
+  const [storeOpen, setStoreOpen] = useState(false);
+  const [allGamesOpen, setAllGamesOpen] = useState(false);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [friendsOpen, setFriendsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsSection>("storage");
+  const [addGameOpen, setAddGameOpen] = useState(false);
+  const [addGameInitialTab, setAddGameInitialTab] = useState<"single" | "bulk">("single");
   const [detailGame, setDetailGame] = useState<GameDetailView | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [installTarget, setInstallTarget] = useState<InstallDialogTarget | null>(null);
@@ -238,7 +252,7 @@ export function App() {
   }, [showTrophyToast]);
 
   useEffect(() => {
-    if (!controlCenterOpen) {
+    if (section !== "host") {
       return;
     }
     const loadPeers = () => {
@@ -250,17 +264,37 @@ export function App() {
     loadPeers();
     const id = window.setInterval(loadPeers, 4000);
     return () => window.clearInterval(id);
-  }, [controlCenterOpen]);
+  }, [section]);
 
-  const activeHeroGame = useMemo(() => {
-    if (installedGames.length === 0) {
-      return null;
+  const unifiedGames = useMemo(
+    () => buildUnifiedGames(installedGames, catalog, searchQuery),
+    [installedGames, catalog, searchQuery]
+  );
+
+  const allUnifiedGames = useMemo(
+    () => buildUnifiedGames(installedGames, catalog, ""),
+    [installedGames, catalog]
+  );
+
+  const homeTiles = useMemo(() => buildHomeTiles(unifiedGames), [unifiedGames]);
+
+  useEffect(() => {
+    if (!selectionInitialized && (unifiedGames.length > 0 || sources.length > 0)) {
+      setSelectedTileId(unifiedGames[0]?.key ?? STORE_TILE_ID);
+      setSelectionInitialized(true);
+      return;
     }
-    return (
-      installedGames.find((g) => getInstalledKey(g) === selectedLibraryKey) ??
-      installedGames[0]
-    );
-  }, [installedGames, selectedLibraryKey]);
+    if (!homeTiles.some((tile) => tile.id === selectedTileId)) {
+      setSelectedTileId(unifiedGames[0]?.key ?? STORE_TILE_ID);
+    }
+  }, [homeTiles, selectedTileId, selectionInitialized, unifiedGames, sources.length]);
+
+  const activeTile = useMemo(
+    () => homeTiles.find((tile) => tile.id === selectedTileId) ?? homeTiles[0],
+    [homeTiles, selectedTileId]
+  );
+
+  const activeHeroGame = activeTile?.kind === "game" ? activeTile.game : null;
 
   const openGameDetail = useCallback(
     async (sourceId: string, gameId: string) => {
@@ -280,23 +314,55 @@ export function App() {
     [pushToast]
   );
 
-  const handleGamesAdded = useCallback(
-    async (entries: CatalogEntryView[]) => {
-      await refreshAll();
-      setSection("library");
-      if (entries.length === 1) {
+  const handleConfirmInstall = useCallback(
+    async (
+      sourceId: string,
+      gameId: string,
+      folderId: string | null
+    ): Promise<boolean> => {
+      try {
+        const dl = await api.installGame(sourceId, gameId, folderId);
+        setDownloads(await api.listDownloads());
+        setDetailGame(null);
+        pushToast("success", `Downloading ${dl.title}`);
+        return true;
+      } catch (error) {
         pushToast(
-          "success",
-          `${entries[0].title} added to Library and ready to share.`
+          "error",
+          error instanceof Error ? error.message : "Download failed."
         );
-      } else if (entries.length > 1) {
-        pushToast(
-          "success",
-          `Imported ${entries.length} games to your Library.`
-        );
+        return false;
       }
     },
-    [refreshAll, pushToast]
+    [pushToast]
+  );
+
+  const handleRequestDownload = useCallback(
+    async (target: InstallDialogTarget) => {
+      if (libraryFolders.length <= 1) {
+        await handleConfirmInstall(
+          target.sourceId,
+          target.gameId,
+          libraryFolders[0]?.folder_id ?? null
+        );
+      } else {
+        setInstallTarget(target);
+      }
+    },
+    [libraryFolders, handleConfirmInstall]
+  );
+
+  const handleDownloadUnified = useCallback(
+    async (game: UnifiedGameItem) => {
+      await handleRequestDownload({
+        sourceId: game.sourceId,
+        gameId: game.gameId,
+        title: game.title,
+        version: game.version,
+        sizeBytes: game.sizeBytes
+      });
+    },
+    [handleRequestDownload]
   );
 
   const handleLaunch = useCallback(
@@ -319,25 +385,47 @@ export function App() {
     [pushToast]
   );
 
-  const handleConfirmInstall = useCallback(
-    async (
-      sourceId: string,
-      gameId: string,
-      folderId: string | null
-    ): Promise<boolean> => {
+  const handlePauseDownload = useCallback(
+    async (downloadId: string) => {
       try {
-        const dl = await api.installGame(sourceId, gameId, folderId);
+        await api.pauseDownload(downloadId);
         setDownloads(await api.listDownloads());
-        setDetailGame(null);
-        setControlCenterOpen(true);
-        pushToast("success", `Started downloading ${dl.title} v${dl.version}.`);
-        return true;
       } catch (error) {
         pushToast(
           "error",
-          error instanceof Error ? error.message : "Installation failed."
+          error instanceof Error ? error.message : "Unable to pause transfer."
         );
-        return false;
+      }
+    },
+    [pushToast]
+  );
+
+  const handleResumeDownload = useCallback(
+    async (downloadId: string) => {
+      try {
+        await api.resumeDownload(downloadId);
+        setDownloads(await api.listDownloads());
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Unable to resume transfer."
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleCancelDownload = useCallback(
+    async (downloadId: string) => {
+      try {
+        await api.cancelDownload(downloadId);
+        setDownloads(await api.listDownloads());
+        pushToast("info", "Transfer removed.");
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Unable to cancel transfer."
+        );
       }
     },
     [pushToast]
@@ -362,7 +450,7 @@ export function App() {
     async (game: InstalledGameView) => {
       try {
         await api.openGameFolder(game.source_id, game.game_id);
-        pushToast("info", `Opened folder ${game.install_path}`);
+        pushToast("info", `Opened ${game.install_path}`);
       } catch (error) {
         pushToast(
           "error",
@@ -373,24 +461,48 @@ export function App() {
     [pushToast]
   );
 
-  const handleQuickSyncSaves = useCallback(
-    async (game: InstalledGameView) => {
+  const handleUninstallGame = useCallback(
+    async (sourceId: string, gameId: string) => {
       try {
-        const result = await api.syncGameSaves(game.source_id, game.game_id);
-        if (result.status === "conflict") {
-          setPropertiesTarget({ game, tab: "saves" });
-          pushToast("info", result.message);
-        } else {
-          pushToast(result.status === "error" ? "error" : "success", result.message);
-        }
+        await api.uninstallGame(sourceId, gameId);
+        await refreshAll();
+        pushToast("info", "Game uninstalled.");
       } catch (error) {
         pushToast(
           "error",
-          error instanceof Error ? error.message : "Save sync failed."
+          error instanceof Error ? error.message : "Failed to uninstall game."
         );
       }
     },
-    [pushToast]
+    [refreshAll, pushToast]
+  );
+
+  const handleUnshareGame = useCallback(
+    async (game: InstalledGameView) => {
+      try {
+        await api.unshareLocalGame(game.game_id);
+        await refreshAll();
+        pushToast("info", `${game.title} is no longer shared.`);
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Failed to unshare game."
+        );
+      }
+    },
+    [refreshAll, pushToast]
+  );
+
+  const handleGamesAdded = useCallback(
+    async (entries: CatalogEntryView[]) => {
+      await refreshAll();
+      if (entries.length === 1) {
+        pushToast("success", `${entries[0].title} added and ready to share.`);
+      } else if (entries.length > 1) {
+        pushToast("success", `Imported ${entries.length} games.`);
+      }
+    },
+    [refreshAll, pushToast]
   );
 
   const handleTogglePinNotes = useCallback(
@@ -450,11 +562,11 @@ export function App() {
     try {
       const results = await api.syncAllSources();
       await refreshAll();
-      pushToast("success", `Synced ${results.length} catalog sources.`);
+      pushToast("success", `Refreshed ${results.length} sources.`);
     } catch (error) {
       pushToast(
         "error",
-        error instanceof Error ? error.message : "Source sync failed."
+        error instanceof Error ? error.message : "Source refresh failed."
       );
     } finally {
       setSyncingAll(false);
@@ -466,11 +578,11 @@ export function App() {
       try {
         const result = await api.syncSource(sourceId);
         await refreshAll();
-        pushToast("success", `${result.source_name}: ${result.message}`);
+        pushToast("success", `${result.source_name} updated.`);
       } catch (error) {
         pushToast(
           "error",
-          error instanceof Error ? error.message : "Failed to sync source."
+          error instanceof Error ? error.message : "Failed to refresh source."
         );
       }
     },
@@ -481,7 +593,7 @@ export function App() {
     async (code: string) => {
       const created = await api.addSourceIroh(code);
       await refreshAll();
-      pushToast("success", `Connected to ${created.name} over Internet P2P.`);
+      pushToast("success", `Connected to ${created.name}.`);
     },
     [refreshAll, pushToast]
   );
@@ -490,7 +602,7 @@ export function App() {
     async (url: string) => {
       const created = await api.addSourceHttps(url);
       await refreshAll();
-      pushToast("success", `Subscribed to ${created.name} via HTTPS.`);
+      pushToast("success", `Connected to ${created.name}.`);
     },
     [refreshAll, pushToast]
   );
@@ -499,7 +611,7 @@ export function App() {
     async (publicKey: string, salt?: string) => {
       const created = await api.addSourceDht(publicKey, salt);
       await refreshAll();
-      pushToast("success", `Subscribed to ${created.name} via DHT BEP 44.`);
+      pushToast("success", `Connected to ${created.name}.`);
     },
     [refreshAll, pushToast]
   );
@@ -509,7 +621,7 @@ export function App() {
       try {
         await api.removeSource(sourceId);
         await refreshAll();
-        pushToast("info", "Source removed from local catalog.");
+        pushToast("info", "Source removed.");
       } catch (error) {
         pushToast(
           "error",
@@ -524,11 +636,11 @@ export function App() {
     try {
       const info = await api.startLocalSharing();
       setShareInfo(info);
-      pushToast("success", `Local sharing active at ${info.share_url}`);
+      pushToast("success", "Sharing started.");
     } catch (error) {
       pushToast(
         "error",
-        error instanceof Error ? error.message : "Failed to start local sharing."
+        error instanceof Error ? error.message : "Failed to start sharing."
       );
     }
   }, [pushToast]);
@@ -538,10 +650,7 @@ export function App() {
       try {
         const saved = await api.updateSettings(next);
         await api
-          .setBandwidthLimits(
-            next.download_limit_kbps ?? 0,
-            next.upload_limit_kbps
-          )
+          .setBandwidthLimits(next.download_limit_kbps ?? 0, next.upload_limit_kbps)
           .catch(() => {});
         const savedAuto = await api
           .setAutostartEnabled(autostart)
@@ -563,18 +672,11 @@ export function App() {
   const handleTogglePauseWhilePlaying = useCallback(
     async (enabled: boolean) => {
       try {
-        const next: AppSettings = {
+        const saved = await api.updateSettings({
           ...settings,
           pause_downloads_while_playing: enabled
-        };
-        const saved = await api.updateSettings(next);
+        });
         setSettings(saved);
-        pushToast(
-          "info",
-          enabled
-            ? "Downloads will pause automatically while playing."
-            : "Downloads will continue while playing."
-        );
       } catch (error) {
         pushToast(
           "error",
@@ -585,36 +687,17 @@ export function App() {
     [settings, pushToast]
   );
 
-  const handleApplySpeedPreset = useCallback(
-    async (kbps: number) => {
-      try {
-        const saved = await api.setBandwidthLimits(kbps, settings.upload_limit_kbps);
-        setSettings(saved);
-        pushToast(
-          "success",
-          kbps === 0
-            ? "Download speed limit set to Unlimited."
-            : `Download limit set to ${Math.round(kbps / 1024)} MB/s.`
-        );
-      } catch (error) {
-        pushToast(
-          "error",
-          error instanceof Error ? error.message : "Unable to update bandwidth limit."
-        );
-      }
-    },
-    [settings.upload_limit_kbps, pushToast]
-  );
-
   const anyOverlayOpen =
-    addGameOpen ||
-    settingsOpen ||
-    controlCenterOpen ||
-    sourcesDrawerOpen ||
+    installTarget !== null ||
+    propertiesTarget !== null ||
     detailGame !== null ||
     detailLoading ||
-    installTarget !== null ||
-    propertiesTarget !== null;
+    addGameOpen ||
+    settingsOpen ||
+    friendsOpen ||
+    downloadsOpen ||
+    storeOpen ||
+    allGamesOpen;
 
   const closeTopOverlay = useCallback(() => {
     if (installTarget) {
@@ -628,10 +711,16 @@ export function App() {
       setAddGameOpen(false);
     } else if (settingsOpen) {
       setSettingsOpen(false);
-    } else if (controlCenterOpen) {
-      setControlCenterOpen(false);
-    } else if (sourcesDrawerOpen) {
-      setSourcesDrawerOpen(false);
+    } else if (friendsOpen) {
+      setFriendsOpen(false);
+    } else if (downloadsOpen) {
+      setDownloadsOpen(false);
+    } else if (storeOpen) {
+      setStoreOpen(false);
+    } else if (allGamesOpen) {
+      setAllGamesOpen(false);
+    } else if (searchOpen) {
+      setSearchOpen(false);
     }
   }, [
     installTarget,
@@ -640,12 +729,15 @@ export function App() {
     detailLoading,
     addGameOpen,
     settingsOpen,
-    controlCenterOpen,
-    sourcesDrawerOpen
+    friendsOpen,
+    downloadsOpen,
+    storeOpen,
+    allGamesOpen,
+    searchOpen
   ]);
 
   useEffect(() => {
-    if (!anyOverlayOpen) {
+    if (!anyOverlayOpen && !searchOpen) {
       return;
     }
     const handleEscape = (event: KeyboardEvent) => {
@@ -656,88 +748,84 @@ export function App() {
     };
     window.addEventListener("keydown", handleEscape);
     return () => window.removeEventListener("keydown", handleEscape);
-  }, [anyOverlayOpen, closeTopOverlay]);
+  }, [anyOverlayOpen, searchOpen, closeTopOverlay]);
 
-  const gamepad = useGamepad({
+  useGamepad({
     onPrevTab: () => {
       if (anyOverlayOpen) {
         return;
       }
-      const idx = NAV_ORDER.indexOf(section);
-      setSection(NAV_ORDER[(idx - 1 + NAV_ORDER.length) % NAV_ORDER.length]);
+      setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onNextTab: () => {
       if (anyOverlayOpen) {
         return;
       }
-      const idx = NAV_ORDER.indexOf(section);
-      setSection(NAV_ORDER[(idx + 1) % NAV_ORDER.length]);
+      setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onLeft: () => {
-      if (anyOverlayOpen || section !== "library" || installedGames.length === 0) {
+      if (anyOverlayOpen || section !== "games" || homeTiles.length === 0) {
         return;
       }
-      const idx = installedGames.findIndex(
-        (g) => getInstalledKey(g) === selectedLibraryKey
-      );
-      const safeIdx = idx < 0 ? 0 : idx;
-      const prev =
-        installedGames[
-          (safeIdx - 1 + installedGames.length) % installedGames.length
-        ];
-      setSelectedLibraryKey(getInstalledKey(prev));
+      const idx = homeTiles.findIndex((t) => t.id === selectedTileId);
+      const nextIdx = Math.max(0, (idx < 0 ? 0 : idx) - 1);
+      setSelectedTileId(homeTiles[nextIdx].id);
     },
     onRight: () => {
-      if (anyOverlayOpen || section !== "library" || installedGames.length === 0) {
+      if (anyOverlayOpen || section !== "games" || homeTiles.length === 0) {
         return;
       }
-      const idx = installedGames.findIndex(
-        (g) => getInstalledKey(g) === selectedLibraryKey
-      );
-      const safeIdx = idx < 0 ? 0 : idx;
-      const next = installedGames[(safeIdx + 1) % installedGames.length];
-      setSelectedLibraryKey(getInstalledKey(next));
+      const idx = homeTiles.findIndex((t) => t.id === selectedTileId);
+      const nextIdx = Math.min(homeTiles.length - 1, (idx < 0 ? 0 : idx) + 1);
+      setSelectedTileId(homeTiles[nextIdx].id);
     },
     onConfirm: () => {
-      if (anyOverlayOpen) {
+      if (anyOverlayOpen || section !== "games" || !activeTile) {
         return;
       }
-      if (
-        section === "library" &&
-        activeHeroGame &&
-        activeHeroGame.trust_status !== "revoked"
-      ) {
-        handleLaunch(activeHeroGame.source_id, activeHeroGame.game_id);
+      if (activeTile.id === STORE_TILE_ID) {
+        setStoreOpen(true);
+      } else if (activeTile.id === LIBRARY_TILE_ID) {
+        setAllGamesOpen(true);
+      } else if (activeTile.kind === "game" && !activeTile.game.revoked) {
+        const activeDl = downloads.find(
+          (dl) =>
+            dl.source_id === activeTile.game.sourceId &&
+            dl.game_id === activeTile.game.gameId &&
+            (dl.state === "downloading" ||
+              dl.state === "queued" ||
+              dl.state === "verifying" ||
+              dl.state === "paused")
+        );
+        if (activeDl) {
+          if (activeDl.state === "paused") {
+            handleResumeDownload(activeDl.download_id);
+          } else {
+            handlePauseDownload(activeDl.download_id);
+          }
+        } else if (activeTile.game.installed) {
+          handleLaunch(activeTile.game.sourceId, activeTile.game.gameId);
+        } else {
+          handleDownloadUnified(activeTile.game);
+        }
       }
     },
     onBack: closeTopOverlay
   });
 
-  const activeDownloadCount = useMemo(
+  const hasActiveDownloads = useMemo(
     () =>
-      downloads.filter(
+      downloads.some(
         (item) =>
           item.state === "downloading" ||
           item.state === "queued" ||
           item.state === "verifying"
-      ).length,
+      ),
     [downloads]
   );
 
-  const totalDownloadBps = useMemo(
-    () => downloads.reduce((sum, item) => sum + item.download_speed_bps, 0),
-    [downloads]
-  );
-
-  const friendsOnlineCount = useMemo(
-    () =>
-      social
-        ? social.friends.filter(
-            (f) => f.status === "online" || f.status === "playing"
-          ).length
-        : 0,
-    [social]
-  );
+  const hasDownloadsIndicator =
+    hasActiveDownloads || updater.status === "available";
 
   const detailActiveDownload = useMemo(() => {
     if (!detailGame) {
@@ -750,327 +838,311 @@ export function App() {
     );
   }, [detailGame, downloads]);
 
-  const heroArtUrl = activeHeroGame?.hero_url || activeHeroGame?.cover_url || null;
+  const showGameBackdrop = section === "games" && activeHeroGame !== null;
+  const heroArtUrl = showGameBackdrop
+    ? activeHeroGame?.heroUrl || activeHeroGame?.coverUrl || null
+    : null;
   const fallbackHero = getCoverGradient(activeHeroGame?.title ?? "Peerdeck");
 
   return (
     <div className="ps-shell">
       <div className="ps-backdrop-layer" aria-hidden="true">
-        <div
-          className="ps-backdrop-image"
-          style={{ background: fallbackHero.heroBackground }}
-        />
-        <SafeImage
-          src={heroArtUrl}
-          alt=""
-          className="ps-backdrop-image"
-        />
-        <div className="ps-backdrop-vignette" />
-        <div className="ps-backdrop-ambient" />
+        {showGameBackdrop && (
+          <div
+            className="ps-backdrop-image"
+            style={{ background: fallbackHero.heroBackground }}
+          />
+        )}
+        <SafeImage src={heroArtUrl} alt="" className="ps-backdrop-image" />
+        <div className="ps-backdrop-scrim-side" />
+        <div className="ps-backdrop-scrim-bottom" />
       </div>
 
       <TopNavBar
         activeSection={section}
-        onSelectSection={setSection}
+        onSelectSection={(next) => {
+          setSection(next);
+          setStoreOpen(false);
+          setAllGamesOpen(false);
+        }}
+        searchOpen={searchOpen}
         searchQuery={searchQuery}
+        onToggleSearch={() => {
+          setSearchOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              setSection("games");
+            }
+            return next;
+          });
+        }}
         onChangeSearch={setSearchQuery}
-        onOpenAddGame={() => setAddGameOpen(true)}
-        controlCenterOpen={controlCenterOpen}
-        onToggleControlCenter={() => setControlCenterOpen((prev) => !prev)}
-        onOpenSettings={() => setSettingsOpen(true)}
-        activeDownloadCount={activeDownloadCount}
-        totalDownloadBps={totalDownloadBps}
-        hasUpdateAvailable={updater.status === "available"}
-        libraryCount={installedGames.length}
-        friendsOnlineCount={friendsOnlineCount}
-        gamepadConnected={gamepad.connected}
+        downloadsOpen={downloadsOpen}
+        onToggleDownloads={() => setDownloadsOpen((prev) => !prev)}
+        hasDownloadsIndicator={hasDownloadsIndicator}
+        friendsOpen={friendsOpen}
+        onOpenFriends={() => setFriendsOpen(true)}
+        settingsOpen={settingsOpen}
+        onOpenSettings={() => {
+          setSettingsInitialSection("storage");
+          setSettingsOpen(true);
+        }}
       />
 
       <main className="ps-main">
-        {section === "library" && (
-          <LibraryView
-            installedGames={installedGames}
-            selectedGameKey={selectedLibraryKey}
-            onSelectGameKey={setSelectedLibraryKey}
-            searchQuery={searchQuery}
-            onClearSearch={() => setSearchQuery("")}
-            keyboardEnabled={!anyOverlayOpen}
-            pinnedNotesGameId={pinnedNotes?.gameId ?? null}
-            onLaunch={handleLaunch}
-            onOpenProperties={(game, tab) => setPropertiesTarget({ game, tab })}
-            onTogglePinNotes={(game) => handleTogglePinNotes(game)}
-            onQuickSyncSaves={handleQuickSyncSaves}
-            onVerifyAll={handleVerifyAll}
-            onOpenFolder={handleOpenFolder}
-            onOpenDetail={openGameDetail}
-            onOpenAddGame={() => setAddGameOpen(true)}
-            onGoToStore={() => setSection("store")}
-          />
-        )}
-
-        {section === "store" && (
-          <StoreView
-            entries={catalog}
+        {section === "games" && (
+          <HomeView
+            tiles={homeTiles}
+            selectedTileId={selectedTileId}
+            onSelectTileId={setSelectedTileId}
             sources={sources}
-            shareInfo={shareInfo}
-            searchQuery={searchQuery}
-            onClearSearch={() => setSearchQuery("")}
-            sourcesDrawerOpen={sourcesDrawerOpen}
-            onSetSourcesDrawerOpen={setSourcesDrawerOpen}
-            syncingAll={syncingAll}
-            onSyncAll={handleSyncAll}
-            onSyncSource={handleSyncSource}
+            catalogCount={catalog.length}
+            downloads={downloads}
+            keyboardEnabled={!anyOverlayOpen && !searchOpen}
+            onOpenStore={() => setStoreOpen(true)}
+            onOpenAllGames={() => setAllGamesOpen(true)}
+            onLaunchGame={handleLaunch}
+            onDownloadGame={handleDownloadUnified}
+            onPauseDownload={handlePauseDownload}
+            onResumeDownload={handleResumeDownload}
+            onOpenProperties={(game, tab) => setPropertiesTarget({ game, tab })}
+            onOpenStorageSettings={() => {
+              setSettingsInitialSection("storage");
+              setSettingsOpen(true);
+            }}
+            onVerifyGame={handleVerifyAll}
+            onOpenTrustDetail={openGameDetail}
+            onUninstallGame={handleUninstallGame}
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}
-            onRemoveSource={handleRemoveSource}
-            onStartSharing={handleStartSharing}
-            onSelectGame={(entry) =>
-              openGameDetail(entry.source_id, entry.game_id)
-            }
-            onOpenAddGame={() => setAddGameOpen(true)}
+            onNotify={pushToast}
           />
         )}
 
-        {section === "storage" && (
-          <StorageView
-            folders={libraryFolders}
+        {section === "host" && (
+          <HostView
+            shareInfo={shareInfo}
             installedGames={installedGames}
-            onPickFolder={api.pickFolder}
-            onAddFolder={async (label, path) => {
-              try {
-                await api.addLibraryFolder(label, path);
-                setLibraryFolders(await api.listLibraryFolders());
-                pushToast("success", `Added library folder ${label}.`);
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to add library folder."
-                );
-              }
+            uploadPeers={uploadPeers}
+            onStartSharing={handleStartSharing}
+            onOpenAddGame={(mode) => {
+              setAddGameInitialTab(mode);
+              setAddGameOpen(true);
             }}
-            onRemoveFolder={async (folderId) => {
-              try {
-                await api.removeLibraryFolder(folderId);
-                setLibraryFolders(await api.listLibraryFolders());
-                pushToast("info", "Library folder removed.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to remove library folder."
-                );
-              }
-            }}
-            onSetDefaultFolder={async (folderId) => {
-              try {
-                setLibraryFolders(await api.setDefaultLibraryFolder(folderId));
-                pushToast("success", "Default installation drive updated.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to update default drive."
-                );
-              }
-            }}
-            onMoveGame={async (sourceId, gameId, targetFolderId) => {
-              try {
-                await api.moveInstalledGame(sourceId, gameId, targetFolderId);
-                await refreshAll();
-                pushToast("success", "Game moved to target drive.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error ? error.message : "Failed to move game."
-                );
-              }
-            }}
-            onVerifyAll={handleVerifyAll}
-            onOpenFolder={handleOpenFolder}
-            onUninstall={async (sourceId, gameId) => {
-              try {
-                await api.uninstallGame(sourceId, gameId);
-                await refreshAll();
-                pushToast("info", "Game uninstalled from local library.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to uninstall game."
-                );
-              }
-            }}
-          />
-        )}
-
-        {section === "friends" && (
-          <FriendsView
-            social={social}
-            onSetDisplayName={async (name) => {
-              try {
-                setSocial(await api.setDisplayName(name));
-                pushToast("success", `Display name updated to ${name}.`);
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to update display name."
-                );
-              }
-            }}
-            onAddFriend={async (code, displayName) => {
-              try {
-                setSocial(await api.addFriend(code, displayName));
-                pushToast("success", "Friend added over encrypted P2P.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error ? error.message : "Failed to add friend."
-                );
-              }
-            }}
-            onRemoveFriend={async (nodeId) => {
-              try {
-                setSocial(await api.removeFriend(nodeId));
-                pushToast("info", "Friend removed.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to remove friend."
-                );
-              }
-            }}
-            onSyncFriendGames={async (shareCode) => {
-              try {
-                await handleAddIroh(shareCode);
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to sync friend's shared library."
-                );
-              }
-            }}
-            onCreateCircle={async (name) => {
-              try {
-                await api.createCircle(name);
-                setSocial(await api.getSocialState());
-                pushToast("success", `Created Peerdeck Circle ${name}.`);
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to create Peerdeck Circle."
-                );
-              }
-            }}
-            onJoinCircle={async (inviteCode) => {
-              try {
-                await api.joinCircle(inviteCode);
-                setSocial(await api.getSocialState());
-                pushToast("success", "Joined Peerdeck Circle.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to join Peerdeck Circle."
-                );
-              }
-            }}
-            onLeaveCircle={async (circleId) => {
-              try {
-                await api.leaveCircle(circleId);
-                setSocial(await api.getSocialState());
-                pushToast("info", "Left Peerdeck Circle.");
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to leave Peerdeck Circle."
-                );
-              }
-            }}
-            onRegenerateCircleInvite={async (circleId) => {
-              try {
-                const code = await api.createCircleInvite(circleId);
-                setSocial(await api.getSocialState());
-                pushToast("success", "Generated new Circle invite code.");
-                return code;
-              } catch (error) {
-                pushToast(
-                  "error",
-                  error instanceof Error
-                    ? error.message
-                    : "Failed to rotate Circle invite code."
-                );
-                return "";
-              }
-            }}
+            onEditGame={(game, tab) => setPropertiesTarget({ game, tab })}
+            onUnshareGame={handleUnshareGame}
           />
         )}
       </main>
 
-      <ControlCenterDrawer
-        open={controlCenterOpen}
+      <StoreView
+        open={storeOpen}
+        entries={catalog}
+        sources={sources}
+        syncingAll={syncingAll}
+        onClose={() => setStoreOpen(false)}
+        onSyncAll={handleSyncAll}
+        onSyncSource={handleSyncSource}
+        onAddIroh={handleAddIroh}
+        onAddHttps={handleAddHttps}
+        onAddDht={handleAddDht}
+        onRemoveSource={handleRemoveSource}
+        onSelectGame={(entry) => openGameDetail(entry.source_id, entry.game_id)}
+        onNotify={pushToast}
+      />
+
+      <AllGamesView
+        open={allGamesOpen}
+        games={allUnifiedGames}
+        onClose={() => setAllGamesOpen(false)}
+        onSelectGame={(game) => {
+          setSection("games");
+          setSearchQuery("");
+          setSelectedTileId(game.key);
+        }}
+      />
+
+      <DownloadsDrawer
+        open={downloadsOpen}
         downloads={downloads}
-        uploadPeers={uploadPeers}
         settings={settings}
-        daemonStatus={daemonStatus}
         updater={updater}
-        onClose={() => setControlCenterOpen(false)}
-        onPauseDownload={async (id) => {
-          try {
-            await api.pauseDownload(id);
-            setDownloads(await api.listDownloads());
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Unable to pause transfer."
-            );
-          }
-        }}
-        onResumeDownload={async (id) => {
-          try {
-            await api.resumeDownload(id);
-            setDownloads(await api.listDownloads());
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Unable to resume transfer."
-            );
-          }
-        }}
-        onCancelDownload={async (id) => {
-          try {
-            await api.cancelDownload(id);
-            setDownloads(await api.listDownloads());
-            pushToast("info", "Transfer removed from queue.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Unable to cancel transfer."
-            );
-          }
-        }}
+        onClose={() => setDownloadsOpen(false)}
+        onPauseDownload={handlePauseDownload}
+        onResumeDownload={handleResumeDownload}
+        onCancelDownload={handleCancelDownload}
         onTogglePauseWhilePlaying={handleTogglePauseWhilePlaying}
-        onApplySpeedPreset={handleApplySpeedPreset}
+      />
+
+      <FriendsModal
+        open={friendsOpen}
+        social={social}
+        onClose={() => setFriendsOpen(false)}
+        onSetDisplayName={async (name) => {
+          try {
+            setSocial(await api.setDisplayName(name));
+            pushToast("success", `Display name updated to ${name}.`);
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to update display name."
+            );
+          }
+        }}
+        onAddFriend={async (code, displayName) => {
+          try {
+            setSocial(await api.addFriend(code, displayName));
+            pushToast("success", "Friend added.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to add friend."
+            );
+          }
+        }}
+        onRemoveFriend={async (nodeId) => {
+          try {
+            setSocial(await api.removeFriend(nodeId));
+            pushToast("info", "Friend removed.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to remove friend."
+            );
+          }
+        }}
+        onSyncFriendGames={async (shareCode) => {
+          try {
+            await handleAddIroh(shareCode);
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error
+                ? error.message
+                : "Failed to sync shared games."
+            );
+          }
+        }}
+        onCreateCircle={async (name) => {
+          try {
+            await api.createCircle(name);
+            setSocial(await api.getSocialState());
+            pushToast("success", `Created circle ${name}.`);
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to create circle."
+            );
+          }
+        }}
+        onJoinCircle={async (inviteCode) => {
+          try {
+            await api.joinCircle(inviteCode);
+            setSocial(await api.getSocialState());
+            pushToast("success", "Joined circle.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to join circle."
+            );
+          }
+        }}
+        onLeaveCircle={async (circleId) => {
+          try {
+            await api.leaveCircle(circleId);
+            setSocial(await api.getSocialState());
+            pushToast("info", "Left circle.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to leave circle."
+            );
+          }
+        }}
+        onRegenerateCircleInvite={async (circleId) => {
+          try {
+            const code = await api.createCircleInvite(circleId);
+            setSocial(await api.getSocialState());
+            pushToast("success", "Invite code rotated.");
+            return code;
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to rotate invite."
+            );
+            return "";
+          }
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        initialSection={settingsInitialSection}
+        settings={settings}
+        autostartEnabled={autostartEnabled}
+        daemonStatus={daemonStatus}
+        folders={libraryFolders}
+        installedGames={installedGames}
+        updater={updater}
+        onClose={() => setSettingsOpen(false)}
+        onSaveSettings={handleSaveSettings}
+        onPickFolder={api.pickFolder}
+        onAddFolder={async (label, path) => {
+          try {
+            await api.addLibraryFolder(label, path);
+            setLibraryFolders(await api.listLibraryFolders());
+            pushToast("success", `Added folder ${label}.`);
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to add folder."
+            );
+          }
+        }}
+        onRemoveFolder={async (folderId) => {
+          try {
+            await api.removeLibraryFolder(folderId);
+            setLibraryFolders(await api.listLibraryFolders());
+            pushToast("info", "Folder removed.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to remove folder."
+            );
+          }
+        }}
+        onSetDefaultFolder={async (folderId) => {
+          try {
+            setLibraryFolders(await api.setDefaultLibraryFolder(folderId));
+            pushToast("success", "Default drive updated.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to set default drive."
+            );
+          }
+        }}
+        onMoveGame={async (sourceId, gameId, targetFolderId) => {
+          try {
+            await api.moveInstalledGame(sourceId, gameId, targetFolderId);
+            await refreshAll();
+            pushToast("success", "Game moved.");
+          } catch (error) {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to move game."
+            );
+          }
+        }}
+        onVerifyGame={handleVerifyAll}
+        onOpenFolder={handleOpenFolder}
+        onUninstallGame={handleUninstallGame}
       />
 
       <AddGameModal
         open={addGameOpen}
+        initialTab={addGameInitialTab}
         onClose={() => setAddGameOpen(false)}
         onAdded={handleGamesAdded}
       />
@@ -1083,17 +1155,17 @@ export function App() {
           setDetailGame(null);
           setDetailLoading(false);
         }}
-        onRequestInstall={(detail) =>
-          setInstallTarget({
+        onRequestInstall={(detail) => {
+          handleRequestDownload({
             sourceId: detail.source_id,
             gameId: detail.game_id,
             title: detail.title,
             version: detail.version,
             sizeBytes: detail.total_size_bytes
-          })
-        }
+          });
+        }}
         onLaunch={handleLaunch}
-        onOpenControlCenter={() => setControlCenterOpen(true)}
+        onOpenDownloads={() => setDownloadsOpen(true)}
       />
 
       <InstallDialog
@@ -1117,15 +1189,6 @@ export function App() {
         }
         onTriggerTrophyToast={showTrophyToast}
         onNotify={pushToast}
-      />
-
-      <SettingsView
-        open={settingsOpen}
-        settings={settings}
-        autostartEnabled={autostartEnabled}
-        updater={updater}
-        onClose={() => setSettingsOpen(false)}
-        onSave={handleSaveSettings}
       />
 
       {pinnedNotes && (

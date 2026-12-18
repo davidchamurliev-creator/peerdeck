@@ -23,14 +23,20 @@ import { SafeImage } from "./SafeImage";
 
 interface AddGameModalProps {
   open: boolean;
+  initialTab?: "single" | "bulk";
   onClose: () => void;
   onAdded: (entries: CatalogEntryView[]) => Promise<void>;
 }
 
 type ModalTab = "single" | "bulk";
 
-export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
-  const [tab, setTab] = useState<ModalTab>("single");
+export function AddGameModal({
+  open,
+  initialTab = "single",
+  onClose,
+  onAdded
+}: AddGameModalProps) {
+  const [tab, setTab] = useState<ModalTab>(initialTab);
 
   const [folderPath, setFolderPath] = useState("");
   const [scanResult, setScanResult] = useState<FolderScanResult | null>(null);
@@ -66,7 +72,9 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) {
+    if (open) {
+      setTab(initialTab);
+    } else {
       setTab("single");
       setFolderPath("");
       setScanResult(null);
@@ -90,7 +98,7 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
       setBulkProgress(null);
       setErrorMessage(null);
     }
-  }, [open]);
+  }, [open, initialTab]);
 
   if (!open) {
     return null;
@@ -342,11 +350,9 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
       >
         <div className="ps-modal-header">
           <div>
-            <h2 style={{ margin: 0, fontSize: 21, fontWeight: 800 }}>
-              Add and Scan Local Games
-            </h2>
-            <div style={{ fontSize: 12.5, color: "#8fa3bf", marginTop: 3 }}>
-              Add a single game with custom artwork or bulk scan an entire Games drive
+            <h2 className="ps-modal-title">Add Local Games</h2>
+            <div className="ps-modal-subtitle">
+              Add a single game with artwork or scan an entire Games folder.
             </div>
           </div>
           <button
@@ -359,25 +365,23 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
           </button>
         </div>
 
-        <div style={{ padding: "14px 24px 0" }}>
-          <div className="ps-tabs-bar">
-            <button
-              type="button"
-              className={`ps-tab-btn ${tab === "single" ? "active" : ""}`}
-              onClick={() => setTab("single")}
-            >
-              <Plus size={15} />
-              <span>Single Game</span>
-            </button>
-            <button
-              type="button"
-              className={`ps-tab-btn ${tab === "bulk" ? "active" : ""}`}
-              onClick={() => setTab("bulk")}
-            >
-              <Layers size={15} />
-              <span>Bulk Scan (E:\Games)</span>
-            </button>
-          </div>
+        <div className="ps-tabs-bar">
+          <button
+            type="button"
+            className={`ps-tab-btn ${tab === "single" ? "active" : ""}`}
+            onClick={() => setTab("single")}
+          >
+            <Plus size={14} />
+            <span>Single Game</span>
+          </button>
+          <button
+            type="button"
+            className={`ps-tab-btn ${tab === "bulk" ? "active" : ""}`}
+            onClick={() => setTab("bulk")}
+          >
+            <Layers size={14} />
+            <span>Scan Folder</span>
+          </button>
         </div>
 
         {tab === "single" ? (
@@ -385,10 +389,7 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
             onSubmit={handleSubmitSingle}
             style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}
           >
-            <div
-              className="ps-modal-body"
-              style={{ display: "flex", flexDirection: "column", gap: 16 }}
-            >
+            <div className="ps-modal-body" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div className="ps-field">
                 <label className="ps-label">Game Folder</label>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -400,7 +401,7 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                   />
                   <button
                     type="button"
-                    className="ps-btn ps-btn-cyan"
+                    className="ps-btn"
                     onClick={handleChooseSingleFolder}
                     disabled={scanning}
                   >
@@ -410,7 +411,7 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                   {folderPath.trim() && (
                     <button
                       type="button"
-                      className="ps-btn"
+                      className="ps-btn ps-btn-ghost"
                       onClick={() => runScanSingle(folderPath)}
                       disabled={scanning}
                     >
@@ -419,10 +420,8 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                   )}
                 </div>
                 {scanResult && (
-                  <div style={{ fontSize: 12, color: "#a7f3d0", marginTop: 4 }}>
-                    Detected {scanResult.file_count} files,{" "}
-                    {formatBytes(scanResult.total_size_bytes)},{" "}
-                    {scanResult.platform}
+                  <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 4 }}>
+                    Detected {scanResult.file_count} files, {formatBytes(scanResult.total_size_bytes)}, {scanResult.platform}
                   </div>
                 )}
               </div>
@@ -508,24 +507,13 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                 />
               </div>
 
-              <div className="ps-glass-card" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="ps-surface-block" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <Sparkles size={16} color="#38bdf8" />
-                    <span style={{ fontWeight: 700, fontSize: 14.5 }}>
-                      3-Mode Artwork Picker
-                    </span>
+                    <Sparkles size={15} />
+                    <span style={{ fontWeight: 500, fontSize: 14.5 }}>Artwork</span>
                   </div>
-                  <label
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 8,
-                      fontSize: 12.5,
-                      color: "#cbd5e1",
-                      cursor: "pointer"
-                    }}
-                  >
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--ps-text-secondary)", cursor: "pointer" }}>
                     <input
                       type="checkbox"
                       checked={autoFetchArtwork}
@@ -554,14 +542,12 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                   />
                   <button
                     type="button"
-                    className="ps-btn ps-btn-cyan"
+                    className="ps-btn"
                     disabled={searchingArtwork}
                     onClick={handleSearchArtwork}
                   >
                     <Search size={14} />
-                    <span>
-                      {searchingArtwork ? "Searching..." : "Search Artwork"}
-                    </span>
+                    <span>{searchingArtwork ? "Searching..." : "Search"}</span>
                   </button>
                   <button
                     type="button"
@@ -569,7 +555,7 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                     onClick={() => handlePickCustomArtwork("cover")}
                   >
                     <Upload size={14} />
-                    <span>Upload Custom Cover</span>
+                    <span>Cover Image</span>
                   </button>
                   <button
                     type="button"
@@ -577,47 +563,33 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                     onClick={() => handlePickCustomArtwork("hero")}
                   >
                     <ImagePlus size={14} />
-                    <span>Upload Custom Hero</span>
+                    <span>Hero Image</span>
                   </button>
                 </div>
 
                 {(customCoverPath || customHeroPath) && (
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 12.5, color: "var(--ps-text-secondary)" }}>
                     {customCoverPath && (
-                      <span className="ps-pill emerald">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                         <span>Cover: {customCoverPath.split(/[\\/]/).pop()}</span>
                         <button
                           type="button"
+                          className="ps-source-chip-action"
                           onClick={() => setCustomCoverPath(null)}
                           aria-label="Clear custom cover"
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "inherit",
-                            cursor: "pointer",
-                            padding: 0,
-                            display: "inline-flex"
-                          }}
                         >
                           <X size={12} />
                         </button>
                       </span>
                     )}
                     {customHeroPath && (
-                      <span className="ps-pill emerald">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                         <span>Hero: {customHeroPath.split(/[\\/]/).pop()}</span>
                         <button
                           type="button"
+                          className="ps-source-chip-action"
                           onClick={() => setCustomHeroPath(null)}
                           aria-label="Clear custom hero"
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "inherit",
-                            cursor: "pointer",
-                            padding: 0,
-                            display: "inline-flex"
-                          }}
                         >
                           <X size={12} />
                         </button>
@@ -641,29 +613,21 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                           <SafeImage
                             src={candidate.cover_url}
                             alt={candidate.title}
-                            style={{ width: "100%", height: 155, objectFit: "cover", display: "block" }}
+                            style={{ width: "100%", height: 150, objectFit: "cover", display: "block" }}
                             fallback={
                               <div
-                                style={{
-                                  width: "100%",
-                                  height: 155,
-                                  background: gradient.background,
-                                  display: "grid",
-                                  placeItems: "center",
-                                  fontSize: 28,
-                                  fontWeight: 900,
-                                  color: "rgba(255,255,255,0.85)"
-                                }}
+                                className="ps-tile-monogram"
+                                style={{ height: 150, background: gradient.background }}
                               >
                                 {gradient.monogram}
                               </div>
                             }
                           />
                           <div style={{ padding: "8px 10px" }}>
-                            <div style={{ fontSize: 12, fontWeight: 700, color: "#ffffff" }}>
+                            <div style={{ fontSize: 12, fontWeight: 500, color: "#ffffff" }}>
                               {candidate.provider}
                             </div>
-                            <div style={{ fontSize: 11, color: "#8fa3bf" }}>
+                            <div style={{ fontSize: 11, color: "var(--ps-text-muted)" }}>
                               {candidate.source_label}
                             </div>
                           </div>
@@ -674,13 +638,11 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                 )}
               </div>
 
-              {errorMessage && (
-                <div className="ps-revoked-alert">{errorMessage}</div>
-              )}
+              {errorMessage && <div className="ps-alert-danger">{errorMessage}</div>}
             </div>
 
             <div className="ps-modal-footer">
-              <button type="button" className="ps-btn" onClick={onClose}>
+              <button type="button" className="ps-btn ps-btn-ghost" onClick={onClose}>
                 Cancel
               </button>
               <button
@@ -688,19 +650,16 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                 className="ps-btn ps-btn-primary"
                 disabled={submitting}
               >
-                <Plus size={16} />
-                <span>{submitting ? "Adding..." : "Add and Share Game"}</span>
+                <Plus size={15} />
+                <span>{submitting ? "Adding..." : "Add and Share"}</span>
               </button>
             </div>
           </form>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}>
-            <div
-              className="ps-modal-body"
-              style={{ display: "flex", flexDirection: "column", gap: 16 }}
-            >
+            <div className="ps-modal-body" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div className="ps-field">
-                <label className="ps-label">Games Root Directory (e.g. E:\Games)</label>
+                <label className="ps-label">Games Root Directory</label>
                 <div style={{ display: "flex", gap: 8 }}>
                   <input
                     className="ps-input ps-mono"
@@ -710,17 +669,17 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                   />
                   <button
                     type="button"
-                    className="ps-btn ps-btn-cyan"
+                    className="ps-btn"
                     onClick={handleChooseBulkRoot}
                     disabled={bulkScanning}
                   >
                     <FolderSearch size={15} />
-                    <span>{bulkScanning ? "Scanning..." : "Choose Root Folder"}</span>
+                    <span>{bulkScanning ? "Scanning..." : "Choose Folder"}</span>
                   </button>
                   {bulkRoot.trim() && (
                     <button
                       type="button"
-                      className="ps-btn"
+                      className="ps-btn ps-btn-ghost"
                       onClick={() => handleRunBulkScan()}
                       disabled={bulkScanning}
                     >
@@ -732,20 +691,14 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
 
               {bulkCandidates.length > 0 && (
                 <>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between"
-                    }}
-                  >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span className="ps-label">
-                      Found {bulkCandidates.length} Games ({selectedBulkList.length} selected)
+                      Found {bulkCandidates.length} games ({selectedBulkList.length} selected)
                     </span>
                     <div style={{ display: "flex", gap: 8 }}>
                       <button
                         type="button"
-                        className="ps-btn ps-btn-sm"
+                        className="ps-btn ps-btn-ghost ps-btn-sm"
                         onClick={() => {
                           const next: Record<string, boolean> = {};
                           for (const c of bulkCandidates) {
@@ -758,23 +711,22 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                       </button>
                       <button
                         type="button"
-                        className="ps-btn ps-btn-sm"
+                        className="ps-btn ps-btn-ghost ps-btn-sm"
                         onClick={() => setBulkSelected({})}
                       >
-                        Deselect All
+                        Clear
                       </button>
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="ps-row-list">
                     {bulkCandidates.map((item) => {
                       const checked = Boolean(bulkSelected[item.suggested_game_id]);
                       return (
                         <div
                           key={item.suggested_game_id}
-                          className="ps-glass-card"
+                          className="ps-row-item"
                           style={{
-                            padding: 14,
                             display: "grid",
                             gridTemplateColumns: "auto 1.3fr 1.1fr auto",
                             alignItems: "center",
@@ -791,38 +743,40 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                               }))
                             }
                           />
-                          <div>
-                            <div style={{ fontWeight: 700, fontSize: 14.5 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 500, fontSize: 14.5 }}>
                               {item.suggested_title}
                             </div>
-                            <div className="ps-mono" style={{ fontSize: 11.5, color: "#8fa3bf" }}>
+                            <div className="ps-mono" style={{ fontSize: 11.5, color: "var(--ps-text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {item.folder_path}
                             </div>
                           </div>
-                          <select
-                            className="ps-select ps-mono"
-                            style={{ padding: "6px 10px", fontSize: 12 }}
-                            value={
-                              bulkExecutables[item.suggested_game_id] ??
-                              item.executables[0] ??
-                              ""
-                            }
-                            onChange={(event) =>
-                              setBulkExecutables((prev) => ({
-                                ...prev,
-                                [item.suggested_game_id]: event.target.value
-                              }))
-                            }
-                          >
-                            {item.executables.map((exe) => (
-                              <option key={exe} value={exe}>
-                                {exe}
-                              </option>
-                            ))}
-                          </select>
-                          <div style={{ fontWeight: 700, fontSize: 13, whiteSpace: "nowrap" }}>
+                          {item.executables.length > 0 ? (
+                            <select
+                              className="ps-select ps-mono"
+                              style={{ padding: "6px 10px", fontSize: 12 }}
+                              value={bulkExecutables[item.suggested_game_id] ?? item.executables[0]}
+                              onChange={(event) =>
+                                setBulkExecutables((prev) => ({
+                                  ...prev,
+                                  [item.suggested_game_id]: event.target.value
+                                }))
+                              }
+                            >
+                              {item.executables.map((exe) => (
+                                <option key={exe} value={exe}>
+                                  {exe}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
+                              No executable found
+                            </span>
+                          )}
+                          <span style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", textAlign: "right" }}>
                             {formatBytes(item.total_size_bytes)}
-                          </div>
+                          </span>
                         </div>
                       );
                     })}
@@ -831,9 +785,9 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
               )}
 
               {bulkProgress && (
-                <div className="ps-glass-card" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="ps-surface-block" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-                    <span>Adding {bulkProgress.currentTitle}...</span>
+                    <span>Adding {bulkProgress.currentTitle}</span>
                     <span>
                       {bulkProgress.done} / {bulkProgress.total}
                     </span>
@@ -842,20 +796,20 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                     <div
                       className="ps-progress-fill"
                       style={{
-                        width: `${Math.round((bulkProgress.done / Math.max(1, bulkProgress.total)) * 100)}%`
+                        width: `${Math.round(
+                          (bulkProgress.done / Math.max(1, bulkProgress.total)) * 100
+                        )}%`
                       }}
                     />
                   </div>
                 </div>
               )}
 
-              {errorMessage && (
-                <div className="ps-revoked-alert">{errorMessage}</div>
-              )}
+              {errorMessage && <div className="ps-alert-danger">{errorMessage}</div>}
             </div>
 
             <div className="ps-modal-footer">
-              <button type="button" className="ps-btn" onClick={onClose}>
+              <button type="button" className="ps-btn ps-btn-ghost" onClick={onClose}>
                 Cancel
               </button>
               <button
@@ -864,11 +818,11 @@ export function AddGameModal({ open, onClose, onAdded }: AddGameModalProps) {
                 disabled={submitting || selectedBulkList.length === 0}
                 onClick={handleAddBulkSelected}
               >
-                <Check size={16} />
+                <Check size={15} />
                 <span>
                   {submitting
                     ? "Importing..."
-                    : `Add Selected Games (${selectedBulkList.length})`}
+                    : `Import ${selectedBulkList.length} Selected`}
                 </span>
               </button>
             </div>

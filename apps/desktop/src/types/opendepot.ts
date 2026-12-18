@@ -381,7 +381,9 @@ export interface SocialStateView {
   circle: PeerdeckCircleView | null;
 }
 
-export type NavSection = "library" | "store" | "storage" | "friends";
+export type NavSection = "games" | "host";
+
+export type SettingsSection = "storage" | "downloads" | "updates" | "system";
 
 export type PropertiesTab =
   | "general"

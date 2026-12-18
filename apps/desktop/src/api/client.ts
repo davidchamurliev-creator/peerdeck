@@ -63,7 +63,7 @@ function createInitialDemoStore(): DemoStore {
     "Orbital Automation",
     "#091f3e",
     "#0f4c75",
-    "#38bdf8",
+    "#d4d8e2",
     false
   );
   const starlightHero = buildDemoArtworkSvg(
@@ -71,95 +71,95 @@ function createInitialDemoStore(): DemoStore {
     "Asteroid Belt Logistics",
     "#081a34",
     "#0e4166",
-    "#38bdf8",
+    "#d4d8e2",
     true
   );
   const vectorCover = buildDemoArtworkSvg(
     "Vector Drift Zero",
     "Anti-Gravity Racer",
-    "#181048",
-    "#3b2191",
-    "#818cf8",
+    "#181a22",
+    "#2e3444",
+    "#d4d8e2",
     false
   );
   const vectorHero = buildDemoArtworkSvg(
     "Vector Drift Zero",
     "Vulkan 144Hz Arcade",
-    "#140e3d",
-    "#2f1a7a",
-    "#818cf8",
+    "#14161d",
+    "#252a38",
+    "#d4d8e2",
     true
   );
   const hollowCover = buildDemoArtworkSvg(
     "Hollow Signal",
     "Deep Sea Sonar Mystery",
-    "#062e30",
-    "#0c5e61",
-    "#2dd4bf",
+    "#101c1d",
+    "#1f3739",
+    "#c8d5d6",
     false
   );
   const hollowHero = buildDemoArtworkSvg(
     "Hollow Signal",
     "Abyssal Research Rigs",
-    "#052527",
-    "#094c4f",
-    "#2dd4bf",
+    "#0d1718",
+    "#192d2f",
+    "#c8d5d6",
     true
   );
   const obsidianCover = buildDemoArtworkSvg(
     "Obsidian Protocol",
     "Tactical Infiltration",
-    "#2b0c1c",
-    "#6b1538",
-    "#fb7185",
+    "#221218",
+    "#47202c",
+    "#d9b8c0",
     false
   );
   const obsidianHero = buildDemoArtworkSvg(
     "Obsidian Protocol",
     "Security Grid Sandbox",
-    "#230916",
-    "#57102c",
-    "#fb7185",
+    "#1b0e13",
+    "#3a1924",
+    "#d9b8c0",
     true
   );
   const aetherCover = buildDemoArtworkSvg(
     "Aether Cartographer",
     "Sky Archipelago Atlas",
-    "#0e2747",
-    "#1d4ed8",
-    "#60a5fa",
+    "#121c2c",
+    "#233754",
+    "#cfd8e6",
     false
   );
   const aetherHero = buildDemoArtworkSvg(
     "Aether Cartographer",
     "Airship Exploration",
-    "#0b1e38",
-    "#173fa8",
-    "#60a5fa",
+    "#0e1624",
+    "#1c2d45",
+    "#cfd8e6",
     true
   );
   const cinderCover = buildDemoArtworkSvg(
     "Cinder Tactics",
     "Isometric Voxel Squad",
-    "#33180b",
-    "#853512",
-    "#fb923c",
+    "#261910",
+    "#54331d",
+    "#dfc6b2",
     false
   );
   const chronosCover = buildDemoArtworkSvg(
     "Chronos Breaker",
     "Time Rewind Platformer",
-    "#220c3d",
-    "#5b21b6",
-    "#c084fc",
+    "#1a1920",
+    "#32303e",
+    "#d4d2df",
     false
   );
   const verdantCover = buildDemoArtworkSvg(
     "Verdant Colony",
     "Watershed City Builder",
-    "#0b2e22",
-    "#166534",
-    "#4ade80",
+    "#12211a",
+    "#234234",
+    "#c5d8ce",
     false
   );
 
@@ -972,7 +972,7 @@ function createInitialDemoStore(): DemoStore {
           "Captured 2560x1440",
           "#071c33",
           "#104870",
-          "#38bdf8",
+          "#d4d8e2",
           true
         ),
         captured_at: "2026-12-16T21:40:00Z",
@@ -988,9 +988,9 @@ function createInitialDemoStore(): DemoStore {
         preview_url: buildDemoArtworkSvg(
           "Eclipse Over Dock B",
           "Captured 2560x1440",
-          "#0c1438",
-          "#2d2478",
-          "#818cf8",
+          "#14161e",
+          "#2b3040",
+          "#d4d8e2",
           true
         ),
         captured_at: "2026-12-15T23:12:00Z",
@@ -1006,11 +1006,11 @@ function createInitialDemoStore(): DemoStore {
         game_id: "vector-drift-zero",
         file_path: "C:/Games/Peerdeck/screenshots/vector-1.png",
         preview_url: buildDemoArtworkSvg(
-          "Neon Ring Final Lap",
+          "Apex Ring Final Lap",
           "Captured 3840x2160",
-          "#190c3d",
-          "#4c1d95",
-          "#c084fc",
+          "#181a22",
+          "#323746",
+          "#d8dce6",
           true
         ),
         captured_at: "2026-12-15T19:33:00Z",
@@ -1842,7 +1842,7 @@ export async function addLocalGame(
           "Local Share",
           "#0b2342",
           "#174c82",
-          "#38bdf8",
+          "#d4d8e2",
           false
         )
       : null);
@@ -1854,7 +1854,7 @@ export async function addLocalGame(
           "Local Library Release",
           "#081a33",
           "#133d6b",
-          "#38bdf8",
+          "#d4d8e2",
           true
         )
       : null);
@@ -2220,7 +2220,7 @@ export async function searchArtwork(query: string): Promise<ArtworkCandidate[]> 
         "Steam Official Poster",
         "#091f3e",
         "#155e75",
-        "#38bdf8",
+        "#d4d8e2",
         false
       ),
       hero_url: buildDemoArtworkSvg(
@@ -2228,29 +2228,29 @@ export async function searchArtwork(query: string): Promise<ArtworkCandidate[]> 
         "Steam Official Hero",
         "#07172e",
         "#0f4c75",
-        "#38bdf8",
+        "#d4d8e2",
         true
       ),
       source_label: "Steam Store HD"
     },
     {
       id: `sgdb-${clean}-2`,
-      title: `${clean} Neon Edition`,
+      title: `${clean} Monochrome Edition`,
       provider: "SteamGridDB",
       cover_url: buildDemoArtworkSvg(
         clean,
         "SteamGridDB Alternate",
-        "#1b1045",
-        "#4c1d95",
-        "#a78bfa",
+        "#181a22",
+        "#2f3442",
+        "#d4d8e2",
         false
       ),
       hero_url: buildDemoArtworkSvg(
         clean,
         "SteamGridDB Wide Hero",
-        "#140b36",
-        "#3b1675",
-        "#a78bfa",
+        "#14161d",
+        "#272b38",
+        "#d4d8e2",
         true
       ),
       source_label: "SteamGridDB Community"
@@ -2262,17 +2262,17 @@ export async function searchArtwork(query: string): Promise<ArtworkCandidate[]> 
       cover_url: buildDemoArtworkSvg(
         clean,
         "Clean Typography Grid",
-        "#082b27",
-        "#0f6a5f",
-        "#2dd4bf",
+        "#121e1e",
+        "#213838",
+        "#cad6d6",
         false
       ),
       hero_url: buildDemoArtworkSvg(
         clean,
         "Minimal Panorama",
-        "#051f1c",
-        "#0b5249",
-        "#2dd4bf",
+        "#0e1818",
+        "#1a2e2e",
+        "#cad6d6",
         true
       ),
       source_label: "SteamGridDB Verified"
@@ -2284,17 +2284,17 @@ export async function searchArtwork(query: string): Promise<ArtworkCandidate[]> 
       cover_url: buildDemoArtworkSvg(
         clean,
         "Collector Key Art",
-        "#36150b",
-        "#9a3412",
-        "#fb923c",
+        "#261912",
+        "#543422",
+        "#dfc7b6",
         false
       ),
       hero_url: buildDemoArtworkSvg(
         clean,
         "Collector Wide Key Art",
-        "#290f07",
-        "#7c2d12",
-        "#fb923c",
+        "#1f140e",
+        "#452a1b",
+        "#dfc7b6",
         true
       ),
       source_label: "SteamGridDB 2K"
@@ -2368,9 +2368,9 @@ export async function uploadCustomArtwork(
   const generated = buildDemoArtworkSvg(
     game?.title ?? gameId,
     `Custom ${kind} (${filePath.split(/[\\/]/).pop() ?? "image"})`,
-    kind === "cover" ? "#0e2245" : "#0b1a36",
-    kind === "cover" ? "#1d4ed8" : "#0e7490",
-    "#38bdf8",
+    kind === "cover" ? "#161a24" : "#12161f",
+    kind === "cover" ? "#2a3245" : "#222938",
+    "#d4d8e2",
     kind === "hero"
   );
   await applyGameArtwork(
@@ -2604,7 +2604,7 @@ export async function importScreenshot(
       "Imported Capture",
       "#09223d",
       "#155e75",
-      "#38bdf8",
+      "#d4d8e2",
       true
     ),
     captured_at: new Date().toISOString(),

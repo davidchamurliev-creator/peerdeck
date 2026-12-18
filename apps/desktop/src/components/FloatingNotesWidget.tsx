@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { GripHorizontal, Minimize2, Maximize2, Pin, Save, X } from "lucide-react";
+import { GripHorizontal, Maximize2, Minimize2, Pin, Save, X } from "lucide-react";
 
 interface FloatingNotesWidgetProps {
   gameTitle: string;
@@ -17,7 +17,7 @@ export function FloatingNotesWidget({
   const [draft, setDraft] = useState(notes);
   const [saving, setSaving] = useState(false);
   const [minimized, setMinimized] = useState(false);
-  const [position, setPosition] = useState({ x: 32, y: 92 });
+  const [position, setPosition] = useState({ x: 32, y: 96 });
   const dragRef = useRef<{
     active: boolean;
     offsetX: number;
@@ -94,12 +94,12 @@ export function FloatingNotesWidget({
     >
       <div className="ps-floating-notes-header" onMouseDown={startDrag}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <GripHorizontal size={15} color="#8fa3bf" />
-          <Pin size={13} color="#38bdf8" />
+          <GripHorizontal size={15} color="rgba(255,255,255,0.45)" />
+          <Pin size={13} color="#ffffff" />
           <span
             style={{
-              fontSize: 13,
-              fontWeight: 700,
+              fontSize: 13.5,
+              fontWeight: 500,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap"
@@ -140,17 +140,17 @@ export function FloatingNotesWidget({
             placeholder="Write walkthrough reminders, build orders, or co-op goals..."
           />
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ fontSize: 11.5, color: "#8fa3bf" }}>
+            <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)" }}>
               Markdown supported
             </span>
             <button
               type="button"
-              className="ps-btn ps-btn-cyan ps-btn-sm"
+              className="ps-btn ps-btn-primary ps-btn-sm"
               onClick={handleSave}
               disabled={saving}
             >
               <Save size={13} />
-              <span>{saving ? "Saving..." : "Save Notes"}</span>
+              <span>{saving ? "Saving..." : "Save"}</span>
             </button>
           </div>
         </div>

@@ -24,25 +24,23 @@ export function TrophyToast({ notification, onDismiss }: TrophyToastProps) {
   return (
     <div className="ps-trophy-toast" role="status" aria-live="polite">
       <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
-        <Award size={24} />
+        <Award size={22} />
       </div>
       <div style={{ flex: 1, minWidth: 0 }}>
         <div
           style={{
-            fontSize: 11,
-            fontWeight: 700,
-            letterSpacing: "0.08em",
-            textTransform: "uppercase",
-            color: "#38bdf8",
+            fontSize: 11.5,
+            fontWeight: 500,
+            color: "var(--ps-text-secondary)",
             marginBottom: 2
           }}
         >
-          {tierLabel} Unlocked
+          {tierLabel}
         </div>
         <div
           style={{
             fontSize: 15,
-            fontWeight: 800,
+            fontWeight: 500,
             color: "#ffffff",
             overflow: "hidden",
             textOverflow: "ellipsis",
@@ -51,7 +49,7 @@ export function TrophyToast({ notification, onDismiss }: TrophyToastProps) {
         >
           {trophy.title}
         </div>
-        <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 2 }}>
+        <div style={{ fontSize: 12, color: "var(--ps-text-muted)", marginTop: 2 }}>
           {gameTitle}
         </div>
       </div>
