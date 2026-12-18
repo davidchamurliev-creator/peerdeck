@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Check,
@@ -84,9 +84,10 @@ export function SettingsModal({
   const [newFolderLabel, setNewFolderLabel] = useState("");
   const [newFolderPath, setNewFolderPath] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setSection(initialSection);
       setDraft(settings);
       setAutoDraft(autostartEnabled);
@@ -94,6 +95,7 @@ export function SettingsModal({
       setNewFolderLabel("");
       setNewFolderPath("");
     }
+    wasOpenRef.current = open;
   }, [open, initialSection, settings, autostartEnabled]);
 
   if (!open) {

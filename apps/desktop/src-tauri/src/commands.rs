@@ -15,7 +15,7 @@ use opendepot_runner::{
 };
 use opendepot_saves::{DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup};
 use opendepot_social::PresenceActivity;
-use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, TrustStatus};
+use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, TrustStatus, TrustSummary};
 use opendepot_store::{DownloadRecord, InstalledGameRecord, SwarmPeerRecord};
 use opendepot_trust::evaluate_manifest;
 use tauri::{AppHandle, Manager, State};
@@ -344,28 +344,62 @@ pub async fn get_game_detail(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("source not found: {source_id}"))?;
 
-    let catalog_entry = find_catalog_entry(&state, &source_id, &game_id)?;
-    let manifest = state
+    let installed_record = state
         .store
-        .get_manifest(
-            &source_id,
-            &catalog_entry.game_id,
-            &catalog_entry.version,
-            &catalog_entry.platform,
-        )
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+
+    let (catalog_entry, manifest) = match find_catalog_entry(&state, &source_id, &game_id) {
+        Ok(entry) => {
+            let manifest = state
+                .store
+                .get_manifest(&source_id, &entry.game_id, &entry.version, &entry.platform)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+            (entry, manifest)
+        }
+        Err(catalog_err) => {
+            let inst = installed_record.as_ref().ok_or(catalog_err)?;
+            let manifest = state
+                .store
+                .get_manifest(&source_id, &inst.game_id, &inst.version, &inst.platform)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("manifest not found for {game_id}"))?;
+            let payload = &manifest.payload;
+            let synthesized = CatalogEntry {
+                game_id: payload.game_id.clone(),
+                title: payload.title.clone(),
+                version: payload.version.clone(),
+                platform: payload.platform.clone(),
+                summary: payload.metadata.summary.clone(),
+                genres: payload.metadata.genres.clone(),
+                license: payload.metadata.license.clone(),
+                cover_url: payload.metadata.cover_url.clone(),
+                hero_url: payload.metadata.hero_url.clone(),
+                total_size_bytes: payload.distribution.total_size_bytes,
+                manifest_path: format!(
+                    "manifests/{}/{}/{}.json",
+                    payload.game_id, payload.version, payload.platform
+                ),
+                manifest_sha256: String::new(),
+                trust_summary: TrustSummary {
+                    quorum_met: false,
+                    valid_attestations: manifest.attestations.len(),
+                    required_attestations: stored_source.document.payload.quorum.manifest_required,
+                    revoked: false,
+                    curators: Vec::new(),
+                },
+            };
+            (synthesized, manifest)
+        }
+    };
 
     let revocations = state
         .store
         .get_revocations(&source_id)
         .map_err(|e| e.to_string())?;
 
-    let installed = state
-        .store
-        .get_installed_game(&source_id, &game_id)
-        .map_err(|e| e.to_string())?
-        .is_some();
+    let installed = installed_record.is_some();
     let mut installed_keys = HashSet::new();
     if installed {
         installed_keys.insert((source_id.clone(), game_id.clone()));
@@ -749,6 +783,12 @@ pub async fn uninstall_game(
         .get_installed_game(&source_id, &game_id)
         .map_err(|e| e.to_string())?;
 
+    let is_local_source = state
+        .local_host
+        .read_existing_source_id()
+        .as_deref()
+        == Some(source_id.as_str());
+
     let matching_downloads: Vec<(String, String)> = {
         let guard = state.downloads.read().await;
         guard
@@ -776,7 +816,35 @@ pub async fn uninstall_game(
         }
     }
 
-    if let Some(record) = installed {
+    if is_local_source {
+        let (removed, maybe_bundle) = state.local_host.unshare_game(&game_id).await?;
+        if let Some(shared) = removed {
+            if let Some(node) = state.iroh.lock().await.clone() {
+                node.unregister_shared_game(&shared.game_id, &shared.version)
+                    .await;
+            }
+            if let Some(engine) = state.engine.lock().await.clone() {
+                let _ = engine.remove(&shared.infohash, false).await;
+            }
+        } else if let Some(ref record) = installed
+            && let Some(node) = state.iroh.lock().await.clone()
+        {
+            node.unregister_shared_game(&record.game_id, &record.version)
+                .await;
+        }
+        if let Some(bundle) = maybe_bundle
+            && let Err(err) = state.verify_and_ingest_bundle(bundle, None)
+        {
+            warn!(game_id = %game_id, error = %err, "failed to ingest updated local catalog during uninstall");
+        }
+        state
+            .store
+            .remove_installed_game(&source_id, &game_id)
+            .map_err(|e| e.to_string())?;
+        if let Ok(views) = state.build_source_views() {
+            emit_if_window_exists(&app, "sources-updated", views);
+        }
+    } else if let Some(record) = installed {
         if let Some(node) = state.iroh.lock().await.clone() {
             node.unregister_shared_game(&record.game_id, &record.version)
                 .await;

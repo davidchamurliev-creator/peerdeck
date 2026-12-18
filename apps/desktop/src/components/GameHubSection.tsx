@@ -47,17 +47,25 @@ import {
   formatRelativeDate,
   getCoverGradient
 } from "../utils/format";
-import type { LocalOverlayHandlers, UnifiedGameItem } from "./HomeView";
+import type {
+  LocalOverlayHandlers,
+  NavigationHandlers,
+  UnifiedGameItem
+} from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 interface GameHubSectionProps {
   game: UnifiedGameItem;
+  expanded: boolean;
+  isFocused: boolean;
   activeDownload: DownloadView | undefined;
   social: SocialStateView | null;
   pinnedNotesGameId: string | null;
   hubRefreshVersion: number;
   scrollRef: React.RefObject<HTMLDivElement | null>;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
+  onRegisterHubNav?: (handlers: NavigationHandlers | null) => void;
+  onExpand: () => void;
   onCollapse: () => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
@@ -71,6 +79,15 @@ interface GameHubSectionProps {
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
+}
+
+interface HubContextMenuItem {
+  id: string;
+  label: string;
+  icon: typeof Settings2;
+  danger?: boolean;
+  dividerBefore?: boolean;
+  onSelect: () => void;
 }
 
 function formatTrustLabel(status: string | undefined, revoked: boolean): string {
@@ -107,12 +124,16 @@ function tierClassName(tier: TrophyTier): string {
 
 export function GameHubSection({
   game,
+  expanded,
+  isFocused,
   activeDownload,
   social,
   pinnedNotesGameId,
   hubRefreshVersion,
   scrollRef,
   onRegisterLocalOverlay,
+  onRegisterHubNav,
+  onExpand,
   onCollapse,
   onLaunchGame,
   onDownloadGame,
@@ -138,13 +159,29 @@ export function GameHubSection({
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuFocusIdx, setMenuFocusIdx] = useState(0);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [focusedSection, setFocusedSection] = useState(0);
+  const [focusedCard, setFocusedCard] = useState(0);
 
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const cardRefs = useRef<Array<Array<HTMLElement | null>>>([]);
   const topBoundarySinceRef = useRef<number>(Date.now());
   const prevGameKeyRef = useRef<string | null>(null);
+  const wasExpandedRef = useRef(false);
   const activeGameKeyRef = useRef<string>(game.key);
   activeGameKeyRef.current = game.key;
+
+  const setCardRef = useCallback(
+    (sectionIdx: number, cardIdx: number, el: HTMLElement | null) => {
+      if (!cardRefs.current[sectionIdx]) {
+        cardRefs.current[sectionIdx] = [];
+      }
+      cardRefs.current[sectionIdx][cardIdx] = el;
+    },
+    []
+  );
 
   useEffect(() => {
     let active = true;
@@ -164,7 +201,10 @@ export function GameHubSection({
       setSyncingSaves(false);
       setTogglingModId(null);
       setMenuOpen(false);
+      setMenuFocusIdx(0);
       setLightboxIndex(null);
+      setFocusedSection(0);
+      setFocusedCard(0);
       if (scrollRef.current) {
         scrollRef.current.scrollTop = 0;
       }
@@ -238,6 +278,192 @@ export function GameHubSection({
   ]);
 
   useEffect(() => {
+    if (expanded && !wasExpandedRef.current) {
+      setFocusedSection(0);
+      setFocusedCard(0);
+      setMenuOpen(false);
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0;
+      }
+      topBoundarySinceRef.current = Date.now();
+    } else if (!expanded && wasExpandedRef.current) {
+      setMenuOpen(false);
+      setLightboxIndex(null);
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0;
+      }
+    }
+    wasExpandedRef.current = expanded;
+  }, [expanded, scrollRef]);
+
+  const menuItems = useMemo<HubContextMenuItem[]>(() => {
+    if (game.installedRecord) {
+      const record = game.installedRecord;
+      return [
+        {
+          id: "properties",
+          label: "Properties",
+          icon: Settings2,
+          onSelect: () => onOpenProperties(record, "general")
+        },
+        {
+          id: "saves",
+          label: "Saves",
+          icon: CloudUpload,
+          onSelect: () => onOpenProperties(record, "saves")
+        },
+        {
+          id: "trophies",
+          label: "Trophies",
+          icon: Award,
+          onSelect: () => onOpenProperties(record, "trophies")
+        },
+        {
+          id: "screenshots",
+          label: "Screenshots",
+          icon: Camera,
+          onSelect: () => onOpenProperties(record, "screenshots")
+        },
+        {
+          id: "notes",
+          label: "Notes",
+          icon: FileText,
+          onSelect: () => onOpenProperties(record, "notes")
+        },
+        {
+          id: "mods",
+          label: "Mods",
+          icon: Puzzle,
+          onSelect: () => onOpenProperties(record, "mods")
+        },
+        {
+          id: "storage",
+          label: "Storage and Move",
+          icon: HardDrive,
+          dividerBefore: true,
+          onSelect: () => onOpenStorageSettings()
+        },
+        {
+          id: "verify",
+          label: "Verify Files",
+          icon: CheckCircle2,
+          onSelect: () => {
+            onVerifyGame(record).catch(() => {});
+          }
+        },
+        {
+          id: "trust",
+          label: "Trust and Security",
+          icon: ShieldCheck,
+          onSelect: () => {
+            onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+          }
+        },
+        {
+          id: "uninstall",
+          label: "Uninstall",
+          icon: Trash2,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => {
+            onUninstallGame(game.sourceId, game.gameId).catch(() => {});
+          }
+        }
+      ];
+    }
+
+    const items: HubContextMenuItem[] = [
+      {
+        id: "trust",
+        label: "Trust and Security",
+        icon: ShieldCheck,
+        onSelect: () => {
+          onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+        }
+      }
+    ];
+    if (!game.revoked && activeDownload) {
+      items.push({
+        id: "transfer-toggle",
+        label: activeDownload.state === "paused" ? "Resume Download" : "Pause Download",
+        icon: activeDownload.state === "paused" ? Play : Pause,
+        onSelect: () => {
+          if (activeDownload.state === "paused") {
+            onResumeDownload(activeDownload.download_id).catch(() => {});
+          } else {
+            onPauseDownload(activeDownload.download_id).catch(() => {});
+          }
+        }
+      });
+    } else if (!game.revoked) {
+      items.push({
+        id: "download",
+        label: "Download",
+        icon: ArrowDownToLine,
+        onSelect: () => {
+          onDownloadGame(game).catch(() => {});
+        }
+      });
+    }
+    return items;
+  }, [
+    game,
+    activeDownload,
+    onOpenProperties,
+    onOpenStorageSettings,
+    onVerifyGame,
+    onOpenTrustDetail,
+    onUninstallGame,
+    onResumeDownload,
+    onPauseDownload,
+    onDownloadGame
+  ]);
+
+  useEffect(() => {
+    if (menuOpen) {
+      setMenuFocusIdx(0);
+    }
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    const node = menuItemRefs.current[menuFocusIdx];
+    if (node) {
+      node.scrollIntoView({ block: "nearest" });
+    }
+  }, [menuOpen, menuFocusIdx]);
+
+  const menuActionsRef = useRef<{
+    onUp: () => void;
+    onDown: () => void;
+    onConfirm: () => void;
+  }>({
+    onUp: () => {},
+    onDown: () => {},
+    onConfirm: () => {}
+  });
+  menuActionsRef.current = {
+    onUp: () => {
+      setMenuFocusIdx((prev) => Math.max(0, prev - 1));
+    },
+    onDown: () => {
+      setMenuFocusIdx((prev) => Math.min(Math.max(0, menuItems.length - 1), prev + 1));
+    },
+    onConfirm: () => {
+      const target = menuItems[menuFocusIdx];
+      if (target) {
+        setMenuOpen(false);
+        target.onSelect();
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!expanded) {
+      return;
+    }
     if (lightboxIndex !== null) {
       onRegisterLocalOverlay({
         dismiss: () => setLightboxIndex(null),
@@ -248,20 +474,26 @@ export function GameHubSection({
             prev === null ? null : Math.min(screenshots.length - 1, prev + 1)
           )
       });
-    } else if (menuOpen) {
-      onRegisterLocalOverlay({
-        dismiss: () => setMenuOpen(false)
-      });
-    } else {
-      onRegisterLocalOverlay(null);
+      return () => {
+        onRegisterLocalOverlay(null);
+      };
     }
-    return () => {
-      onRegisterLocalOverlay(null);
-    };
-  }, [lightboxIndex, menuOpen, screenshots.length, onRegisterLocalOverlay]);
+    if (menuOpen) {
+      onRegisterLocalOverlay({
+        dismiss: () => setMenuOpen(false),
+        onUp: () => menuActionsRef.current.onUp(),
+        onDown: () => menuActionsRef.current.onDown(),
+        onConfirm: () => menuActionsRef.current.onConfirm()
+      });
+      return () => {
+        onRegisterLocalOverlay(null);
+      };
+    }
+    return undefined;
+  }, [expanded, lightboxIndex, menuOpen, screenshots.length, onRegisterLocalOverlay]);
 
   useEffect(() => {
-    if (!menuOpen) {
+    if (!expanded || !menuOpen) {
       return;
     }
     const handleOutside = (event: MouseEvent) => {
@@ -277,12 +509,19 @@ export function GameHubSection({
         event.preventDefault();
         event.stopPropagation();
         setMenuOpen(false);
-      } else if (
-        event.key === "ArrowUp" ||
-        event.key === "ArrowDown" ||
-        event.key === "ArrowLeft" ||
-        event.key === "ArrowRight"
-      ) {
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        menuActionsRef.current.onUp();
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+        menuActionsRef.current.onDown();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        menuActionsRef.current.onConfirm();
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -293,10 +532,10 @@ export function GameHubSection({
       window.removeEventListener("mousedown", handleOutside);
       window.removeEventListener("keydown", handleMenuKey, true);
     };
-  }, [menuOpen]);
+  }, [expanded, menuOpen]);
 
   useEffect(() => {
-    if (lightboxIndex === null) {
+    if (!expanded || lightboxIndex === null) {
       return;
     }
     const handleKey = (event: KeyboardEvent) => {
@@ -323,7 +562,7 @@ export function GameHubSection({
     };
     window.addEventListener("keydown", handleKey, true);
     return () => window.removeEventListener("keydown", handleKey, true);
-  }, [lightboxIndex, screenshots.length]);
+  }, [expanded, lightboxIndex, screenshots.length]);
 
   const handleScroll = useCallback(() => {
     const node = scrollRef.current;
@@ -341,7 +580,7 @@ export function GameHubSection({
 
   const handleWheel = useCallback(
     (event: React.WheelEvent<HTMLDivElement>) => {
-      if (lightboxIndex !== null || menuOpen) {
+      if (!expanded || lightboxIndex !== null || menuOpen) {
         return;
       }
       const node = scrollRef.current;
@@ -358,10 +597,10 @@ export function GameHubSection({
         onCollapse();
       }
     },
-    [lightboxIndex, menuOpen, scrollRef, onCollapse]
+    [expanded, lightboxIndex, menuOpen, scrollRef, onCollapse]
   );
 
-  const handleSyncSaves = async () => {
+  const handleSyncSaves = useCallback(async () => {
     if (!game.installed || syncingSaves) {
       return;
     }
@@ -396,44 +635,47 @@ export function GameHubSection({
         setSyncingSaves(false);
       }
     }
-  };
+  }, [game.installed, game.key, game.installedRecord, game.sourceId, game.gameId, syncingSaves, onNotify, onOpenProperties]);
 
-  const handleToggleMod = async (mod: GameModView) => {
-    if (togglingModId === mod.mod_id) {
-      return;
-    }
-    const requestGameKey = game.key;
-    setTogglingModId(mod.mod_id);
-    try {
-      const updated = await api.toggleGameMod(
-        game.sourceId,
-        game.gameId,
-        mod.mod_id,
-        !mod.enabled
-      );
-      if (activeGameKeyRef.current !== requestGameKey) {
+  const handleToggleMod = useCallback(
+    async (mod: GameModView) => {
+      if (togglingModId === mod.mod_id) {
         return;
       }
-      setMods((prev) =>
-        prev.map((item) => (item.mod_id === updated.mod_id ? updated : item))
-      );
-      onNotify(
-        "info",
-        `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
-      );
-    } catch (error) {
-      if (activeGameKeyRef.current === requestGameKey) {
-        onNotify(
-          "error",
-          error instanceof Error ? error.message : "Unable to update mod."
+      const requestGameKey = game.key;
+      setTogglingModId(mod.mod_id);
+      try {
+        const updated = await api.toggleGameMod(
+          game.sourceId,
+          game.gameId,
+          mod.mod_id,
+          !mod.enabled
         );
+        if (activeGameKeyRef.current !== requestGameKey) {
+          return;
+        }
+        setMods((prev) =>
+          prev.map((item) => (item.mod_id === updated.mod_id ? updated : item))
+        );
+        onNotify(
+          "info",
+          `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
+        );
+      } catch (error) {
+        if (activeGameKeyRef.current === requestGameKey) {
+          onNotify(
+            "error",
+            error instanceof Error ? error.message : "Unable to update mod."
+          );
+        }
+      } finally {
+        if (activeGameKeyRef.current === requestGameKey) {
+          setTogglingModId(null);
+        }
       }
-    } finally {
-      if (activeGameKeyRef.current === requestGameKey) {
-        setTogglingModId(null);
-      }
-    }
-  };
+    },
+    [togglingModId, game.key, game.sourceId, game.gameId, onNotify]
+  );
 
   const matchingFriends = useMemo(() => {
     const titleLower = game.title.trim().toLowerCase();
@@ -517,6 +759,181 @@ export function GameHubSection({
     return { unlocked, total, percent, tiers };
   }, [trophies, game.installedRecord]);
 
+  const sectionRowCounts = useMemo(() => {
+    const trophiesCount =
+      (trophies?.trophies.length ?? 0) > 0
+        ? 1 + (trophies?.trophies.length ?? 0)
+        : 2;
+    const screenshotsCount = screenshots.length + 1;
+    const modsCount = mods.length + 1;
+    const friendsCount =
+      friendsPlayingThis.length > 0
+        ? matchingFriends.length
+        : 1 + Math.min(4, matchingFriends.length);
+    return [4, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
+  }, [
+    trophies?.trophies.length,
+    screenshots.length,
+    mods.length,
+    friendsPlayingThis.length,
+    matchingFriends.length
+  ]);
+
+  useEffect(() => {
+    setFocusedCard((prev) => {
+      const maxIdx = Math.max(0, (sectionRowCounts[focusedSection] ?? 1) - 1);
+      return Math.min(prev, maxIdx);
+    });
+  }, [focusedSection, sectionRowCounts]);
+
+  useEffect(() => {
+    if (!expanded || !isFocused) {
+      return;
+    }
+    const el = cardRefs.current[focusedSection]?.[focusedCard];
+    if (el) {
+      el.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+        inline: "nearest"
+      });
+    }
+  }, [expanded, isFocused, focusedSection, focusedCard]);
+
+  const activateFocusedCard = useCallback(() => {
+    if (focusedSection === 0) {
+      if (focusedCard === 0 || focusedCard === 1) {
+        if (game.installedRecord) {
+          onOpenProperties(game.installedRecord, "general");
+        }
+      } else if (focusedCard === 2) {
+        onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+      } else if (focusedCard === 3) {
+        if (game.installed) {
+          handleSyncSaves();
+        }
+      }
+      return;
+    }
+
+    if (focusedSection === 1) {
+      if (game.installedRecord) {
+        onOpenProperties(game.installedRecord, "trophies");
+      }
+      return;
+    }
+
+    if (focusedSection === 2) {
+      if (focusedCard < screenshots.length) {
+        setLightboxIndex(focusedCard);
+      } else if (game.installedRecord) {
+        onOpenProperties(game.installedRecord, "screenshots");
+      }
+      return;
+    }
+
+    if (focusedSection === 3) {
+      if (focusedCard < mods.length) {
+        const mod = mods[focusedCard];
+        if (mod) {
+          handleToggleMod(mod);
+        }
+      } else if (game.installedRecord) {
+        onOpenProperties(game.installedRecord, "mods");
+      }
+      return;
+    }
+
+    if (focusedSection === 4) {
+      onOpenFriends();
+      return;
+    }
+
+    if (focusedSection === 5) {
+      if (focusedCard === 0) {
+        if (game.installedRecord) {
+          if (properties?.notes?.trim()) {
+            onTogglePinNotes(game.installedRecord, properties.notes);
+          } else {
+            onOpenProperties(game.installedRecord, "notes");
+          }
+        }
+      } else if (focusedCard === 1) {
+        if (game.installedRecord) {
+          onVerifyGame(game.installedRecord).catch(() => {});
+        } else {
+          onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+        }
+      }
+    }
+  }, [
+    focusedSection,
+    focusedCard,
+    game,
+    screenshots.length,
+    mods,
+    properties?.notes,
+    onOpenProperties,
+    onOpenTrustDetail,
+    handleSyncSaves,
+    handleToggleMod,
+    onOpenFriends,
+    onTogglePinNotes,
+    onVerifyGame
+  ]);
+
+  const hubNavRef = useRef<NavigationHandlers>({});
+  hubNavRef.current = {
+    onLeft: () => {
+      setFocusedCard((prev) => Math.max(0, prev - 1));
+    },
+    onRight: () => {
+      const rowLen = sectionRowCounts[focusedSection] ?? 1;
+      setFocusedCard((prev) => Math.min(Math.max(0, rowLen - 1), prev + 1));
+    },
+    onDown: () => {
+      if (focusedSection < sectionRowCounts.length - 1) {
+        const nextSection = focusedSection + 1;
+        const nextRowLen = sectionRowCounts[nextSection] ?? 1;
+        setFocusedSection(nextSection);
+        setFocusedCard((prev) => Math.min(prev, Math.max(0, nextRowLen - 1)));
+      }
+    },
+    onUp: () => {
+      if (focusedSection > 0) {
+        const nextSection = focusedSection - 1;
+        const nextRowLen = sectionRowCounts[nextSection] ?? 1;
+        setFocusedSection(nextSection);
+        setFocusedCard((prev) => Math.min(prev, Math.max(0, nextRowLen - 1)));
+      } else {
+        onCollapse();
+      }
+    },
+    onConfirm: () => {
+      activateFocusedCard();
+    },
+    onBack: () => {
+      onCollapse();
+    }
+  };
+
+  useEffect(() => {
+    if (!onRegisterHubNav) {
+      return;
+    }
+    onRegisterHubNav({
+      onLeft: () => hubNavRef.current.onLeft?.(),
+      onRight: () => hubNavRef.current.onRight?.(),
+      onUp: () => hubNavRef.current.onUp?.(),
+      onDown: () => hubNavRef.current.onDown?.(),
+      onConfirm: () => hubNavRef.current.onConfirm?.(),
+      onBack: () => hubNavRef.current.onBack?.()
+    });
+    return () => {
+      onRegisterHubNav(null);
+    };
+  }, [onRegisterHubNav]);
+
   const notePreviewLines = useMemo(() => {
     const raw = properties?.notes?.trim() ?? "";
     if (!raw) {
@@ -546,276 +963,169 @@ export function GameHubSection({
   const activeShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
   const isPinned = pinnedNotesGameId === game.gameId;
 
+  const isCardFocused = (sIdx: number, cIdx: number) =>
+    expanded && isFocused && focusedSection === sIdx && focusedCard === cIdx;
+
   return (
     <div
       ref={scrollRef}
-      className="ps-hub-scroll"
+      className={`ps-hub-scroll ${expanded ? "expanded" : "peeking"}`}
       onScroll={handleScroll}
       onWheel={handleWheel}
-      aria-label={`${game.title} Game Hub`}
+      onClick={!expanded ? onExpand : undefined}
+      role={!expanded ? "button" : undefined}
+      aria-label={expanded ? `${game.title} Game Hub` : `Expand ${game.title} Game Hub`}
     >
-      <div className="ps-hub-sticky-header">
-        <div className="ps-hub-sticky-left">
-          <div className="ps-hub-cover-thumb">
-            <SafeImage
-              src={game.coverUrl}
-              alt={game.title}
-              className="ps-tile-art"
-              fallback={
-                <div
-                  className="ps-tile-monogram"
-                  style={{ background: gradient.background, fontSize: 15 }}
-                >
-                  {gradient.monogram}
-                </div>
-              }
-            />
+      {expanded && (
+        <div className="ps-hub-sticky-header">
+          <div className="ps-hub-sticky-left">
+            <div className="ps-hub-cover-thumb">
+              <SafeImage
+                src={game.coverUrl}
+                alt={game.title}
+                className="ps-tile-art"
+                fallback={
+                  <div
+                    className="ps-tile-monogram"
+                    style={{ background: gradient.background, fontSize: 15 }}
+                  >
+                    {gradient.monogram}
+                  </div>
+                }
+              />
+            </div>
+            <h1 className="ps-hub-sticky-title">{game.title}</h1>
           </div>
-          <h1 className="ps-hub-sticky-title">{game.title}</h1>
-        </div>
 
-        <div className="ps-hub-sticky-right" ref={menuContainerRef}>
-          {game.revoked ? (
-            <button type="button" className="ps-cta-unavailable ps-hub-cta" disabled>
-              Unavailable
-            </button>
-          ) : activeDownload ? (
+          <div className="ps-hub-sticky-right" ref={menuContainerRef}>
+            {game.revoked ? (
+              <button type="button" className="ps-cta-unavailable ps-hub-cta" disabled>
+                Unavailable
+              </button>
+            ) : activeDownload ? (
+              <button
+                type="button"
+                className="ps-cta-progress ps-hub-cta"
+                onClick={() => {
+                  if (activeDownload.state === "paused") {
+                    onResumeDownload(activeDownload.download_id);
+                  } else {
+                    onPauseDownload(activeDownload.download_id);
+                  }
+                }}
+              >
+                <span
+                  className="ps-cta-progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, activeDownload.progress_percent))}%`
+                  }}
+                />
+                <span className="ps-cta-progress-content">
+                  {activeDownload.state === "paused" ? (
+                    <Play size={14} />
+                  ) : (
+                    <Pause size={14} />
+                  )}
+                  <span>
+                    {activeDownload.state === "paused"
+                      ? `Paused ${Math.round(activeDownload.progress_percent)}%`
+                      : `${Math.round(activeDownload.progress_percent)}%`}
+                  </span>
+                </span>
+              </button>
+            ) : game.installed ? (
+              <button
+                type="button"
+                className="ps-cta-primary ps-hub-cta"
+                onClick={() => onLaunchGame(game.sourceId, game.gameId)}
+              >
+                Play
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ps-cta-primary ps-hub-cta"
+                onClick={() => onDownloadGame(game)}
+              >
+                Download
+              </button>
+            )}
+
             <button
               type="button"
-              className="ps-cta-progress ps-hub-cta"
+              className="ps-circle-btn ps-hub-circle"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-label="More options"
+              aria-expanded={menuOpen}
+            >
+              <MoreHorizontal size={18} strokeWidth={1.8} />
+            </button>
+
+            <button
+              type="button"
+              className="ps-hub-back-pill"
+              onClick={onCollapse}
+              aria-label="Back to Home"
+              title="Back to Home (Esc or Up)"
+            >
+              <ChevronUp size={15} strokeWidth={1.8} />
+              <span>Back</span>
+            </button>
+
+            {menuOpen && (
+              <div className="ps-context-menu ps-hub-context-menu" role="menu">
+                {menuItems.map((item, idx) => {
+                  const Icon = item.icon;
+                  return (
+                    <div key={item.id}>
+                      {item.dividerBefore && <div className="ps-context-divider" />}
+                      <button
+                        ref={(el) => {
+                          menuItemRefs.current[idx] = el;
+                        }}
+                        type="button"
+                        role="menuitem"
+                        className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
+                        onMouseEnter={() => setMenuFocusIdx(idx)}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          item.onSelect();
+                        }}
+                      >
+                        <Icon size={16} strokeWidth={1.7} />
+                        <span>{item.label}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className={`ps-hub-content ${expanded ? "" : "peeking"}`}>
+        <section className="ps-hub-section">
+          {expanded && <h2 className="ps-hub-section-title">Overview and Playtime</h2>}
+          <div className="ps-hub-row">
+            <div
+              ref={(el) => setCardRef(0, 0, el)}
+              className={`ps-hub-card ps-hub-info-card ${isCardFocused(0, 0) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(0);
+                  setFocusedCard(0);
+                }
+              }}
               onClick={() => {
-                if (activeDownload.state === "paused") {
-                  onResumeDownload(activeDownload.download_id);
-                } else {
-                  onPauseDownload(activeDownload.download_id);
+                if (!expanded) {
+                  return;
+                }
+                if (game.installedRecord) {
+                  onOpenProperties(game.installedRecord, "general");
                 }
               }}
             >
-              <span
-                className="ps-cta-progress-fill"
-                style={{
-                  width: `${Math.min(100, Math.max(0, activeDownload.progress_percent))}%`
-                }}
-              />
-              <span className="ps-cta-progress-content">
-                {activeDownload.state === "paused" ? (
-                  <Play size={14} />
-                ) : (
-                  <Pause size={14} />
-                )}
-                <span>
-                  {activeDownload.state === "paused"
-                    ? `Paused ${Math.round(activeDownload.progress_percent)}%`
-                    : `${Math.round(activeDownload.progress_percent)}%`}
-                </span>
-              </span>
-            </button>
-          ) : game.installed ? (
-            <button
-              type="button"
-              className="ps-cta-primary ps-hub-cta"
-              onClick={() => onLaunchGame(game.sourceId, game.gameId)}
-            >
-              Play
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="ps-cta-primary ps-hub-cta"
-              onClick={() => onDownloadGame(game)}
-            >
-              Download
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="ps-circle-btn ps-hub-circle"
-            onClick={() => setMenuOpen((prev) => !prev)}
-            aria-label="More options"
-            aria-expanded={menuOpen}
-          >
-            <MoreHorizontal size={18} strokeWidth={1.8} />
-          </button>
-
-          <button
-            type="button"
-            className="ps-hub-back-pill"
-            onClick={onCollapse}
-            aria-label="Back to Home"
-            title="Back to Home (Esc or Up)"
-          >
-            <ChevronUp size={15} strokeWidth={1.8} />
-            <span>Back</span>
-          </button>
-
-          {menuOpen && (
-            <div className="ps-context-menu ps-hub-context-menu" role="menu">
-              {game.installedRecord ? (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenProperties(game.installedRecord!, "general");
-                    }}
-                  >
-                    <Settings2 size={16} strokeWidth={1.7} />
-                    <span>Properties</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenProperties(game.installedRecord!, "saves");
-                    }}
-                  >
-                    <CloudUpload size={16} strokeWidth={1.7} />
-                    <span>Saves</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenProperties(game.installedRecord!, "trophies");
-                    }}
-                  >
-                    <Award size={16} strokeWidth={1.7} />
-                    <span>Trophies</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenProperties(game.installedRecord!, "screenshots");
-                    }}
-                  >
-                    <Camera size={16} strokeWidth={1.7} />
-                    <span>Screenshots</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenProperties(game.installedRecord!, "notes");
-                    }}
-                  >
-                    <FileText size={16} strokeWidth={1.7} />
-                    <span>Notes</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenProperties(game.installedRecord!, "mods");
-                    }}
-                  >
-                    <Puzzle size={16} strokeWidth={1.7} />
-                    <span>Mods</span>
-                  </button>
-                  <div className="ps-context-divider" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenStorageSettings();
-                    }}
-                  >
-                    <HardDrive size={16} strokeWidth={1.7} />
-                    <span>Storage and Move</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onVerifyGame(game.installedRecord!);
-                    }}
-                  >
-                    <CheckCircle2 size={16} strokeWidth={1.7} />
-                    <span>Verify Files</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenTrustDetail(game.sourceId, game.gameId);
-                    }}
-                  >
-                    <ShieldCheck size={16} strokeWidth={1.7} />
-                    <span>Trust and Security</span>
-                  </button>
-                  <div className="ps-context-divider" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item danger"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onUninstallGame(game.sourceId, game.gameId);
-                    }}
-                  >
-                    <Trash2 size={16} strokeWidth={1.7} />
-                    <span>Uninstall</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ps-context-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenTrustDetail(game.sourceId, game.gameId);
-                    }}
-                  >
-                    <ShieldCheck size={16} strokeWidth={1.7} />
-                    <span>Trust and Security</span>
-                  </button>
-                  {!game.revoked && !activeDownload && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="ps-context-item"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onDownloadGame(game);
-                      }}
-                    >
-                      <ArrowDownToLine size={16} strokeWidth={1.7} />
-                      <span>Download</span>
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="ps-hub-content">
-        <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">Overview and Playtime</h2>
-          <div className="ps-hub-row">
-            <div className="ps-hub-card ps-hub-info-card">
               <div className="ps-hub-card-kicker">
                 <Clock size={14} strokeWidth={1.7} />
                 <span>Playtime</span>
@@ -828,7 +1138,24 @@ export function GameHubSection({
               </div>
             </div>
 
-            <div className="ps-hub-card ps-hub-info-card">
+            <div
+              ref={(el) => setCardRef(0, 1, el)}
+              className={`ps-hub-card ps-hub-info-card ${isCardFocused(0, 1) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(0);
+                  setFocusedCard(1);
+                }
+              }}
+              onClick={() => {
+                if (!expanded) {
+                  return;
+                }
+                if (game.installedRecord) {
+                  onOpenProperties(game.installedRecord, "general");
+                }
+              }}
+            >
               <div className="ps-hub-card-kicker">
                 <span>Last Played</span>
               </div>
@@ -840,7 +1167,22 @@ export function GameHubSection({
               </div>
             </div>
 
-            <div className="ps-hub-card ps-hub-info-card ps-hub-info-wide">
+            <div
+              ref={(el) => setCardRef(0, 2, el)}
+              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 2) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(0);
+                  setFocusedCard(2);
+                }
+              }}
+              onClick={() => {
+                if (!expanded) {
+                  return;
+                }
+                onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+              }}
+            >
               <div className="ps-hub-card-kicker">
                 <span>Version and Status</span>
               </div>
@@ -858,22 +1200,30 @@ export function GameHubSection({
             </div>
 
             <div
-              className="ps-hub-card ps-hub-info-card ps-hub-info-wide"
+              ref={(el) => setCardRef(0, 3, el)}
+              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 3) ? "focused" : ""}`}
               role={game.installedRecord ? "button" : undefined}
               tabIndex={game.installedRecord ? 0 : undefined}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(0);
+                  setFocusedCard(3);
+                }
+              }}
               onClick={
-                game.installedRecord
+                expanded && game.installedRecord
                   ? () => onOpenProperties(game.installedRecord!, "saves")
                   : undefined
               }
               onKeyDown={
-                game.installedRecord
+                expanded && game.installedRecord
                   ? (e) => {
                       if (e.target !== e.currentTarget) {
                         return;
                       }
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
+                        e.stopPropagation();
                         onOpenProperties(game.installedRecord!, "saves");
                       }
                     }
@@ -905,6 +1255,9 @@ export function GameHubSection({
                     className="ps-btn ps-btn-sm"
                     disabled={syncingSaves}
                     onClick={(event) => {
+                      if (!expanded) {
+                        return;
+                      }
                       event.stopPropagation();
                       handleSyncSaves();
                     }}
@@ -923,8 +1276,15 @@ export function GameHubSection({
           <div className="ps-hub-row">
             {game.installedRecord ? (
               <button
+                ref={(el) => setCardRef(1, 0, el)}
                 type="button"
-                className="ps-hub-card ps-hub-trophy-summary"
+                className={`ps-hub-card ps-hub-trophy-summary ${isCardFocused(1, 0) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(1);
+                    setFocusedCard(0);
+                  }
+                }}
                 onClick={() => onOpenProperties(game.installedRecord!, "trophies")}
               >
                 <div className="ps-hub-card-kicker">
@@ -951,7 +1311,16 @@ export function GameHubSection({
                 </div>
               </button>
             ) : (
-              <div className="ps-hub-card ps-hub-trophy-summary static">
+              <div
+                ref={(el) => setCardRef(1, 0, el)}
+                className={`ps-hub-card ps-hub-trophy-summary static ${isCardFocused(1, 0) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(1);
+                    setFocusedCard(0);
+                  }
+                }}
+              >
                 <div className="ps-hub-card-kicker">
                   <Award size={14} strokeWidth={1.7} />
                   <span>Progress</span>
@@ -977,11 +1346,18 @@ export function GameHubSection({
               </div>
             )}
 
-            {(trophies?.trophies ?? []).map((trophy) => (
+            {(trophies?.trophies ?? []).map((trophy, idx) => (
               <button
                 key={trophy.trophy_id}
+                ref={(el) => setCardRef(1, idx + 1, el)}
                 type="button"
-                className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"}`}
+                className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(1, idx + 1) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(1);
+                    setFocusedCard(idx + 1);
+                  }
+                }}
                 onClick={() => {
                   if (game.installedRecord) {
                     onOpenProperties(game.installedRecord, "trophies");
@@ -1006,7 +1382,16 @@ export function GameHubSection({
             ))}
 
             {(!trophies || trophies.trophies.length === 0) && (
-              <div className="ps-hub-card ps-hub-info-card">
+              <div
+                ref={(el) => setCardRef(1, 1, el)}
+                className={`ps-hub-card ps-hub-info-card ${isCardFocused(1, 1) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(1);
+                    setFocusedCard(1);
+                  }
+                }}
+              >
                 <div className="ps-hub-card-value-sm">
                   {game.installed ? "No trophies recorded yet" : "Install to earn trophies"}
                 </div>
@@ -1024,8 +1409,15 @@ export function GameHubSection({
             {screenshots.map((shot, idx) => (
               <button
                 key={shot.screenshot_id}
+                ref={(el) => setCardRef(2, idx, el)}
                 type="button"
-                className="ps-hub-card ps-hub-media-card"
+                className={`ps-hub-card ps-hub-media-card ${isCardFocused(2, idx) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(2);
+                    setFocusedCard(idx);
+                  }
+                }}
                 onClick={() => setLightboxIndex(idx)}
               >
                 <div className="ps-hub-media-thumb">
@@ -1048,8 +1440,15 @@ export function GameHubSection({
 
             {game.installedRecord ? (
               <button
+                ref={(el) => setCardRef(2, screenshots.length, el)}
                 type="button"
-                className="ps-hub-card ps-hub-action-card"
+                className={`ps-hub-card ps-hub-action-card ${isCardFocused(2, screenshots.length) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(2);
+                    setFocusedCard(screenshots.length);
+                  }
+                }}
                 onClick={() => onOpenProperties(game.installedRecord!, "screenshots")}
               >
                 <Plus size={24} strokeWidth={1.6} />
@@ -1059,7 +1458,16 @@ export function GameHubSection({
                 <span className="ps-hub-card-sub">Open gallery tools</span>
               </button>
             ) : (
-              <div className="ps-hub-card ps-hub-info-card">
+              <div
+                ref={(el) => setCardRef(2, screenshots.length, el)}
+                className={`ps-hub-card ps-hub-info-card ${isCardFocused(2, screenshots.length) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(2);
+                    setFocusedCard(screenshots.length);
+                  }
+                }}
+              >
                 <div className="ps-hub-card-value-sm">No screenshots yet</div>
                 <div className="ps-hub-card-sub">
                   Captures for this title appear here after installation.
@@ -1072,10 +1480,21 @@ export function GameHubSection({
         <section className="ps-hub-section">
           <h2 className="ps-hub-section-title">Mods and Add-ons</h2>
           <div className="ps-hub-row">
-            {mods.map((mod) => {
+            {mods.map((mod, idx) => {
               const modGrad = getCoverGradient(mod.name);
               return (
-                <div key={mod.mod_id} className="ps-hub-card ps-hub-addon-card">
+                <div
+                  key={mod.mod_id}
+                  ref={(el) => setCardRef(3, idx, el)}
+                  className={`ps-hub-card ps-hub-addon-card ${isCardFocused(3, idx) ? "focused" : ""}`}
+                  onMouseEnter={() => {
+                    if (expanded && isFocused) {
+                      setFocusedSection(3);
+                      setFocusedCard(idx);
+                    }
+                  }}
+                  onClick={() => handleToggleMod(mod)}
+                >
                   <div
                     className="ps-hub-addon-art"
                     style={{ background: modGrad.background }}
@@ -1095,7 +1514,10 @@ export function GameHubSection({
                       aria-label={`Toggle ${mod.name}`}
                       className={`ps-switch ${mod.enabled ? "on" : ""}`}
                       disabled={togglingModId === mod.mod_id}
-                      onClick={() => handleToggleMod(mod)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleToggleMod(mod);
+                      }}
                     />
                   </div>
                 </div>
@@ -1104,8 +1526,15 @@ export function GameHubSection({
 
             {game.installedRecord ? (
               <button
+                ref={(el) => setCardRef(3, mods.length, el)}
                 type="button"
-                className="ps-hub-card ps-hub-addon-manage"
+                className={`ps-hub-card ps-hub-addon-manage ${isCardFocused(3, mods.length) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(3);
+                    setFocusedCard(mods.length);
+                  }
+                }}
                 onClick={() => onOpenProperties(game.installedRecord!, "mods")}
               >
                 <Puzzle size={24} strokeWidth={1.6} />
@@ -1115,7 +1544,16 @@ export function GameHubSection({
                 </span>
               </button>
             ) : (
-              <div className="ps-hub-card ps-hub-info-card">
+              <div
+                ref={(el) => setCardRef(3, mods.length, el)}
+                className={`ps-hub-card ps-hub-info-card ${isCardFocused(3, mods.length) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (expanded && isFocused) {
+                    setFocusedSection(3);
+                    setFocusedCard(mods.length);
+                  }
+                }}
+              >
                 <div className="ps-hub-card-value-sm">Mods available after install</div>
                 <div className="ps-hub-card-sub">
                   Enable community packs and load orders once installed.
@@ -1129,11 +1567,18 @@ export function GameHubSection({
           <h2 className="ps-hub-section-title">Friends</h2>
           <div className="ps-hub-row">
             {friendsPlayingThis.length > 0 ? (
-              matchingFriends.map((friend) => (
+              matchingFriends.map((friend, idx) => (
                 <button
                   key={friend.nodeId}
+                  ref={(el) => setCardRef(4, idx, el)}
                   type="button"
-                  className="ps-hub-card ps-hub-friend-card"
+                  className={`ps-hub-card ps-hub-friend-card ${isCardFocused(4, idx) ? "focused" : ""}`}
+                  onMouseEnter={() => {
+                    if (expanded && isFocused) {
+                      setFocusedSection(4);
+                      setFocusedCard(idx);
+                    }
+                  }}
                   onClick={onOpenFriends}
                 >
                   <span className="ps-avatar">
@@ -1153,7 +1598,21 @@ export function GameHubSection({
               ))
             ) : (
               <>
-                <div className="ps-hub-card ps-hub-info-card ps-hub-info-wide">
+                <div
+                  ref={(el) => setCardRef(4, 0, el)}
+                  className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(4, 0) ? "focused" : ""}`}
+                  onMouseEnter={() => {
+                    if (expanded && isFocused) {
+                      setFocusedSection(4);
+                      setFocusedCard(0);
+                    }
+                  }}
+                  onClick={() => {
+                    if (expanded) {
+                      onOpenFriends();
+                    }
+                  }}
+                >
                   <div className="ps-hub-card-kicker">
                     <Users size={14} strokeWidth={1.7} />
                     <span>Activity</span>
@@ -1168,17 +1627,27 @@ export function GameHubSection({
                     <button
                       type="button"
                       className="ps-btn ps-btn-sm"
-                      onClick={onOpenFriends}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onOpenFriends();
+                      }}
                     >
                       Open Friends
                     </button>
                   </div>
                 </div>
-                {matchingFriends.slice(0, 4).map((friend) => (
+                {matchingFriends.slice(0, 4).map((friend, idx) => (
                   <button
                     key={friend.nodeId}
+                    ref={(el) => setCardRef(4, idx + 1, el)}
                     type="button"
-                    className="ps-hub-card ps-hub-friend-card"
+                    className={`ps-hub-card ps-hub-friend-card ${isCardFocused(4, idx + 1) ? "focused" : ""}`}
+                    onMouseEnter={() => {
+                      if (expanded && isFocused) {
+                        setFocusedSection(4);
+                        setFocusedCard(idx + 1);
+                      }
+                    }}
                     onClick={onOpenFriends}
                   >
                     <span className="ps-avatar">
@@ -1200,7 +1669,16 @@ export function GameHubSection({
         <section className="ps-hub-section">
           <h2 className="ps-hub-section-title">Notes and Verification</h2>
           <div className="ps-hub-row">
-            <div className="ps-hub-card ps-hub-note-card">
+            <div
+              ref={(el) => setCardRef(5, 0, el)}
+              className={`ps-hub-card ps-hub-note-card ${isCardFocused(5, 0) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(5);
+                  setFocusedCard(0);
+                }
+              }}
+            >
               <div className="ps-hub-card-kicker">
                 <FileText size={14} strokeWidth={1.7} />
                 <span>Pinned Game Note</span>
@@ -1243,7 +1721,16 @@ export function GameHubSection({
               )}
             </div>
 
-            <div className="ps-hub-card ps-hub-note-card">
+            <div
+              ref={(el) => setCardRef(5, 1, el)}
+              className={`ps-hub-card ps-hub-note-card ${isCardFocused(5, 1) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(5);
+                  setFocusedCard(1);
+                }
+              }}
+            >
               <div className="ps-hub-card-kicker">
                 {game.revoked ? (
                   <ShieldAlert size={14} strokeWidth={1.7} />
@@ -1284,7 +1771,7 @@ export function GameHubSection({
         </section>
       </div>
 
-      {activeShot && (
+      {expanded && activeShot && (
         <div
           className="ps-lightbox"
           role="dialog"

@@ -6,6 +6,7 @@ mod commands_artwork;
 mod commands_social_saves;
 mod commands_storage;
 mod dev_control;
+mod gamepad;
 mod local_host;
 mod metadata;
 mod models;
@@ -48,6 +49,7 @@ fn main() {
             }
 
             spawn_download_poller(app.handle().clone());
+            gamepad::spawn_gamepad_poller(app.handle().clone());
             dev_control::spawn_if_enabled(app.handle().clone());
             let resume_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -137,6 +139,7 @@ fn main() {
             commands_social_saves::join_circle,
             commands_social_saves::leave_circle,
             commands_social_saves::create_circle_invite,
+            gamepad::get_gamepad_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Peerdeck Tauri application");

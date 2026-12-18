@@ -2004,7 +2004,9 @@ export async function updateLocalGame(
     game.title = request.title;
     game.version = request.version;
     game.executable = request.executable;
-    game.genres = request.genres;
+    if (request.genres.length > 0) {
+      game.genres = request.genres;
+    }
     game.summary = request.summary;
   }
   store.installed = store.installed.map((item) =>

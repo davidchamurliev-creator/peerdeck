@@ -8,6 +8,7 @@ interface TopNavBarProps {
   searchOpen: boolean;
   searchQuery: string;
   onToggleSearch: () => void;
+  onCloseSearch: () => void;
   onChangeSearch: (query: string) => void;
   downloadsOpen: boolean;
   onToggleDownloads: () => void;
@@ -16,6 +17,8 @@ interface TopNavBarProps {
   onOpenFriends: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
+  focused: boolean;
+  focusIndex: number;
 }
 
 function formatClock(date: Date): string {
@@ -32,6 +35,7 @@ export function TopNavBar({
   searchOpen,
   searchQuery,
   onToggleSearch,
+  onCloseSearch,
   onChangeSearch,
   downloadsOpen,
   onToggleDownloads,
@@ -39,10 +43,14 @@ export function TopNavBar({
   friendsOpen,
   onOpenFriends,
   settingsOpen,
-  onOpenSettings
+  onOpenSettings,
+  focused,
+  focusIndex
 }: TopNavBarProps) {
   const [clockText, setClockText] = useState(() => formatClock(new Date()));
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const searchBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -52,12 +60,33 @@ export function TopNavBar({
   }, []);
 
   useEffect(() => {
-    if (searchOpen) {
-      window.setTimeout(() => {
-        searchInputRef.current?.focus();
-      }, 20);
+    if (!searchOpen) {
+      return;
     }
-  }, [searchOpen]);
+    const timer = window.setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 20);
+    const handleOutside = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) {
+        return;
+      }
+      if (
+        searchBoxRef.current?.contains(target) ||
+        searchBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      onCloseSearch();
+    };
+    window.addEventListener("mousedown", handleOutside);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("mousedown", handleOutside);
+    };
+  }, [searchOpen, onCloseSearch]);
+
+  const trimmedQuery = searchQuery.trim();
 
   return (
     <>
@@ -65,14 +94,14 @@ export function TopNavBar({
         <nav className="ps-topbar-tabs" aria-label="Primary navigation">
           <button
             type="button"
-            className={`ps-topbar-tab ${activeSection === "games" ? "active" : ""}`}
+            className={`ps-topbar-tab ${activeSection === "games" ? "active" : ""} ${focused && focusIndex === 0 ? "focused" : ""}`}
             onClick={() => onSelectSection("games")}
           >
             Games
           </button>
           <button
             type="button"
-            className={`ps-topbar-tab ${activeSection === "host" ? "active" : ""}`}
+            className={`ps-topbar-tab ${activeSection === "host" ? "active" : ""} ${focused && focusIndex === 1 ? "focused" : ""}`}
             onClick={() => onSelectSection("host")}
           >
             Host
@@ -80,9 +109,32 @@ export function TopNavBar({
         </nav>
 
         <div className="ps-topbar-right">
+          {!searchOpen && trimmedQuery && (
+            <div className="ps-search-chip" role="status" aria-label={`Filtered by ${trimmedQuery}`}>
+              <button
+                type="button"
+                className="ps-search-chip-text"
+                onClick={onToggleSearch}
+                title="Edit search filter"
+              >
+                {trimmedQuery}
+              </button>
+              <button
+                type="button"
+                className="ps-search-chip-clear"
+                onClick={() => onChangeSearch("")}
+                aria-label="Clear search filter"
+                title="Clear search"
+              >
+                <X size={13} strokeWidth={2} />
+              </button>
+            </div>
+          )}
+
           <button
+            ref={searchBtnRef}
             type="button"
-            className={`ps-topbar-icon-btn ${searchOpen || searchQuery.trim() ? "active" : ""}`}
+            className={`ps-topbar-icon-btn ${searchOpen || trimmedQuery ? "active" : ""} ${focused && focusIndex === 2 ? "focused" : ""}`}
             onClick={onToggleSearch}
             aria-label="Search games"
             title="Search"
@@ -92,7 +144,7 @@ export function TopNavBar({
 
           <button
             type="button"
-            className={`ps-topbar-icon-btn ${downloadsOpen ? "active" : ""}`}
+            className={`ps-topbar-icon-btn ${downloadsOpen ? "active" : ""} ${focused && focusIndex === 3 ? "focused" : ""}`}
             onClick={onToggleDownloads}
             aria-label="Downloads"
             title="Downloads"
@@ -103,7 +155,7 @@ export function TopNavBar({
 
           <button
             type="button"
-            className={`ps-topbar-icon-btn ${friendsOpen ? "active" : ""}`}
+            className={`ps-topbar-icon-btn ${friendsOpen ? "active" : ""} ${focused && focusIndex === 4 ? "focused" : ""}`}
             onClick={onOpenFriends}
             aria-label="Friends"
             title="Friends"
@@ -113,7 +165,7 @@ export function TopNavBar({
 
           <button
             type="button"
-            className={`ps-topbar-icon-btn ${settingsOpen ? "active" : ""}`}
+            className={`ps-topbar-icon-btn ${settingsOpen ? "active" : ""} ${focused && focusIndex === 5 ? "focused" : ""}`}
             onClick={onOpenSettings}
             aria-label="Settings"
             title="Settings"
@@ -129,7 +181,7 @@ export function TopNavBar({
 
       {searchOpen && (
         <div className="ps-search-bar-overlay">
-          <div className="ps-search-bar-box" role="search">
+          <div ref={searchBoxRef} className="ps-search-bar-box" role="search">
             <Search size={17} strokeWidth={1.75} color="rgba(255,255,255,0.52)" />
             <input
               ref={searchInputRef}
@@ -139,7 +191,12 @@ export function TopNavBar({
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault();
-                  onToggleSearch();
+                  searchInputRef.current?.blur();
+                  onCloseSearch();
+                } else if (event.key === "Enter" || event.key === "ArrowDown") {
+                  event.preventDefault();
+                  searchInputRef.current?.blur();
+                  onCloseSearch();
                 }
               }}
               placeholder="Search games..."

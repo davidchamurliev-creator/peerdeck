@@ -50,12 +50,95 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let script = "[System.Reflection.Assembly]::LoadWithPartialName('System.windows.forms') | Out-Null; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select game folder'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
-        let output = tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .await
-            .map_err(|e| format!("failed to open Windows folder picker: {e}"))?;
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "$picked = $null; ",
+            "try { ",
+            "$cs = 'using System; using System.Runtime.InteropServices; ",
+            "[ComImport, Guid(\"DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7\")] internal class WinFolderDialogCom {} ",
+            "[ComImport, Guid(\"43826D1E-E718-42EE-BC55-A1E261C37BFE\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] ",
+            "internal interface WinShellItemCom { ",
+            "void BindToHandler(IntPtr ctx, ref Guid bhid, ref Guid riid, out IntPtr outObj); ",
+            "void GetParent(out WinShellItemCom parentItem); ",
+            "void GetDisplayName(uint nameKind, [MarshalAs(UnmanagedType.LPWStr)] out string outName); ",
+            "void GetAttributes(uint mask, out uint outAttribs); ",
+            "void Compare(WinShellItemCom other, uint hint, out int order); ",
+            "} ",
+            "[ComImport, Guid(\"d57c7288-d4ad-4768-be02-9d969532d960\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] ",
+            "internal interface WinFileOpenDialogCom { ",
+            "[PreserveSig] int Show(IntPtr ownerHwnd); ",
+            "void SetFileTypes(uint count, IntPtr specs); ",
+            "void SetFileTypeIndex(uint index); ",
+            "void GetFileTypeIndex(out uint index); ",
+            "void Advise(IntPtr eventsPtr, out uint cookie); ",
+            "void Unadvise(uint cookie); ",
+            "void SetOptions(uint flags); ",
+            "void GetOptions(out uint flags); ",
+            "void SetDefaultFolder(WinShellItemCom item); ",
+            "void SetFolder(WinShellItemCom item); ",
+            "void GetFolder(out WinShellItemCom item); ",
+            "void GetCurrentSelection(out WinShellItemCom item); ",
+            "void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name); ",
+            "void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string name); ",
+            "void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title); ",
+            "void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label); ",
+            "void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label); ",
+            "void GetResult(out WinShellItemCom item); ",
+            "void AddPlace(WinShellItemCom item, int placement); ",
+            "void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string ext); ",
+            "void Close(int hr); ",
+            "void SetClientGuid(ref Guid guid); ",
+            "void ClearClientData(); ",
+            "void SetFilter(IntPtr filter); ",
+            "void GetResults(out IntPtr arrayPtr); ",
+            "void GetSelectedItems(out IntPtr arrayPtr); ",
+            "} ",
+            "public static class PeerdeckFolderChooser { ",
+            "public static string Run() { ",
+            "WinFileOpenDialogCom dlg = (WinFileOpenDialogCom)new WinFolderDialogCom(); ",
+            "try { ",
+            "uint opts; dlg.GetOptions(out opts); ",
+            "dlg.SetOptions(opts | 0x20u | 0x40u); ",
+            "dlg.SetTitle(\"Choose folder\"); ",
+            "if (dlg.Show(IntPtr.Zero) == 0) { ",
+            "WinShellItemCom res; dlg.GetResult(out res); ",
+            "try { string p; res.GetDisplayName(0x80058000u, out p); return p ?? \"\"; } ",
+            "finally { Marshal.ReleaseComObject(res); } ",
+            "} ",
+            "return \"\"; ",
+            "} finally { Marshal.ReleaseComObject(dlg); } ",
+            "} }'; ",
+            "Add-Type -TypeDefinition $cs -ErrorAction Stop; ",
+            "$picked = [PeerdeckFolderChooser]::Run(); ",
+            "} catch { ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$f = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+            "$f.Description = 'Choose folder'; ",
+            "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $picked = $f.SelectedPath; } ",
+            "} ",
+            "if ($picked) { Write-Output $picked }"
+        );
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-STA",
+                    "-Command",
+                    SCRIPT,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("failed to join Windows folder picker task: {e}"))?
+        .map_err(|e| format!("failed to open Windows folder picker: {e}"))?;
         if !output.status.success() {
             return Ok(None);
         }
@@ -117,12 +200,36 @@ pub async fn pick_image_file() -> Result<Option<String>, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let script = "[System.Reflection.Assembly]::LoadWithPartialName('System.windows.forms') | Out-Null; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp'; $f.Title = 'Select image'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }";
-        let output = tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .await
-            .map_err(|e| format!("failed to open Windows image picker: {e}"))?;
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$d.AutoUpgradeEnabled = $true; ",
+            "$d.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp'; ",
+            "$d.Title = 'Select image'; ",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        );
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-STA",
+                    "-Command",
+                    SCRIPT,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("failed to join Windows image picker task: {e}"))?
+        .map_err(|e| format!("failed to open Windows image picker: {e}"))?;
         if !output.status.success() {
             return Ok(None);
         }
@@ -407,6 +514,7 @@ pub async fn unshare_local_game(
     state: State<'_, AppState>,
     game_id: String,
 ) -> Result<(), String> {
+    let mut local_source_id = state.local_host.read_existing_source_id();
     let (removed, maybe_bundle) = state.local_host.unshare_game(&game_id).await?;
     if let Some(shared) = removed {
         if let Some(node) = state.iroh.lock().await.clone() {
@@ -434,7 +542,16 @@ pub async fn unshare_local_game(
     }
 
     if let Some(bundle) = maybe_bundle {
-        let _ = state.verify_and_ingest_bundle(bundle, None);
+        if local_source_id.is_none() {
+            local_source_id = Some(bundle.source.payload.source_id.clone());
+        }
+        if let Err(err) = state.verify_and_ingest_bundle(bundle, None) {
+            warn!(game_id = %game_id, error = %err, "failed to ingest updated local catalog after unshare");
+        }
+    }
+
+    if let Some(ref sid) = local_source_id {
+        let _ = state.store.remove_installed_game(sid, &game_id);
     }
 
     if let Ok(views) = state.build_source_views() {

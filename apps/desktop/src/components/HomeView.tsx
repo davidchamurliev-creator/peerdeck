@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Award,
   Camera,
   CheckCircle2,
-  ChevronDown,
   CloudUpload,
   Compass,
   FileText,
@@ -33,7 +32,7 @@ import type {
   SourceView,
   UploadPeerView
 } from "../types/opendepot";
-import { getCoverGradient } from "../utils/format";
+import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { connectSmartSource } from "../utils/sources";
 import { GameHubSection } from "./GameHubSection";
 import { SafeImage } from "./SafeImage";
@@ -46,10 +45,24 @@ export const STORE_TILE_ID = "__store__";
 export const WELCOME_TILE_ID = "__welcome__";
 export const LIBRARY_TILE_ID = "__library__";
 
+export type HomeFocusZone = "topbar" | "rail" | "actions" | "hub" | "welcome";
+
 export interface LocalOverlayHandlers {
   dismiss: () => void;
   onPrev?: () => void;
   onNext?: () => void;
+  onUp?: () => void;
+  onDown?: () => void;
+  onConfirm?: () => void;
+}
+
+export interface NavigationHandlers {
+  onLeft?: () => void;
+  onRight?: () => void;
+  onUp?: () => void;
+  onDown?: () => void;
+  onConfirm?: () => void;
+  onBack?: () => void;
 }
 
 export interface UnifiedGameItem {
@@ -74,6 +87,15 @@ export type HomeTile =
   | { kind: "welcome"; id: typeof WELCOME_TILE_ID }
   | { kind: "game"; id: string; game: UnifiedGameItem }
   | { kind: "library"; id: typeof LIBRARY_TILE_ID };
+
+interface HomeContextMenuItem {
+  id: string;
+  label: string;
+  icon: typeof Settings2;
+  danger?: boolean;
+  dividerBefore?: boolean;
+  onSelect: () => void;
+}
 
 export function getGameKey(sourceId: string, gameId: string): string {
   return `${sourceId}::${gameId}`;
@@ -184,11 +206,15 @@ interface HomeViewProps {
   tiles: HomeTile[];
   selectedTileId: string;
   onSelectTileId: (id: string) => void;
+  focusZone: HomeFocusZone;
+  onSetFocusZone: (zone: HomeFocusZone) => void;
+  onEnterTopBar: () => void;
   hubExpanded: boolean;
   onSetHubExpanded: (expanded: boolean) => void;
   hubRefreshVersion: number;
   hubScrollRef: React.RefObject<HTMLDivElement | null>;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
+  onRegisterHomeNav: (handlers: NavigationHandlers | null) => void;
   sources: SourceView[];
   catalog: CatalogEntryView[];
   catalogCount: number;
@@ -226,11 +252,15 @@ export function HomeView({
   tiles,
   selectedTileId,
   onSelectTileId,
+  focusZone,
+  onSetFocusZone,
+  onEnterTopBar,
   hubExpanded,
   onSetHubExpanded,
   hubRefreshVersion,
   hubScrollRef,
   onRegisterLocalOverlay,
+  onRegisterHomeNav,
   sources,
   catalog,
   catalogCount,
@@ -264,11 +294,26 @@ export function HomeView({
   onNotify
 }: HomeViewProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuFocusIdx, setMenuFocusIdx] = useState(0);
+  const [actionFocusIdx, setActionFocusIdx] = useState(0);
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [connectInput, setConnectInput] = useState("");
   const [connecting, setConnecting] = useState(false);
+
   const tileRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const connectInputRef = useRef<HTMLInputElement | null>(null);
+  const hubNavRef = useRef<NavigationHandlers | null>(null);
+  const welcomeNavRef = useRef<NavigationHandlers | null>(null);
+
+  const registerHubNav = useCallback((handlers: NavigationHandlers | null) => {
+    hubNavRef.current = handlers;
+  }, []);
+
+  const registerWelcomeNav = useCallback((handlers: NavigationHandlers | null) => {
+    welcomeNavRef.current = handlers;
+  }, []);
 
   const selectedIndex = Math.max(
     0,
@@ -277,16 +322,29 @@ export function HomeView({
   const activeTile = tiles[selectedIndex] ?? tiles[0];
   const activeGame = activeTile?.kind === "game" ? activeTile.game : null;
   const isHubOpen = hubExpanded && activeGame !== null;
+  const isWelcomeActive = activeTile?.kind === "welcome";
 
   useEffect(() => {
     setMenuOpen(false);
+    setMenuFocusIdx(0);
+    setActionFocusIdx(0);
     if (activeTile?.kind !== "store") {
       setQuickConnectOpen(false);
     }
     if (activeTile?.kind !== "game" && hubExpanded) {
       onSetHubExpanded(false);
     }
-  }, [selectedTileId, activeTile?.kind, hubExpanded, onSetHubExpanded]);
+    if (activeTile?.kind !== "welcome" && focusZone === "welcome") {
+      onSetFocusZone("rail");
+    }
+  }, [
+    selectedTileId,
+    activeTile?.kind,
+    hubExpanded,
+    onSetHubExpanded,
+    focusZone,
+    onSetFocusZone
+  ]);
 
   useEffect(() => {
     if (isHubOpen) {
@@ -302,45 +360,6 @@ export function HomeView({
     }
   }, [activeTile?.id, isHubOpen]);
 
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    onRegisterLocalOverlay({
-      dismiss: () => setMenuOpen(false)
-    });
-    const handleOutsideClick = (event: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(event.target as Node)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const handleMenuKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setMenuOpen(false);
-      } else if (
-        event.key === "ArrowUp" ||
-        event.key === "ArrowDown" ||
-        event.key === "ArrowLeft" ||
-        event.key === "ArrowRight"
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    };
-    window.addEventListener("mousedown", handleOutsideClick);
-    window.addEventListener("keydown", handleMenuKey, true);
-    return () => {
-      window.removeEventListener("mousedown", handleOutsideClick);
-      window.removeEventListener("keydown", handleMenuKey, true);
-      onRegisterLocalOverlay(null);
-    };
-  }, [menuOpen, onRegisterLocalOverlay]);
-
   const findActiveDownload = useCallback(
     (sourceId: string, gameId: string): DownloadView | undefined =>
       downloads.find(
@@ -355,6 +374,229 @@ export function HomeView({
     [downloads]
   );
 
+  const activeGameDownload = activeGame
+    ? findActiveDownload(activeGame.sourceId, activeGame.gameId)
+    : undefined;
+
+  const menuItems = useMemo<HomeContextMenuItem[]>(() => {
+    if (!activeGame) {
+      return [];
+    }
+    if (activeGame.installedRecord) {
+      const record = activeGame.installedRecord;
+      return [
+        {
+          id: "properties",
+          label: "Properties",
+          icon: Settings2,
+          onSelect: () => onOpenProperties(record, "general")
+        },
+        {
+          id: "saves",
+          label: "Saves",
+          icon: CloudUpload,
+          onSelect: () => onOpenProperties(record, "saves")
+        },
+        {
+          id: "trophies",
+          label: "Trophies",
+          icon: Award,
+          onSelect: () => onOpenProperties(record, "trophies")
+        },
+        {
+          id: "screenshots",
+          label: "Screenshots",
+          icon: Camera,
+          onSelect: () => onOpenProperties(record, "screenshots")
+        },
+        {
+          id: "notes",
+          label: "Notes",
+          icon: FileText,
+          onSelect: () => onOpenProperties(record, "notes")
+        },
+        {
+          id: "mods",
+          label: "Mods",
+          icon: Puzzle,
+          onSelect: () => onOpenProperties(record, "mods")
+        },
+        {
+          id: "storage",
+          label: "Storage and Move",
+          icon: HardDrive,
+          dividerBefore: true,
+          onSelect: () => onOpenStorageSettings()
+        },
+        {
+          id: "verify",
+          label: "Verify Files",
+          icon: CheckCircle2,
+          onSelect: () => {
+            onVerifyGame(record).catch(() => {});
+          }
+        },
+        {
+          id: "trust",
+          label: "Trust and Security",
+          icon: ShieldCheck,
+          onSelect: () => {
+            onOpenTrustDetail(activeGame.sourceId, activeGame.gameId).catch(() => {});
+          }
+        },
+        {
+          id: "uninstall",
+          label: "Uninstall",
+          icon: Trash2,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => {
+            onUninstallGame(activeGame.sourceId, activeGame.gameId).catch(() => {});
+          }
+        }
+      ];
+    }
+
+    const items: HomeContextMenuItem[] = [
+      {
+        id: "trust",
+        label: "Trust and Security",
+        icon: ShieldCheck,
+        onSelect: () => {
+          onOpenTrustDetail(activeGame.sourceId, activeGame.gameId).catch(() => {});
+        }
+      }
+    ];
+    if (!activeGame.revoked && activeGameDownload) {
+      items.push({
+        id: "transfer-toggle",
+        label:
+          activeGameDownload.state === "paused" ? "Resume Download" : "Pause Download",
+        icon: activeGameDownload.state === "paused" ? Play : Pause,
+        onSelect: () => {
+          if (activeGameDownload.state === "paused") {
+            onResumeDownload(activeGameDownload.download_id).catch(() => {});
+          } else {
+            onPauseDownload(activeGameDownload.download_id).catch(() => {});
+          }
+        }
+      });
+    } else if (!activeGame.revoked) {
+      items.push({
+        id: "download",
+        label: "Download",
+        icon: ArrowDownToLine,
+        onSelect: () => {
+          onDownloadGame(activeGame).catch(() => {});
+        }
+      });
+    }
+    return items;
+  }, [
+    activeGame,
+    activeGameDownload,
+    onOpenProperties,
+    onOpenStorageSettings,
+    onVerifyGame,
+    onOpenTrustDetail,
+    onUninstallGame,
+    onResumeDownload,
+    onPauseDownload,
+    onDownloadGame
+  ]);
+
+  useEffect(() => {
+    if (menuOpen) {
+      setMenuFocusIdx(0);
+    }
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    const node = menuItemRefs.current[menuFocusIdx];
+    if (node) {
+      node.scrollIntoView({ block: "nearest" });
+    }
+  }, [menuOpen, menuFocusIdx]);
+
+  const menuActionsRef = useRef<{
+    onUp: () => void;
+    onDown: () => void;
+    onConfirm: () => void;
+  }>({
+    onUp: () => {},
+    onDown: () => {},
+    onConfirm: () => {}
+  });
+  menuActionsRef.current = {
+    onUp: () => {
+      setMenuFocusIdx((prev) => Math.max(0, prev - 1));
+    },
+    onDown: () => {
+      setMenuFocusIdx((prev) =>
+        Math.min(Math.max(0, menuItems.length - 1), prev + 1)
+      );
+    },
+    onConfirm: () => {
+      const target = menuItems[menuFocusIdx];
+      if (target) {
+        setMenuOpen(false);
+        target.onSelect();
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!menuOpen || isHubOpen) {
+      return;
+    }
+    onRegisterLocalOverlay({
+      dismiss: () => setMenuOpen(false),
+      onUp: () => menuActionsRef.current.onUp(),
+      onDown: () => menuActionsRef.current.onDown(),
+      onConfirm: () => menuActionsRef.current.onConfirm()
+    });
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(event.target as Node)
+      ) {
+        setMenuOpen(false);
+      }
+    };
+    const handleMenuKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenuOpen(false);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        menuActionsRef.current.onUp();
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+        menuActionsRef.current.onDown();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        menuActionsRef.current.onConfirm();
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    window.addEventListener("mousedown", handleOutsideClick);
+    window.addEventListener("keydown", handleMenuKey, true);
+    return () => {
+      window.removeEventListener("mousedown", handleOutsideClick);
+      window.removeEventListener("keydown", handleMenuKey, true);
+      onRegisterLocalOverlay(null);
+    };
+  }, [menuOpen, isHubOpen, onRegisterLocalOverlay]);
+
   const activateTile = useCallback(
     (tile: HomeTile) => {
       if (tile.kind === "store") {
@@ -362,6 +604,7 @@ export function HomeView({
         return;
       }
       if (tile.kind === "welcome") {
+        onSetFocusZone("welcome");
         return;
       }
       if (tile.kind === "library") {
@@ -390,6 +633,7 @@ export function HomeView({
     [
       findActiveDownload,
       onOpenStore,
+      onSetFocusZone,
       onOpenAllGames,
       onResumeDownload,
       onPauseDownload,
@@ -398,94 +642,26 @@ export function HomeView({
     ]
   );
 
-  useEffect(() => {
-    if (!keyboardEnabled) {
-      return;
+  const maxActionIdx = useMemo(() => {
+    if (!activeTile) {
+      return 0;
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+    if (activeTile.kind === "game") {
+      return 1;
+    }
+    if (activeTile.kind === "store") {
+      return sources.length > 0 && !quickConnectOpen ? 1 : 0;
+    }
+    return 0;
+  }, [activeTile, sources.length, quickConnectOpen]);
 
-      if (isHubOpen) {
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          hubScrollRef.current?.scrollBy({ top: 240, behavior: "smooth" });
-        } else if (event.key === "ArrowUp") {
-          event.preventDefault();
-          const node = hubScrollRef.current;
-          if (!node || node.scrollTop <= 8) {
-            onSetHubExpanded(false);
-          } else {
-            node.scrollBy({ top: -240, behavior: "smooth" });
-          }
-        }
-        return;
-      }
+  useEffect(() => {
+    setActionFocusIdx((prev) => Math.min(prev, maxActionIdx));
+  }, [maxActionIdx]);
 
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        const prevIndex = Math.max(0, selectedIndex - 1);
-        const prevTile = tiles[prevIndex];
-        if (prevTile) {
-          onSelectTileId(prevTile.id);
-        }
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        const nextIndex = Math.min(tiles.length - 1, selectedIndex + 1);
-        const nextTile = tiles[nextIndex];
-        if (nextTile) {
-          onSelectTileId(nextTile.id);
-        }
-      } else if (event.key === "ArrowDown" && activeGame && !menuOpen) {
-        event.preventDefault();
-        onSetHubExpanded(true);
-      } else if (event.key === "Enter" && !menuOpen && activeTile) {
-        if (activeTile.kind === "welcome") {
-          return;
-        }
-        event.preventDefault();
-        activateTile(activeTile);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [
-    keyboardEnabled,
-    isHubOpen,
-    hubScrollRef,
-    onSetHubExpanded,
-    menuOpen,
-    selectedIndex,
-    tiles,
-    onSelectTileId,
-    activeTile,
-    activeGame,
-    activateTile
-  ]);
-
-  const handleHomeWheel = useCallback(
-    (event: React.WheelEvent<HTMLElement>) => {
-      if (isHubOpen || menuOpen || !activeGame) {
-        return;
-      }
-      if (event.deltaY > 14 && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) {
-        onSetHubExpanded(true);
-      }
-    },
-    [isHubOpen, menuOpen, activeGame, onSetHubExpanded]
-  );
-
-  const handleQuickConnect = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const executeQuickConnect = useCallback(async () => {
     if (!connectInput.trim()) {
+      connectInputRef.current?.focus();
       return;
     }
     setConnecting(true);
@@ -505,13 +681,221 @@ export function HomeView({
     } finally {
       setConnecting(false);
     }
+  }, [connectInput, onAddIroh, onAddHttps, onAddDht, onNotify]);
+
+  const homeNavHandlersRef = useRef<NavigationHandlers>({});
+  homeNavHandlersRef.current = {
+    onLeft: () => {
+      if (focusZone === "hub" && isHubOpen) {
+        hubNavRef.current?.onLeft?.();
+        return;
+      }
+      if (focusZone === "welcome" && isWelcomeActive) {
+        welcomeNavRef.current?.onLeft?.();
+        return;
+      }
+      if (focusZone === "actions") {
+        setActionFocusIdx((prev) => Math.max(0, prev - 1));
+        return;
+      }
+      if (focusZone === "rail") {
+        const prevIndex = Math.max(0, selectedIndex - 1);
+        const prevTile = tiles[prevIndex];
+        if (prevTile) {
+          onSelectTileId(prevTile.id);
+        }
+      }
+    },
+    onRight: () => {
+      if (focusZone === "hub" && isHubOpen) {
+        hubNavRef.current?.onRight?.();
+        return;
+      }
+      if (focusZone === "welcome" && isWelcomeActive) {
+        welcomeNavRef.current?.onRight?.();
+        return;
+      }
+      if (focusZone === "actions") {
+        setActionFocusIdx((prev) => Math.min(maxActionIdx, prev + 1));
+        return;
+      }
+      if (focusZone === "rail") {
+        const nextIndex = Math.min(tiles.length - 1, selectedIndex + 1);
+        const nextTile = tiles[nextIndex];
+        if (nextTile) {
+          onSelectTileId(nextTile.id);
+        }
+      }
+    },
+    onUp: () => {
+      if (focusZone === "hub" && isHubOpen) {
+        hubNavRef.current?.onUp?.();
+        return;
+      }
+      if (focusZone === "welcome" && isWelcomeActive) {
+        welcomeNavRef.current?.onUp?.();
+        return;
+      }
+      if (focusZone === "actions") {
+        onSetFocusZone("rail");
+        return;
+      }
+      if (focusZone === "rail") {
+        onEnterTopBar();
+      }
+    },
+    onDown: () => {
+      if (focusZone === "hub" && isHubOpen) {
+        hubNavRef.current?.onDown?.();
+        return;
+      }
+      if (focusZone === "welcome" && isWelcomeActive) {
+        welcomeNavRef.current?.onDown?.();
+        return;
+      }
+      if (focusZone === "rail") {
+        if (activeTile?.kind === "welcome") {
+          onSetFocusZone("welcome");
+        } else if (activeTile) {
+          setActionFocusIdx(0);
+          onSetFocusZone("actions");
+        }
+        return;
+      }
+      if (focusZone === "actions" && activeGame && !menuOpen) {
+        onSetHubExpanded(true);
+      }
+    },
+    onConfirm: () => {
+      if (focusZone === "hub" && isHubOpen) {
+        hubNavRef.current?.onConfirm?.();
+        return;
+      }
+      if (focusZone === "welcome" && isWelcomeActive) {
+        welcomeNavRef.current?.onConfirm?.();
+        return;
+      }
+      if (focusZone === "rail" && activeTile && !menuOpen) {
+        activateTile(activeTile);
+        return;
+      }
+      if (focusZone === "actions" && activeTile && !menuOpen) {
+        if (activeTile.kind === "game") {
+          if (actionFocusIdx === 0) {
+            activateTile(activeTile);
+          } else {
+            setMenuOpen(true);
+          }
+        } else if (activeTile.kind === "store") {
+          if (sources.length === 0 || quickConnectOpen) {
+            executeQuickConnect();
+          } else if (actionFocusIdx === 0) {
+            onOpenStore();
+          } else {
+            setQuickConnectOpen(true);
+          }
+        } else if (activeTile.kind === "library") {
+          onOpenAllGames();
+        }
+      }
+    },
+    onBack: () => {
+      if (focusZone === "hub" && isHubOpen) {
+        hubNavRef.current?.onBack?.();
+        return;
+      }
+      if (focusZone === "welcome" && isWelcomeActive) {
+        welcomeNavRef.current?.onBack?.();
+        return;
+      }
+      if (focusZone === "actions") {
+        onSetFocusZone("rail");
+      }
+    }
   };
 
-  const activeGameDownload = activeGame
-    ? findActiveDownload(activeGame.sourceId, activeGame.gameId)
-    : undefined;
+  useEffect(() => {
+    onRegisterHomeNav({
+      onLeft: () => homeNavHandlersRef.current.onLeft?.(),
+      onRight: () => homeNavHandlersRef.current.onRight?.(),
+      onUp: () => homeNavHandlersRef.current.onUp?.(),
+      onDown: () => homeNavHandlersRef.current.onDown?.(),
+      onConfirm: () => homeNavHandlersRef.current.onConfirm?.(),
+      onBack: () => homeNavHandlersRef.current.onBack?.()
+    });
+    return () => {
+      onRegisterHomeNav(null);
+    };
+  }, [onRegisterHomeNav]);
 
-  const isWelcomeActive = activeTile?.kind === "welcome";
+  useEffect(() => {
+    if (!keyboardEnabled || focusZone === "topbar") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        homeNavHandlersRef.current.onLeft?.();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        homeNavHandlersRef.current.onRight?.();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        homeNavHandlersRef.current.onUp?.();
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        homeNavHandlersRef.current.onDown?.();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        homeNavHandlersRef.current.onConfirm?.();
+      } else if (event.key === "Escape") {
+        if (focusZone === "actions" || focusZone === "welcome" || focusZone === "hub") {
+          event.preventDefault();
+          homeNavHandlersRef.current.onBack?.();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [keyboardEnabled, focusZone]);
+
+  const handleHomeWheel = useCallback(
+    (event: React.WheelEvent<HTMLElement>) => {
+      if (isHubOpen || menuOpen || !activeGame) {
+        return;
+      }
+      if (event.deltaY > 14 && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) {
+        onSetHubExpanded(true);
+      }
+    },
+    [isHubOpen, menuOpen, activeGame, onSetHubExpanded]
+  );
+
+  const handleQuickConnect = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await executeQuickConnect();
+  };
+
+  const heroTrophiesTotal = activeGame?.installedRecord?.trophies_total ?? 0;
+  const heroTrophiesUnlocked = activeGame?.installedRecord?.trophies_unlocked ?? 0;
+  const heroTrophiesPercent =
+    heroTrophiesTotal > 0
+      ? Math.round((heroTrophiesUnlocked / heroTrophiesTotal) * 100)
+      : 0;
 
   return (
     <section
@@ -519,573 +903,481 @@ export function HomeView({
       aria-label="Games Home"
       onWheel={handleHomeWheel}
     >
-      <div className={`ps-rail-wrap ${isHubOpen ? "collapsed" : ""}`}>
-        <div className="ps-tile-rail" role="listbox" aria-label="Game strip">
-          {tiles.map((tile) => {
-            const isSelected = tile.id === activeTile?.id;
+      <div className={`ps-home-hero-stage ${isHubOpen ? "collapsed" : ""}`}>
+        <div className={`ps-rail-wrap ${isHubOpen ? "collapsed" : ""}`}>
+          <div className="ps-tile-rail" role="listbox" aria-label="Game strip">
+            {tiles.map((tile) => {
+              const isSelected = tile.id === activeTile?.id;
+              const isRailFocused = isSelected && focusZone === "rail";
 
-            if (tile.kind === "store") {
-              return (
-                <div key={tile.id} className="ps-rail-slot">
-                  <button
-                    ref={(el) => {
-                      tileRefs.current[tile.id] = el;
-                    }}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`ps-tile ${isSelected ? "selected" : ""}`}
-                    onClick={() => {
-                      if (isSelected) {
-                        onOpenStore();
-                      } else {
-                        onSelectTileId(tile.id);
-                      }
-                    }}
-                  >
-                    <div className="ps-tile-system">
-                      <ShoppingBag size={isSelected ? 40 : 32} strokeWidth={1.6} />
-                    </div>
-                  </button>
-                  {isSelected && <span className="ps-tile-caption">Store</span>}
-                </div>
-              );
-            }
-
-            if (tile.kind === "welcome") {
-              return (
-                <div key={tile.id} className="ps-rail-slot">
-                  <button
-                    ref={(el) => {
-                      tileRefs.current[tile.id] = el;
-                    }}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`ps-tile ${isSelected ? "selected" : ""}`}
-                    onClick={() => onSelectTileId(tile.id)}
-                  >
-                    <div className="ps-tile-system">
-                      <Compass size={isSelected ? 40 : 32} strokeWidth={1.6} />
-                    </div>
-                  </button>
-                  {isSelected && <span className="ps-tile-caption">Welcome</span>}
-                </div>
-              );
-            }
-
-            if (tile.kind === "library") {
-              return (
-                <div key={tile.id} className="ps-rail-slot">
-                  <button
-                    ref={(el) => {
-                      tileRefs.current[tile.id] = el;
-                    }}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`ps-tile ${isSelected ? "selected" : ""}`}
-                    onClick={() => {
-                      if (isSelected) {
-                        onOpenAllGames();
-                      } else {
-                        onSelectTileId(tile.id);
-                      }
-                    }}
-                  >
-                    <div className="ps-tile-system">
-                      <LayoutGrid size={isSelected ? 38 : 30} strokeWidth={1.6} />
-                    </div>
-                  </button>
-                  {isSelected && <span className="ps-tile-caption">Game Library</span>}
-                </div>
-              );
-            }
-
-            const game = tile.game;
-            const gradient = getCoverGradient(game.title);
-            const dl = findActiveDownload(game.sourceId, game.gameId);
-
-            return (
-              <div key={tile.id} className="ps-rail-slot">
-                <button
-                  ref={(el) => {
-                    tileRefs.current[tile.id] = el;
-                  }}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  aria-label={game.title}
-                  className={`ps-tile ${isSelected ? "selected" : ""}`}
-                  onClick={() => {
-                    if (isSelected) {
-                      activateTile(tile);
-                    } else {
-                      onSelectTileId(tile.id);
-                    }
-                  }}
-                >
-                  <SafeImage
-                    src={game.coverUrl}
-                    alt={game.title}
-                    className="ps-tile-art"
-                    fallback={
-                      <div
-                        className="ps-tile-monogram"
-                        style={{ background: gradient.background }}
-                      >
-                        {gradient.monogram}
-                      </div>
-                    }
-                  />
-                  {!game.installed && !dl && (
-                    <span className="ps-tile-download-glyph" aria-hidden="true">
-                      <ArrowDownToLine size={13} strokeWidth={2} />
-                    </span>
-                  )}
-                  {dl && (
-                    <span className="ps-tile-progress-bar" aria-hidden="true">
-                      <span
-                        className="ps-tile-progress-fill"
-                        style={{
-                          width: `${Math.min(100, Math.max(4, dl.progress_percent))}%`
-                        }}
-                      />
-                    </span>
-                  )}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {isWelcomeActive && (
-        <WelcomeHubPanel
-          libraryFolders={libraryFolders}
-          social={social}
-          installedGames={installedGames}
-          downloads={downloads}
-          uploadPeers={uploadPeers}
-          updater={updater}
-          gamepadStatus={gamepadStatus}
-          sources={sources}
-          catalog={catalog}
-          catalogCount={catalogCount}
-          onBackdropChange={onWelcomeBackdropChange}
-          onRegisterLocalOverlay={onRegisterLocalOverlay}
-          onOpenStorageSettings={onOpenStorageSettings}
-          onOpenFriends={onOpenFriends}
-          onOpenDownloads={onOpenDownloads}
-          onOpenStore={onOpenStore}
-          onOpenProperties={onOpenProperties}
-          onAddIroh={onAddIroh}
-          onAddHttps={onAddHttps}
-          onAddDht={onAddDht}
-          onNotify={onNotify}
-        />
-      )}
-
-      {isHubOpen && activeGame && (
-        <GameHubSection
-          game={activeGame}
-          activeDownload={activeGameDownload}
-          social={social}
-          pinnedNotesGameId={pinnedNotesGameId}
-          hubRefreshVersion={hubRefreshVersion}
-          scrollRef={hubScrollRef}
-          onRegisterLocalOverlay={onRegisterLocalOverlay}
-          onCollapse={() => onSetHubExpanded(false)}
-          onLaunchGame={onLaunchGame}
-          onDownloadGame={onDownloadGame}
-          onPauseDownload={onPauseDownload}
-          onResumeDownload={onResumeDownload}
-          onOpenProperties={onOpenProperties}
-          onOpenStorageSettings={onOpenStorageSettings}
-          onOpenFriends={onOpenFriends}
-          onVerifyGame={onVerifyGame}
-          onOpenTrustDetail={onOpenTrustDetail}
-          onUninstallGame={onUninstallGame}
-          onTogglePinNotes={onTogglePinNotes}
-          onNotify={onNotify}
-        />
-      )}
-
-      {!isWelcomeActive && !isHubOpen && (
-        <div className="ps-home-lower">
-          <div className="ps-hero-anchor">
-            {activeTile?.kind === "store" && (
-              <>
-                <h1 className="ps-hero-title">Store</h1>
-                {sources.length === 0 ? (
-                  <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
-                    <input
-                      className="ps-inline-input"
-                      value={connectInput}
-                      onChange={(event) => setConnectInput(event.target.value)}
-                      placeholder="Paste a link or friend code..."
-                      aria-label="Source link or share code"
-                    />
+              if (tile.kind === "store") {
+                return (
+                  <div key={tile.id} className="ps-rail-slot">
                     <button
-                      type="submit"
-                      className="ps-cta-primary"
-                      disabled={connecting || !connectInput.trim()}
+                      ref={(el) => {
+                        tileRefs.current[tile.id] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                      onClick={() => {
+                        onSetFocusZone("rail");
+                        if (isSelected) {
+                          onOpenStore();
+                        } else {
+                          onSelectTileId(tile.id);
+                        }
+                      }}
                     >
-                      {connecting ? "Connecting..." : "Connect"}
+                      <div className="ps-tile-system">
+                        <ShoppingBag size={isSelected ? 40 : 32} strokeWidth={1.6} />
+                      </div>
                     </button>
-                  </form>
-                ) : (
+                    {isSelected && <span className="ps-tile-caption">Store</span>}
+                  </div>
+                );
+              }
+
+              if (tile.kind === "welcome") {
+                return (
+                  <div key={tile.id} className="ps-rail-slot">
+                    <button
+                      ref={(el) => {
+                        tileRefs.current[tile.id] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                      onClick={() => {
+                        onSetFocusZone("rail");
+                        onSelectTileId(tile.id);
+                      }}
+                    >
+                      <div className="ps-tile-system">
+                        <Compass size={isSelected ? 40 : 32} strokeWidth={1.6} />
+                      </div>
+                    </button>
+                    {isSelected && <span className="ps-tile-caption">Welcome</span>}
+                  </div>
+                );
+              }
+
+              if (tile.kind === "library") {
+                return (
+                  <div key={tile.id} className="ps-rail-slot">
+                    <button
+                      ref={(el) => {
+                        tileRefs.current[tile.id] = el;
+                      }}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                      onClick={() => {
+                        onSetFocusZone("rail");
+                        if (isSelected) {
+                          onOpenAllGames();
+                        } else {
+                          onSelectTileId(tile.id);
+                        }
+                      }}
+                    >
+                      <div className="ps-tile-system">
+                        <LayoutGrid size={isSelected ? 38 : 30} strokeWidth={1.6} />
+                      </div>
+                    </button>
+                    {isSelected && <span className="ps-tile-caption">Game Library</span>}
+                  </div>
+                );
+              }
+
+              const game = tile.game;
+              const gradient = getCoverGradient(game.title);
+              const dl = findActiveDownload(game.sourceId, game.gameId);
+
+              return (
+                <div key={tile.id} className="ps-rail-slot">
+                  <button
+                    ref={(el) => {
+                      tileRefs.current[tile.id] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    aria-label={game.title}
+                    className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                    onClick={() => {
+                      onSetFocusZone("rail");
+                      if (isSelected) {
+                        activateTile(tile);
+                      } else {
+                        onSelectTileId(tile.id);
+                      }
+                    }}
+                  >
+                    <SafeImage
+                      src={game.coverUrl}
+                      alt={game.title}
+                      className="ps-tile-art"
+                      fallback={
+                        <div
+                          className="ps-tile-monogram"
+                          style={{ background: gradient.background }}
+                        >
+                          {gradient.monogram}
+                        </div>
+                      }
+                    />
+                    {!game.installed && !dl && (
+                      <span className="ps-tile-download-glyph" aria-hidden="true">
+                        <ArrowDownToLine size={13} strokeWidth={2} />
+                      </span>
+                    )}
+                    {dl && (
+                      <span className="ps-tile-progress-bar" aria-hidden="true">
+                        <span
+                          className="ps-tile-progress-fill"
+                          style={{
+                            width: `${Math.min(100, Math.max(4, dl.progress_percent))}%`
+                          }}
+                        />
+                      </span>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {isWelcomeActive && (
+          <WelcomeHubPanel
+            isFocused={focusZone === "welcome"}
+            onExitToRail={() => onSetFocusZone("rail")}
+            onRegisterWelcomeNav={registerWelcomeNav}
+            libraryFolders={libraryFolders}
+            social={social}
+            installedGames={installedGames}
+            downloads={downloads}
+            uploadPeers={uploadPeers}
+            updater={updater}
+            gamepadStatus={gamepadStatus}
+            sources={sources}
+            catalog={catalog}
+            catalogCount={catalogCount}
+            onBackdropChange={onWelcomeBackdropChange}
+            onRegisterLocalOverlay={onRegisterLocalOverlay}
+            onOpenStorageSettings={onOpenStorageSettings}
+            onOpenFriends={onOpenFriends}
+            onOpenDownloads={onOpenDownloads}
+            onOpenStore={onOpenStore}
+            onOpenProperties={onOpenProperties}
+            onAddIroh={onAddIroh}
+            onAddHttps={onAddHttps}
+            onAddDht={onAddDht}
+            onNotify={onNotify}
+          />
+        )}
+
+        {!isWelcomeActive && !isHubOpen && (
+          <div className={`ps-home-lower ${activeGame ? "has-hub-peek" : ""}`}>
+            <div className="ps-home-hero-row">
+              <div className="ps-hero-anchor">
+                {activeTile?.kind === "store" && (
                   <>
-                    <p className="ps-hero-subtitle">
-                      {catalogCount} {catalogCount === 1 ? "game" : "games"} ready from{" "}
-                      {sources.length} {sources.length === 1 ? "source" : "sources"}
-                    </p>
-                    {quickConnectOpen ? (
+                    <h1 className="ps-hero-title">Store</h1>
+                    {sources.length === 0 ? (
                       <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
                         <input
+                          ref={connectInputRef}
                           className="ps-inline-input"
                           value={connectInput}
                           onChange={(event) => setConnectInput(event.target.value)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Escape") {
-                              event.preventDefault();
-                              setQuickConnectOpen(false);
-                            }
-                          }}
                           placeholder="Paste a link or friend code..."
                           aria-label="Source link or share code"
-                          autoFocus
                         />
                         <button
                           type="submit"
-                          className="ps-cta-primary"
+                          className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
                           disabled={connecting || !connectInput.trim()}
                         >
                           {connecting ? "Connecting..." : "Connect"}
                         </button>
-                        <button
-                          type="button"
-                          className="ps-circle-btn"
-                          onClick={() => setQuickConnectOpen(false)}
-                          aria-label="Cancel"
-                        >
-                          <X size={18} />
-                        </button>
                       </form>
                     ) : (
-                      <div className="ps-hero-actions">
-                        <button
-                          type="button"
-                          className="ps-cta-primary"
-                          onClick={onOpenStore}
-                        >
-                          Open Store
-                        </button>
-                        <button
-                          type="button"
-                          className="ps-circle-btn"
-                          onClick={() => setQuickConnectOpen(true)}
-                          aria-label="Connect another source"
-                          title="Connect source"
-                        >
-                          <Plus size={20} strokeWidth={1.8} />
-                        </button>
-                      </div>
+                      <>
+                        <p className="ps-hero-subtitle">
+                          {catalogCount} {catalogCount === 1 ? "game" : "games"} ready from{" "}
+                          {sources.length} {sources.length === 1 ? "source" : "sources"}
+                        </p>
+                        {quickConnectOpen ? (
+                          <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
+                            <input
+                              ref={connectInputRef}
+                              className="ps-inline-input"
+                              value={connectInput}
+                              onChange={(event) => setConnectInput(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Escape") {
+                                  event.preventDefault();
+                                  setQuickConnectOpen(false);
+                                }
+                              }}
+                              placeholder="Paste a link or friend code..."
+                              aria-label="Source link or share code"
+                              autoFocus
+                            />
+                            <button
+                              type="submit"
+                              className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                              disabled={connecting || !connectInput.trim()}
+                            >
+                              {connecting ? "Connecting..." : "Connect"}
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-circle-btn"
+                              onClick={() => setQuickConnectOpen(false)}
+                              aria-label="Cancel"
+                            >
+                              <X size={18} />
+                            </button>
+                          </form>
+                        ) : (
+                          <div className="ps-hero-actions">
+                            <button
+                              type="button"
+                              className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                              onMouseEnter={() => {
+                                if (focusZone === "actions") {
+                                  setActionFocusIdx(0);
+                                }
+                              }}
+                              onClick={onOpenStore}
+                            >
+                              Open Store
+                            </button>
+                            <button
+                              type="button"
+                              className={`ps-circle-btn ${focusZone === "actions" && actionFocusIdx === 1 ? "focused" : ""}`}
+                              onMouseEnter={() => {
+                                if (focusZone === "actions") {
+                                  setActionFocusIdx(1);
+                                }
+                              }}
+                              onClick={() => setQuickConnectOpen(true)}
+                              aria-label="Connect another source"
+                              title="Connect source"
+                            >
+                              <Plus size={20} strokeWidth={1.8} />
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 )}
-              </>
-            )}
 
-            {activeTile?.kind === "library" && (
-              <>
-                <h1 className="ps-hero-title">Game Library</h1>
-                <div className="ps-hero-actions">
-                  <button
-                    type="button"
-                    className="ps-cta-primary"
-                    onClick={onOpenAllGames}
-                  >
-                    Open Library
-                  </button>
-                </div>
-              </>
-            )}
+                {activeTile?.kind === "library" && (
+                  <>
+                    <h1 className="ps-hero-title">Game Library</h1>
+                    <div className="ps-hero-actions">
+                      <button
+                        type="button"
+                        className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                        onClick={onOpenAllGames}
+                      >
+                        Open Library
+                      </button>
+                    </div>
+                  </>
+                )}
 
-            {activeGame && (
-              <>
-                <h1 className="ps-hero-title">{activeGame.title}</h1>
-                <div className="ps-hero-actions" ref={menuContainerRef}>
-                  {activeGame.revoked ? (
-                    <button type="button" className="ps-cta-unavailable" disabled>
-                      Unavailable
-                    </button>
-                  ) : activeGameDownload ? (
-                    <button
-                      type="button"
-                      className="ps-cta-progress"
-                      onClick={() => {
-                        if (activeGameDownload.state === "paused") {
-                          onResumeDownload(activeGameDownload.download_id);
-                        } else {
-                          onPauseDownload(activeGameDownload.download_id);
-                        }
-                      }}
-                    >
-                      <span
-                        className="ps-cta-progress-fill"
-                        style={{
-                          width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
-                        }}
-                      />
-                      <span className="ps-cta-progress-content">
-                        {activeGameDownload.state === "paused" ? (
-                          <Play size={16} />
-                        ) : (
-                          <Pause size={16} />
-                        )}
-                        <span>
-                          {activeGameDownload.state === "paused"
-                            ? `Paused ${Math.round(activeGameDownload.progress_percent)}%`
-                            : `Downloading ${Math.round(activeGameDownload.progress_percent)}%`}
-                        </span>
-                      </span>
-                    </button>
-                  ) : activeGame.installed ? (
-                    <button
-                      type="button"
-                      className="ps-cta-primary"
-                      onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
-                    >
-                      Play
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="ps-cta-primary"
-                      onClick={() => onDownloadGame(activeGame)}
-                    >
-                      Download
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    className="ps-circle-btn"
-                    onClick={() => setMenuOpen((prev) => !prev)}
-                    aria-label="More options"
-                    aria-expanded={menuOpen}
-                  >
-                    <MoreHorizontal size={20} strokeWidth={1.8} />
-                  </button>
-
-                  {menuOpen && (
-                    <div className="ps-context-menu" role="menu">
-                      {activeGame.installedRecord ? (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenProperties(activeGame.installedRecord!, "general");
+                {activeGame && (
+                  <>
+                    <h1 className="ps-hero-title">{activeGame.title}</h1>
+                    <div className="ps-hero-actions" ref={menuContainerRef}>
+                      {activeGame.revoked ? (
+                        <button
+                          type="button"
+                          className={`ps-cta-unavailable ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                          disabled
+                        >
+                          Unavailable
+                        </button>
+                      ) : activeGameDownload ? (
+                        <button
+                          type="button"
+                          className={`ps-cta-progress ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                          onMouseEnter={() => {
+                            if (focusZone === "actions") {
+                              setActionFocusIdx(0);
+                            }
+                          }}
+                          onClick={() => {
+                            if (activeGameDownload.state === "paused") {
+                              onResumeDownload(activeGameDownload.download_id);
+                            } else {
+                              onPauseDownload(activeGameDownload.download_id);
+                            }
+                          }}
+                        >
+                          <span
+                            className="ps-cta-progress-fill"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
                             }}
-                          >
-                            <Settings2 size={16} strokeWidth={1.7} />
-                            <span>Properties</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenProperties(activeGame.installedRecord!, "saves");
-                            }}
-                          >
-                            <CloudUpload size={16} strokeWidth={1.7} />
-                            <span>Saves</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenProperties(activeGame.installedRecord!, "trophies");
-                            }}
-                          >
-                            <Award size={16} strokeWidth={1.7} />
-                            <span>Trophies</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenProperties(activeGame.installedRecord!, "screenshots");
-                            }}
-                          >
-                            <Camera size={16} strokeWidth={1.7} />
-                            <span>Screenshots</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenProperties(activeGame.installedRecord!, "notes");
-                            }}
-                          >
-                            <FileText size={16} strokeWidth={1.7} />
-                            <span>Notes</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenProperties(activeGame.installedRecord!, "mods");
-                            }}
-                          >
-                            <Puzzle size={16} strokeWidth={1.7} />
-                            <span>Mods</span>
-                          </button>
-                          <div className="ps-context-divider" />
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenStorageSettings();
-                            }}
-                          >
-                            <HardDrive size={16} strokeWidth={1.7} />
-                            <span>Storage and Move</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onVerifyGame(activeGame.installedRecord!);
-                            }}
-                          >
-                            <CheckCircle2 size={16} strokeWidth={1.7} />
-                            <span>Verify Files</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenTrustDetail(activeGame.sourceId, activeGame.gameId);
-                            }}
-                          >
-                            <ShieldCheck size={16} strokeWidth={1.7} />
-                            <span>Trust and Security</span>
-                          </button>
-                          <div className="ps-context-divider" />
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item danger"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onUninstallGame(activeGame.sourceId, activeGame.gameId);
-                            }}
-                          >
-                            <Trash2 size={16} strokeWidth={1.7} />
-                            <span>Uninstall</span>
-                          </button>
-                        </>
+                          />
+                          <span className="ps-cta-progress-content">
+                            {activeGameDownload.state === "paused" ? (
+                              <Play size={16} />
+                            ) : (
+                              <Pause size={16} />
+                            )}
+                            <span>
+                              {activeGameDownload.state === "paused"
+                                ? `Paused ${Math.round(activeGameDownload.progress_percent)}%`
+                                : `Downloading ${Math.round(activeGameDownload.progress_percent)}%`}
+                            </span>
+                          </span>
+                        </button>
+                      ) : activeGame.installed ? (
+                        <button
+                          type="button"
+                          className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                          onMouseEnter={() => {
+                            if (focusZone === "actions") {
+                              setActionFocusIdx(0);
+                            }
+                          }}
+                          onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
+                        >
+                          Play
+                        </button>
                       ) : (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="ps-context-item"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              onOpenTrustDetail(activeGame.sourceId, activeGame.gameId);
-                            }}
-                          >
-                            <ShieldCheck size={16} strokeWidth={1.7} />
-                            <span>Trust and Security</span>
-                          </button>
-                          {!activeGame.revoked && activeGameDownload ? (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              className="ps-context-item"
-                              onClick={() => {
-                                setMenuOpen(false);
-                                if (activeGameDownload.state === "paused") {
-                                  onResumeDownload(activeGameDownload.download_id);
-                                } else {
-                                  onPauseDownload(activeGameDownload.download_id);
-                                }
-                              }}
-                            >
-                              {activeGameDownload.state === "paused" ? (
-                                <Play size={16} strokeWidth={1.7} />
-                              ) : (
-                                <Pause size={16} strokeWidth={1.7} />
-                              )}
-                              <span>
-                                {activeGameDownload.state === "paused"
-                                  ? "Resume Download"
-                                  : "Pause Download"}
-                              </span>
-                            </button>
-                          ) : !activeGame.revoked ? (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              className="ps-context-item"
-                              onClick={() => {
-                                setMenuOpen(false);
-                                onDownloadGame(activeGame);
-                              }}
-                            >
-                              <ArrowDownToLine size={16} strokeWidth={1.7} />
-                              <span>Download</span>
-                            </button>
-                          ) : null}
-                        </>
+                        <button
+                          type="button"
+                          className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                          onMouseEnter={() => {
+                            if (focusZone === "actions") {
+                              setActionFocusIdx(0);
+                            }
+                          }}
+                          onClick={() => onDownloadGame(activeGame)}
+                        >
+                          Download
+                        </button>
                       )}
+
+                      <button
+                        type="button"
+                        className={`ps-circle-btn ${focusZone === "actions" && actionFocusIdx === 1 ? "focused" : ""}`}
+                        onMouseEnter={() => {
+                          if (focusZone === "actions") {
+                            setActionFocusIdx(1);
+                          }
+                        }}
+                        onClick={() => setMenuOpen((prev) => !prev)}
+                        aria-label="More options"
+                        aria-expanded={menuOpen}
+                      >
+                        <MoreHorizontal size={20} strokeWidth={1.8} />
+                      </button>
+
+                      {menuOpen && (
+                        <div className="ps-context-menu" role="menu">
+                          {menuItems.map((item, idx) => {
+                            const Icon = item.icon;
+                            return (
+                              <div key={item.id}>
+                                {item.dividerBefore && <div className="ps-context-divider" />}
+                                <button
+                                  ref={(el) => {
+                                    menuItemRefs.current[idx] = el;
+                                  }}
+                                  type="button"
+                                  role="menuitem"
+                                  className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
+                                  onMouseEnter={() => setMenuFocusIdx(idx)}
+                                  onClick={() => {
+                                    setMenuOpen(false);
+                                    item.onSelect();
+                                  }}
+                                >
+                                  <Icon size={16} strokeWidth={1.7} />
+                                  <span>{item.label}</span>
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {activeGame && activeGame.installed && (
+                <div className="ps-hero-stats-hud" aria-label="Game stats">
+                  <div className="ps-hero-stat-block">
+                    <span className="ps-hero-stat-label">PLAYED</span>
+                    <span className="ps-hero-stat-value">
+                      {formatHubPlaytime(activeGame.playtimeSeconds)}
+                    </span>
+                  </div>
+                  {heroTrophiesTotal > 0 && (
+                    <div className="ps-hero-stat-block">
+                      <span className="ps-hero-stat-label">TROPHIES</span>
+                      <div className="ps-hero-stat-trophy-row">
+                        <span className="ps-hero-stat-value">
+                          {heroTrophiesPercent}%
+                        </span>
+                        <span className="ps-hero-stat-trophy-count">
+                          <Award size={17} strokeWidth={1.6} />
+                          <span>
+                            {heroTrophiesUnlocked} / {heroTrophiesTotal}
+                          </span>
+                        </span>
+                      </div>
                     </div>
                   )}
                 </div>
-              </>
-            )}
+              )}
+            </div>
           </div>
+        )}
+      </div>
 
-          {activeGame && (
-            <button
-              type="button"
-              className="ps-hub-peek"
-              onClick={() => onSetHubExpanded(true)}
-              aria-label="Open Game Hub"
-            >
-              <div className="ps-hub-peek-cards" aria-hidden="true">
-                <span className="ps-hub-peek-card" />
-                <span className="ps-hub-peek-card" />
-                <span className="ps-hub-peek-card wide" />
-              </div>
-              <span className="ps-hub-peek-hint">
-                <ChevronDown size={15} strokeWidth={1.8} />
-                <span>Game Hub</span>
-              </span>
-            </button>
-          )}
+      {activeGame && (
+        <div className={`ps-hub-stage ${isHubOpen ? "expanded" : "peeking"}`}>
+          <GameHubSection
+            game={activeGame}
+            expanded={isHubOpen}
+            isFocused={focusZone === "hub"}
+            activeDownload={activeGameDownload}
+            social={social}
+            pinnedNotesGameId={pinnedNotesGameId}
+            hubRefreshVersion={hubRefreshVersion}
+            scrollRef={hubScrollRef}
+            onRegisterLocalOverlay={onRegisterLocalOverlay}
+            onRegisterHubNav={registerHubNav}
+            onExpand={() => onSetHubExpanded(true)}
+            onCollapse={() => onSetHubExpanded(false)}
+            onLaunchGame={onLaunchGame}
+            onDownloadGame={onDownloadGame}
+            onPauseDownload={onPauseDownload}
+            onResumeDownload={onResumeDownload}
+            onOpenProperties={onOpenProperties}
+            onOpenStorageSettings={onOpenStorageSettings}
+            onOpenFriends={onOpenFriends}
+            onVerifyGame={onVerifyGame}
+            onOpenTrustDetail={onOpenTrustDetail}
+            onUninstallGame={onUninstallGame}
+            onTogglePinNotes={onTogglePinNotes}
+            onNotify={onNotify}
+          />
         </div>
       )}
     </section>

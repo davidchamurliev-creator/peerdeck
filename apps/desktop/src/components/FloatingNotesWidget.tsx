@@ -17,12 +17,20 @@ export function FloatingNotesWidget({
   const [draft, setDraft] = useState(notes);
   const [saving, setSaving] = useState(false);
   const [minimized, setMinimized] = useState(false);
+  const minimizedRef = useRef(minimized);
+  minimizedRef.current = minimized;
   const [position, setPosition] = useState({ x: 32, y: 96 });
   const dragRef = useRef<{
     active: boolean;
     offsetX: number;
     offsetY: number;
   }>({ active: false, offsetX: 0, offsetY: 0 });
+
+  const clampY = (y: number, isMinimized: boolean) => {
+    const reservedHeight = isMinimized ? 64 : 296;
+    const maxY = Math.max(74, window.innerHeight - reservedHeight);
+    return Math.max(74, Math.min(maxY, y));
+  };
 
   useEffect(() => {
     setDraft(notes);
@@ -35,11 +43,11 @@ export function FloatingNotesWidget({
       }
       const nextX = Math.max(
         12,
-        Math.min(window.innerWidth - 360, event.clientX - dragRef.current.offsetX)
+        Math.min(Math.max(12, window.innerWidth - 360), event.clientX - dragRef.current.offsetX)
       );
-      const nextY = Math.max(
-        74,
-        Math.min(window.innerHeight - 80, event.clientY - dragRef.current.offsetY)
+      const nextY = clampY(
+        event.clientY - dragRef.current.offsetY,
+        minimizedRef.current
       );
       setPosition({ x: nextX, y: nextY });
     };
@@ -51,7 +59,7 @@ export function FloatingNotesWidget({
     const onResize = () => {
       setPosition((prev) => ({
         x: Math.max(12, Math.min(Math.max(12, window.innerWidth - 360), prev.x)),
-        y: Math.max(74, Math.min(Math.max(74, window.innerHeight - 80), prev.y))
+        y: clampY(prev.y, minimizedRef.current)
       }));
     };
 
@@ -113,7 +121,18 @@ export function FloatingNotesWidget({
             type="button"
             className="ps-icon-btn"
             style={{ width: 26, height: 26 }}
-            onClick={() => setMinimized((prev) => !prev)}
+            onClick={() => {
+              setMinimized((prev) => {
+                const next = !prev;
+                if (!next) {
+                  setPosition((pos) => ({
+                    x: pos.x,
+                    y: clampY(pos.y, false)
+                  }));
+                }
+                return next;
+              });
+            }}
             aria-label={minimized ? "Expand notes" : "Minimize notes"}
           >
             {minimized ? <Maximize2 size={12} /> : <Minimize2 size={12} />}

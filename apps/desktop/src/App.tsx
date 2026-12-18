@@ -12,10 +12,11 @@ import {
   buildHomeTiles,
   buildUnifiedGames,
   HomeView,
-  LIBRARY_TILE_ID,
   STORE_TILE_ID,
   WELCOME_TILE_ID,
+  type HomeFocusZone,
   type LocalOverlayHandlers,
+  type NavigationHandlers,
   type UnifiedGameItem
 } from "./components/HomeView";
 import {
@@ -96,18 +97,47 @@ export function App() {
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [selectionInitialized, setSelectionInitialized] = useState(false);
   const [hubExpanded, setHubExpanded] = useState(false);
+  const [focusZone, setFocusZone] = useState<HomeFocusZone>("rail");
+  const [topBarFocusIdx, setTopBarFocusIdx] = useState(0);
   const [hubRefreshVersion, setHubRefreshVersion] = useState(0);
   const [welcomeBackdrop, setWelcomeBackdrop] = useState<WelcomeBackdropMode>(
     () => loadWelcomeHubConfig(1).backdrop
   );
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   const localOverlayRef = useRef<LocalOverlayHandlers | null>(null);
+  const modalNavRef = useRef<NavigationHandlers | null>(null);
+  const homeNavRef = useRef<NavigationHandlers | null>(null);
+
   const registerLocalOverlay = useCallback(
     (handlers: LocalOverlayHandlers | null) => {
       localOverlayRef.current = handlers;
     },
     []
   );
+
+  const registerModalNav = useCallback(
+    (handlers: NavigationHandlers | null) => {
+      modalNavRef.current = handlers;
+    },
+    []
+  );
+
+  const registerHomeNav = useCallback(
+    (handlers: NavigationHandlers | null) => {
+      homeNavRef.current = handlers;
+    },
+    []
+  );
+
+  const handleSetHubExpanded = useCallback((expanded: boolean) => {
+    setHubExpanded(expanded);
+    setFocusZone((prev) => {
+      if (expanded) {
+        return "hub";
+      }
+      return prev === "hub" ? "actions" : prev;
+    });
+  }, []);
 
   const [sources, setSources] = useState<SourceView[]>([]);
   const [catalog, setCatalog] = useState<CatalogEntryView[]>([]);
@@ -240,6 +270,14 @@ export function App() {
           if (active) {
             setSources(items);
             api
+              .listCatalog()
+              .then((nextCatalog) => {
+                if (active) {
+                  setCatalog(nextCatalog);
+                }
+              })
+              .catch(() => {});
+            api
               .getShareInfo()
               .then((info) => {
                 if (active) {
@@ -254,6 +292,22 @@ export function App() {
         await api.subscribeLibrary((items) => {
           if (active) {
             setInstalledGames(items);
+            api
+              .listCatalog()
+              .then((nextCatalog) => {
+                if (active) {
+                  setCatalog(nextCatalog);
+                }
+              })
+              .catch(() => {});
+            api
+              .listLibraryFolders()
+              .then((nextFolders) => {
+                if (active) {
+                  setLibraryFolders(nextFolders);
+                }
+              })
+              .catch(() => {});
           }
         })
       );
@@ -280,14 +334,18 @@ export function App() {
     if (section !== "host") {
       return;
     }
-    const loadPeers = () => {
+    const refreshHost = () => {
       api
         .listActiveUploadPeers()
         .then(setUploadPeers)
         .catch(() => {});
+      api
+        .getShareInfo()
+        .then(setShareInfo)
+        .catch(() => {});
     };
-    loadPeers();
-    const id = window.setInterval(loadPeers, 4000);
+    refreshHost();
+    const id = window.setInterval(refreshHost, 4000);
     return () => window.clearInterval(id);
   }, [section]);
 
@@ -764,8 +822,9 @@ export function App() {
       setAllGamesOpen(false);
     } else if (searchOpen) {
       setSearchOpen(false);
+      setFocusZone("rail");
     } else if (hubExpanded) {
-      setHubExpanded(false);
+      handleSetHubExpanded(false);
     }
   }, [
     installTarget,
@@ -779,11 +838,45 @@ export function App() {
     storeOpen,
     allGamesOpen,
     searchOpen,
-    hubExpanded
+    hubExpanded,
+    handleSetHubExpanded
   ]);
 
+  const activateTopBarItem = useCallback((idx: number) => {
+    if (idx === 0) {
+      setSection("games");
+      setHubExpanded(false);
+      setStoreOpen(false);
+      setAllGamesOpen(false);
+      setFocusZone("rail");
+    } else if (idx === 1) {
+      setSection("host");
+      setHubExpanded(false);
+      setStoreOpen(false);
+      setAllGamesOpen(false);
+      setFocusZone("rail");
+    } else if (idx === 2) {
+      setSearchOpen((prev) => {
+        const next = !prev;
+        if (next) {
+          setSection("games");
+          setHubExpanded(false);
+          setFocusZone("rail");
+        }
+        return next;
+      });
+    } else if (idx === 3) {
+      setDownloadsOpen((prev) => !prev);
+    } else if (idx === 4) {
+      setFriendsOpen(true);
+    } else if (idx === 5) {
+      setSettingsInitialSection("storage");
+      setSettingsOpen(true);
+    }
+  }, []);
+
   useEffect(() => {
-    if (!anyOverlayOpen && !searchOpen && !hubExpanded) {
+    if (!anyOverlayOpen && !searchOpen) {
       return;
     }
     const handleEscape = (event: KeyboardEvent) => {
@@ -794,130 +887,193 @@ export function App() {
     };
     window.addEventListener("keydown", handleEscape);
     return () => window.removeEventListener("keydown", handleEscape);
-  }, [anyOverlayOpen, searchOpen, hubExpanded, closeTopOverlay]);
+  }, [anyOverlayOpen, searchOpen, closeTopOverlay]);
+
+  useEffect(() => {
+    if (anyOverlayOpen || searchOpen || focusZone !== "topbar") {
+      return;
+    }
+    const handleTopBarKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setTopBarFocusIdx((prev) => Math.max(0, prev - 1));
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setTopBarFocusIdx((prev) => Math.min(5, prev + 1));
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        activateTopBarItem(topBarFocusIdx);
+      } else if (event.key === "ArrowDown" || event.key === "Escape") {
+        event.preventDefault();
+        setFocusZone("rail");
+      }
+    };
+    window.addEventListener("keydown", handleTopBarKey);
+    return () => window.removeEventListener("keydown", handleTopBarKey);
+  }, [anyOverlayOpen, searchOpen, focusZone, topBarFocusIdx, activateTopBarItem]);
 
   const gamepadStatus = useGamepad({
     onPrevTab: () => {
-      if (anyOverlayOpen || localOverlayRef.current) {
+      if (anyOverlayOpen || localOverlayRef.current || searchOpen) {
         return;
       }
       setHubExpanded(false);
+      setFocusZone("rail");
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onNextTab: () => {
-      if (anyOverlayOpen || localOverlayRef.current) {
+      if (anyOverlayOpen || localOverlayRef.current || searchOpen) {
         return;
       }
       setHubExpanded(false);
+      setFocusZone("rail");
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onLeft: () => {
-      if (anyOverlayOpen) {
-        return;
-      }
       if (localOverlayRef.current) {
         localOverlayRef.current.onPrev?.();
         return;
       }
-      if (hubExpanded || section !== "games" || homeTiles.length === 0) {
+      if (anyOverlayOpen) {
+        modalNavRef.current?.onLeft?.();
         return;
       }
-      const idx = homeTiles.findIndex((t) => t.id === selectedTileId);
-      const nextIdx = Math.max(0, (idx < 0 ? 0 : idx) - 1);
-      setSelectedTileId(homeTiles[nextIdx].id);
+      if (searchOpen) {
+        return;
+      }
+      if (focusZone === "topbar") {
+        setTopBarFocusIdx((prev) => Math.max(0, prev - 1));
+        return;
+      }
+      if (section === "games") {
+        homeNavRef.current?.onLeft?.();
+      }
     },
     onRight: () => {
-      if (anyOverlayOpen) {
-        return;
-      }
       if (localOverlayRef.current) {
         localOverlayRef.current.onNext?.();
         return;
       }
-      if (hubExpanded || section !== "games" || homeTiles.length === 0) {
+      if (anyOverlayOpen) {
+        modalNavRef.current?.onRight?.();
         return;
       }
-      const idx = homeTiles.findIndex((t) => t.id === selectedTileId);
-      const nextIdx = Math.min(homeTiles.length - 1, (idx < 0 ? 0 : idx) + 1);
-      setSelectedTileId(homeTiles[nextIdx].id);
+      if (searchOpen) {
+        return;
+      }
+      if (focusZone === "topbar") {
+        setTopBarFocusIdx((prev) => Math.min(5, prev + 1));
+        return;
+      }
+      if (section === "games") {
+        homeNavRef.current?.onRight?.();
+      }
     },
     onDown: () => {
-      if (anyOverlayOpen || localOverlayRef.current || searchOpen || section !== "games") {
+      if (localOverlayRef.current) {
+        localOverlayRef.current.onDown?.();
         return;
       }
-      if (activeTile?.kind !== "game") {
+      if (anyOverlayOpen) {
+        modalNavRef.current?.onDown?.();
         return;
       }
-      if (!hubExpanded) {
-        setHubExpanded(true);
-      } else {
-        hubScrollRef.current?.scrollBy({ top: 240, behavior: "smooth" });
+      if (searchOpen) {
+        setSearchOpen(false);
+        setFocusZone("rail");
+        return;
+      }
+      if (focusZone === "topbar") {
+        setFocusZone("rail");
+        return;
+      }
+      if (section === "games") {
+        homeNavRef.current?.onDown?.();
       }
     },
     onUp: () => {
-      if (
-        anyOverlayOpen ||
-        localOverlayRef.current ||
-        searchOpen ||
-        section !== "games" ||
-        !hubExpanded
-      ) {
+      if (localOverlayRef.current) {
+        localOverlayRef.current.onUp?.();
         return;
       }
-      const node = hubScrollRef.current;
-      if (!node || node.scrollTop <= 8) {
-        setHubExpanded(false);
-      } else {
-        node.scrollBy({ top: -240, behavior: "smooth" });
+      if (anyOverlayOpen) {
+        modalNavRef.current?.onUp?.();
+        return;
+      }
+      if (searchOpen) {
+        return;
+      }
+      if (focusZone === "topbar") {
+        return;
+      }
+      if (section === "games") {
+        homeNavRef.current?.onUp?.();
+      } else if (section === "host") {
+        setTopBarFocusIdx(1);
+        setFocusZone("topbar");
       }
     },
     onConfirm: () => {
-      if (
-        anyOverlayOpen ||
-        localOverlayRef.current ||
-        hubExpanded ||
-        section !== "games" ||
-        !activeTile
-      ) {
+      if (localOverlayRef.current) {
+        localOverlayRef.current.onConfirm?.();
         return;
       }
-      if (activeTile.id === STORE_TILE_ID) {
-        setStoreOpen(true);
-      } else if (activeTile.id === LIBRARY_TILE_ID) {
-        setAllGamesOpen(true);
-      } else if (activeTile.kind === "game" && !activeTile.game.revoked) {
-        const activeDl = downloads.find(
-          (dl) =>
-            dl.source_id === activeTile.game.sourceId &&
-            dl.game_id === activeTile.game.gameId &&
-            (dl.state === "downloading" ||
-              dl.state === "queued" ||
-              dl.state === "verifying" ||
-              dl.state === "paused")
-        );
-        if (activeDl) {
-          if (activeDl.state === "paused") {
-            handleResumeDownload(activeDl.download_id);
-          } else {
-            handlePauseDownload(activeDl.download_id);
-          }
-        } else if (activeTile.game.installed) {
-          handleLaunch(activeTile.game.sourceId, activeTile.game.gameId);
-        } else {
-          handleDownloadUnified(activeTile.game);
-        }
+      if (anyOverlayOpen) {
+        modalNavRef.current?.onConfirm?.();
+        return;
+      }
+      if (searchOpen) {
+        setSearchOpen(false);
+        setFocusZone("rail");
+        return;
+      }
+      if (focusZone === "topbar") {
+        activateTopBarItem(topBarFocusIdx);
+        return;
+      }
+      if (section === "games") {
+        homeNavRef.current?.onConfirm?.();
       }
     },
     onBack: () => {
-      if (anyOverlayOpen) {
-        closeTopOverlay();
-        return;
-      }
       if (localOverlayRef.current) {
         localOverlayRef.current.dismiss();
         return;
       }
-      closeTopOverlay();
+      if (anyOverlayOpen) {
+        closeTopOverlay();
+        return;
+      }
+      if (searchOpen) {
+        setSearchOpen(false);
+        setFocusZone("rail");
+        return;
+      }
+      if (focusZone === "topbar") {
+        setFocusZone("rail");
+        return;
+      }
+      if (section === "games") {
+        homeNavRef.current?.onBack?.();
+        return;
+      }
+      if (section === "host") {
+        setSection("games");
+        setFocusZone("rail");
+      }
     }
   });
 
@@ -951,6 +1107,7 @@ export function App() {
   const showGameBackdrop = section === "games" && activeHeroGame !== null;
   const showWelcomeGameArt =
     isWelcomeTile && welcomeBackdrop === "latest_game" && latestPlayedGame !== null;
+  const showWelcomeMidnight = isWelcomeTile && welcomeBackdrop === "obsidian";
   const showWelcomeMist = isWelcomeTile && welcomeBackdrop === "minimal_mist";
   const backdropTargetGame = showGameBackdrop
     ? activeHeroGame
@@ -976,6 +1133,7 @@ export function App() {
           />
         )}
         <SafeImage src={heroArtUrl} alt="" className="ps-backdrop-image" />
+        {showWelcomeMidnight && <div className="ps-backdrop-midnight" />}
         {showWelcomeMist && <div className="ps-backdrop-mist" />}
         <div className="ps-backdrop-scrim-side" />
         <div className="ps-backdrop-scrim-bottom" />
@@ -986,6 +1144,7 @@ export function App() {
         onSelectSection={(next) => {
           setSection(next);
           setHubExpanded(false);
+          setFocusZone("rail");
           setStoreOpen(false);
           setAllGamesOpen(false);
         }}
@@ -997,9 +1156,14 @@ export function App() {
             if (next) {
               setSection("games");
               setHubExpanded(false);
+              setFocusZone("rail");
             }
             return next;
           });
+        }}
+        onCloseSearch={() => {
+          setSearchOpen(false);
+          setFocusZone("rail");
         }}
         onChangeSearch={setSearchQuery}
         downloadsOpen={downloadsOpen}
@@ -1012,6 +1176,8 @@ export function App() {
           setSettingsInitialSection("storage");
           setSettingsOpen(true);
         }}
+        focused={!anyOverlayOpen && !searchOpen && focusZone === "topbar"}
+        focusIndex={topBarFocusIdx}
       />
 
       <main className="ps-main">
@@ -1020,11 +1186,18 @@ export function App() {
             tiles={homeTiles}
             selectedTileId={selectedTileId}
             onSelectTileId={setSelectedTileId}
+            focusZone={focusZone}
+            onSetFocusZone={setFocusZone}
+            onEnterTopBar={() => {
+              setTopBarFocusIdx(0);
+              setFocusZone("topbar");
+            }}
             hubExpanded={hubExpanded}
-            onSetHubExpanded={setHubExpanded}
+            onSetHubExpanded={handleSetHubExpanded}
             hubRefreshVersion={hubRefreshVersion}
             hubScrollRef={hubScrollRef}
             onRegisterLocalOverlay={registerLocalOverlay}
+            onRegisterHomeNav={registerHomeNav}
             sources={sources}
             catalog={catalog}
             catalogCount={catalog.length}
@@ -1097,9 +1270,21 @@ export function App() {
 
       <StoreView
         open={storeOpen}
+        navActive={
+          storeOpen &&
+          !detailGame &&
+          !detailLoading &&
+          !installTarget &&
+          !propertiesTarget &&
+          !addGameOpen &&
+          !settingsOpen &&
+          !friendsOpen &&
+          !downloadsOpen
+        }
         entries={catalog}
         sources={sources}
         syncingAll={syncingAll}
+        onRegisterModalNav={registerModalNav}
         onClose={() => setStoreOpen(false)}
         onSyncAll={handleSyncAll}
         onSyncSource={handleSyncSource}
@@ -1113,11 +1298,25 @@ export function App() {
 
       <AllGamesView
         open={allGamesOpen}
+        navActive={
+          allGamesOpen &&
+          !storeOpen &&
+          !detailGame &&
+          !detailLoading &&
+          !installTarget &&
+          !propertiesTarget &&
+          !addGameOpen &&
+          !settingsOpen &&
+          !friendsOpen &&
+          !downloadsOpen
+        }
         games={allUnifiedGames}
+        onRegisterModalNav={registerModalNav}
         onClose={() => setAllGamesOpen(false)}
         onSelectGame={(game) => {
           setSection("games");
           setHubExpanded(false);
+          setFocusZone("rail");
           setSearchQuery("");
           setSelectedTileId(game.key);
         }}
@@ -1339,6 +1538,7 @@ export function App() {
         game={propertiesTarget?.game ?? null}
         initialTab={propertiesTarget?.tab ?? "general"}
         pinnedNotesGameId={pinnedNotes?.gameId ?? null}
+        onRegisterLocalOverlay={registerLocalOverlay}
         onClose={() => {
           setPropertiesTarget(null);
           setHubRefreshVersion((v) => v + 1);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Award,
@@ -32,7 +32,7 @@ import type {
 } from "../types/opendepot";
 import { formatBytes, formatDateTime, formatSpeed } from "../utils/format";
 import { connectSmartSource } from "../utils/sources";
-import type { LocalOverlayHandlers } from "./HomeView";
+import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 export const WELCOME_HUB_STORAGE_KEY = "peerdeck.welcomeHub.v1";
@@ -75,7 +75,7 @@ const WIDGET_LABELS: Record<WelcomeWidgetId, string> = {
 };
 
 const BACKDROP_OPTIONS: ReadonlyArray<{ id: WelcomeBackdropMode; label: string }> = [
-  { id: "obsidian", label: "Obsidian" },
+  { id: "obsidian", label: "PS5 Midnight" },
   { id: "latest_game", label: "Latest Game Art" },
   { id: "minimal_mist", label: "Minimal Mist" }
 ];
@@ -164,6 +164,9 @@ interface GalleryShot extends ScreenshotView {
 }
 
 interface WelcomeHubPanelProps {
+  isFocused: boolean;
+  onExitToRail: () => void;
+  onRegisterWelcomeNav?: (handlers: NavigationHandlers | null) => void;
   libraryFolders: LibraryFolderView[];
   social: SocialStateView | null;
   installedGames: InstalledGameView[];
@@ -196,6 +199,9 @@ function cleanControllerName(raw: string | null): string {
 }
 
 export function WelcomeHubPanel({
+  isFocused,
+  onExitToRail,
+  onRegisterWelcomeNav,
   libraryFolders,
   social,
   installedGames,
@@ -222,6 +228,7 @@ export function WelcomeHubPanel({
     loadWelcomeHubConfig(sources.length)
   );
   const [editing, setEditing] = useState(false);
+  const [focusIdx, setFocusIdx] = useState(0);
   const [tierCounts, setTierCounts] = useState<Record<TrophyTier, number>>({
     platinum: 0,
     gold: 0,
@@ -235,6 +242,11 @@ export function WelcomeHubPanel({
   );
   const [quickLink, setQuickLink] = useState("");
   const [connecting, setConnecting] = useState(false);
+
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const widgetRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const editBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasFocusedRef = useRef(false);
 
   const sortedInstalled = useMemo(() => {
     return [...installedGames].sort((a, b) => {
@@ -369,45 +381,63 @@ export function WelcomeHubPanel({
   }, []);
 
   useEffect(() => {
-    if (lightboxIndex === null) {
-      onRegisterLocalOverlay(null);
-      return;
+    if (lightboxIndex !== null) {
+      onRegisterLocalOverlay({
+        dismiss: () => setLightboxIndex(null),
+        onPrev: () =>
+          setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1))),
+        onNext: () =>
+          setLightboxIndex((prev) =>
+            prev === null ? null : Math.min(recentShots.length - 1, prev + 1)
+          )
+      });
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setLightboxIndex(null);
+        } else if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          event.stopPropagation();
+          setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          event.stopPropagation();
+          setLightboxIndex((prev) =>
+            prev === null ? null : Math.min(recentShots.length - 1, prev + 1)
+          );
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        onRegisterLocalOverlay(null);
+      };
     }
-    onRegisterLocalOverlay({
-      dismiss: () => setLightboxIndex(null),
-      onPrev: () =>
-        setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1))),
-      onNext: () =>
-        setLightboxIndex((prev) =>
-          prev === null ? null : Math.min(recentShots.length - 1, prev + 1)
-        )
-    });
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setLightboxIndex(null);
-      } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        event.stopPropagation();
-        setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1)));
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        event.stopPropagation();
-        setLightboxIndex((prev) =>
-          prev === null ? null : Math.min(recentShots.length - 1, prev + 1)
-        );
-      } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      onRegisterLocalOverlay(null);
-    };
-  }, [lightboxIndex, recentShots.length, onRegisterLocalOverlay]);
+
+    if (editing) {
+      onRegisterLocalOverlay({
+        dismiss: () => setEditing(false)
+      });
+      const onEditKey = (event: KeyboardEvent) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setEditing(false);
+        }
+      };
+      window.addEventListener("keydown", onEditKey, true);
+      return () => {
+        window.removeEventListener("keydown", onEditKey, true);
+        onRegisterLocalOverlay(null);
+      };
+    }
+
+    return undefined;
+  }, [lightboxIndex, editing, recentShots.length, onRegisterLocalOverlay]);
 
   const storageSummary = useMemo(() => {
     const totalFree = libraryFolders.reduce((sum, f) => sum + f.free_bytes, 0);
@@ -452,6 +482,157 @@ export function WelcomeHubPanel({
     () => config.order.filter((id) => config.enabled[id]),
     [config]
   );
+
+  useEffect(() => {
+    if (isFocused && !wasFocusedRef.current) {
+      setFocusIdx(0);
+    }
+    wasFocusedRef.current = isFocused;
+  }, [isFocused]);
+
+  useEffect(() => {
+    setFocusIdx((prev) => Math.max(0, Math.min(visibleWidgets.length, prev)));
+  }, [visibleWidgets.length]);
+
+  useEffect(() => {
+    if (!isFocused) {
+      return;
+    }
+    if (focusIdx === visibleWidgets.length) {
+      editBtnRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } else {
+      widgetRefs.current[focusIdx]?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest"
+      });
+    }
+  }, [isFocused, focusIdx, visibleWidgets.length]);
+
+  const getColumnCount = useCallback(() => {
+    if (!gridRef.current) {
+      return 1;
+    }
+    const cols = window
+      .getComputedStyle(gridRef.current)
+      .gridTemplateColumns.trim()
+      .split(/\s+/)
+      .filter(Boolean).length;
+    return Math.max(1, cols);
+  }, []);
+
+  const activateFocusedItem = useCallback(() => {
+    if (focusIdx === visibleWidgets.length) {
+      setEditing((prev) => !prev);
+      return;
+    }
+    const widgetId = visibleWidgets[focusIdx];
+    if (!widgetId) {
+      return;
+    }
+    switch (widgetId) {
+      case "storage":
+        onOpenStorageSettings();
+        break;
+      case "friends":
+        onOpenFriends();
+        break;
+      case "trophies":
+        if (topInstalledGame) {
+          onOpenProperties(topInstalledGame, "trophies");
+        }
+        break;
+      case "downloads":
+        onOpenDownloads();
+        break;
+      case "media":
+        if (recentShots.length > 0) {
+          setLightboxIndex(0);
+        } else if (topInstalledGame) {
+          onOpenProperties(topInstalledGame, "screenshots");
+        }
+        break;
+      case "store":
+        onOpenStore();
+        break;
+      case "controller":
+        break;
+    }
+  }, [
+    focusIdx,
+    visibleWidgets,
+    onOpenStorageSettings,
+    onOpenFriends,
+    topInstalledGame,
+    onOpenProperties,
+    onOpenDownloads,
+    recentShots.length,
+    onOpenStore
+  ]);
+
+  const navHandlersRef = useRef<NavigationHandlers>({});
+  navHandlersRef.current = {
+    onLeft: () => {
+      setFocusIdx((prev) => Math.max(0, prev - 1));
+    },
+    onRight: () => {
+      setFocusIdx((prev) => Math.min(visibleWidgets.length, prev + 1));
+    },
+    onUp: () => {
+      if (focusIdx === visibleWidgets.length) {
+        if (visibleWidgets.length > 0) {
+          setFocusIdx(visibleWidgets.length - 1);
+        } else {
+          onExitToRail();
+        }
+        return;
+      }
+      const cols = getColumnCount();
+      if (focusIdx < cols) {
+        onExitToRail();
+      } else {
+        setFocusIdx(focusIdx - cols);
+      }
+    },
+    onDown: () => {
+      if (focusIdx >= visibleWidgets.length) {
+        return;
+      }
+      const cols = getColumnCount();
+      const next = focusIdx + cols;
+      if (next < visibleWidgets.length) {
+        setFocusIdx(next);
+      } else {
+        setFocusIdx(visibleWidgets.length);
+      }
+    },
+    onConfirm: () => {
+      activateFocusedItem();
+    },
+    onBack: () => {
+      if (editing) {
+        setEditing(false);
+      } else {
+        onExitToRail();
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!onRegisterWelcomeNav) {
+      return;
+    }
+    onRegisterWelcomeNav({
+      onLeft: () => navHandlersRef.current.onLeft?.(),
+      onRight: () => navHandlersRef.current.onRight?.(),
+      onUp: () => navHandlersRef.current.onUp?.(),
+      onDown: () => navHandlersRef.current.onDown?.(),
+      onConfirm: () => navHandlersRef.current.onConfirm?.(),
+      onBack: () => navHandlersRef.current.onBack?.()
+    });
+    return () => {
+      onRegisterWelcomeNav(null);
+    };
+  }, [onRegisterWelcomeNav]);
 
   const moveWidget = (id: WelcomeWidgetId, direction: -1 | 1) => {
     updateConfig((prev) => {
@@ -500,14 +681,24 @@ export function WelcomeHubPanel({
     }
   };
 
-  const renderWidget = (id: WelcomeWidgetId) => {
+  const renderWidget = (id: WelcomeWidgetId, idx: number) => {
+    const focusedCard = isFocused && focusIdx === idx;
+
     if (id === "storage") {
       return (
         <div
           key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
           role="button"
           tabIndex={0}
-          className="ps-welcome-card"
+          className={`ps-welcome-card ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
           onClick={onOpenStorageSettings}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) {
@@ -515,6 +706,7 @@ export function WelcomeHubPanel({
             }
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
+              e.stopPropagation();
               onOpenStorageSettings();
             }
           }}
@@ -553,9 +745,17 @@ export function WelcomeHubPanel({
       return (
         <div
           key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
           role="button"
           tabIndex={0}
-          className="ps-welcome-card"
+          className={`ps-welcome-card ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
           onClick={onOpenFriends}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) {
@@ -563,6 +763,7 @@ export function WelcomeHubPanel({
             }
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
+              e.stopPropagation();
               onOpenFriends();
             }
           }}
@@ -602,9 +803,17 @@ export function WelcomeHubPanel({
       return (
         <div
           key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
           role={canOpenTrophies ? "button" : undefined}
           tabIndex={canOpenTrophies ? 0 : undefined}
-          className={`ps-welcome-card ${canOpenTrophies ? "" : "static"}`}
+          className={`ps-welcome-card ${canOpenTrophies ? "" : "static"} ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
           onClick={
             canOpenTrophies
               ? () => onOpenProperties(topInstalledGame, "trophies")
@@ -618,6 +827,7 @@ export function WelcomeHubPanel({
                   }
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
+                    e.stopPropagation();
                     onOpenProperties(topInstalledGame, "trophies");
                   }
                 }
@@ -655,9 +865,17 @@ export function WelcomeHubPanel({
       return (
         <div
           key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
           role="button"
           tabIndex={0}
-          className="ps-welcome-card"
+          className={`ps-welcome-card ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
           onClick={onOpenDownloads}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) {
@@ -665,6 +883,7 @@ export function WelcomeHubPanel({
             }
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
+              e.stopPropagation();
               onOpenDownloads();
             }
           }}
@@ -709,9 +928,17 @@ export function WelcomeHubPanel({
       return (
         <div
           key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
           role={canOpenMedia ? "button" : undefined}
           tabIndex={canOpenMedia ? 0 : undefined}
-          className={`ps-welcome-card ${canOpenMedia ? "" : "static"}`}
+          className={`ps-welcome-card ${canOpenMedia ? "" : "static"} ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
           onClick={
             canOpenMedia
               ? () => onOpenProperties(topInstalledGame, "screenshots")
@@ -725,6 +952,7 @@ export function WelcomeHubPanel({
                   }
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
+                    e.stopPropagation();
                     onOpenProperties(topInstalledGame, "screenshots");
                   }
                 }
@@ -739,14 +967,14 @@ export function WelcomeHubPanel({
             <div className="ps-welcome-sub">No captures yet</div>
           ) : (
             <div className="ps-welcome-media-strip">
-              {recentShots.map((shot, idx) => (
+              {recentShots.map((shot, shotIdx) => (
                 <button
                   key={shot.screenshot_id}
                   type="button"
                   className="ps-welcome-media-thumb"
                   onClick={(event) => {
                     event.stopPropagation();
-                    setLightboxIndex(idx);
+                    setLightboxIndex(shotIdx);
                   }}
                   title={shot.caption || shot.gameTitle}
                 >
@@ -765,7 +993,18 @@ export function WelcomeHubPanel({
 
     if (id === "controller") {
       return (
-        <div key={id} className="ps-welcome-card static">
+        <div
+          key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
+          className={`ps-welcome-card static ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
+        >
           <div className="ps-welcome-card-head">
             <Gamepad2 size={16} strokeWidth={1.7} />
             <span>Controller and System</span>
@@ -797,9 +1036,17 @@ export function WelcomeHubPanel({
     return (
       <div
         key={id}
+        ref={(el) => {
+          widgetRefs.current[idx] = el;
+        }}
         role="button"
         tabIndex={0}
-        className="ps-welcome-card"
+        className={`ps-welcome-card ${focusedCard ? "focused" : ""}`}
+        onMouseEnter={() => {
+          if (isFocused) {
+            setFocusIdx(idx);
+          }
+        }}
         onClick={onOpenStore}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget) {
@@ -807,6 +1054,7 @@ export function WelcomeHubPanel({
           }
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
+            e.stopPropagation();
             onOpenStore();
           }
         }}
@@ -847,6 +1095,7 @@ export function WelcomeHubPanel({
 
   const lightboxShot =
     lightboxIndex !== null ? recentShots[lightboxIndex] ?? null : null;
+  const editBtnFocused = isFocused && focusIdx === visibleWidgets.length;
 
   return (
     <div className="ps-welcome-hub">
@@ -857,8 +1106,9 @@ export function WelcomeHubPanel({
           </h1>
         </div>
         <button
+          ref={editBtnRef}
           type="button"
-          className={`ps-welcome-edit-btn ${editing ? "active" : ""}`}
+          className={`ps-welcome-edit-btn ${editing ? "active" : ""} ${editBtnFocused ? "focused" : ""}`}
           onClick={() => setEditing((prev) => !prev)}
         >
           <SlidersHorizontal size={15} strokeWidth={1.7} />
@@ -940,8 +1190,8 @@ export function WelcomeHubPanel({
           <span>All widgets hidden. Select Edit Widgets to add cards back.</span>
         </div>
       ) : (
-        <div className="ps-welcome-grid">
-          {visibleWidgets.map((id) => renderWidget(id))}
+        <div ref={gridRef} className="ps-welcome-grid">
+          {visibleWidgets.map((id, idx) => renderWidget(id, idx))}
         </div>
       )}
 

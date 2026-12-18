@@ -41,13 +41,8 @@ export function HostView({
   const [swarmMap, setSwarmMap] = useState<Record<string, GameSwarmStatusView>>({});
 
   const sharedGames = useMemo(
-    () =>
-      installedGames.filter(
-        (game) =>
-          game.is_local_share ||
-          (shareInfo?.source_id && game.source_id === shareInfo.source_id)
-      ),
-    [installedGames, shareInfo?.source_id]
+    () => installedGames.filter((game) => Boolean(game.is_local_share)),
+    [installedGames]
   );
 
   useEffect(() => {

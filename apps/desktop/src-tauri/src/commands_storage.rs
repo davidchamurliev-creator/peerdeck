@@ -441,25 +441,14 @@ pub async fn update_game_properties(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let custom_cover_path = match properties.cover_url.as_deref().map(str::trim) {
-        Some(v) if v.starts_with("data:") => existing.custom_cover_path.clone(),
-        Some(v) if !v.is_empty() => Some(v.to_string()),
-        _ => existing.custom_cover_path.clone(),
-    };
-    let custom_hero_path = match properties.hero_url.as_deref().map(str::trim) {
-        Some(v) if v.starts_with("data:") => existing.custom_hero_path.clone(),
-        Some(v) if !v.is_empty() => Some(v.to_string()),
-        _ => existing.custom_hero_path.clone(),
-    };
-
     let record = GamePropertiesRecord {
         source_id: properties.source_id.clone(),
         game_id: properties.game_id.clone(),
         launch_args: properties.launch_options.trim().to_string(),
         env: parse_env_vars(&properties.env_vars),
         custom_executable,
-        custom_cover_path,
-        custom_hero_path,
+        custom_cover_path: existing.custom_cover_path,
+        custom_hero_path: existing.custom_hero_path,
         proton_version,
         save_dir_override,
         favorite: properties.favorite,
@@ -477,6 +466,20 @@ pub async fn update_game_properties(
         .store
         .upsert_game_properties(&record)
         .map_err(|e| e.to_string())?;
+
+    let trimmed_title = properties.title.trim();
+    if !trimmed_title.is_empty()
+        && let Ok(Some(mut inst)) = state
+            .store
+            .get_installed_game(&properties.source_id, &properties.game_id)
+        && inst.title != trimmed_title
+    {
+        inst.title = trimmed_title.to_string();
+        state
+            .store
+            .upsert_installed_game(&inst)
+            .map_err(|e| e.to_string())?;
+    }
 
     if let Ok(views) = state.build_installed_views() {
         emit_if_window_exists(&app, "library-updated", views);

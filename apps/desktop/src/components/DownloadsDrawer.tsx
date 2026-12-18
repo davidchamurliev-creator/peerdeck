@@ -114,6 +114,11 @@ export function DownloadsDrawer({
             <div className="ps-row-list">
               {downloads.map((item) => {
                 const isPaused = item.state === "paused";
+                const canPause =
+                  item.state === "downloading" ||
+                  item.state === "queued" ||
+                  item.state === "verifying" ||
+                  item.state === "seeding";
                 const isDownloading =
                   item.state === "downloading" ||
                   item.state === "queued" ||
@@ -156,7 +161,7 @@ export function DownloadsDrawer({
                           >
                             <Play size={14} />
                           </button>
-                        ) : (
+                        ) : canPause ? (
                           <button
                             type="button"
                             className="ps-icon-btn"
@@ -166,7 +171,7 @@ export function DownloadsDrawer({
                           >
                             <Pause size={14} />
                           </button>
-                        )}
+                        ) : null}
                         <button
                           type="button"
                           className="ps-icon-btn"

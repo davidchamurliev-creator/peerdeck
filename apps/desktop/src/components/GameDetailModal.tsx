@@ -158,7 +158,8 @@ export function GameDetailModal({
                   ) : activeDownload &&
                     (activeDownload.state === "downloading" ||
                       activeDownload.state === "queued" ||
-                      activeDownload.state === "verifying") ? (
+                      activeDownload.state === "verifying" ||
+                      activeDownload.state === "paused") ? (
                     <button
                       type="button"
                       className="ps-cta-progress"
@@ -172,7 +173,9 @@ export function GameDetailModal({
                         style={{ width: `${Math.min(100, activeDownload.progress_percent)}%` }}
                       />
                       <span className="ps-cta-progress-content">
-                        Downloading {Math.round(activeDownload.progress_percent)}%
+                        {activeDownload.state === "paused"
+                          ? `Paused ${Math.round(activeDownload.progress_percent)}%`
+                          : `Downloading ${Math.round(activeDownload.progress_percent)}%`}
                       </span>
                     </button>
                   ) : (

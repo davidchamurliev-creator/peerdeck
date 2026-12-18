@@ -33,12 +33,14 @@ import type {
   TrophyView
 } from "../types/opendepot";
 import { formatBytes, formatDateTime, getCoverGradient } from "../utils/format";
+import type { LocalOverlayHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 interface GamePropertiesModalProps {
   game: InstalledGameView | null;
   initialTab: PropertiesTab;
   pinnedNotesGameId: string | null;
+  onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
   onUpdated: () => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes: string) => void;
@@ -159,6 +161,7 @@ export function GamePropertiesModal({
   game,
   initialTab,
   pinnedNotesGameId,
+  onRegisterLocalOverlay,
   onClose,
   onUpdated,
   onTogglePinNotes,
@@ -196,6 +199,9 @@ export function GamePropertiesModal({
     if (!lightboxShot) {
       return;
     }
+    onRegisterLocalOverlay?.({
+      dismiss: () => setLightboxShot(null)
+    });
     const handleLightboxEsc = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -204,8 +210,11 @@ export function GamePropertiesModal({
       }
     };
     window.addEventListener("keydown", handleLightboxEsc, true);
-    return () => window.removeEventListener("keydown", handleLightboxEsc, true);
-  }, [lightboxShot]);
+    return () => {
+      window.removeEventListener("keydown", handleLightboxEsc, true);
+      onRegisterLocalOverlay?.(null);
+    };
+  }, [lightboxShot, onRegisterLocalOverlay]);
 
   const loadAllForGame = useCallback(
     async (target: InstalledGameView) => {
@@ -284,7 +293,7 @@ export function GamePropertiesModal({
             title: saved.title,
             version: saved.version,
             executable: saved.custom_executable || saved.executable,
-            genres: parsedCollections.length > 0 ? parsedCollections : ["Local"],
+            genres: [],
             summary: saved.summary
           })
           .catch(() => {});
@@ -311,6 +320,7 @@ export function GamePropertiesModal({
       await api.unshareLocalGame(props.game_id);
       setProps({ ...props, is_local_share: false });
       await onUpdated();
+      onClose();
       onNotify("info", `${props.title} is no longer shared.`);
     } catch (error) {
       onNotify(

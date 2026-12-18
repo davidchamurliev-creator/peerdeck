@@ -10,51 +10,75 @@
 ## 2. Authentic PlayStation 5 Color & Typography System
 - Canvas: pure deep obsidian `#0a0b0e`.
 - Backdrop scrim: clean neutral dark directional gradient (`linear-gradient(90deg, rgba(10,11,14,0.88) 0%, rgba(10,11,14,0.45) 48%, rgba(10,11,14,0.12) 100%)` combined with bottom vignette `linear-gradient(0deg, rgba(10,11,14,0.92) 0%, rgba(10,11,14,0.2) 55%, rgba(10,11,14,0.35) 100%)`). When scrolled into Game Hub, use a lighter directional scrim so full-bleed game artwork stays clearly visible behind every card row.
+- PS5 Midnight Welcome Hub backdrop (`obsidian` key, displayed as `PS5 Midnight`): deep monochrome obsidian base (`#07080c` to `#13161f`) layered with ultra-subtle cool silver-white volumetric light ribbons (`rgba(255,255,255,0.06)` to `rgba(218,226,240,0.09)`) using smooth GPU-composited slow drift disabled under `prefers-reduced-motion: reduce`.
 - Translucent matte surfaces: `rgba(20, 22, 28, 0.64)` to `rgba(20, 22, 28, 0.72)` with `backdrop-filter: blur(24px)` and subtle `1px solid rgba(255,255,255,0.08)` hairlines.
 - Text hierarchy: primary `#f5f6f8`, secondary `rgba(255,255,255,0.62)`, muted `rgba(255,255,255,0.38)`.
-- Focus ring: crisp pure white `2.5px solid #ffffff` (or `2px solid #ffffff` on hub cards) with `3px` outline-offset and subtle dark shadow (`0 12px 32px rgba(0,0,0,0.55)`).
+- Focus ring: crisp pure white `2.5px solid #ffffff` (or `2px solid #ffffff` on hub cards and top bar tabs) with `2px-3px` outline-offset and subtle dark shadow (`0 12px 32px rgba(0,0,0,0.55)`).
 - Primary CTA pill: pure white `#ffffff` background, `#0a0b0e` text, `999px` radius, subtle scale `1.02` on hover.
-- Secondary icon buttons: `48px` circle, `rgba(255,255,255,0.12)` background, `backdrop-filter: blur(20px)`, brightens to `rgba(255,255,255,0.22)` on hover, zero colored borders.
-- Typography: system humanist sans (`-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`). Use Light (`300`) weight for large titles, widget figures, and clock, Regular (`400`) for subtitles and section headers, Medium (`500`) for CTA buttons and active tabs.
+- Secondary icon buttons: circular button matching `--ps-cta-height`, `rgba(255,255,255,0.12)` background, `backdrop-filter: blur(20px)`, brightens to `rgba(255,255,255,0.22)` on hover, zero colored borders.
+- Typography: system humanist sans (`-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`). Use Light (`300`) weight for large titles, widget figures, hero stats, and clock, Regular (`400`) for subtitles and section headers, Medium (`500`) for CTA buttons and active tabs.
 
-## 3. Exact 1-to-1 PlayStation 5 Home Screen Anatomy (`Games` View)
-- Viewport: `100vh`, `overflow: hidden`, generous safe padding (`56px` left/right, `28px` top, `56px` bottom).
-- Top Bar (`56px`):
+## 3. Proportional Scaling & Widescreen Safe Stage
+- Full-bleed background canvas (`.ps-backdrop-layer`) remains edge-to-edge (`position: fixed; inset: 0;`).
+- Foreground layout stages (`.ps-topbar`, `.ps-home`, `.ps-host-inner`, `.ps-overlay-header`, `.ps-overlay-body`) sit inside a centered widescreen-safe stage (`width: 100%; max-width: min(100%, calc(100vh * 1.98)); margin-inline: auto;`) so 16:9 fills cleanly while 21:9 and 32:9 ultrawides center harmoniously over full-bleed artwork.
+- Fluid proportional tokens scale cleanly from the `960x640` minimum window up to 4K displays:
+  - `--ps-pad-x: clamp(24px, 3.6vw, 64px)`
+  - `--ps-topbar-height: clamp(68px, 8.6vh, 96px)`
+  - `--ps-tile-idle: clamp(86px, min(7.2vw, 12.2vh), 144px)`
+  - `--ps-tile-selected: clamp(112px, min(9.4vw, 16vh), 188px)`
+  - `--ps-hero-title-size: clamp(32px, min(3.1vw, 5.2vh), 58px)`
+  - `--ps-cta-height: clamp(42px, 5.4vh, 56px)`
+
+## 4. Exact 1-to-1 PlayStation 5 Home Screen Anatomy (`Games` View)
+- Viewport: `100vh`, `overflow: hidden`, fluid safe padding (`--ps-pad-x`).
+- 3-Tier Spatial Vertical Navigation across 5 focus zones (`topbar`, `rail`, `actions`, `hub`, `welcome`) with full keyboard and gamepad parity:
+  - `topbar`: 6 focusable items (`Games`, `Host`, `Search`, `Downloads`, `Friends`, `Settings`); `ArrowDown` or `Escape` returns to `rail`.
+  - `rail`: `ArrowUp` enters `topbar`; `ArrowLeft`/`ArrowRight` moves tiles; `ArrowDown` enters `welcome` on Welcome tile or `actions` on Store, Library, or Game tiles; `Enter` quick-activates.
+  - `actions`: `ArrowLeft`/`ArrowRight` switches between Primary CTA and Secondary circle button (`More` or `+`); `ArrowUp` or `Escape` returns to `rail`; `ArrowDown` on a Game tile expands into `hub`.
+  - `hub`: card-by-card 2D navigation across all 6 horizontal Game Hub card rows; `ArrowUp` from row 0 or `Escape` collapses back to `actions`.
+  - `welcome`: 2D grid navigation across visible widgets and `Edit Widgets` using computed grid column count; `ArrowUp` from top row or `Escape` returns to `rail`.
+- Top Bar (`--ps-topbar-height`):
   - Left: only 2 quiet tabs (`Games`, `Host`). Active tab `#ffffff` weight `500`, inactive `rgba(255,255,255,0.5)` weight `300`.
-  - Right: minimal monochrome icons with zero boxes/borders: Search, Downloads (tiny crisp white dot only when active or update ready), Friends, Settings, and light-weight clock (`12:55`).
+  - Right: optional active search filter chip with clear `X` when filtered, minimal monochrome icons with zero boxes/borders (Search, Downloads with tiny crisp white dot only when active or update ready, Friends, Settings), and light-weight clock (`12:55`).
 - Upper-Left Tile Rail (horizontal scrollable strip with smooth snap):
-  - Tile 0 (ALWAYS far left): **Store** tile (`104px` square idle, `136px` focused, `16px` radius, clean matte `#16181f` surface with crisp white shopping bag icon and quiet label below only when focused).
+  - Tile 0 (ALWAYS far left): **Store** tile (`--ps-tile-idle` square idle, `--ps-tile-selected` focused, `16px` radius, clean matte `#16181f` surface with crisp white shopping bag icon and quiet label below only when focused).
   - Tile 1: **Welcome Hub** tile (clean minimal monochrome hub icon inside `.ps-tile-system`, caption `Welcome` when focused). Default initial focus whenever at least 1 source or game exists; falls back to `Store` only when completely empty.
   - Tiles 2..N: Unified game tiles deduplicated by `(source_id, game_id)` and strictly sorted:
     1. Installed games with `last_played_at` descending (most recently played sits immediately at index 2, right next to Welcome Hub; launching any game immediately promotes it to index 2).
     2. Installed games without `last_played_at`, alphabetical by title.
     3. Uninstalled catalog games from connected sources, alphabetical by title.
-    Clean square `104px -> 136px` rounded (`16px`) artwork tiles with ZERO text/badges stamped over artwork (only a tiny subtle translucent download-arrow icon in bottom-right corner if not yet installed, or thin white bottom progress line if downloading).
+    Clean square `--ps-tile-idle -> --ps-tile-selected` rounded (`16px`) artwork tiles with ZERO text/badges stamped over artwork (only a tiny subtle translucent download-arrow icon in bottom-right corner if not yet installed, or thin white bottom progress line if downloading).
   - Final Tile (far right): **Game Library** tile (4-square grid icon) opening full collection/filter grid.
-- Lower-Left Hero Anchor (minimal, calm, zero clutter):
+- Lower Hero Row (`.ps-home-lower`, horizontal flex row `justify-content: space-between; align-items: flex-end; gap: 32px;`):
   - When **Store tile** is focused:
     - Heading: `Store`
     - If 0 sources connected: single clean inline bar (`Paste a link or friend code...`) + white pill **`Connect`**. One paste and Enter immediately fills the Home rail with games.
     - If 1+ sources connected: short quiet line (`N games ready from M sources`) + white pill **`Open Store`** + round **`+`** button to quickly paste another link.
   - When **Welcome Hub tile** is focused:
     - Calm customizable PS5 Welcome Hub widget grid directly beneath the rail with generous whitespace and translucent matte cards (`rgba(20, 22, 28, 0.64)`, `backdrop-filter: blur(24px)`).
-    - Top-right unobtrusive **`Edit Widgets`** pill toggles widget visibility, left/right order, and Welcome Hub backdrop (`Obsidian`, `Latest Game Art`, `Minimal Mist`), persisted to `localStorage`.
+    - Top-right unobtrusive **`Edit Widgets`** pill toggles widget visibility, left/right order, and Welcome Hub backdrop (`PS5 Midnight`, `Latest Game Art`, `Minimal Mist`), persisted to `localStorage`.
     - 7 toggleable widgets: Storage, Friends Online, Trophies, Downloads and Network, Media Gallery, Controller and System, Quick Store and Sources.
   - When a **Game tile** is focused (above the fold):
-    - Heading: Game Title (`44px`, weight `300`, tight tracking).
-    - Action Row (ONLY 2 controls):
-      1. Primary white pill: **`Play`** (if installed), **`Download`** (if from Store and not installed; starts immediately if 1 drive, or opens minimal Drive Picker if 2+ drives), **`Downloading 42%`** (with clean white fill progress bar), or muted red **`Unavailable`** (if revoked).
-      2. Single circular **`More`** button (`MoreHorizontal` icon) opening a clean PS5 floating menu with secondary actions (`Properties`, `Saves`, `Trophies`, `Screenshots`, `Notes`, `Mods`, `Storage and Move`, `Verify Files`, `Trust and Security`, `Uninstall`).
-    - Subtle bottom peek strip (`~36px` preview of Game Hub cards + quiet downward chevron hint) invites scrolling down without adding clutter above the fold.
+    - Bottom-left:
+      - Heading: Game Title (`--ps-hero-title-size`, weight `300`, tight tracking).
+      - Action Row (ONLY 2 controls):
+        1. Primary white pill: **`Play`** (if installed), **`Download`** (if from Store and not installed; starts immediately if 1 drive, or opens minimal Drive Picker if 2+ drives), **`Downloading 42%`** / **`Paused 42%`** (with clean white fill progress bar), or muted red **`Unavailable`** (if revoked).
+        2. Single circular **`More`** button (`MoreHorizontal` icon) opening a clean PS5 floating menu (`max-height: min(420px, calc(100vh - 150px))`) with full keyboard and gamepad navigation across secondary actions (`Properties`, `Saves`, `Trophies`, `Screenshots`, `Notes`, `Mods`, `Storage and Move`, `Verify Files`, `Trust and Security`, `Uninstall`).
+    - Bottom-right (`.ps-hero-stats-hud`, ONLY when `activeGame.installed`):
+      - Borderless monochrome PS5 stats block with ZERO boxes, ZERO borders, ZERO backgrounds:
+        - **PLAYED**: muted uppercase label (`11px`, `letter-spacing: 0.1em`) + light-weight formatted playtime (`14h 20m`, `45m`, or `Not played`).
+        - **TROPHIES** (shown when `trophies_total > 0`): muted uppercase label + crisp completion percentage (`XX%`) + monochrome trophy icon and `unlocked / total`.
+    - Real Peeking Game Hub Row:
+      - Directly below `.ps-home-lower`, `<GameHubSection>` remains mounted for the active game so the top `~54px` of the real first row of Game Hub cards peeks naturally along the bottom edge of the viewport with a subtle bottom edge gradient fade. Clicking the peeking row, scrolling mouse wheel down, or pressing `ArrowDown` from `actions` expands instantaneously with zero loading flash.
   - When **Game Library tile** is focused:
     - Heading: `Game Library` + white pill **`Open Library`**.
 
-## 4. Authentic PlayStation 5 Game Hub Vertical Scroll-Down
-- Triggered on any focused Game tile via `ArrowDown`, Gamepad D-pad Down, mouse wheel down, or clicking the bottom peek strip.
-- Exited back to the Home rail via `ArrowUp` at top of scroll, `Escape`, Gamepad Back (`O`/`B`), mouse wheel up at top, or clicking the compact header Back button.
-- Top Home tile rail slides and fades out smoothly; a compact sticky top-left game header appears (`44px` rounded square cover icon + clean medium game title on the left, compact Play/Download pill + More circle + Back hint on the right).
+## 5. Authentic PlayStation 5 Game Hub Vertical Scroll-Down
+- Triggered on any focused Game tile via `ArrowDown` from `actions`, Gamepad D-pad Down, mouse wheel down, or clicking the real peeking cards along the bottom edge.
+- Exited back to the Home `actions` zone via `ArrowUp` on row 0, `Escape`, Gamepad Back (`O`/`B`), mouse wheel up at top, or clicking the compact header Back button.
+- Hero stage collapses smoothly; a compact sticky top-left game header appears (`44px` rounded square cover icon + clean medium game title on the left, compact Play/Download pill + More circle + Back pill on the right).
 - Full-bleed game artwork remains clearly visible behind the entire scrolled Game Hub using a gentle directional translucent scrim rather than solid opaque black blocks.
-- 6 clean horizontal card rows with quiet section headers, crisp pure white `2px solid #ffffff` hover/focus rings, and translucent dark bottom caption strips:
+- 6 clean horizontal card rows with quiet section headers, crisp pure white `2px solid #ffffff` hover/focus rings, card-by-card arrow/gamepad navigation, and translucent dark bottom caption strips:
   1. **Overview and Playtime**: Playtime, Last Played, Version and Status, Cloud P2P Saves with 1-click sync.
   2. **Trophies**: Completion summary card and horizontal trophy cards with subtle metallic tier icons.
   3. **Screenshots**: 16:9 media cards with translucent dark bottom caption bars and fullscreen lightbox preview.
@@ -62,7 +86,7 @@
   5. **Friends**: Friends or Circle members playing this title or currently online.
   6. **Notes and Verification**: Pinned game note preview and curator trust / file verification actions.
 
-## 5. User-Lazy Flows
+## 6. User-Lazy Flows
 - **Consumer Flow (1 paste -> Play):** Open app -> focus starts on `Welcome` (or `Store` if completely empty) -> paste ONE link or `iroh:...` code -> hit Enter -> all games appear right in the PS5 Home rail -> select any game -> click **`Download`** -> click **`Play`**.
 - **Host Flow (`Host` top tab only):** Clean separated studio screen with Share Code (`iroh:...`) 1-click copy, `+ Add Game`, `Scan Folder`, shared games management (artwork/unshare), and active upload peers.
 - **Settings (`Settings` gear):** Clean PS5-style left-menu + right-panel overlay housing `Storage` (multi-drive manager), `Downloads`, `Updates`, `System` (autostart, tray unload, SteamGridDB key).

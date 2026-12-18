@@ -184,6 +184,10 @@ export function AddGameModal({
       setErrorMessage("Choose a game folder and provide a title and game ID.");
       return;
     }
+    if (!executable.trim()) {
+      setErrorMessage("Provide the relative executable path for this game.");
+      return;
+    }
     setSubmitting(true);
     setErrorMessage(null);
     try {
