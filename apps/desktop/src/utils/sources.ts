@@ -18,7 +18,10 @@ export async function connectSmartSource(
     return;
   }
 
-  if (/^(iroh:|opendepot:\/\/)/i.test(value) || /^[0-9a-f]{64}$/i.test(value)) {
+  if (
+    /^(peerdeck:\/\/swarm\/|iroh:|opendepot:\/\/)/i.test(value) ||
+    /^[0-9a-f]{64}$/i.test(value)
+  ) {
     await handlers.onAddIroh(value);
     return;
   }

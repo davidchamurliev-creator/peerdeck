@@ -52,6 +52,12 @@ pub struct LocalSharedGame {
     pub cover_url: Option<String>,
     #[serde(default)]
     pub hero_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub local_seeding: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub struct LocalGameMetadataPatch {
@@ -110,6 +116,24 @@ impl LocalHost {
         &self.source_dir
     }
 
+    pub fn from_dirs(source_dir: PathBuf, keys_dir: PathBuf, iroh_node_id: Option<String>) -> Self {
+        let base_dir = source_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| source_dir.clone());
+        Self {
+            base_dir,
+            source_dir,
+            keys_dir,
+            lan_ip: "127.0.0.1".to_string(),
+            http_port: AtomicU16::new(0),
+            p2p_port: Arc::new(AtomicU16::new(0)),
+            iroh_node_id: StdMutex::new(iroh_node_id),
+            started: AtomicBool::new(false),
+            start_lock: AsyncMutex::new(()),
+        }
+    }
+
     pub fn keys_dir(&self) -> &Path {
         &self.keys_dir
     }
@@ -164,14 +188,32 @@ impl LocalHost {
         let iroh_id = self.iroh_node_id();
         let iroh_online = iroh_id.is_some();
         let internet_share_code = iroh_id
+            .as_ref()
             .map(|id| format!("iroh:{id}"))
             .unwrap_or_default();
         let source_id = self.read_existing_source_id().unwrap_or_default();
+        let root_pk = self.root_public_key_hex();
+        let swarm_share_code = iroh_id
+            .as_deref()
+            .map(|id| {
+                opendepot_p2p::IrohNode::format_swarm_share_code(
+                    id,
+                    root_pk.as_deref(),
+                    &[],
+                    if source_id.is_empty() {
+                        None
+                    } else {
+                        Some(source_id.as_str())
+                    },
+                )
+            })
+            .unwrap_or_default();
         let shared_games_count = self.load_local_games().map(|g| g.len()).unwrap_or(0);
         ShareInfo {
             active,
             share_url,
             internet_share_code,
+            swarm_share_code,
             iroh_online,
             lan_ip: self.lan_ip.clone(),
             http_port,
@@ -179,6 +221,65 @@ impl LocalHost {
             source_id,
             shared_games_count,
         }
+    }
+
+    pub fn root_public_key_hex(&self) -> Option<String> {
+        let root_path = self.keys_dir.join("root.json");
+        let bytes = fs::read(root_path).ok()?;
+        let kp: KeyPairFile = serde_json::from_slice(&bytes).ok()?;
+        Some(kp.public_key)
+    }
+
+    pub fn publish_dht_swarm_pointer(
+        &self,
+        dht: &opendepot_p2p::DhtBep44Client,
+        swarm_peers: Vec<String>,
+    ) -> Result<(), String> {
+        let source_path = self.source_dir.join("source.json");
+        let catalog_path = self.source_dir.join("catalog.json");
+        if !source_path.is_file() || !catalog_path.is_file() {
+            return Ok(());
+        }
+        let (root_kp, _) = self.load_or_create_keys()?;
+        let root_sk = signing_key_from_hex(&root_kp.secret_key)
+            .map_err(|e| format!("invalid root signing key: {e}"))?;
+        let source_bytes = fs::read(&source_path).map_err(|e| e.to_string())?;
+        let catalog_bytes = fs::read(&catalog_path).map_err(|e| e.to_string())?;
+        let catalog: CatalogDocument =
+            serde_json::from_slice(&catalog_bytes).map_err(|e| e.to_string())?;
+        let src_sha = opendepot_trust::sha256_bytes(&source_bytes);
+        let mut peers = Vec::new();
+        if let Some(self_id) = self.iroh_node_id() {
+            peers.push(self_id);
+        }
+        for p in swarm_peers {
+            if !peers.contains(&p) && peers.len() < 10 {
+                peers.push(p);
+            }
+        }
+        let pointer = opendepot_spec::DhtCatalogPointer {
+            v: 1,
+            seq: catalog.payload.seq.max(1),
+            ih: String::new(),
+            src_sha,
+            peers,
+        };
+        dht.publish_catalog_pointer(&root_sk, opendepot_spec::DEFAULT_DHT_SALT, &pointer)
+            .map_err(|e| format!("failed to publish dht swarm pointer: {e}"))
+    }
+
+    pub fn stop_seeding_local_game(
+        &self,
+        game_id: &str,
+    ) -> Result<Option<LocalSharedGame>, String> {
+        let mut local_games = self.load_local_games()?;
+        let Some(entry) = local_games.iter_mut().find(|g| g.game_id == game_id) else {
+            return Ok(None);
+        };
+        entry.local_seeding = false;
+        let updated = entry.clone();
+        self.save_local_games(&local_games)?;
+        Ok(Some(updated))
     }
 
     pub fn read_existing_source_id(&self) -> Option<String> {
@@ -422,6 +523,7 @@ impl LocalHost {
             total_size_bytes: created.total_size_bytes,
             cover_url,
             hero_url,
+            local_seeding: true,
         };
 
         let mut local_games = self.load_local_games()?;
@@ -588,6 +690,7 @@ impl LocalHost {
             total_size_bytes: existing.total_size_bytes,
             cover_url: manifest.payload.metadata.cover_url.clone(),
             hero_url: manifest.payload.metadata.hero_url.clone(),
+            local_seeding: existing.local_seeding,
         };
         local_games[idx] = updated_shared.clone();
         self.save_local_games(&local_games)?;
@@ -654,6 +757,7 @@ impl LocalHost {
         if let Some(ref doc) = existing
             && doc.payload.transports.https_mirrors == vec![share_url.to_string()]
             && doc.payload.transports.iroh_node_id == current_iroh_id
+            && doc.payload.transports.dht_bep44.is_some()
             && doc.payload.expires_at > now + ChronoDuration::days(30)
         {
             return Ok(doc.clone());
@@ -702,7 +806,10 @@ impl LocalHost {
             }],
             transports: TransportsConfig {
                 https_mirrors: vec![share_url.to_string()],
-                dht_bep44: None,
+                dht_bep44: Some(opendepot_spec::DhtBep44Config {
+                    public_key: root_kp.public_key.clone(),
+                    salt: opendepot_spec::DEFAULT_DHT_SALT.to_string(),
+                }),
                 iroh_node_id: current_iroh_id,
             },
         };

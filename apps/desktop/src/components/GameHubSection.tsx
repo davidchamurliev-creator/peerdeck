@@ -31,6 +31,7 @@ import type {
   GameDetailView,
   GameModView,
   GameProperties,
+  GameSwarmStatusView,
   GameTrophiesView,
   InstalledGameView,
   PropertiesTab,
@@ -133,6 +134,7 @@ export function GameHubSection({
   const [screenshots, setScreenshots] = useState<ScreenshotView[]>([]);
   const [mods, setMods] = useState<GameModView[]>([]);
   const [backups, setBackups] = useState<SaveBackupView[]>([]);
+  const [swarmStatus, setSwarmStatus] = useState<GameSwarmStatusView | null>(null);
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -158,6 +160,7 @@ export function GameHubSection({
       setScreenshots([]);
       setMods([]);
       setBackups([]);
+      setSwarmStatus(null);
       setSyncingSaves(false);
       setTogglingModId(null);
       setMenuOpen(false);
@@ -176,14 +179,16 @@ export function GameHubSection({
           trophiesRes,
           shotsRes,
           modsRes,
-          backupsRes
+          backupsRes,
+          swarmRes
         ] = await Promise.allSettled([
           api.getGameDetail(game.sourceId, game.gameId),
           api.getGameProperties(game.sourceId, game.gameId),
           api.getGameTrophies(game.sourceId, game.gameId),
           api.listScreenshots(game.gameId),
           api.listGameMods(game.sourceId, game.gameId),
-          api.listSaveBackups(game.gameId)
+          api.listSaveBackups(game.gameId),
+          api.getGameSwarmStatus(game.sourceId, game.gameId)
         ]);
         if (!active || activeGameKeyRef.current !== requestGameKey) {
           return;
@@ -194,14 +199,17 @@ export function GameHubSection({
         setScreenshots(shotsRes.status === "fulfilled" ? shotsRes.value : []);
         setMods(modsRes.status === "fulfilled" ? modsRes.value : []);
         setBackups(backupsRes.status === "fulfilled" ? backupsRes.value : []);
+        setSwarmStatus(swarmRes.status === "fulfilled" ? swarmRes.value : null);
       } else {
-        const [detailRes] = await Promise.allSettled([
-          api.getGameDetail(game.sourceId, game.gameId)
+        const [detailRes, swarmRes] = await Promise.allSettled([
+          api.getGameDetail(game.sourceId, game.gameId),
+          api.getGameSwarmStatus(game.sourceId, game.gameId)
         ]);
         if (!active || activeGameKeyRef.current !== requestGameKey) {
           return;
         }
         setDetail(detailRes.status === "fulfilled" ? detailRes.value : null);
+        setSwarmStatus(swarmRes.status === "fulfilled" ? swarmRes.value : null);
         setProperties(null);
         setTrophies(null);
         setScreenshots([]);
@@ -1245,7 +1253,13 @@ export function GameHubSection({
                 <span>Trust and Files</span>
               </div>
               <div className="ps-hub-card-value-sm">{trustStatusLabel}</div>
-              <div className="ps-hub-card-sub">Curators: {curatorsList}</div>
+              <div className="ps-hub-card-sub">
+                Curators: {curatorsList}
+                {swarmStatus && swarmStatus.swarm_peers_count > 0
+                  ? `, Swarm: ${swarmStatus.swarm_peers_count} ${swarmStatus.swarm_peers_count === 1 ? "peer" : "peers"}`
+                  : ""}
+                {swarmStatus?.self_seeding ? ", Reseeding active" : ""}
+              </div>
               <div className="ps-hub-card-actions">
                 {game.installedRecord && (
                   <button

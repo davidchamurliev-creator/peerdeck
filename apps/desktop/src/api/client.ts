@@ -12,6 +12,7 @@ import type {
   GameDetailView,
   GameModView,
   GameProperties,
+  GameSwarmStatusView,
   GameTrophiesView,
   InstalledGameView,
   LaunchResult,
@@ -2820,4 +2821,50 @@ export async function createCircleInvite(circleId: string): Promise<string> {
     store.social.circle.invite_code = nextCode;
   }
   return nextCode;
+}
+
+export async function getSourceSwarmLink(sourceId: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("get_source_swarm_link", { sourceId });
+  }
+  const store = getDemoStore();
+  const src = store.sources.find((s) => s.source_id === sourceId);
+  const origin = src?.iroh_node_id || store.social.node_id;
+  return `peerdeck://swarm/${origin}?src=${encodeURIComponent(sourceId)}`;
+}
+
+export async function getGameSwarmStatus(
+  sourceId: string,
+  gameId: string
+): Promise<GameSwarmStatusView> {
+  if (isTauriRuntime()) {
+    return invoke<GameSwarmStatusView>("get_game_swarm_status", { sourceId, gameId });
+  }
+  const store = getDemoStore();
+  const inst = store.installed.find(
+    (g) => g.source_id === sourceId && g.game_id === gameId
+  );
+  const cat = store.games.find(
+    (g) => g.source_id === sourceId && g.game_id === gameId
+  );
+  return {
+    source_id: sourceId,
+    game_id: gameId,
+    version: inst?.version || cat?.version || "1.0.0",
+    swarm_peers_count: inst ? 2 : 1,
+    peer_node_ids: [],
+    self_seeding: Boolean(inst && store.settings.seed_after_download),
+    local_host_seeding: Boolean(inst?.is_local_share),
+    origin_node_id: null
+  };
+}
+
+export async function stopSeedingLocalGame(gameId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("stop_seeding_local_game", { gameId });
+  }
+  const store = getDemoStore();
+  store.downloads = store.downloads.filter(
+    (dl) => !(dl.game_id === gameId && dl.state === "seeding")
+  );
 }

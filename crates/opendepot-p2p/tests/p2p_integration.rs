@@ -16,7 +16,8 @@ use mainline::Testnet;
 use opendepot_p2p::{
     ActiveUploadPeer, AppChannelHandler, ContentEngine, DhtBep44Client, HttpsCatalogTransport,
     HybridCatalogSync, IrohDownloadProgress, IrohNode, P2pError, RqbitEngine, compress_catalog,
-    create_torrent_from_path, decompress_catalog,
+    create_torrent_from_path, decode_catalog_bundle_zstd, decompress_catalog,
+    encode_catalog_bundle_dir_zstd,
 };
 use opendepot_spec::{
     Attestation, AttestationPayload, CatalogDocument, CatalogEntry, CatalogPayload, CheckRecord,
@@ -262,6 +263,7 @@ fn dht_pointer_rejects_oversized_payload() {
         seq: 1,
         ih: "a".repeat(1100),
         src_sha: "b".repeat(64),
+        peers: Vec::new(),
     };
     let err = client
         .publish_catalog_pointer(&signing_key, DEFAULT_DHT_SALT, &oversized)
@@ -407,6 +409,7 @@ fn local_bep44_dht_testnet_publish_and_update() {
         seq: 1,
         ih: "1111111111111111111111111111111111111111".to_string(),
         src_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        peers: Vec::new(),
     };
 
     publisher
@@ -424,6 +427,7 @@ fn local_bep44_dht_testnet_publish_and_update() {
         seq: 2,
         ih: "2222222222222222222222222222222222222222".to_string(),
         src_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        peers: Vec::new(),
     };
 
     publisher
@@ -544,6 +548,7 @@ async fn hybrid_sync_kill_the_server_fallback_to_dht_p2p() {
         seq: 1,
         ih: bundle_torrent.infohash_v1.clone(),
         src_sha,
+        peers: Vec::new(),
     };
 
     let (testnet, reader) = tokio::task::spawn_blocking(move || {
@@ -1114,4 +1119,290 @@ async fn iroh_bandwidth_throttling_and_active_upload_peers() {
 
     client.shutdown().await;
     provider.shutdown().await;
+}
+
+#[test]
+fn catalog_bundle_zstd_encode_decode_roundtrip() {
+    let bundle_dir = TempDir::new().unwrap();
+    let (source, revocations, catalog, manifest) = sample_bundle_documents(
+        "c".repeat(64),
+        "https://mirror.example.org".to_string(),
+    );
+
+    std::fs::create_dir_all(bundle_dir.path().join("manifests")).unwrap();
+    std::fs::write(
+        bundle_dir.path().join("source.json"),
+        serde_json::to_vec_pretty(&source).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("revocations.json"),
+        serde_json::to_vec_pretty(&revocations).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("catalog.json.zst"),
+        compress_catalog(&catalog).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("manifests").join("open-arena.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let encoded = encode_catalog_bundle_dir_zstd(bundle_dir.path()).unwrap();
+    assert!(!encoded.is_empty());
+
+    let decoded = decode_catalog_bundle_zstd(&encoded, "swarm_gossip").unwrap();
+    assert_eq!(decoded.transport_used, "swarm_gossip");
+    assert_eq!(decoded.source, source);
+    assert_eq!(decoded.revocations, Some(revocations));
+    assert_eq!(decoded.catalog, catalog);
+    assert_eq!(
+        decoded.manifests,
+        vec![("manifests/open-arena.json".to_string(), manifest)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swarm_failover_user1_deletes_user3_downloads_from_user2() {
+    let dir_node1 = TempDir::new().unwrap();
+    let dir_node2 = TempDir::new().unwrap();
+    let dir_node3 = TempDir::new().unwrap();
+
+    std::fs::create_dir_all(dir_node1.path().join("data").join("levels")).unwrap();
+    let file_a = b"peerdeck-swarm-readme-v1".to_vec();
+    let file_b: Vec<u8> = (0..131_072u32)
+        .map(|i| ((i.wrapping_mul(29).wrapping_add(7)) & 0xff) as u8)
+        .collect();
+    let file_c: Vec<u8> = (0..65_536u32)
+        .map(|i| ((i.wrapping_mul(13).wrapping_add(3)) & 0xff) as u8)
+        .collect();
+    let file_d = br#"{"mode":"swarm","version":1}"#.to_vec();
+
+    std::fs::write(dir_node1.path().join("README.txt"), &file_a).unwrap();
+    std::fs::write(dir_node1.path().join("data").join("engine.pak"), &file_b).unwrap();
+    std::fs::write(
+        dir_node1.path().join("data").join("levels").join("map01.bin"),
+        &file_c,
+    )
+    .unwrap();
+    std::fs::write(dir_node1.path().join("config.json"), &file_d).unwrap();
+
+    let expected_total = (file_a.len() + file_b.len() + file_c.len() + file_d.len()) as u64;
+
+    let node1 = IrohNode::start_local(None).await.unwrap();
+    let node2 = IrohNode::start_local(None).await.unwrap();
+    let node3 = IrohNode::start_local(None).await.unwrap();
+
+    node2.add_peer_addr(node1.endpoint_addr());
+    node3.add_peer_addr(node1.endpoint_addr());
+    node3.add_peer_addr(node2.endpoint_addr());
+
+    node1
+        .register_shared_game(
+            "swarm-game".to_string(),
+            "1.0.0".to_string(),
+            dir_node1.path().to_path_buf(),
+        )
+        .await;
+    assert!(node1.has_shared_game("swarm-game", "1.0.0").await);
+
+    let dl2 = node2
+        .download_game(
+            &node1.share_code(),
+            "swarm-game",
+            "1.0.0",
+            dir_node2.path(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl2, expected_total);
+
+    node2
+        .register_shared_game(
+            "swarm-game".to_string(),
+            "1.0.0".to_string(),
+            dir_node2.path().to_path_buf(),
+        )
+        .await;
+    assert!(node2.has_shared_game("swarm-game", "1.0.0").await);
+
+    node1.unregister_shared_game("swarm-game", "1.0.0").await;
+    assert!(!node1.has_shared_game("swarm-game", "1.0.0").await);
+
+    let progress_events = Arc::new(Mutex::new(Vec::<IrohDownloadProgress>::new()));
+    let progress_sink = progress_events.clone();
+
+    let summary = node3
+        .download_game_from_swarm(
+            &[node1.node_id(), node2.node_id()],
+            "swarm-game",
+            "1.0.0",
+            dir_node3.path(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            move |prog| {
+                if let Ok(mut guard) = progress_sink.lock() {
+                    guard.push(prog);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(summary.total_bytes, expected_total);
+    assert_eq!(summary.downloaded_bytes, expected_total);
+    assert_eq!(summary.skipped_unchanged_files, 0);
+    assert_eq!(summary.saved_bytes, 0);
+    assert!(summary.used_peers.contains(&node2.node_id()));
+    assert!(!summary.used_peers.contains(&node1.node_id()));
+
+    assert_eq!(
+        std::fs::read(dir_node3.path().join("README.txt")).unwrap(),
+        file_a
+    );
+    assert_eq!(
+        std::fs::read(dir_node3.path().join("data").join("engine.pak")).unwrap(),
+        file_b
+    );
+    assert_eq!(
+        std::fs::read(
+            dir_node3
+                .path()
+                .join("data")
+                .join("levels")
+                .join("map01.bin")
+        )
+        .unwrap(),
+        file_c
+    );
+    assert_eq!(
+        std::fs::read(dir_node3.path().join("config.json")).unwrap(),
+        file_d
+    );
+
+    {
+        let events = progress_events.lock().unwrap();
+        assert!(!events.is_empty());
+        assert!(events.iter().any(|e| e.active_peers >= 1));
+    }
+
+    node3.shutdown().await;
+    node2.shutdown().await;
+    node1.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swarm_failover_user1_offline_shutdown_user3_downloads_from_user2() {
+    let dir_node1 = TempDir::new().unwrap();
+    let dir_node2 = TempDir::new().unwrap();
+    let dir_node3 = TempDir::new().unwrap();
+
+    std::fs::create_dir_all(dir_node1.path().join("assets")).unwrap();
+    let file_a = b"offline-failover-header".to_vec();
+    let file_b: Vec<u8> = (0..98_304u32)
+        .map(|i| ((i.wrapping_mul(41).wrapping_add(11)) & 0xff) as u8)
+        .collect();
+    std::fs::write(dir_node1.path().join("manifest.txt"), &file_a).unwrap();
+    std::fs::write(dir_node1.path().join("assets").join("pack.dat"), &file_b).unwrap();
+
+    let expected_total = (file_a.len() + file_b.len()) as u64;
+
+    let node1 = IrohNode::start_local(None).await.unwrap();
+    let node2 = IrohNode::start_local(None).await.unwrap();
+    let node3 = IrohNode::start_local(None).await.unwrap();
+
+    let node1_id = node1.node_id();
+    let node2_id = node2.node_id();
+
+    node2.add_peer_addr(node1.endpoint_addr());
+    node3.add_peer_addr(node1.endpoint_addr());
+    node3.add_peer_addr(node2.endpoint_addr());
+
+    node1
+        .register_shared_game(
+            "offline-game".to_string(),
+            "2.0.0".to_string(),
+            dir_node1.path().to_path_buf(),
+        )
+        .await;
+
+    node2
+        .download_game(
+            &node1.share_code(),
+            "offline-game",
+            "2.0.0",
+            dir_node2.path(),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    node2
+        .register_shared_game(
+            "offline-game".to_string(),
+            "2.0.0".to_string(),
+            dir_node2.path().to_path_buf(),
+        )
+        .await;
+
+    node1.shutdown().await;
+
+    let summary = node3
+        .download_game_from_swarm(
+            &[node1_id.clone(), node2_id.clone()],
+            "offline-game",
+            "2.0.0",
+            dir_node3.path(),
+            true,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(summary.total_bytes, expected_total);
+    assert_eq!(summary.downloaded_bytes, expected_total);
+    assert!(summary.used_peers.contains(&node2_id));
+    assert!(!summary.used_peers.contains(&node1_id));
+    assert_eq!(
+        std::fs::read(dir_node3.path().join("manifest.txt")).unwrap(),
+        file_a
+    );
+    assert_eq!(
+        std::fs::read(dir_node3.path().join("assets").join("pack.dat")).unwrap(),
+        file_b
+    );
+
+    let rep_dir = dir_node2.path().to_path_buf();
+    node2
+        .register_replicated_source(
+            "src-rep".to_string(),
+            Some(node1_id.clone()),
+            rep_dir.clone(),
+        )
+        .await;
+    assert_eq!(
+        node2.get_replicated_source_dir(Some("src-rep"), None).await,
+        Some(rep_dir.clone())
+    );
+    assert_eq!(
+        node2.get_replicated_source_dir(None, Some(&node1_id)).await,
+        Some(rep_dir)
+    );
+    node2.unregister_replicated_source("src-rep").await;
+    assert!(
+        node2
+            .get_replicated_source_dir(Some("src-rep"), Some(&node1_id))
+            .await
+            .is_none()
+    );
+
+    node3.shutdown().await;
+    node2.shutdown().await;
 }

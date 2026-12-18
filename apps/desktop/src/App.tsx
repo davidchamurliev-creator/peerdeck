@@ -1073,6 +1073,23 @@ export function App() {
               setAddGameOpen(true);
             }}
             onEditGame={(game, tab) => setPropertiesTarget({ game, tab })}
+            onStopLocalSeed={async (game) => {
+              try {
+                await api.stopSeedingLocalGame(game.game_id);
+                await refreshAll();
+                pushToast(
+                  "info",
+                  `Stopped local seeding for ${game.title}. Swarm peers will keep serving it.`
+                );
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error
+                    ? error.message
+                    : "Failed to stop local seeding."
+                );
+              }
+            }}
             onUnshareGame={handleUnshareGame}
           />
         )}

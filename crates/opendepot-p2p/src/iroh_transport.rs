@@ -39,6 +39,12 @@ const MAX_APP_RPC_FRAME_BYTES: usize = MAX_APP_RPC_PAYLOAD_BYTES * 2 + 64 * 1024
 const STREAM_CHUNK_SIZE: usize = 256 * 1024;
 const HASH_READ_CHUNK_SIZE: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const SWARM_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const SWARM_EXTRA_PROBE_WINDOW: Duration = Duration::from_secs(4);
+const SWARM_MAX_EXTRA_PROBES: usize = 3;
+const SWARM_STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SHARE_CODE_PEERS: usize = 16;
+const MAX_FORMATTED_SHARE_CODE_PEERS: usize = 8;
 const ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_FILE_STREAMS: usize = 6;
 const MAX_CONCURRENT_INBOUND_STREAMS: usize = 64;
@@ -116,6 +122,26 @@ pub struct IrohDownloadProgress {
     pub connection_kind: String,
     pub skipped_unchanged_files: usize,
     pub saved_delta_bytes: u64,
+    #[serde(default)]
+    pub active_peers: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParsedShareCode {
+    pub node_id: String,
+    pub dht_public_key: Option<String>,
+    pub bootstrap_peers: Vec<String>,
+    pub source_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmDownloadSummary {
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub skipped_unchanged_files: usize,
+    pub saved_bytes: u64,
+    pub connection_kind: String,
+    pub used_peers: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -177,6 +203,8 @@ struct SharedGameEntry {
 #[derive(Debug, Default)]
 struct IrohShareRegistry {
     catalog_source_dir: Option<PathBuf>,
+    replicated_sources: HashMap<String, PathBuf>,
+    replicated_by_origin: HashMap<String, String>,
     next_generation: u64,
     shared_games: HashMap<(String, String), SharedGameEntry>,
     file_hashes_cache: HashMap<(String, String), (Vec<IrohHashedFileEntry>, u64)>,
@@ -642,6 +670,86 @@ async fn read_frame<T: DeserializeOwned>(
     Ok(decoded)
 }
 
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_query_value(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn encode_catalog_bundle_dir_zstd(source_dir: &Path) -> Result<Vec<u8>, P2pError> {
+    let bundle = HybridCatalogSync::fetch_from_local_bundle_dir(source_dir, "iroh_quic")?;
+    let json = serde_json::to_vec(&bundle)?;
+    if json.len() > MAX_CATALOG_BUNDLE_BYTES {
+        return Err(P2pError::CatalogTooLarge(MAX_CATALOG_BUNDLE_BYTES));
+    }
+    let compressed = zstd::encode_all(Cursor::new(json), ZSTD_BUNDLE_LEVEL)?;
+    if compressed.len() > MAX_CATALOG_BUNDLE_BYTES {
+        return Err(P2pError::CatalogTooLarge(MAX_CATALOG_BUNDLE_BYTES));
+    }
+    Ok(compressed)
+}
+
+pub fn decode_catalog_bundle_zstd(
+    zstd_bytes: &[u8],
+    transport_label: &str,
+) -> Result<FetchedSourceBundle, P2pError> {
+    if zstd_bytes.len() > MAX_CATALOG_BUNDLE_BYTES {
+        return Err(P2pError::CatalogTooLarge(MAX_CATALOG_BUNDLE_BYTES));
+    }
+    let decoder = zstd::stream::Decoder::new(Cursor::new(zstd_bytes))?;
+    let mut limited = decoder.take((MAX_CATALOG_BUNDLE_BYTES + 1) as u64);
+    let mut raw = Vec::new();
+    limited.read_to_end(&mut raw)?;
+    if raw.len() > MAX_CATALOG_BUNDLE_BYTES {
+        return Err(P2pError::CatalogTooLarge(MAX_CATALOG_BUNDLE_BYTES));
+    }
+    let mut bundle: FetchedSourceBundle = serde_json::from_slice(&raw)?;
+    for entry in &bundle.catalog.payload.entries {
+        validate_safe_relative_path(&entry.manifest_path)?;
+    }
+    for (manifest_path, _) in &bundle.manifests {
+        validate_safe_relative_path(manifest_path)?;
+    }
+    bundle.transport_used = transport_label.to_string();
+    Ok(bundle)
+}
+
 fn validate_safe_file_rel_path(rel_path: &str) -> Result<(), P2pError> {
     validate_safe_relative_path(rel_path)?;
     let mut saw_normal = false;
@@ -877,14 +985,8 @@ async fn handle_bi_stream(
                 return;
             };
 
-            let compressed_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, P2pError> {
-                let bundle = HybridCatalogSync::fetch_from_local_bundle_dir(
-                    &source_dir,
-                    "iroh_quic",
-                )?;
-                let json = serde_json::to_vec(&bundle)?;
-                let compressed = zstd::encode_all(Cursor::new(json), ZSTD_BUNDLE_LEVEL)?;
-                Ok(compressed)
+            let compressed_res = tokio::task::spawn_blocking(move || {
+                encode_catalog_bundle_dir_zstd(&source_dir)
             })
             .await;
 
@@ -1336,6 +1438,7 @@ where
                 connection_kind,
                 skipped_unchanged_files: state.skipped_unchanged_files,
                 saved_delta_bytes: state.saved_delta_bytes,
+                active_peers: 1,
             });
         }
         state
@@ -1347,6 +1450,484 @@ where
     file.flush().await?;
     state.completed_files.fetch_add(1, Ordering::SeqCst);
     Ok(())
+}
+
+fn validate_plain_file_list(
+    files: &mut [IrohFileEntry],
+    total_bytes: u64,
+) -> Result<(), P2pError> {
+    let mut seen_paths = HashSet::with_capacity(files.len());
+    let mut computed_total = 0u64;
+    for entry in files.iter() {
+        validate_safe_file_rel_path(&entry.rel_path)?;
+        if !seen_paths.insert(entry.rel_path.as_str()) {
+            return Err(P2pError::InvalidPath(format!(
+                "duplicate file path in file list: {}",
+                entry.rel_path
+            )));
+        }
+        computed_total = computed_total.saturating_add(entry.size);
+    }
+    if computed_total != total_bytes {
+        return Err(P2pError::Iroh(format!(
+            "file list total size mismatch: header {total_bytes}, sum {computed_total}"
+        )));
+    }
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(())
+}
+
+fn validate_hashed_file_list(
+    files: &mut [IrohHashedFileEntry],
+    total_bytes: u64,
+) -> Result<(), P2pError> {
+    let mut seen_paths = HashSet::with_capacity(files.len());
+    let mut computed_total = 0u64;
+    for entry in files.iter() {
+        validate_safe_file_rel_path(&entry.rel_path)?;
+        if !seen_paths.insert(entry.rel_path.as_str()) {
+            return Err(P2pError::InvalidPath(format!(
+                "duplicate file path in file hashes: {}",
+                entry.rel_path
+            )));
+        }
+        computed_total = computed_total.saturating_add(entry.size);
+    }
+    if computed_total != total_bytes {
+        return Err(P2pError::Iroh(format!(
+            "file hashes total size mismatch: header {total_bytes}, sum {computed_total}"
+        )));
+    }
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbedManifest {
+    Plain {
+        files: Vec<IrohFileEntry>,
+        total_bytes: u64,
+    },
+    Hashed {
+        files: Vec<IrohHashedFileEntry>,
+        total_bytes: u64,
+    },
+}
+
+fn connection_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "lan_direct" => 3,
+        "internet_direct" => 2,
+        "encrypted_relay" => 1,
+        _ => 0,
+    }
+}
+
+struct SwarmPeerHandle {
+    peer_id: String,
+    conn: Connection,
+    healthy: bool,
+    used: bool,
+}
+
+struct SwarmPool {
+    peers: Vec<SwarmPeerHandle>,
+    next_peer_idx: usize,
+}
+
+impl SwarmPool {
+    fn new(peers: Vec<(String, Connection)>) -> Self {
+        let handles = peers
+            .into_iter()
+            .map(|(peer_id, conn)| SwarmPeerHandle {
+                peer_id,
+                conn,
+                healthy: true,
+                used: false,
+            })
+            .collect();
+        Self {
+            peers: handles,
+            next_peer_idx: 0,
+        }
+    }
+
+    fn pick_next_peer(&mut self) -> Option<(usize, Connection)> {
+        let len = self.peers.len();
+        if len == 0 {
+            return None;
+        }
+        for offset in 0..len {
+            let idx = (self.next_peer_idx + offset) % len;
+            if self.peers[idx].healthy {
+                self.next_peer_idx = (idx + 1) % len;
+                return Some((idx, self.peers[idx].conn.clone()));
+            }
+        }
+        None
+    }
+
+    fn mark_unhealthy(&mut self, idx: usize) {
+        if let Some(peer) = self.peers.get_mut(idx)
+            && peer.healthy
+        {
+            peer.healthy = false;
+            peer.conn.close(1u32.into(), b"unhealthy");
+        }
+    }
+
+    fn mark_used(&mut self, idx: usize) {
+        if let Some(peer) = self.peers.get_mut(idx) {
+            peer.used = true;
+        }
+    }
+
+    fn active_peer_count(&self) -> usize {
+        self.peers.iter().filter(|p| p.healthy).count()
+    }
+
+    fn used_peer_ids(&self) -> Vec<String> {
+        self.peers
+            .iter()
+            .filter(|p| p.used)
+            .map(|p| p.peer_id.clone())
+            .collect()
+    }
+
+    fn best_connection_kind(
+        &self,
+        peer_connections: &Mutex<HashMap<String, PeerConnectionEntry>>,
+    ) -> String {
+        let mut best = "connecting".to_string();
+        let mut best_rank = 0u8;
+        for peer in &self.peers {
+            if !peer.used && !peer.healthy {
+                continue;
+            }
+            let kind = record_peer_connection(peer_connections, &peer.conn);
+            let rank = connection_kind_rank(&kind);
+            if rank > best_rank {
+                best_rank = rank;
+                best = kind;
+            }
+        }
+        best
+    }
+
+    fn close_all(&self, code: u32, reason: &[u8]) {
+        for peer in &self.peers {
+            peer.conn.close(code.into(), reason);
+        }
+    }
+}
+
+struct SwarmTransferState<F> {
+    pool: Arc<Mutex<SwarmPool>>,
+    queue: Arc<Mutex<VecDeque<(IrohFileEntry, PathBuf, u64)>>>,
+    game_id: String,
+    version: String,
+    total_bytes: u64,
+    total_files: usize,
+    skipped_unchanged_files: usize,
+    saved_delta_bytes: u64,
+    cancelled: Arc<AtomicBool>,
+    downloaded_bytes: Arc<AtomicU64>,
+    network_downloaded_bytes: Arc<AtomicU64>,
+    completed_files: Arc<AtomicUsize>,
+    current_file: Arc<Mutex<String>>,
+    speed_tracker: Arc<Mutex<SpeedTracker>>,
+    download_limiter: Arc<BandwidthLimiter>,
+    peer_connections: Arc<Mutex<HashMap<String, PeerConnectionEntry>>>,
+    on_progress: Arc<F>,
+}
+
+impl<F> SwarmTransferState<F>
+where
+    F: Fn(IrohDownloadProgress) + Send + Sync + 'static,
+{
+    fn active_peers(&self) -> usize {
+        self.pool
+            .lock()
+            .map(|pool| pool.active_peer_count())
+            .unwrap_or(0)
+    }
+
+    fn emit_snapshot(&self, force: bool, conn_hint: Option<&Connection>) {
+        let now = Instant::now();
+        let dl = self.downloaded_bytes.load(Ordering::SeqCst);
+        let should_and_speed = if let Ok(mut tracker) = self.speed_tracker.lock() {
+            let speed = tracker.record_and_speed(now, dl);
+            if tracker.should_emit(now, force) {
+                Some(speed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(speed_bps) = should_and_speed {
+            let current = self
+                .current_file
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let connection_kind = match conn_hint {
+                Some(conn) => record_peer_connection(&self.peer_connections, conn),
+                None => self
+                    .pool
+                    .lock()
+                    .map(|pool| pool.best_connection_kind(&self.peer_connections))
+                    .unwrap_or_else(|_| "connecting".to_string()),
+            };
+            let active_peers = self.active_peers();
+            (self.on_progress)(IrohDownloadProgress {
+                downloaded_bytes: dl,
+                total_bytes: self.total_bytes,
+                speed_bps,
+                completed_files: self.completed_files.load(Ordering::SeqCst),
+                total_files: self.total_files,
+                current_file: current,
+                connection_kind,
+                skipped_unchanged_files: self.skipped_unchanged_files,
+                saved_delta_bytes: self.saved_delta_bytes,
+                active_peers,
+            });
+        }
+    }
+}
+
+async fn download_file_attempt_from_peer<F>(
+    state: &SwarmTransferState<F>,
+    conn: &Connection,
+    entry: &IrohFileEntry,
+    target_path: &Path,
+    offset: u64,
+) -> Result<u64, (P2pError, u64)>
+where
+    F: Fn(IrohDownloadProgress) + Send + Sync + 'static,
+{
+    if state.cancelled.load(Ordering::SeqCst) {
+        return Err((P2pError::Cancelled, 0));
+    }
+
+    let (mut send, mut recv) = match tokio::time::timeout(SWARM_PROBE_TIMEOUT, conn.open_bi()).await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return Err((P2pError::Iroh(e.to_string()), 0)),
+        Err(_) => {
+            return Err((
+                P2pError::Iroh(format!("timed out opening stream for {}", entry.rel_path)),
+                0,
+            ));
+        }
+    };
+
+    let send_header_res = tokio::time::timeout(SWARM_PROBE_TIMEOUT, async {
+        write_frame(
+            &mut send,
+            &IrohRequest::FetchFile {
+                game_id: state.game_id.clone(),
+                version: state.version.clone(),
+                rel_path: entry.rel_path.clone(),
+                offset,
+            },
+        )
+        .await?;
+        send.finish().map_err(|e| P2pError::Iroh(e.to_string()))?;
+        read_frame::<IrohResponse>(&mut recv, MAX_RESPONSE_HEADER_BYTES).await
+    })
+    .await;
+
+    let response = match send_header_res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return Err((err, 0)),
+        Err(_) => {
+            return Err((
+                P2pError::Iroh(format!("timed out waiting for header on {}", entry.rel_path)),
+                0,
+            ));
+        }
+    };
+
+    let send_bytes = match response {
+        IrohResponse::FileStream {
+            total_size,
+            send_bytes,
+        } => {
+            if total_size != entry.size || offset.checked_add(send_bytes) != Some(entry.size) {
+                return Err((
+                    P2pError::Iroh(format!(
+                        "file size mismatch for {}: expected {}, got {} (send_bytes {})",
+                        entry.rel_path, entry.size, total_size, send_bytes
+                    )),
+                    0,
+                ));
+            }
+            send_bytes
+        }
+        IrohResponse::Error { message } => return Err((P2pError::Iroh(message), 0)),
+        _ => {
+            return Err((
+                P2pError::Iroh("unexpected response for file stream request".to_string()),
+                0,
+            ));
+        }
+    };
+
+    let mut file = if offset > 0 {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(target_path)
+            .await
+            .map_err(|e| (P2pError::Io(e), 0))?;
+        f.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| (P2pError::Io(e), 0))?;
+        f
+    } else {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(target_path)
+            .await
+            .map_err(|e| (P2pError::Io(e), 0))?
+    };
+
+    let mut written = 0u64;
+    let mut remaining = send_bytes;
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let mut stall_since = Instant::now();
+
+    while remaining > 0 {
+        if state.cancelled.load(Ordering::SeqCst) {
+            let _ = file.flush().await;
+            return Err((P2pError::Cancelled, written));
+        }
+        let chunk_limit = state.download_limiter.chunk_size() as u64;
+        let to_read = remaining.min(chunk_limit) as usize;
+        let maybe_n = match tokio::time::timeout(
+            READ_CANCEL_POLL_INTERVAL,
+            recv.read(&mut buf[..to_read]),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                let _ = file.flush().await;
+                return Err((P2pError::Iroh(e.to_string()), written));
+            }
+            Err(_) => {
+                if stall_since.elapsed() >= SWARM_STREAM_STALL_TIMEOUT {
+                    let _ = file.flush().await;
+                    return Err((
+                        P2pError::Iroh(format!("peer stream stalled for {}", entry.rel_path)),
+                        written,
+                    ));
+                }
+                continue;
+            }
+        };
+        let Some(n) = maybe_n else {
+            let _ = file.flush().await;
+            return Err((
+                P2pError::Iroh(format!("unexpected end of stream for {}", entry.rel_path)),
+                written,
+            ));
+        };
+        if let Err(err) = file.write_all(&buf[..n]).await {
+            let _ = file.flush().await;
+            return Err((P2pError::Io(err), written));
+        }
+        written = written.saturating_add(n as u64);
+        remaining -= n as u64;
+
+        state
+            .downloaded_bytes
+            .fetch_add(n as u64, Ordering::SeqCst);
+        state
+            .network_downloaded_bytes
+            .fetch_add(n as u64, Ordering::SeqCst);
+        if let Ok(mut guard) = state.current_file.lock() {
+            *guard = entry.rel_path.clone();
+        }
+        state.emit_snapshot(false, Some(conn));
+        state
+            .download_limiter
+            .pace(n, Some(state.cancelled.as_ref()))
+            .await;
+        stall_since = Instant::now();
+    }
+
+    file.flush().await.map_err(|e| (P2pError::Io(e), written))?;
+    state.completed_files.fetch_add(1, Ordering::SeqCst);
+    Ok(written)
+}
+
+async fn run_swarm_worker<F>(state: Arc<SwarmTransferState<F>>) -> Result<(), P2pError>
+where
+    F: Fn(IrohDownloadProgress) + Send + Sync + 'static,
+{
+    loop {
+        if state.cancelled.load(Ordering::SeqCst) {
+            return Err(P2pError::Cancelled);
+        }
+
+        let item = {
+            let Ok(mut queue) = state.queue.lock() else {
+                return Err(P2pError::Iroh("swarm queue lock poisoned".to_string()));
+            };
+            queue.pop_front()
+        };
+
+        let Some((entry, target_path, offset)) = item else {
+            return Ok(());
+        };
+
+        let picked = {
+            let Ok(mut pool) = state.pool.lock() else {
+                return Err(P2pError::Iroh("swarm pool lock poisoned".to_string()));
+            };
+            pool.pick_next_peer()
+        };
+
+        let Some((peer_idx, conn)) = picked else {
+            return Err(P2pError::Iroh(
+                "all healthy swarm peers disconnected during download".to_string(),
+            ));
+        };
+
+        match download_file_attempt_from_peer(&state, &conn, &entry, &target_path, offset).await {
+            Ok(_) => {
+                if let Ok(mut pool) = state.pool.lock() {
+                    pool.mark_used(peer_idx);
+                }
+            }
+            Err((P2pError::Iroh(err_msg), written)) => {
+                let remaining_peers = {
+                    let Ok(mut pool) = state.pool.lock() else {
+                        return Err(P2pError::Iroh("swarm pool lock poisoned".to_string()));
+                    };
+                    if written > 0 {
+                        pool.mark_used(peer_idx);
+                    }
+                    pool.mark_unhealthy(peer_idx);
+                    pool.active_peer_count()
+                };
+                if remaining_peers == 0 {
+                    return Err(P2pError::Iroh(err_msg));
+                }
+                let next_offset = offset.saturating_add(written);
+                if let Ok(mut queue) = state.queue.lock() {
+                    queue.push_front((entry, target_path, next_offset));
+                }
+                state.emit_snapshot(false, None);
+            }
+            Err((other_err, _)) => {
+                return Err(other_err);
+            }
+        }
+    }
 }
 
 impl IrohNode {
@@ -1565,9 +2146,186 @@ impl IrohNode {
         Ok(endpoint_id.to_string())
     }
 
+    pub fn parse_share_code(input: &str) -> Result<ParsedShareCode, P2pError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(P2pError::InvalidIrohNodeId(input.to_string()));
+        }
+        let (base, query_opt) = match trimmed.split_once('?') {
+            Some((b, q)) => (b.trim(), Some(q)),
+            None => (trimmed, None),
+        };
+        let node_part = if let Some(rest) = base.strip_prefix("peerdeck://swarm/") {
+            rest.trim_end_matches('/')
+        } else {
+            base
+        };
+        let node_id = Self::parse_node_id(node_part)?;
+
+        let mut dht_public_key = None;
+        let mut source_id = None;
+        let mut bootstrap_peers = Vec::new();
+        let mut seen_peers = HashSet::new();
+
+        if let Some(query) = query_opt {
+            for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let Some((raw_key, raw_val)) = pair.split_once('=') else {
+                    continue;
+                };
+                let key = raw_key.trim();
+                let val = raw_val.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match key {
+                    "dht" => {
+                        let decoded = percent_decode_query_value(val);
+                        let trimmed_val = decoded.trim();
+                        if !trimmed_val.is_empty() {
+                            dht_public_key = Some(trimmed_val.to_string());
+                        }
+                    }
+                    "src" => {
+                        let decoded = percent_decode_query_value(val);
+                        let trimmed_val = decoded.trim();
+                        if !trimmed_val.is_empty() {
+                            source_id = Some(trimmed_val.to_string());
+                        }
+                    }
+                    "peers" => {
+                        let decoded = percent_decode_query_value(val);
+                        for raw_peer in decoded.split(',') {
+                            let peer_token = raw_peer.trim();
+                            if peer_token.is_empty() {
+                                continue;
+                            }
+                            let validated = Self::parse_node_id(peer_token)?;
+                            if seen_peers.insert(validated.clone())
+                                && bootstrap_peers.len() < MAX_SHARE_CODE_PEERS
+                            {
+                                bootstrap_peers.push(validated);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(ParsedShareCode {
+            node_id,
+            dht_public_key,
+            bootstrap_peers,
+            source_id,
+        })
+    }
+
+    pub fn format_swarm_share_code(
+        origin_node_id: &str,
+        dht_public_key: Option<&str>,
+        peers: &[String],
+        source_id: Option<&str>,
+    ) -> String {
+        let origin = Self::parse_node_id(origin_node_id)
+            .unwrap_or_else(|_| origin_node_id.trim().to_string());
+        let dht = dht_public_key.map(str::trim).filter(|s| !s.is_empty());
+        let src = source_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut unique_peers = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(origin.clone());
+        for raw_peer in peers {
+            if let Ok(validated) = Self::parse_node_id(raw_peer)
+                && seen.insert(validated.clone())
+            {
+                unique_peers.push(validated);
+                if unique_peers.len() >= MAX_FORMATTED_SHARE_CODE_PEERS {
+                    break;
+                }
+            }
+        }
+
+        if dht.is_none() && unique_peers.is_empty() && src.is_none() {
+            return format!("iroh:{origin}");
+        }
+
+        let mut params = Vec::new();
+        if let Some(pk) = dht {
+            params.push(format!("dht={}", percent_encode_query_value(pk)));
+        }
+        if !unique_peers.is_empty() {
+            params.push(format!("peers={}", unique_peers.join(",")));
+        }
+        if let Some(sid) = src {
+            params.push(format!("src={}", percent_encode_query_value(sid)));
+        }
+
+        format!("peerdeck://swarm/{origin}?{}", params.join("&"))
+    }
+
     pub async fn set_catalog_source_dir(&self, source_dir: PathBuf) {
         let mut guard = self.inner.registry.write().await;
         guard.catalog_source_dir = Some(source_dir);
+    }
+
+    pub async fn register_replicated_source(
+        &self,
+        source_id: String,
+        origin_node_id: Option<String>,
+        bundle_dir: PathBuf,
+    ) {
+        let mut guard = self.inner.registry.write().await;
+        guard.replicated_sources.insert(source_id.clone(), bundle_dir);
+        if let Some(origin) = origin_node_id {
+            let normalized = Self::parse_node_id(&origin)
+                .unwrap_or_else(|_| origin.trim().to_string());
+            if !normalized.is_empty() {
+                guard.replicated_by_origin.retain(|_, sid| sid != &source_id);
+                guard.replicated_by_origin.insert(normalized, source_id);
+            }
+        }
+    }
+
+    pub async fn unregister_replicated_source(&self, source_id: &str) {
+        let mut guard = self.inner.registry.write().await;
+        guard.replicated_sources.remove(source_id);
+        guard.replicated_by_origin.retain(|_, sid| sid != source_id);
+    }
+
+    pub async fn get_replicated_source_dir(
+        &self,
+        source_id: Option<&str>,
+        origin_node_id: Option<&str>,
+    ) -> Option<PathBuf> {
+        let guard = self.inner.registry.read().await;
+        if let Some(sid) = source_id
+            && let Some(dir) = guard.replicated_sources.get(sid)
+        {
+            return Some(dir.clone());
+        }
+        if let Some(origin) = origin_node_id {
+            let normalized = Self::parse_node_id(origin)
+                .unwrap_or_else(|_| origin.trim().to_string());
+            if let Some(sid) = guard
+                .replicated_by_origin
+                .get(&normalized)
+                .or_else(|| guard.replicated_by_origin.get(origin))
+                && let Some(dir) = guard.replicated_sources.get(sid)
+            {
+                return Some(dir.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn has_shared_game(&self, game_id: &str, version: &str) -> bool {
+        let guard = self.inner.registry.read().await;
+        guard
+            .shared_games
+            .contains_key(&(game_id.to_string(), version.to_string()))
     }
 
     pub async fn register_shared_game(
@@ -1585,13 +2343,17 @@ impl IrohNode {
         guard.unregister_game(game_id, version);
     }
 
-    async fn connect_remote(&self, remote_code: &str) -> Result<Connection, P2pError> {
+    async fn connect_remote_with_timeout(
+        &self,
+        remote_code: &str,
+        timeout: Duration,
+    ) -> Result<Connection, P2pError> {
         let normalized = Self::parse_node_id(remote_code)?;
         let endpoint_id = EndpointId::from_str(&normalized)
             .map_err(|_| P2pError::InvalidIrohNodeId(remote_code.to_string()))?;
 
         let conn = tokio::time::timeout(
-            CONNECT_TIMEOUT,
+            timeout,
             self.inner.endpoint.connect(endpoint_id, OPENDEPOT_IROH_ALPN),
         )
         .await
@@ -1600,6 +2362,11 @@ impl IrohNode {
 
         record_peer_connection(&self.inner.peer_connections, &conn);
         Ok(conn)
+    }
+
+    async fn connect_remote(&self, remote_code: &str) -> Result<Connection, P2pError> {
+        self.connect_remote_with_timeout(remote_code, CONNECT_TIMEOUT)
+            .await
     }
 
     pub async fn fetch_catalog_bundle(
@@ -1623,21 +2390,12 @@ impl IrohNode {
                     }
                     let compressed = read_exact_bounded(&mut recv, zstd_bytes_len as usize).await?;
 
-                    let mut bundle = tokio::task::spawn_blocking(move || {
-                        let decoder = zstd::stream::Decoder::new(Cursor::new(compressed))?;
-                        let mut limited = decoder.take((MAX_CATALOG_BUNDLE_BYTES + 1) as u64);
-                        let mut raw = Vec::new();
-                        limited.read_to_end(&mut raw)?;
-                        if raw.len() > MAX_CATALOG_BUNDLE_BYTES {
-                            return Err(P2pError::CatalogTooLarge(MAX_CATALOG_BUNDLE_BYTES));
-                        }
-                        let bundle: FetchedSourceBundle = serde_json::from_slice(&raw)?;
-                        Ok(bundle)
+                    let bundle = tokio::task::spawn_blocking(move || {
+                        decode_catalog_bundle_zstd(&compressed, "iroh_quic")
                     })
                     .await
                     .map_err(|e| P2pError::Iroh(e.to_string()))??;
 
-                    bundle.transport_used = "iroh_quic".to_string();
                     Ok(bundle)
                 }
                 IrohResponse::Error { message } => Err(P2pError::Iroh(message)),
@@ -1691,6 +2449,7 @@ impl IrohNode {
                     connection_kind,
                     skipped_unchanged_files: state.skipped_unchanged_files,
                     saved_delta_bytes: state.saved_delta_bytes,
+                    active_peers: 1,
                 });
             }
         };
@@ -2122,6 +2881,427 @@ impl IrohNode {
         }
     }
 
+    async fn probe_swarm_peer(
+        &self,
+        peer_id: String,
+        game_id: String,
+        version: String,
+        use_delta: bool,
+    ) -> Result<(String, Connection, ProbedManifest), P2pError> {
+        let probe_future = async {
+            let conn = self
+                .connect_remote_with_timeout(&peer_id, SWARM_PROBE_TIMEOUT)
+                .await?;
+            let rpc_res = async {
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| P2pError::Iroh(e.to_string()))?;
+                if use_delta {
+                    write_frame(
+                        &mut send,
+                        &IrohRequest::GetFileHashes { game_id, version },
+                    )
+                    .await?;
+                } else {
+                    write_frame(&mut send, &IrohRequest::GetFileList { game_id, version }).await?;
+                }
+                send.finish().map_err(|e| P2pError::Iroh(e.to_string()))?;
+
+                let response: IrohResponse =
+                    read_frame(&mut recv, MAX_RESPONSE_HEADER_BYTES).await?;
+                match (use_delta, response) {
+                    (false, IrohResponse::FileList { mut files, total_bytes }) => {
+                        validate_plain_file_list(&mut files, total_bytes)?;
+                        Ok(ProbedManifest::Plain { files, total_bytes })
+                    }
+                    (true, IrohResponse::FileHashes { mut files, total_bytes }) => {
+                        validate_hashed_file_list(&mut files, total_bytes)?;
+                        Ok(ProbedManifest::Hashed { files, total_bytes })
+                    }
+                    (_, IrohResponse::Error { message }) => Err(P2pError::Iroh(message)),
+                    _ => Err(P2pError::Iroh(
+                        "unexpected response during swarm peer probe".to_string(),
+                    )),
+                }
+            }
+            .await;
+
+            match rpc_res {
+                Ok(manifest) => Ok((peer_id, conn, manifest)),
+                Err(err) => {
+                    conn.close(1u32.into(), b"probe failed");
+                    Err(err)
+                }
+            }
+        };
+
+        tokio::time::timeout(SWARM_PROBE_TIMEOUT, probe_future)
+            .await
+            .map_err(|_| P2pError::Iroh("swarm peer probe timed out".to_string()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_game_from_swarm<F>(
+        &self,
+        candidate_peers: &[String],
+        game_id: &str,
+        version: &str,
+        dest_dir: &Path,
+        use_delta: bool,
+        cancel: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Result<SwarmDownloadSummary, P2pError>
+    where
+        F: Fn(IrohDownloadProgress) + Send + Sync + 'static,
+    {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(P2pError::Cancelled);
+        }
+
+        let self_id = self.node_id();
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for raw_peer in candidate_peers {
+            let parsed_id = Self::parse_share_code(raw_peer)
+                .map(|p| p.node_id)
+                .or_else(|_| Self::parse_node_id(raw_peer));
+            if let Ok(peer_id) = parsed_id
+                && peer_id != self_id
+                && seen.insert(peer_id.clone())
+            {
+                candidates.push(peer_id);
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(P2pError::Iroh(
+                "no valid swarm candidate peers available".to_string(),
+            ));
+        }
+
+        let max_initial_probes = 1 + SWARM_MAX_EXTRA_PROBES;
+        let mut next_candidate_idx = 0usize;
+        let mut probe_set = JoinSet::new();
+        let mut probe_errors: Vec<String> = Vec::new();
+
+        let mut authoritative_manifest: Option<ProbedManifest> = None;
+        let mut healthy_peers: Vec<(String, Connection)> = Vec::new();
+
+        while authoritative_manifest.is_none() {
+            if cancel.load(Ordering::SeqCst) {
+                probe_set.abort_all();
+                return Err(P2pError::Cancelled);
+            }
+            while probe_set.len() < max_initial_probes && next_candidate_idx < candidates.len() {
+                let peer_id = candidates[next_candidate_idx].clone();
+                next_candidate_idx += 1;
+                let node = self.clone();
+                let gid = game_id.to_string();
+                let ver = version.to_string();
+                probe_set.spawn(async move {
+                    node.probe_swarm_peer(peer_id, gid, ver, use_delta).await
+                });
+            }
+            if probe_set.is_empty() {
+                break;
+            }
+            match tokio::time::timeout(READ_CANCEL_POLL_INTERVAL, probe_set.join_next()).await {
+                Err(_) => continue,
+                Ok(None) => break,
+                Ok(Some(Ok(Ok((peer_id, conn, manifest))))) => {
+                    authoritative_manifest = Some(manifest);
+                    healthy_peers.push((peer_id, conn));
+                }
+                Ok(Some(Ok(Err(err)))) => {
+                    probe_errors.push(err.to_string());
+                }
+                Ok(Some(Err(join_err))) => {
+                    probe_errors.push(join_err.to_string());
+                }
+            }
+        }
+
+        let Some(manifest) = authoritative_manifest else {
+            return Err(P2pError::AllTransportsFailed(if probe_errors.is_empty() {
+                "no swarm peers responded".to_string()
+            } else {
+                probe_errors.join("; ")
+            }));
+        };
+
+        let mut extra_spawned = probe_set.len();
+        while extra_spawned < SWARM_MAX_EXTRA_PROBES && next_candidate_idx < candidates.len() {
+            let peer_id = candidates[next_candidate_idx].clone();
+            next_candidate_idx += 1;
+            extra_spawned += 1;
+            let node = self.clone();
+            let gid = game_id.to_string();
+            let ver = version.to_string();
+            probe_set.spawn(async move {
+                node.probe_swarm_peer(peer_id, gid, ver, use_delta).await
+            });
+        }
+
+        let extra_deadline = Instant::now() + SWARM_EXTRA_PROBE_WINDOW;
+        while !probe_set.is_empty() && healthy_peers.len() < max_initial_probes {
+            if cancel.load(Ordering::SeqCst) {
+                probe_set.abort_all();
+                for (_, conn) in &healthy_peers {
+                    conn.close(2u32.into(), b"cancelled");
+                }
+                return Err(P2pError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= extra_deadline {
+                break;
+            }
+            let wait_for = extra_deadline
+                .saturating_duration_since(now)
+                .min(READ_CANCEL_POLL_INTERVAL);
+            match tokio::time::timeout(wait_for, probe_set.join_next()).await {
+                Err(_) => continue,
+                Ok(None) => break,
+                Ok(Some(Ok(Ok((peer_id, conn, other_manifest))))) => {
+                    if other_manifest == manifest {
+                        healthy_peers.push((peer_id, conn));
+                    } else {
+                        conn.close(1u32.into(), b"manifest mismatch");
+                    }
+                }
+                Ok(Some(Ok(Err(_)))) | Ok(Some(Err(_))) => {}
+            }
+        }
+        probe_set.abort_all();
+
+        let pool = Arc::new(Mutex::new(SwarmPool::new(healthy_peers)));
+
+        let close_pool_on_err = |code: u32, reason: &[u8]| {
+            if let Ok(guard) = pool.lock() {
+                guard.close_all(code, reason);
+            }
+        };
+
+        if let Err(err) = tokio::fs::create_dir_all(dest_dir).await {
+            close_pool_on_err(1, b"error");
+            return Err(P2pError::Io(err));
+        }
+        let canonical_dest = match tokio::fs::canonicalize(dest_dir).await {
+            Ok(path) => path,
+            Err(err) => {
+                close_pool_on_err(1, b"error");
+                return Err(P2pError::Io(err));
+            }
+        };
+
+        let downloaded_bytes = Arc::new(AtomicU64::new(0));
+        let network_downloaded_bytes = Arc::new(AtomicU64::new(0));
+        let completed_files = Arc::new(AtomicUsize::new(0));
+        let mut skipped_unchanged_files = 0usize;
+        let mut saved_bytes = 0u64;
+        let mut pending: VecDeque<(IrohFileEntry, PathBuf, u64)> = VecDeque::new();
+
+        let (total_bytes, total_files) = match manifest {
+            ProbedManifest::Plain { files, total_bytes } => {
+                let total_files = files.len();
+                for entry in files {
+                    if cancel.load(Ordering::SeqCst) {
+                        close_pool_on_err(2, b"cancelled");
+                        return Err(P2pError::Cancelled);
+                    }
+                    let dest_for_resolve = canonical_dest.clone();
+                    let rel_for_resolve = entry.rel_path.clone();
+                    let target_path = match tokio::task::spawn_blocking(move || {
+                        resolve_safe_dest_path(&dest_for_resolve, &rel_for_resolve)
+                    })
+                    .await
+                    {
+                        Ok(Ok(path)) => path,
+                        Ok(Err(err)) => {
+                            close_pool_on_err(1, b"invalid path");
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            close_pool_on_err(1, b"error");
+                            return Err(P2pError::Iroh(err.to_string()));
+                        }
+                    };
+                    let offset = match tokio::fs::symlink_metadata(&target_path).await {
+                        Ok(meta) if meta.is_file() => {
+                            let disk_len = meta.len();
+                            if disk_len == entry.size {
+                                downloaded_bytes.fetch_add(entry.size, Ordering::SeqCst);
+                                completed_files.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            } else if disk_len < entry.size {
+                                downloaded_bytes.fetch_add(disk_len, Ordering::SeqCst);
+                                disk_len
+                            } else {
+                                0
+                            }
+                        }
+                        _ => 0,
+                    };
+                    pending.push_back((entry, target_path, offset));
+                }
+                (total_bytes, total_files)
+            }
+            ProbedManifest::Hashed { files, total_bytes } => {
+                let total_files = files.len();
+                for entry in files {
+                    if cancel.load(Ordering::SeqCst) {
+                        close_pool_on_err(2, b"cancelled");
+                        return Err(P2pError::Cancelled);
+                    }
+                    let dest_for_resolve = canonical_dest.clone();
+                    let rel_for_resolve = entry.rel_path.clone();
+                    let target_path = match tokio::task::spawn_blocking(move || {
+                        resolve_safe_dest_path(&dest_for_resolve, &rel_for_resolve)
+                    })
+                    .await
+                    {
+                        Ok(Ok(path)) => path,
+                        Ok(Err(err)) => {
+                            close_pool_on_err(1, b"invalid path");
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            close_pool_on_err(1, b"error");
+                            return Err(P2pError::Iroh(err.to_string()));
+                        }
+                    };
+                    let is_unchanged = match tokio::fs::symlink_metadata(&target_path).await {
+                        Ok(meta) if meta.is_file() && meta.len() == entry.size => {
+                            let path_for_hash = target_path.clone();
+                            let hash_res = tokio::task::spawn_blocking(move || {
+                                hash_file_blake3(&path_for_hash)
+                            })
+                            .await;
+                            match hash_res {
+                                Ok(Ok((local_hash, hashed_len))) => {
+                                    hashed_len == entry.size && local_hash == entry.blake3
+                                }
+                                Ok(Err(err)) => {
+                                    close_pool_on_err(1, b"error");
+                                    return Err(err);
+                                }
+                                Err(err) => {
+                                    close_pool_on_err(1, b"error");
+                                    return Err(P2pError::Iroh(err.to_string()));
+                                }
+                            }
+                        }
+                        _ => false,
+                    };
+
+                    if is_unchanged {
+                        skipped_unchanged_files += 1;
+                        saved_bytes = saved_bytes.saturating_add(entry.size);
+                        downloaded_bytes.fetch_add(entry.size, Ordering::SeqCst);
+                        completed_files.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+
+                    pending.push_back((
+                        IrohFileEntry {
+                            rel_path: entry.rel_path,
+                            size: entry.size,
+                        },
+                        target_path,
+                        0,
+                    ));
+                }
+                (total_bytes, total_files)
+            }
+        };
+
+        let pending_count = pending.len();
+        if pending_count == 0
+            && let Ok(mut guard) = pool.lock()
+        {
+            guard.mark_used(0);
+        }
+
+        let initial_bytes = downloaded_bytes.load(Ordering::SeqCst);
+        let state = Arc::new(SwarmTransferState {
+            pool: pool.clone(),
+            queue: Arc::new(Mutex::new(pending)),
+            game_id: game_id.to_string(),
+            version: version.to_string(),
+            total_bytes,
+            total_files,
+            skipped_unchanged_files,
+            saved_delta_bytes: saved_bytes,
+            cancelled: cancel,
+            downloaded_bytes,
+            network_downloaded_bytes: network_downloaded_bytes.clone(),
+            completed_files,
+            current_file: Arc::new(Mutex::new(String::new())),
+            speed_tracker: Arc::new(Mutex::new(SpeedTracker::new(
+                Instant::now(),
+                initial_bytes,
+            ))),
+            download_limiter: self.inner.download_limiter.clone(),
+            peer_connections: self.inner.peer_connections.clone(),
+            on_progress: Arc::new(on_progress),
+        });
+
+        state.emit_snapshot(true, None);
+
+        let worker_count = pending_count.min(MAX_CONCURRENT_FILE_STREAMS);
+        let mut workers = JoinSet::new();
+        for _ in 0..worker_count {
+            let worker_state = state.clone();
+            workers.spawn(async move { run_swarm_worker(worker_state).await });
+        }
+
+        let mut first_err: Option<P2pError> = None;
+        while let Some(res) = workers.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    first_err = Some(err);
+                    workers.abort_all();
+                    break;
+                }
+                Err(join_err) => {
+                    first_err = Some(P2pError::Iroh(join_err.to_string()));
+                    workers.abort_all();
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            match err {
+                P2pError::Cancelled => close_pool_on_err(2, b"cancelled"),
+                _ => close_pool_on_err(1, b"aborted"),
+            }
+            return Err(err);
+        }
+
+        state.emit_snapshot(true, None);
+
+        let (connection_kind, used_peers) = match pool.lock() {
+            Ok(guard) => {
+                let kind = guard.best_connection_kind(&self.inner.peer_connections);
+                let used = guard.used_peer_ids();
+                guard.close_all(0, b"done");
+                (kind, used)
+            }
+            Err(_) => ("connecting".to_string(), Vec::new()),
+        };
+
+        Ok(SwarmDownloadSummary {
+            total_bytes,
+            downloaded_bytes: network_downloaded_bytes.load(Ordering::SeqCst),
+            skipped_unchanged_files,
+            saved_bytes,
+            connection_kind,
+            used_peers,
+        })
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.inner.router.shutdown().await;
     }
@@ -2407,5 +3587,106 @@ mod tests {
         assert!(gen2 > gen1);
         assert!(!registry.file_hashes_cache.contains_key(&key));
         assert_eq!(registry.shared_games.get(&key).unwrap().generation, gen2);
+    }
+
+    fn test_node_id(seed: u8) -> String {
+        SecretKey::from_bytes(&[seed; 32]).public().to_string()
+    }
+
+    #[test]
+    fn parse_share_code_supports_all_formats_dedups_and_caps() {
+        let origin = test_node_id(1);
+        let p1 = test_node_id(2);
+        let p2 = test_node_id(3);
+
+        let bare = IrohNode::parse_share_code(&origin).unwrap();
+        assert_eq!(
+            bare,
+            ParsedShareCode {
+                node_id: origin.clone(),
+                dht_public_key: None,
+                bootstrap_peers: vec![],
+                source_id: None,
+            }
+        );
+
+        let iroh_plain = IrohNode::parse_share_code(&format!("iroh:{origin}")).unwrap();
+        assert_eq!(iroh_plain, bare);
+
+        let opendepot = IrohNode::parse_share_code(&format!("opendepot://{origin}/")).unwrap();
+        assert_eq!(opendepot, bare);
+
+        let swarm_url = format!(
+            "peerdeck://swarm/{origin}?dht=deadbeef&peers={p1},{p2},{p1},&src=my-source&empty=&unknown=1"
+        );
+        let parsed_swarm = IrohNode::parse_share_code(&swarm_url).unwrap();
+        assert_eq!(parsed_swarm.node_id, origin);
+        assert_eq!(parsed_swarm.dht_public_key.as_deref(), Some("deadbeef"));
+        assert_eq!(parsed_swarm.bootstrap_peers, vec![p1.clone(), p2.clone()]);
+        assert_eq!(parsed_swarm.source_id.as_deref(), Some("my-source"));
+
+        let iroh_query = format!("iroh:{origin}?dht=&peers=iroh:{p2}&src=src-2");
+        let parsed_iroh_query = IrohNode::parse_share_code(&iroh_query).unwrap();
+        assert_eq!(parsed_iroh_query.node_id, origin);
+        assert_eq!(parsed_iroh_query.dht_public_key, None);
+        assert_eq!(parsed_iroh_query.bootstrap_peers, vec![p2]);
+        assert_eq!(parsed_iroh_query.source_id.as_deref(), Some("src-2"));
+
+        let many_peers: Vec<String> = (10u8..30u8).map(test_node_id).collect();
+        let capped_url = format!(
+            "peerdeck://swarm/{origin}?peers={}",
+            many_peers.join(",")
+        );
+        let parsed_capped = IrohNode::parse_share_code(&capped_url).unwrap();
+        assert_eq!(parsed_capped.bootstrap_peers.len(), MAX_SHARE_CODE_PEERS);
+        assert_eq!(parsed_capped.bootstrap_peers, many_peers[..MAX_SHARE_CODE_PEERS]);
+
+        assert!(IrohNode::parse_share_code("").is_err());
+        assert!(IrohNode::parse_share_code("peerdeck://swarm/not-a-valid-node").is_err());
+        assert!(
+            IrohNode::parse_share_code(&format!(
+                "peerdeck://swarm/{origin}?peers={p1},not-valid-peer"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn format_swarm_share_code_formats_plain_and_swarm_codes() {
+        let origin = test_node_id(1);
+        let plain = IrohNode::format_swarm_share_code(&origin, None, &[], None);
+        assert_eq!(plain, format!("iroh:{origin}"));
+
+        let only_origin_and_invalid = IrohNode::format_swarm_share_code(
+            &format!("iroh:{origin}"),
+            Some("  "),
+            &[origin.clone(), "invalid-peer".to_string()],
+            Some(""),
+        );
+        assert_eq!(only_origin_and_invalid, format!("iroh:{origin}"));
+
+        let mut peers = vec![origin.clone(), "bad-peer".to_string()];
+        let valid_peers: Vec<String> = (2u8..14u8).map(test_node_id).collect();
+        peers.push(valid_peers[0].clone());
+        peers.extend(valid_peers.iter().cloned());
+
+        let formatted = IrohNode::format_swarm_share_code(
+            &origin,
+            Some("ab12cd34"),
+            &peers,
+            Some("community-depot"),
+        );
+        assert!(formatted.starts_with(&format!("peerdeck://swarm/{origin}?")));
+
+        let reparsed = IrohNode::parse_share_code(&formatted).unwrap();
+        assert_eq!(reparsed.node_id, origin);
+        assert_eq!(reparsed.dht_public_key.as_deref(), Some("ab12cd34"));
+        assert_eq!(reparsed.source_id.as_deref(), Some("community-depot"));
+        assert_eq!(reparsed.bootstrap_peers.len(), MAX_FORMATTED_SHARE_CODE_PEERS);
+        assert_eq!(
+            reparsed.bootstrap_peers,
+            valid_peers[..MAX_FORMATTED_SHARE_CODE_PEERS]
+        );
+        assert!(!reparsed.bootstrap_peers.contains(&origin));
     }
 }

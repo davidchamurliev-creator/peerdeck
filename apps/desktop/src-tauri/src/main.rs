@@ -10,6 +10,7 @@ mod local_host;
 mod metadata;
 mod models;
 mod state;
+mod swarm;
 mod tray;
 
 use std::sync::atomic::Ordering;
@@ -75,6 +76,7 @@ fn main() {
             commands_artwork::scan_games_root,
             commands_artwork::add_local_game,
             commands_artwork::unshare_local_game,
+            commands_artwork::stop_seeding_local_game,
             commands_artwork::update_local_game,
             commands_artwork::get_share_info,
             commands_artwork::start_local_sharing,
@@ -102,6 +104,8 @@ fn main() {
             commands::get_settings,
             commands::update_settings,
             commands::get_daemon_status,
+            commands::get_source_swarm_link,
+            commands::get_game_swarm_status,
             commands_storage::list_library_folders,
             commands_storage::add_library_folder,
             commands_storage::remove_library_folder,

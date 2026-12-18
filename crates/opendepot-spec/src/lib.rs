@@ -351,6 +351,8 @@ pub struct DhtCatalogPointer {
     pub seq: u64,
     pub ih: String,
     pub src_sha: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -371,4 +373,33 @@ pub struct TrustReport {
     pub required_quorum: usize,
     pub revocation_reason: Option<String>,
     pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dht_catalog_pointer_peers_backward_compatible() {
+        let legacy_json = r#"{"v":1,"seq":4,"ih":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","src_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        let decoded: DhtCatalogPointer = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.v, 1);
+        assert_eq!(decoded.seq, 4);
+        assert!(decoded.peers.is_empty());
+
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert!(!reencoded.contains("peers"));
+
+        let with_peers = DhtCatalogPointer {
+            v: SCHEMA_VERSION,
+            seq: 5,
+            ih: decoded.ih,
+            src_sha: decoded.src_sha,
+            peers: vec!["peer-a".to_string(), "peer-b".to_string()],
+        };
+        let encoded_with_peers = serde_json::to_string(&with_peers).unwrap();
+        assert!(encoded_with_peers.contains("peers"));
+        let roundtrip: DhtCatalogPointer = serde_json::from_str(&encoded_with_peers).unwrap();
+        assert_eq!(roundtrip, with_peers);
+    }
 }

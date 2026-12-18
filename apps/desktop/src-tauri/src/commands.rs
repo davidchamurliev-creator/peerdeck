@@ -16,7 +16,7 @@ use opendepot_runner::{
 use opendepot_saves::{DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup};
 use opendepot_social::PresenceActivity;
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, TrustStatus};
-use opendepot_store::{DownloadRecord, InstalledGameRecord};
+use opendepot_store::{DownloadRecord, InstalledGameRecord, SwarmPeerRecord};
 use opendepot_trust::evaluate_manifest;
 use tauri::{AppHandle, Manager, State};
 use tracing::{error, info, warn};
@@ -27,12 +27,14 @@ use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
 use crate::local_host::probe_lan_peers;
 use crate::models::{
     AppSettings, AttestationView, CatalogEntryView, DaemonStatus, DownloadView, GameDetailView,
-    InstalledGameView, LaunchResult, SourceView, SyncResult, VerifyResult,
+    GameSwarmStatusView, InstalledGameView, LaunchResult, SourceView, SyncResult, VerifyResult,
 };
 use crate::state::{
     AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, emit_if_window_exists,
-    is_iroh_transport_label, map_connection_type, source_to_view, validate_safe_id_segment,
+    is_iroh_transport_label, map_connection_type, normalize_dht_public_key, source_to_view,
+    validate_safe_id_segment,
 };
+use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -45,15 +47,90 @@ pub async fn add_source_iroh(
     state: State<'_, AppState>,
     code: String,
 ) -> Result<SourceView, String> {
-    let node_id = IrohNode::parse_node_id(&code)
+    let parsed = IrohNode::parse_share_code(&code)
         .map_err(|e| format!("invalid Internet Share Code: {e}"))?;
     let iroh_node = state.ensure_iroh_node().await?;
-    let bundle = iroh_node
-        .fetch_catalog_bundle(&node_id)
+    let pinned_keys = parsed
+        .dht_public_key
+        .as_deref()
+        .map(|pk| vec![normalize_dht_public_key(pk)]);
+    let (bundle, responder_peer) = state
+        .fetch_catalog_with_swarm_fallback(
+            Some(parsed.node_id.as_str()),
+            parsed.source_id.as_deref(),
+            parsed.dht_public_key.as_deref(),
+            pinned_keys.as_deref(),
+            &parsed.bootstrap_peers,
+        )
         .await
         .map_err(|e| format!("failed to connect over Internet P2P: {e}"))?;
 
-    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+    if let Some(ref expected_sid) = parsed.source_id
+        && bundle.source.payload.source_id != *expected_sid
+    {
+        return Err(format!(
+            "source_id mismatch: expected {expected_sid}, got {}",
+            bundle.source.payload.source_id
+        ));
+    }
+    if responder_peer.as_deref() != Some(parsed.node_id.as_str()) {
+        let already_stored = state
+            .store
+            .get_source(&bundle.source.payload.source_id)
+            .map_err(|e| e.to_string())?
+            .is_some();
+        if pinned_keys.is_none() && !already_stored {
+            return Err(
+                "cannot accept unpinned catalog from a third-party swarm peer; use a Swarm Link with a root key"
+                    .to_string(),
+            );
+        }
+    }
+
+    let origin_node_id = bundle.source.payload.transports.iroh_node_id.clone();
+    let sync = state.verify_and_ingest_bundle(bundle, pinned_keys.as_deref())?;
+    state
+        .register_replicated_source_if_ready(&sync.source_id, origin_node_id.clone())
+        .await;
+
+    let now = Utc::now();
+    let mut announce_targets = parsed.bootstrap_peers.clone();
+    announce_targets.push(parsed.node_id.clone());
+    if let Some(ref responder) = responder_peer {
+        announce_targets.push(responder.clone());
+    }
+    for peer in &announce_targets {
+        if let Ok(clean) = IrohNode::parse_node_id(peer)
+            && clean != iroh_node.node_id()
+        {
+            let _ = state.store.upsert_swarm_peer(&SwarmPeerRecord {
+                source_id: sync.source_id.clone(),
+                game_id: "*".to_string(),
+                version: "*".to_string(),
+                peer_node_id: clean,
+                has_catalog: true,
+                has_game: false,
+                last_seen_at: now,
+            });
+        }
+    }
+
+    let mut bg_targets = announce_targets;
+    bg_targets.extend(collect_social_peer_ids(&state.social_store).await);
+    let bg_node = iroh_node.clone();
+    let bg_store = Arc::clone(&state.store);
+    let bg_req = SwarmRpcRequest::Announce {
+        source_id: sync.source_id.clone(),
+        origin_node_id,
+        game_id: "*".to_string(),
+        version: "*".to_string(),
+        has_catalog: true,
+        has_game: false,
+    };
+    tauri::async_runtime::spawn(async move {
+        announce_to_peers(bg_node, bg_store, bg_targets, bg_req).await;
+    });
+
     let stored = state
         .store
         .get_source(&sync.source_id)
@@ -516,6 +593,14 @@ pub async fn install_game(
         && (source_used_iroh || initial_peers.is_empty())
     {
         let iroh_node = state.ensure_iroh_node().await?;
+        let candidate_peers = state
+            .collect_swarm_peers_for_game(
+                &manifest.payload.source_id,
+                &manifest.payload.game_id,
+                &manifest.payload.version,
+                Some(node_id.as_str()),
+            )
+            .await;
         let download_id = format!(
             "dl-{}-{}-{}",
             manifest.payload.game_id,
@@ -551,7 +636,7 @@ pub async fn install_game(
             record: record.clone(),
             download_speed_bps: 0,
             upload_speed_bps: 0,
-            peers: 1,
+            peers: candidate_peers.len().max(1),
             connection_type: initial_conn,
             target_folder_id: target_folder_id.clone(),
         };
@@ -565,10 +650,11 @@ pub async fn install_game(
         spawn_iroh_download(
             app.clone(),
             iroh_node,
-            node_id,
+            candidate_peers,
             record,
             manifest,
             revocations,
+            mirrors.clone(),
             use_delta,
         )
         .await;
@@ -691,6 +777,35 @@ pub async fn uninstall_game(
     }
 
     if let Some(record) = installed {
+        if let Some(node) = state.iroh.lock().await.clone() {
+            node.unregister_shared_game(&record.game_id, &record.version)
+                .await;
+            let origin_id = state
+                .store
+                .get_source(&source_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.document.payload.transports.iroh_node_id);
+            let mut targets = collect_social_peer_ids(&state.social_store).await;
+            if let Some(ref oid) = origin_id {
+                targets.push(oid.clone());
+            }
+            if let Ok(known) = state.store.list_swarm_peers_for_source(&source_id) {
+                targets.extend(known.into_iter().map(|p| p.peer_node_id));
+            }
+            let bg_store = Arc::clone(&state.store);
+            let req = SwarmRpcRequest::Announce {
+                source_id: source_id.clone(),
+                origin_node_id: origin_id,
+                game_id: record.game_id.clone(),
+                version: record.version.clone(),
+                has_catalog: true,
+                has_game: false,
+            };
+            tauri::async_runtime::spawn(async move {
+                announce_to_peers(node, bg_store, targets, req).await;
+            });
+        }
         uninstall_game_dir(Path::new(&record.install_path))
             .map_err(|e| format!("failed to remove install directory: {e}"))?;
         state
@@ -1028,6 +1143,21 @@ pub async fn resume_download(
             .get_revocations(&record.source_id)
             .map_err(|e| e.to_string())?;
         let iroh_node = state.ensure_iroh_node().await?;
+        let candidate_peers = state
+            .collect_swarm_peers_for_game(
+                &record.source_id,
+                &record.game_id,
+                &record.version,
+                Some(node_id.as_str()),
+            )
+            .await;
+        let mirrors = state
+            .store
+            .get_source(&record.source_id)
+            .ok()
+            .flatten()
+            .map(|s| s.document.payload.transports.https_mirrors)
+            .unwrap_or_default();
 
         let (updated_record, view) = {
             let mut guard = state.downloads.write().await;
@@ -1036,7 +1166,7 @@ pub async fn resume_download(
                 .ok_or_else(|| format!("download not found: {download_id}"))?;
             tracked.record.state = "downloading".to_string();
             tracked.record.error_message = None;
-            tracked.peers = 1;
+            tracked.peers = candidate_peers.len().max(1);
             tracked.record.updated_at = Utc::now();
             let _ = state.store.upsert_download(&tracked.record);
             (tracked.record.clone(), tracked.to_view())
@@ -1045,10 +1175,11 @@ pub async fn resume_download(
         spawn_iroh_download(
             app.clone(),
             iroh_node,
-            node_id,
+            candidate_peers,
             updated_record,
             manifest,
             revocations,
+            mirrors,
             false,
         )
         .await;
@@ -1232,11 +1363,26 @@ async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
             let Ok(iroh_node) = state.ensure_iroh_node().await else {
                 continue;
             };
+            let candidate_peers = state
+                .collect_swarm_peers_for_game(
+                    &record.source_id,
+                    &record.game_id,
+                    &record.version,
+                    Some(node_id.as_str()),
+                )
+                .await;
+            let mirrors = state
+                .store
+                .get_source(&record.source_id)
+                .ok()
+                .flatten()
+                .map(|s| s.document.payload.transports.https_mirrors)
+                .unwrap_or_default();
             let updated_rec = {
                 let mut guard = state.downloads.write().await;
                 if let Some(tracked) = guard.get_mut(&dl_id) {
                     tracked.record.state = "downloading".to_string();
-                    tracked.peers = 1;
+                    tracked.peers = candidate_peers.len().max(1);
                     tracked.record.updated_at = Utc::now();
                     let _ = state.store.upsert_download(&tracked.record);
                     tracked.record.clone()
@@ -1247,10 +1393,11 @@ async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
             spawn_iroh_download(
                 app.clone(),
                 iroh_node,
-                node_id,
+                candidate_peers,
                 updated_rec,
                 manifest,
                 revocations,
+                mirrors,
                 false,
             )
             .await;
@@ -1302,13 +1449,109 @@ async fn auto_backup_game_saves(state: &AppState, source_id: &str, game_id: &str
     }
 }
 
+#[tauri::command]
+pub async fn get_source_swarm_link(
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<String, String> {
+    let stored = state
+        .store
+        .get_source(&source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("source not found: {source_id}"))?;
+    let iroh_node = state.ensure_iroh_node().await?;
+    let self_id = iroh_node.node_id();
+    let origin = stored
+        .document
+        .payload
+        .transports
+        .iroh_node_id
+        .clone()
+        .unwrap_or_else(|| self_id.clone());
+    let dht_pk = stored
+        .document
+        .payload
+        .transports
+        .dht_bep44
+        .as_ref()
+        .map(|d| d.public_key.as_str())
+        .or_else(|| {
+            stored
+                .document
+                .payload
+                .root_keys
+                .first()
+                .map(|k| k.public_key.as_str())
+        });
+    let mut peers = Vec::new();
+    if self_id != origin {
+        peers.push(self_id);
+    }
+    if let Ok(known) = state.store.list_swarm_peers_for_source(&source_id) {
+        peers.extend(known.into_iter().map(|p| p.peer_node_id));
+    }
+    Ok(IrohNode::format_swarm_share_code(
+        &origin,
+        dht_pk,
+        &peers,
+        Some(&source_id),
+    ))
+}
+
+#[tauri::command]
+pub async fn get_game_swarm_status(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<GameSwarmStatusView, String> {
+    let entry = find_catalog_entry(&state, &source_id, &game_id)?;
+    let stored_source = state
+        .store
+        .get_source(&source_id)
+        .map_err(|e| e.to_string())?;
+    let origin_node_id = stored_source
+        .as_ref()
+        .and_then(|s| s.document.payload.transports.iroh_node_id.clone());
+    let records = state
+        .store
+        .list_swarm_peers_for_game(&source_id, &entry.game_id, &entry.version)
+        .unwrap_or_default();
+    let peer_node_ids: Vec<String> = records.into_iter().map(|r| r.peer_node_id).collect();
+    let self_seeding = if let Some(node) = state.iroh.lock().await.clone() {
+        node.has_shared_game(&entry.game_id, &entry.version).await
+    } else {
+        false
+    };
+    let local_host_seeding = state
+        .local_host
+        .load_local_games()
+        .unwrap_or_default()
+        .iter()
+        .find(|g| g.game_id == entry.game_id)
+        .map(|g| g.local_seeding)
+        .unwrap_or(false);
+    let swarm_peers_count = peer_node_ids.len() + usize::from(self_seeding);
+    Ok(GameSwarmStatusView {
+        source_id,
+        game_id: entry.game_id,
+        version: entry.version,
+        swarm_peers_count,
+        peer_node_ids,
+        self_seeding,
+        local_host_seeding,
+        origin_node_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn spawn_iroh_download(
     app: AppHandle,
     iroh_node: IrohNode,
-    node_id: String,
+    candidate_peers: Vec<String>,
     record: DownloadRecord,
     manifest: ManifestDocument,
     revocations: Option<RevocationList>,
+    mirrors: Vec<String>,
     use_delta: bool,
 ) {
     let download_id = record.download_id.clone();
@@ -1348,7 +1591,7 @@ async fn spawn_iroh_download(
                     tracked.record.total_bytes = total;
                     tracked.record.progress_percent = pct;
                     tracked.download_speed_bps = prog.speed_bps;
-                    tracked.peers = 1;
+                    tracked.peers = prog.active_peers.max(1);
                     tracked.connection_type = Some(map_connection_type(&prog.connection_kind));
                     tracked.record.updated_at = Utc::now();
                     updated = true;
@@ -1363,31 +1606,17 @@ async fn spawn_iroh_download(
 
     tauri::async_runtime::spawn(async move {
         let install_dir = PathBuf::from(&record.install_path);
-        let outcome: Result<(u64, Option<String>), P2pError> = if use_delta {
-            iroh_node
-                .download_game_delta(
-                    &node_id,
-                    &record.game_id,
-                    &record.version,
-                    &install_dir,
-                    Arc::clone(&cancel_flag),
-                    progress_cb,
-                )
-                .await
-                .map(|summary| (summary.total_bytes, Some(summary.connection_kind)))
-        } else {
-            iroh_node
-                .download_game(
-                    &node_id,
-                    &record.game_id,
-                    &record.version,
-                    &install_dir,
-                    Arc::clone(&cancel_flag),
-                    progress_cb,
-                )
-                .await
-                .map(|bytes| (bytes, None))
-        };
+        let outcome = iroh_node
+            .download_game_from_swarm(
+                &candidate_peers,
+                &record.game_id,
+                &record.version,
+                &install_dir,
+                use_delta,
+                Arc::clone(&cancel_flag),
+                progress_cb,
+            )
+            .await;
 
         let state = app.state::<AppState>();
         {
@@ -1396,7 +1625,10 @@ async fn spawn_iroh_download(
         }
 
         match outcome {
-            Ok((final_bytes, maybe_conn)) => {
+            Ok(summary) => {
+                let final_bytes = summary.total_bytes;
+                let conn_kind = summary.connection_kind.clone();
+                let used_peers = summary.used_peers.clone();
                 {
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
@@ -1405,9 +1637,7 @@ async fn spawn_iroh_download(
                         if final_bytes > 0 {
                             tracked.record.total_bytes = final_bytes;
                         }
-                        if let Some(ref conn) = maybe_conn {
-                            tracked.connection_type = Some(map_connection_type(conn));
-                        }
+                        tracked.connection_type = Some(map_connection_type(&conn_kind));
                         tracked.record.progress_percent = 100.0;
                         tracked.download_speed_bps = 0;
                         tracked.record.updated_at = Utc::now();
@@ -1441,12 +1671,15 @@ async fn spawn_iroh_download(
                     Err(err) => Err(format!("verification task failed: {err}")),
                 };
 
+                let seed_after_download = state.settings.read().await.seed_after_download;
                 let mut library_changed = false;
+                let mut verified_ok = false;
                 {
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
                         match verify_outcome {
                             Ok(()) => {
+                                verified_ok = true;
                                 let installed_rec = InstalledGameRecord {
                                     source_id: record.source_id.clone(),
                                     game_id: record.game_id.clone(),
@@ -1464,11 +1697,15 @@ async fn spawn_iroh_download(
                                 } else {
                                     library_changed = true;
                                 }
-                                tracked.record.state = "completed".to_string();
+                                tracked.record.state = if seed_after_download {
+                                    "seeding".to_string()
+                                } else {
+                                    "completed".to_string()
+                                };
                                 tracked.record.progress_percent = 100.0;
                                 tracked.record.error_message = None;
                                 tracked.download_speed_bps = 0;
-                                tracked.peers = 0;
+                                tracked.peers = used_peers.len();
                             }
                             Err(err_msg) => {
                                 tracked.record.state = "error".to_string();
@@ -1479,6 +1716,64 @@ async fn spawn_iroh_download(
                         }
                         tracked.record.updated_at = Utc::now();
                         let _ = state.store.upsert_download(&tracked.record);
+                    }
+                }
+
+                if verified_ok {
+                    for peer in &used_peers {
+                        let _ = state.store.upsert_swarm_peer(&SwarmPeerRecord {
+                            source_id: record.source_id.clone(),
+                            game_id: record.game_id.clone(),
+                            version: record.version.clone(),
+                            peer_node_id: peer.clone(),
+                            has_catalog: true,
+                            has_game: true,
+                            last_seen_at: Utc::now(),
+                        });
+                    }
+                    if seed_after_download {
+                        iroh_node
+                            .register_shared_game(
+                                record.game_id.clone(),
+                                record.version.clone(),
+                                install_dir.clone(),
+                            )
+                            .await;
+                        let origin_id = manifest.payload.distribution.iroh_node_id.clone().or_else(
+                            || {
+                                state
+                                    .store
+                                    .get_source(&record.source_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.document.payload.transports.iroh_node_id)
+                            },
+                        );
+                        let mut targets = candidate_peers.clone();
+                        targets.extend(used_peers.clone());
+                        if let Some(ref oid) = origin_id {
+                            targets.push(oid.clone());
+                        }
+                        targets.extend(collect_social_peer_ids(&state.social_store).await);
+                        let announce_node = iroh_node.clone();
+                        let announce_store = Arc::clone(&state.store);
+                        let announce_req = SwarmRpcRequest::Announce {
+                            source_id: record.source_id.clone(),
+                            origin_node_id: origin_id,
+                            game_id: record.game_id.clone(),
+                            version: record.version.clone(),
+                            has_catalog: true,
+                            has_game: true,
+                        };
+                        tauri::async_runtime::spawn(async move {
+                            announce_to_peers(
+                                announce_node,
+                                announce_store,
+                                targets,
+                                announce_req,
+                            )
+                            .await;
+                        });
                     }
                 }
 
@@ -1507,7 +1802,39 @@ async fn spawn_iroh_download(
                 }
             }
             Err(err) => {
+                let has_bt_fallback = manifest.payload.distribution.infohash_v1.is_some()
+                    || manifest.payload.distribution.magnet_uri.is_some();
+                let mut fell_back_to_bt = false;
+                if has_bt_fallback
+                    && let Ok(engine) = state.ensure_engine().await
+                    && let Ok(progress) = start_manifest_download(
+                        &engine,
+                        &manifest,
+                        &mirrors,
+                        install_dir.clone(),
+                        Vec::new(),
+                    )
+                    .await
                 {
+                    info!(
+                        game_id = %record.game_id,
+                        infohash = %progress.infohash,
+                        "iroh swarm peers unreachable, fell back to BitTorrent DHT"
+                    );
+                    let mut guard = state.downloads.write().await;
+                    if let Some(tracked) = guard.get_mut(&download_id) {
+                        tracked.record.infohash = progress.infohash;
+                        tracked.record.state = "downloading".to_string();
+                        tracked.record.error_message = None;
+                        tracked.peers = progress.peers;
+                        tracked.connection_type = Some("internet_direct".to_string());
+                        tracked.record.updated_at = Utc::now();
+                        let _ = state.store.upsert_download(&tracked.record);
+                        fell_back_to_bt = true;
+                    }
+                }
+
+                if !fell_back_to_bt {
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
                         tracked.record.state = "error".to_string();

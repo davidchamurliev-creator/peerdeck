@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, SourceDocument, TrustSummary};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,17 @@ pub struct InstalledModRecord {
     pub target_subdir: String,
     pub enabled: bool,
     pub install_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmPeerRecord {
+    pub source_id: String,
+    pub game_id: String,
+    pub version: String,
+    pub peer_node_id: String,
+    pub has_catalog: bool,
+    pub has_game: bool,
+    pub last_seen_at: DateTime<Utc>,
 }
 
 pub struct Store {
@@ -283,7 +294,27 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 install_path TEXT NOT NULL,
                 PRIMARY KEY (source_id, game_id, mod_id)
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS swarm_peers (
+                source_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                peer_node_id TEXT NOT NULL,
+                has_catalog INTEGER NOT NULL DEFAULT 1,
+                has_game INTEGER NOT NULL DEFAULT 0,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (source_id, game_id, version, peer_node_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_swarm_peers_game
+                ON swarm_peers (source_id, game_id, version, has_game, last_seen_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_swarm_peers_source
+                ON swarm_peers (source_id, last_seen_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_swarm_peers_last_seen
+                ON swarm_peers (last_seen_at);",
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
         Ok(())
@@ -367,6 +398,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM revocations WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.execute(
+            "DELETE FROM swarm_peers WHERE source_id = ?1",
             params![source_id],
         )?;
         let deleted = tx.execute(
@@ -1089,6 +1124,113 @@ impl Store {
         )?;
         Ok(deleted > 0)
     }
+
+    pub fn upsert_swarm_peer(&self, record: &SwarmPeerRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let last_seen_at = format_sortable_timestamp(record.last_seen_at);
+        conn.execute(
+            "INSERT INTO swarm_peers (
+                source_id, game_id, version, peer_node_id,
+                has_catalog, has_game, last_seen_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(source_id, game_id, version, peer_node_id) DO UPDATE SET
+                has_catalog = excluded.has_catalog,
+                has_game = excluded.has_game,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                record.source_id,
+                record.game_id,
+                record.version,
+                record.peer_node_id,
+                bool_to_i64(record.has_catalog),
+                bool_to_i64(record.has_game),
+                last_seen_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_swarm_peers_for_game(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        version: &str,
+    ) -> Result<Vec<SwarmPeerRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, game_id, version, peer_node_id,
+                    has_catalog, has_game, last_seen_at
+             FROM swarm_peers
+             WHERE source_id = ?1 AND game_id = ?2 AND version = ?3 AND has_game = 1
+             ORDER BY last_seen_at DESC, peer_node_id ASC
+             LIMIT 64",
+        )?;
+        let rows = stmt.query_map(params![source_id, game_id, version], map_swarm_peer_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn list_swarm_peers_for_source(
+        &self,
+        source_id: &str,
+    ) -> Result<Vec<SwarmPeerRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, '' AS game_id, '' AS version, peer_node_id,
+                    MAX(has_catalog) AS has_catalog,
+                    MAX(has_game) AS has_game,
+                    MAX(last_seen_at) AS last_seen_at
+             FROM swarm_peers
+             WHERE source_id = ?1 AND (has_catalog = 1 OR has_game = 1)
+             GROUP BY source_id, peer_node_id
+             ORDER BY MAX(last_seen_at) DESC, peer_node_id ASC
+             LIMIT 64",
+        )?;
+        let rows = stmt.query_map(params![source_id], map_swarm_peer_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn count_swarm_peers_for_game(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        version: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM swarm_peers
+             WHERE source_id = ?1 AND game_id = ?2 AND version = ?3 AND has_game = 1",
+            params![source_id, game_id, version],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn remove_swarm_peer(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        version: &str,
+        peer_node_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM swarm_peers
+             WHERE source_id = ?1 AND game_id = ?2 AND version = ?3 AND peer_node_id = ?4",
+            params![source_id, game_id, version, peer_node_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_stale_swarm_peers(&self, older_than: DateTime<Utc>) -> Result<usize, StoreError> {
+        let conn = self.lock_conn()?;
+        let cutoff = format_sortable_timestamp(older_than);
+        let deleted = conn.execute(
+            "DELETE FROM swarm_peers WHERE last_seen_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
 }
 
 fn ensure_column_exists(
@@ -1433,6 +1575,34 @@ fn map_installed_mod_row(
         enabled: i64_to_bool(enabled),
         install_path,
     }))
+}
+
+fn map_swarm_peer_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<SwarmPeerRecord, StoreError>> {
+    let source_id: String = row.get(0)?;
+    let game_id: String = row.get(1)?;
+    let version: String = row.get(2)?;
+    let peer_node_id: String = row.get(3)?;
+    let has_catalog: i64 = row.get(4)?;
+    let has_game: i64 = row.get(5)?;
+    let last_seen_at: String = row.get(6)?;
+
+    Ok((|| {
+        Ok(SwarmPeerRecord {
+            source_id,
+            game_id,
+            version,
+            peer_node_id,
+            has_catalog: i64_to_bool(has_catalog),
+            has_game: i64_to_bool(has_game),
+            last_seen_at: parse_timestamp(&last_seen_at)?,
+        })
+    })())
+}
+
+fn format_sortable_timestamp(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
 fn bool_to_i64(val: bool) -> i64 {
@@ -2216,5 +2386,125 @@ mod tests {
         assert_eq!(after_conflict.len(), 1);
         assert_eq!(after_conflict[0].folder_id, "folder-1");
         assert!(after_conflict[0].is_default);
+    }
+
+    #[test]
+    fn swarm_peers_upsert_lookup_count_remove_and_prune() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let older = now - Duration::hours(5);
+        let newest = now + Duration::minutes(10);
+
+        let peer_a_catalog = SwarmPeerRecord {
+            source_id: "src-swarm".to_string(),
+            game_id: "".to_string(),
+            version: "".to_string(),
+            peer_node_id: "peer-a".to_string(),
+            has_catalog: true,
+            has_game: false,
+            last_seen_at: older,
+        };
+        let peer_a_game = SwarmPeerRecord {
+            source_id: "src-swarm".to_string(),
+            game_id: "game-1".to_string(),
+            version: "1.0.0".to_string(),
+            peer_node_id: "peer-a".to_string(),
+            has_catalog: true,
+            has_game: true,
+            last_seen_at: now,
+        };
+        let peer_b_game = SwarmPeerRecord {
+            source_id: "src-swarm".to_string(),
+            game_id: "game-1".to_string(),
+            version: "1.0.0".to_string(),
+            peer_node_id: "peer-b".to_string(),
+            has_catalog: false,
+            has_game: true,
+            last_seen_at: newest,
+        };
+        let peer_c_no_game = SwarmPeerRecord {
+            source_id: "src-swarm".to_string(),
+            game_id: "game-1".to_string(),
+            version: "1.0.0".to_string(),
+            peer_node_id: "peer-c".to_string(),
+            has_catalog: true,
+            has_game: false,
+            last_seen_at: older,
+        };
+        let other_src_peer = SwarmPeerRecord {
+            source_id: "src-other".to_string(),
+            game_id: "game-1".to_string(),
+            version: "1.0.0".to_string(),
+            peer_node_id: "peer-d".to_string(),
+            has_catalog: true,
+            has_game: true,
+            last_seen_at: newest,
+        };
+
+        store.upsert_swarm_peer(&peer_a_catalog).unwrap();
+        store.upsert_swarm_peer(&peer_a_game).unwrap();
+        store.upsert_swarm_peer(&peer_b_game).unwrap();
+        store.upsert_swarm_peer(&peer_c_no_game).unwrap();
+        store.upsert_swarm_peer(&other_src_peer).unwrap();
+
+        assert_eq!(
+            store
+                .count_swarm_peers_for_game("src-swarm", "game-1", "1.0.0")
+                .unwrap(),
+            2
+        );
+
+        let game_peers = store
+            .list_swarm_peers_for_game("src-swarm", "game-1", "1.0.0")
+            .unwrap();
+        assert_eq!(game_peers.len(), 2);
+        assert_eq!(game_peers[0].peer_node_id, "peer-b");
+        assert_eq!(game_peers[1].peer_node_id, "peer-a");
+
+        let source_peers = store.list_swarm_peers_for_source("src-swarm").unwrap();
+        assert_eq!(source_peers.len(), 3);
+        assert_eq!(source_peers[0].peer_node_id, "peer-b");
+        assert!(!source_peers[0].has_catalog);
+        assert!(source_peers[0].has_game);
+        assert_eq!(source_peers[1].peer_node_id, "peer-a");
+        assert!(source_peers[1].has_catalog);
+        assert!(source_peers[1].has_game);
+        assert_eq!(source_peers[2].peer_node_id, "peer-c");
+        assert!(source_peers[2].has_catalog);
+        assert!(!source_peers[2].has_game);
+
+        let mut updated_peer_a = peer_a_game.clone();
+        updated_peer_a.has_game = false;
+        updated_peer_a.last_seen_at = newest + Duration::minutes(5);
+        store.upsert_swarm_peer(&updated_peer_a).unwrap();
+        assert_eq!(
+            store
+                .count_swarm_peers_for_game("src-swarm", "game-1", "1.0.0")
+                .unwrap(),
+            1
+        );
+
+        store
+            .remove_swarm_peer("src-swarm", "game-1", "1.0.0", "peer-b")
+            .unwrap();
+        assert_eq!(
+            store
+                .count_swarm_peers_for_game("src-swarm", "game-1", "1.0.0")
+                .unwrap(),
+            0
+        );
+
+        let pruned = store
+            .prune_stale_swarm_peers(now - Duration::hours(1))
+            .unwrap();
+        assert_eq!(pruned, 2);
+
+        let remaining_source = store.list_swarm_peers_for_source("src-swarm").unwrap();
+        assert_eq!(remaining_source.len(), 1);
+        assert_eq!(remaining_source[0].peer_node_id, "peer-a");
+
+        let remaining_other = store.list_swarm_peers_for_source("src-other").unwrap();
+        assert_eq!(remaining_other.len(), 1);
+        assert_eq!(remaining_other[0].peer_node_id, "peer-d");
     }
 }

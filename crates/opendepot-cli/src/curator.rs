@@ -439,6 +439,7 @@ pub async fn cmd_catalog_build(args: CatalogBuildArgs) -> Result<()> {
         seq: catalog_doc.payload.seq,
         ih: created_bundle.infohash_v1.clone(),
         src_sha: sha256_bytes(&source_bytes),
+        peers: Vec::new(),
     };
 
     println!("catalog_seq={}", catalog_doc.payload.seq);
@@ -478,6 +479,7 @@ pub async fn cmd_publish_dht(args: PublishDhtArgs) -> Result<()> {
         seq: catalog.payload.seq,
         ih,
         src_sha: sha256_bytes(&source_bytes),
+        peers: Vec::new(),
     };
 
     let bootstrap = args.bootstrap;

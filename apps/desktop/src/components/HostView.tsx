@@ -1,6 +1,8 @@
-import { useMemo, useState } from "react";
-import { Check, Copy, FolderSearch, Image, Plus, Radio, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Check, Copy, FolderSearch, Image, PauseCircle, Plus, Radio, Trash2 } from "lucide-react";
+import * as api from "../api/client";
 import type {
+  GameSwarmStatusView,
   InstalledGameView,
   PropertiesTab,
   ShareInfo,
@@ -21,6 +23,7 @@ interface HostViewProps {
   onStartSharing: () => Promise<void>;
   onOpenAddGame: (mode: "single" | "bulk") => void;
   onEditGame: (game: InstalledGameView, tab: PropertiesTab) => void;
+  onStopLocalSeed: (game: InstalledGameView) => Promise<void>;
   onUnshareGame: (game: InstalledGameView) => Promise<void>;
 }
 
@@ -31,9 +34,11 @@ export function HostView({
   onStartSharing,
   onOpenAddGame,
   onEditGame,
+  onStopLocalSeed,
   onUnshareGame
 }: HostViewProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [swarmMap, setSwarmMap] = useState<Record<string, GameSwarmStatusView>>({});
 
   const sharedGames = useMemo(
     () =>
@@ -44,6 +49,34 @@ export function HostView({
       ),
     [installedGames, shareInfo?.source_id]
   );
+
+  useEffect(() => {
+    let active = true;
+    if (sharedGames.length === 0) {
+      setSwarmMap({});
+      return;
+    }
+    Promise.allSettled(
+      sharedGames.map((g) => api.getGameSwarmStatus(g.source_id, g.game_id))
+    ).then((results) => {
+      if (!active) {
+        return;
+      }
+      const next: Record<string, GameSwarmStatusView> = {};
+      results.forEach((res) => {
+        if (res.status === "fulfilled") {
+          next[`${res.value.source_id}::${res.value.game_id}`] = res.value;
+        }
+      });
+      setSwarmMap(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [sharedGames]);
+
+  const primaryShareCode =
+    shareInfo?.swarm_share_code || shareInfo?.internet_share_code || "";
 
   const copyText = async (key: string, value: string) => {
     if (!value) {
@@ -113,18 +146,16 @@ export function HostView({
 
           <div className="ps-code-line">
             <span className="ps-code-value">
-              {shareInfo?.internet_share_code || "Starting P2P endpoint..."}
+              {primaryShareCode || "Starting P2P endpoint..."}
             </span>
             <button
               type="button"
               className="ps-btn ps-btn-primary ps-btn-sm"
-              disabled={!shareInfo?.internet_share_code}
-              onClick={() =>
-                copyText("iroh", shareInfo?.internet_share_code ?? "")
-              }
+              disabled={!primaryShareCode}
+              onClick={() => copyText("iroh", primaryShareCode)}
             >
               {copiedKey === "iroh" ? <Check size={14} /> : <Copy size={14} />}
-              <span>{copiedKey === "iroh" ? "Copied" : "Copy Code"}</span>
+              <span>{copiedKey === "iroh" ? "Copied" : "Copy Swarm Link"}</span>
             </button>
           </div>
 
@@ -160,6 +191,9 @@ export function HostView({
             <div className="ps-row-list">
               {sharedGames.map((game) => {
                 const gradient = getCoverGradient(game.title);
+                const swarm = swarmMap[`${game.source_id}::${game.game_id}`];
+                const remoteSeeders = swarm ? swarm.peer_node_ids.length : 0;
+                const localSeeding = swarm ? swarm.local_host_seeding : true;
                 return (
                   <div key={`${game.source_id}::${game.game_id}`} className="ps-row-item">
                     <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
@@ -193,6 +227,10 @@ export function HostView({
                         </div>
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                           v{game.version}, {formatBytes(game.size_bytes)}
+                          {remoteSeeders > 0
+                            ? `, ${remoteSeeders} swarm ${remoteSeeders === 1 ? "peer" : "peers"}`
+                            : ""}
+                          {!localSeeding ? ", Swarm hosted only" : ""}
                         </div>
                       </div>
                     </div>
@@ -206,11 +244,33 @@ export function HostView({
                         <Image size={14} />
                         <span>Artwork</span>
                       </button>
+                      {localSeeding && remoteSeeders > 0 && (
+                        <button
+                          type="button"
+                          className="ps-btn ps-btn-ghost ps-btn-sm"
+                          onClick={async () => {
+                            await onStopLocalSeed(game);
+                            const next = await api
+                              .getGameSwarmStatus(game.source_id, game.game_id)
+                              .catch(() => null);
+                            if (next) {
+                              setSwarmMap((prev) => ({
+                                ...prev,
+                                [`${game.source_id}::${game.game_id}`]: next
+                              }));
+                            }
+                          }}
+                          title="Stop seeding from this PC while keeping the game alive on swarm peers"
+                        >
+                          <PauseCircle size={14} />
+                          <span>Stop Local Seed</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="ps-btn ps-btn-ghost ps-btn-sm"
                         onClick={() => onUnshareGame(game)}
-                        title="Stop sharing without deleting local files"
+                        title="Remove from catalog without deleting local files"
                       >
                         <Trash2 size={14} />
                         <span>Unshare</span>

@@ -213,12 +213,24 @@ export interface ShareInfo {
   active: boolean;
   share_url: string;
   internet_share_code: string;
+  swarm_share_code?: string;
   iroh_online: boolean;
   lan_ip: string;
   http_port: number;
   p2p_port: number;
   source_id: string;
   shared_games_count: number;
+}
+
+export interface GameSwarmStatusView {
+  source_id: string;
+  game_id: string;
+  version: string;
+  swarm_peers_count: number;
+  peer_node_ids: string[];
+  self_seeding: boolean;
+  local_host_seeding: boolean;
+  origin_node_id: string | null;
 }
 
 export interface LibraryFolderView {

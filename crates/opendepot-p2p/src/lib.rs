@@ -13,7 +13,8 @@ pub use engine::{ContentEngine, RqbitEngine};
 pub use error::P2pError;
 pub use iroh_transport::{
     ActiveUploadPeer, AppChannelHandler, IrohDeltaSummary, IrohDownloadProgress, IrohFileEntry,
-    IrohHashedFileEntry, IrohNode, OPENDEPOT_IROH_ALPN,
+    IrohHashedFileEntry, IrohNode, OPENDEPOT_IROH_ALPN, ParsedShareCode, SwarmDownloadSummary,
+    decode_catalog_bundle_zstd, encode_catalog_bundle_dir_zstd,
 };
 pub use sync::{HttpsCatalogTransport, HybridCatalogSync};
 pub use torrent::create_torrent_from_path;

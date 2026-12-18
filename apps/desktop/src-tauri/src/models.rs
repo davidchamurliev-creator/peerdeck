@@ -219,12 +219,26 @@ pub struct ShareInfo {
     pub active: bool,
     pub share_url: String,
     pub internet_share_code: String,
+    #[serde(default)]
+    pub swarm_share_code: String,
     pub iroh_online: bool,
     pub lan_ip: String,
     pub http_port: u16,
     pub p2p_port: u16,
     pub source_id: String,
     pub shared_games_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameSwarmStatusView {
+    pub source_id: String,
+    pub game_id: String,
+    pub version: String,
+    pub swarm_peers_count: usize,
+    pub peer_node_ids: Vec<String>,
+    pub self_seeding: bool,
+    pub local_host_seeding: bool,
+    pub origin_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

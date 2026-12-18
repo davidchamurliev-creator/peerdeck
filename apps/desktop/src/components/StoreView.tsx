@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { ArrowDownToLine, ChevronLeft, RefreshCw, X } from "lucide-react";
+import { ArrowDownToLine, Check, ChevronLeft, RefreshCw, Share2, X } from "lucide-react";
+import * as api from "../api/client";
 import type { CatalogEntryView, SourceView } from "../types/opendepot";
 import { getCoverGradient } from "../utils/format";
 import { connectSmartSource } from "../utils/sources";
@@ -40,6 +41,24 @@ export function StoreView({
   const [connecting, setConnecting] = useState(false);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [searchFilter, setSearchFilter] = useState("");
+  const [copiedSourceId, setCopiedSourceId] = useState<string | null>(null);
+
+  const handleCopySwarmLink = async (source: SourceView) => {
+    try {
+      const link = await api.getSourceSwarmLink(source.source_id);
+      await navigator.clipboard.writeText(link);
+      setCopiedSourceId(source.source_id);
+      onNotify("success", `Swarm link copied for ${source.name}.`);
+      window.setTimeout(() => {
+        setCopiedSourceId((prev) => (prev === source.source_id ? null : prev));
+      }, 1800);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Failed to build swarm link."
+      );
+    }
+  };
 
   const effectiveSourceId =
     activeSourceId && sources.some((s) => s.source_id === activeSourceId)
@@ -126,7 +145,7 @@ export function StoreView({
             className="ps-inline-input"
             value={sourceInput}
             onChange={(event) => setSourceInput(event.target.value)}
-            placeholder="Paste source link or code (iroh:... or https://...)"
+            placeholder="Paste source link, iroh code, or peerdeck://swarm link"
             aria-label="Source link or share code"
           />
           <button
@@ -164,6 +183,19 @@ export function StoreView({
                     }
                   >
                     <span>{source.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ps-source-chip-action"
+                    onClick={() => handleCopySwarmLink(source)}
+                    aria-label={`Copy swarm link for ${source.name}`}
+                    title="Copy swarm link for friends"
+                  >
+                    {copiedSourceId === source.source_id ? (
+                      <Check size={12} />
+                    ) : (
+                      <Share2 size={12} />
+                    )}
                   </button>
                   <button
                     type="button"

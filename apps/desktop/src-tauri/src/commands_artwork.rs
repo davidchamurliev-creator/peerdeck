@@ -353,6 +353,23 @@ pub async fn add_local_game(
     let dl_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", dl_views);
 
+    if let Some(dht) = state.ensure_dht_client() {
+        let peers_for_dht: Vec<String> = state
+            .store
+            .list_swarm_peers_for_source(&sync_result.source_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.peer_node_id)
+            .collect();
+        let source_dir = state.local_host.source_dir().to_path_buf();
+        let keys_dir = state.local_host.keys_dir().to_path_buf();
+        let self_iroh = state.local_host.iroh_node_id();
+        drop(tokio::task::spawn_blocking(move || {
+            let temp_host = crate::local_host::LocalHost::from_dirs(source_dir, keys_dir, self_iroh);
+            let _ = temp_host.publish_dht_swarm_pointer(&dht, peers_for_dht);
+        }));
+    }
+
     let entries = state
         .store
         .search_catalog("", Some(&sync_result.source_id), None)
@@ -428,6 +445,26 @@ pub async fn unshare_local_game(
     }
     let dl_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", dl_views);
+
+    if let Some(dht) = state.ensure_dht_client()
+        && let Some(source_id) = state.local_host.read_existing_source_id()
+    {
+        let peers_for_dht: Vec<String> = state
+            .store
+            .list_swarm_peers_for_source(&source_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.peer_node_id)
+            .collect();
+        let source_dir = state.local_host.source_dir().to_path_buf();
+        let keys_dir = state.local_host.keys_dir().to_path_buf();
+        let self_iroh = state.local_host.iroh_node_id();
+        drop(tokio::task::spawn_blocking(move || {
+            let temp_host =
+                crate::local_host::LocalHost::from_dirs(source_dir, keys_dir, self_iroh);
+            let _ = temp_host.publish_dht_swarm_pointer(&dht, peers_for_dht);
+        }));
+    }
     Ok(())
 }
 
@@ -504,8 +541,95 @@ pub async fn update_local_game(
 }
 
 #[tauri::command]
+pub async fn stop_seeding_local_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<(), String> {
+    let maybe_updated = state.local_host.stop_seeding_local_game(&game_id)?;
+    if let Some(shared) = maybe_updated {
+        if let Some(node) = state.iroh.lock().await.clone() {
+            node.unregister_shared_game(&shared.game_id, &shared.version)
+                .await;
+        }
+        if let Some(engine) = state.engine.lock().await.clone() {
+            let _ = engine.remove(&shared.infohash, false).await;
+        }
+        let seed_ids: Vec<String> = {
+            let guard = state.downloads.read().await;
+            guard
+                .values()
+                .filter(|d| d.record.game_id == shared.game_id && d.record.state == "seeding")
+                .map(|d| d.record.download_id.clone())
+                .collect()
+        };
+        if !seed_ids.is_empty() {
+            let mut guard = state.downloads.write().await;
+            for dl_id in seed_ids {
+                guard.remove(&dl_id);
+                let _ = state.store.remove_download(&dl_id);
+            }
+        }
+    }
+
+    let dl_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", dl_views);
+
+    if let Some(dht) = state.ensure_dht_client()
+        && let Some(source_id) = state.local_host.read_existing_source_id()
+    {
+        let peers_for_dht: Vec<String> = state
+            .store
+            .list_swarm_peers_for_source(&source_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.peer_node_id)
+            .collect();
+        let source_dir = state.local_host.source_dir().to_path_buf();
+        let keys_dir = state.local_host.keys_dir().to_path_buf();
+        let self_iroh = state.local_host.iroh_node_id();
+        drop(tokio::task::spawn_blocking(move || {
+            let temp_host =
+                crate::local_host::LocalHost::from_dirs(source_dir, keys_dir, self_iroh);
+            let _ = temp_host.publish_dht_swarm_pointer(&dht, peers_for_dht);
+        }));
+    }
+    Ok(())
+}
+
+fn enrich_share_info_with_swarm(state: &AppState, mut info: ShareInfo) -> ShareInfo {
+    if let Some(origin) = state.local_host.iroh_node_id() {
+        let root_pk = state.local_host.root_public_key_hex();
+        let peers: Vec<String> = if info.source_id.is_empty() {
+            Vec::new()
+        } else {
+            state
+                .store
+                .list_swarm_peers_for_source(&info.source_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.peer_node_id)
+                .collect()
+        };
+        let sid = if info.source_id.is_empty() {
+            None
+        } else {
+            Some(info.source_id.as_str())
+        };
+        info.swarm_share_code = opendepot_p2p::IrohNode::format_swarm_share_code(
+            &origin,
+            root_pk.as_deref(),
+            &peers,
+            sid,
+        );
+    }
+    info
+}
+
+#[tauri::command]
 pub async fn get_share_info(state: State<'_, AppState>) -> Result<ShareInfo, String> {
-    Ok(state.local_host.share_info())
+    let info = state.local_host.share_info();
+    Ok(enrich_share_info_with_swarm(&state, info))
 }
 
 #[tauri::command]
@@ -518,7 +642,8 @@ pub async fn start_local_sharing(
     let p2p_port = engine.listen_port().unwrap_or(0);
     let _ = state.local_host.ensure_source_ready(p2p_port).await?;
     let _ = state.resume_local_sharing(&app).await;
-    Ok(state.local_host.share_info())
+    let info = state.local_host.share_info();
+    Ok(enrich_share_info_with_swarm(&state, info))
 }
 
 #[tauri::command]

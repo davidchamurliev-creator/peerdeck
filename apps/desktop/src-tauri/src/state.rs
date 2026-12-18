@@ -22,6 +22,7 @@ use opendepot_spec::{
 };
 use opendepot_store::{
     DownloadRecord, InstalledGameRecord, LibraryFolderRecord, SourceSyncState, Store, StoredSource,
+    SwarmPeerRecord,
 };
 use opendepot_trust::{
     canonical_json_bytes, evaluate_manifest, sha256_bytes, verify_catalog, verify_revocations,
@@ -38,6 +39,11 @@ use crate::local_host::LocalHost;
 use crate::models::{
     AppSettings, CatalogEntryView, DownloadView, InstalledGameView, LibraryFolderView, SourceView,
     SyncResult,
+};
+use crate::swarm::{
+    CHANNEL_SWARM, SwarmRpcRequest, announce_to_peers, collect_social_peer_ids,
+    fetch_replicated_catalog_from_peer, make_swarm_channel_handler, persist_replicated_bundle,
+    query_swarm_peers_from_peer, replicated_sources_root, restore_replicated_bundles_from_disk,
 };
 
 const SETTINGS_KEY: &str = "app_settings";
@@ -243,6 +249,21 @@ impl AppState {
         node.register_channel_handler(CHANNEL_SAVES.to_string(), saves_handler)
             .await;
 
+        let swarm_handler = make_swarm_channel_handler(
+            Arc::clone(&self.store),
+            node.clone(),
+            self.local_host.source_dir().to_path_buf(),
+            self.local_host.keys_dir().to_path_buf(),
+            self.ensure_dht_client(),
+            node_id.clone(),
+        );
+        node.register_channel_handler(CHANNEL_SWARM.to_string(), swarm_handler)
+            .await;
+
+        for (sid, origin, dir) in restore_replicated_bundles_from_disk(&self.catalog_cache_dir) {
+            node.register_replicated_source(sid, origin, dir).await;
+        }
+
         info!(node_id = %node_id, "Internet P2P iroh node online");
         *guard = Some(node.clone());
         Ok(node)
@@ -317,98 +338,185 @@ impl AppState {
         };
 
         let local_games = self.local_host.load_local_games()?;
-        if local_games.is_empty() {
-            if let Ok(views) = self.build_source_views() {
-                emit_if_window_exists(app, "sources-updated", views);
-            }
-            return Ok(());
-        }
-
-        let engine = self.ensure_engine().await?;
-        let p2p_port = engine.listen_port().unwrap_or(0);
-        let (_, source, _) = self.local_host.ensure_source_ready(p2p_port).await?;
-
-        if let Some(ref node) = iroh_node {
-            node.set_catalog_source_dir(self.local_host.source_dir().to_path_buf())
-                .await;
-        }
-
-        if let Ok(bundle) = self.local_host.load_local_bundle()
-            && let Err(err) = self.verify_and_ingest_bundle(bundle, None)
-        {
-            warn!(error = %err, "failed to refresh local source in store on startup");
-        }
-
+        let stopped_local_games: HashSet<(String, String)> = local_games
+            .iter()
+            .filter(|g| !g.local_seeding)
+            .map(|g| (g.game_id.clone(), g.version.clone()))
+            .collect();
         let mut resumed = 0usize;
-        for game in local_games {
-            let folder = PathBuf::from(&game.folder_path);
-            let torrent_path = self.local_host.torrent_path(&game.torrent_rel_path);
-            if !folder.is_dir() {
-                warn!(
-                    game_id = %game.game_id,
-                    folder = %game.folder_path,
-                    "skipping missing local shared game on startup"
-                );
-                continue;
-            }
+        if !local_games.is_empty() {
+            let engine = self.ensure_engine().await?;
+            let p2p_port = engine.listen_port().unwrap_or(0);
+            let (_, source, _) = self.local_host.ensure_source_ready(p2p_port).await?;
 
             if let Some(ref node) = iroh_node {
-                node.register_shared_game(game.game_id.clone(), game.version.clone(), folder.clone())
+                node.set_catalog_source_dir(self.local_host.source_dir().to_path_buf())
                     .await;
             }
 
-            if !torrent_path.is_file() {
-                resumed += 1;
-                continue;
-            }
-            let Ok(torrent_bytes) = fs::read(&torrent_path) else {
-                continue;
-            };
-            match engine
-                .add_torrent_bytes(torrent_bytes, folder, Vec::new(), true)
-                .await
+            if let Ok(bundle) = self.local_host.load_local_bundle()
+                && let Err(err) = self.verify_and_ingest_bundle(bundle, None)
             {
-                Ok(progress) => {
-                    let download_id = format!("seed-{}-{}", game.game_id, game.version);
-                    let record = DownloadRecord {
-                        download_id: download_id.clone(),
-                        source_id: source.payload.source_id.clone(),
-                        game_id: game.game_id.clone(),
-                        title: game.title.clone(),
-                        version: game.version.clone(),
-                        platform: game.platform.clone(),
-                        infohash: progress.infohash,
-                        state: "seeding".to_string(),
-                        progress_percent: 100.0,
-                        downloaded_bytes: game.total_size_bytes,
-                        total_bytes: game.total_size_bytes,
-                        install_path: game.folder_path.clone(),
-                        error_message: None,
-                        updated_at: Utc::now(),
-                    };
-                    let _ = self.store.upsert_download(&record);
-                    let mut guard = self.downloads.write().await;
-                    guard.insert(
-                        download_id,
-                        TrackedDownload {
-                            record,
-                            download_speed_bps: progress.download_speed_bps,
-                            upload_speed_bps: progress.upload_speed_bps,
-                            peers: progress.peers,
-                            connection_type: Some("lan_direct".to_string()),
-                            target_folder_id: None,
-                        },
+                warn!(error = %err, "failed to refresh local source in store on startup");
+            }
+
+            for game in local_games {
+                if !game.local_seeding {
+                    continue;
+                }
+                let folder = PathBuf::from(&game.folder_path);
+                let torrent_path = self.local_host.torrent_path(&game.torrent_rel_path);
+                if !folder.is_dir() {
+                    warn!(
+                        game_id = %game.game_id,
+                        folder = %game.folder_path,
+                        "local game folder missing on disk; keeping catalog entry for swarm peers"
                     );
+                    continue;
+                }
+
+                if let Some(ref node) = iroh_node {
+                    node.register_shared_game(
+                        game.game_id.clone(),
+                        game.version.clone(),
+                        folder.clone(),
+                    )
+                    .await;
+                }
+
+                if !torrent_path.is_file() {
+                    resumed += 1;
+                    continue;
+                }
+                let Ok(torrent_bytes) = fs::read(&torrent_path) else {
+                    continue;
+                };
+                match engine
+                    .add_torrent_bytes(torrent_bytes, folder, Vec::new(), true)
+                    .await
+                {
+                    Ok(progress) => {
+                        let download_id = format!("seed-{}-{}", game.game_id, game.version);
+                        let record = DownloadRecord {
+                            download_id: download_id.clone(),
+                            source_id: source.payload.source_id.clone(),
+                            game_id: game.game_id.clone(),
+                            title: game.title.clone(),
+                            version: game.version.clone(),
+                            platform: game.platform.clone(),
+                            infohash: progress.infohash,
+                            state: "seeding".to_string(),
+                            progress_percent: 100.0,
+                            downloaded_bytes: game.total_size_bytes,
+                            total_bytes: game.total_size_bytes,
+                            install_path: game.folder_path.clone(),
+                            error_message: None,
+                            updated_at: Utc::now(),
+                        };
+                        let _ = self.store.upsert_download(&record);
+                        let mut guard = self.downloads.write().await;
+                        guard.insert(
+                            download_id,
+                            TrackedDownload {
+                                record,
+                                download_speed_bps: progress.download_speed_bps,
+                                upload_speed_bps: progress.upload_speed_bps,
+                                peers: progress.peers,
+                                connection_type: Some("lan_direct".to_string()),
+                                target_folder_id: None,
+                            },
+                        );
+                        resumed += 1;
+                    }
+                    Err(err) => {
+                        warn!(game_id = %game.game_id, error = %err, "failed to resume local seed");
+                    }
+                }
+            }
+
+            if let Some(dht) = self.ensure_dht_client() {
+                let peers_for_dht: Vec<String> = self
+                    .store
+                    .list_swarm_peers_for_source(&source.payload.source_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| p.peer_node_id)
+                    .collect();
+                let source_dir = self.local_host.source_dir().to_path_buf();
+                let keys_dir = self.local_host.keys_dir().to_path_buf();
+                let self_iroh = self.local_host.iroh_node_id();
+                drop(tokio::task::spawn_blocking(move || {
+                    let temp_host = LocalHost::from_dirs(source_dir, keys_dir, self_iroh);
+                    if let Err(err) = temp_host.publish_dht_swarm_pointer(&dht, peers_for_dht) {
+                        warn!(error = %err, "startup dht swarm pointer publish skipped");
+                    }
+                }));
+            }
+        }
+
+        let seed_after_download = self.settings.read().await.seed_after_download;
+        if seed_after_download && let Some(ref node) = iroh_node {
+            let installed_games = self.store.list_installed_games().unwrap_or_default();
+            let social_peers = collect_social_peer_ids(&self.social_store).await;
+            for game in installed_games {
+                if stopped_local_games.contains(&(game.game_id.clone(), game.version.clone())) {
+                    continue;
+                }
+                let install_dir = PathBuf::from(&game.install_path);
+                if !install_dir.is_dir() {
+                    continue;
+                }
+                let revocations = self.store.get_revocations(&game.source_id).ok().flatten();
+                if find_revocation_reason(
+                    revocations.as_ref(),
+                    &game.game_id,
+                    &game.version,
+                    &game.platform,
+                )
+                .is_some()
+                {
+                    continue;
+                }
+                if !node.has_shared_game(&game.game_id, &game.version).await {
+                    node.register_shared_game(
+                        game.game_id.clone(),
+                        game.version.clone(),
+                        install_dir,
+                    )
+                    .await;
                     resumed += 1;
                 }
-                Err(err) => {
-                    warn!(game_id = %game.game_id, error = %err, "failed to resume local seed");
+                let origin_id = self
+                    .store
+                    .get_source(&game.source_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.document.payload.transports.iroh_node_id);
+                let mut targets = social_peers.clone();
+                if let Some(ref oid) = origin_id {
+                    targets.push(oid.clone());
                 }
+                if let Ok(known) = self.store.list_swarm_peers_for_source(&game.source_id) {
+                    targets.extend(known.into_iter().map(|p| p.peer_node_id));
+                }
+                let req = SwarmRpcRequest::Announce {
+                    source_id: game.source_id.clone(),
+                    origin_node_id: origin_id,
+                    game_id: game.game_id.clone(),
+                    version: game.version.clone(),
+                    has_catalog: true,
+                    has_game: true,
+                };
+                let node_bg = node.clone();
+                let store_bg = Arc::clone(&self.store);
+                tauri::async_runtime::spawn(async move {
+                    announce_to_peers(node_bg, store_bg, targets, req).await;
+                });
             }
         }
 
         if resumed > 0 || iroh_node.is_some() {
-            info!(resumed, "resumed local Internet P2P and LAN sharing");
+            info!(resumed, "resumed local Internet P2P and swarm seeding");
             if let Ok(views) = self.build_source_views() {
                 emit_if_window_exists(app, "sources-updated", views);
             }
@@ -503,6 +611,7 @@ impl AppState {
     ) -> Result<SyncResult, String> {
         let now = Utc::now();
         let source_id = bundle.source.payload.source_id.clone();
+        validate_safe_id_segment(&source_id)?;
         let prev_state = self
             .store
             .get_source_state(&source_id)
@@ -563,13 +672,30 @@ impl AppState {
             manifest
                 .validate_structure()
                 .map_err(|e| format!("invalid manifest {manifest_path}: {e}"))?;
+            if manifest.payload.source_id != source_id {
+                return Err(format!(
+                    "manifest {manifest_path} source_id mismatch: expected {source_id}"
+                ));
+            }
             validate_safe_id_segment(&manifest.payload.game_id)?;
-            if let Some(expected_hash) = expected_hashes.get(manifest_path.as_str()) {
-                let raw_canonical = canonical_json_bytes(manifest).map_err(|e| e.to_string())?;
-                let actual_canonical = sha256_bytes(&raw_canonical);
-                let raw_pretty = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
-                let actual_compact = sha256_bytes(&raw_pretty);
-                let _ = (expected_hash, actual_canonical, actual_compact);
+            validate_safe_id_segment(&manifest.payload.version)?;
+            let expected_hash = expected_hashes
+                .get(manifest_path.as_str())
+                .ok_or_else(|| format!("unexpected manifest not in catalog: {manifest_path}"))?;
+            let raw_canonical = canonical_json_bytes(manifest).map_err(|e| e.to_string())?;
+            let actual_canonical = sha256_bytes(&raw_canonical);
+            let raw_compact = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
+            let actual_compact = sha256_bytes(&raw_compact);
+            let raw_pretty = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
+            let actual_pretty = sha256_bytes(&raw_pretty);
+            let expected_clean = expected_hash.trim().to_ascii_lowercase();
+            if expected_clean != actual_canonical
+                && expected_clean != actual_compact
+                && expected_clean != actual_pretty
+            {
+                return Err(format!(
+                    "manifest hash mismatch for {manifest_path}: expected {expected_clean}"
+                ));
             }
         }
 
@@ -623,6 +749,23 @@ impl AppState {
             .update_source_state(&source_id, &next_state)
             .map_err(|e| e.to_string())?;
 
+        if let Err(err) = persist_replicated_bundle(&self.catalog_cache_dir, &bundle) {
+            warn!(source_id = %source_id, error = %err, "failed to cache replicated source bundle");
+        }
+        if let Some(ref origin_id) = bundle.source.payload.transports.iroh_node_id
+            && let Ok(clean_origin) = IrohNode::parse_node_id(origin_id)
+        {
+            let _ = self.store.upsert_swarm_peer(&SwarmPeerRecord {
+                source_id: source_id.clone(),
+                game_id: "*".to_string(),
+                version: "*".to_string(),
+                peer_node_id: clean_origin,
+                has_catalog: true,
+                has_game: false,
+                last_seen_at: now,
+            });
+        }
+
         let entry_count = bundle.catalog.payload.entries.len();
         let message = format!(
             "Synced sequence {} ({} entries) via {}",
@@ -640,19 +783,298 @@ impl AppState {
         })
     }
 
+    pub async fn register_replicated_source_if_ready(
+        &self,
+        source_id: &str,
+        origin_node_id: Option<String>,
+    ) {
+        if validate_safe_id_segment(source_id).is_err() {
+            return;
+        }
+        let dir = replicated_sources_root(&self.catalog_cache_dir).join(source_id);
+        if !dir.join("source.json").is_file() {
+            return;
+        }
+        if let Some(node) = self.iroh.lock().await.clone() {
+            node.register_replicated_source(source_id.to_string(), origin_node_id, dir)
+                .await;
+        }
+    }
+
+    pub async fn query_dht_swarm_peers(
+        &self,
+        public_key: &str,
+        salt: &str,
+    ) -> Vec<String> {
+        let Some(dht) = self.ensure_dht_client() else {
+            return Vec::new();
+        };
+        let pk = normalize_dht_public_key(public_key);
+        let salt_owned = salt.to_string();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || dht.fetch_catalog_pointer(&pk, &salt_owned)),
+        )
+        .await;
+        match res {
+            Ok(Ok(Ok(Some(pointer)))) => pointer.peers,
+            _ => Vec::new(),
+        }
+    }
+
+    pub async fn fetch_catalog_with_swarm_fallback(
+        &self,
+        primary_node_id: Option<&str>,
+        source_id: Option<&str>,
+        dht_public_key: Option<&str>,
+        pinned_root_pubkeys: Option<&[String]>,
+        bootstrap_peers: &[String],
+    ) -> Result<(FetchedSourceBundle, Option<String>), String> {
+        let iroh_node = self.ensure_iroh_node().await?;
+        let self_id = iroh_node.node_id();
+
+        let mut primary_err: Option<String> = None;
+        if let Some(primary) = primary_node_id
+            && primary != self_id
+        {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                iroh_node.fetch_catalog_bundle(primary),
+            )
+            .await
+            {
+                Ok(Ok(bundle)) => return Ok((bundle, Some(primary.to_string()))),
+                Ok(Err(err)) => {
+                    primary_err = Some(err.to_string());
+                }
+                Err(_) => {
+                    primary_err = Some("primary host timed out".to_string());
+                }
+            }
+        }
+
+        let mut fallback_peers = Vec::new();
+        fallback_peers.extend(bootstrap_peers.iter().cloned());
+
+        if let Some(pk) = dht_public_key {
+            let dht_peers = self
+                .query_dht_swarm_peers(pk, opendepot_spec::DEFAULT_DHT_SALT)
+                .await;
+            fallback_peers.extend(dht_peers);
+        }
+
+        if let Some(sid) = source_id
+            && let Ok(known) = self.store.list_swarm_peers_for_source(sid)
+        {
+            fallback_peers.extend(known.into_iter().map(|p| p.peer_node_id));
+        }
+
+        fallback_peers.extend(collect_social_peer_ids(&self.social_store).await);
+
+        let mut seen = HashSet::new();
+        if let Some(primary) = primary_node_id {
+            seen.insert(primary.to_string());
+        }
+        seen.insert(self_id);
+
+        let mut candidates = Vec::new();
+        for peer in fallback_peers {
+            let Ok(clean) = IrohNode::parse_node_id(&peer) else {
+                continue;
+            };
+            if !seen.insert(clean.clone()) {
+                continue;
+            }
+            candidates.push(clean);
+            if candidates.len() >= 8 {
+                break;
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        for clean in candidates {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match fetch_replicated_catalog_from_peer(
+                &iroh_node,
+                &clean,
+                source_id.map(str::to_string),
+                primary_node_id.map(str::to_string),
+            )
+            .await
+            {
+                Ok(bundle) => {
+                    if let Some(expected_sid) = source_id
+                        && bundle.source.payload.source_id != expected_sid
+                    {
+                        warn!(peer = %clean, "swarm fallback peer returned mismatched source_id");
+                        continue;
+                    }
+                    let existing_stored = self
+                        .store
+                        .get_source(&bundle.source.payload.source_id)
+                        .ok()
+                        .flatten();
+                    let effective_pins: Option<Vec<String>> = match pinned_root_pubkeys {
+                        Some(explicit) => Some(explicit.to_vec()),
+                        None => existing_stored.as_ref().map(|stored| {
+                            stored
+                                .document
+                                .payload
+                                .root_keys
+                                .iter()
+                                .map(|k| k.public_key.clone())
+                                .collect()
+                        }),
+                    };
+                    let Some(pins) = effective_pins else {
+                        warn!(
+                            peer = %clean,
+                            "skipping unpinned replicated catalog from third-party swarm peer"
+                        );
+                        continue;
+                    };
+                    if let Err(err) = verify_source(&bundle.source, Some(&pins), None, Utc::now()) {
+                        warn!(peer = %clean, error = %err, "swarm fallback peer failed source signature check");
+                        continue;
+                    }
+                    info!(peer = %clean, "fetched verified signed catalog from swarm peer");
+                    return Ok((bundle, Some(clean)));
+                }
+                Err(err) => {
+                    warn!(peer = %clean, error = %err, "swarm catalog fallback peer skipped");
+                }
+            }
+        }
+
+        Err(primary_err.unwrap_or_else(|| {
+            "host is offline and no verified swarm peers with this catalog were reachable"
+                .to_string()
+        }))
+    }
+
+    pub async fn collect_swarm_peers_for_game(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        version: &str,
+        origin_node_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut candidates = Vec::new();
+        if let Some(origin) = origin_node_id {
+            candidates.push(origin.to_string());
+        }
+
+        if let Some(node) = self.iroh.lock().await.clone()
+            && let Some(origin) = origin_node_id
+            && origin != node.node_id()
+        {
+            let queried = query_swarm_peers_from_peer(
+                &node,
+                origin,
+                SwarmRpcRequest::QueryPeers {
+                    source_id: source_id.to_string(),
+                    origin_node_id: Some(origin.to_string()),
+                    game_id: Some(game_id.to_string()),
+                    version: Some(version.to_string()),
+                },
+            )
+            .await;
+            for p in &queried {
+                let _ = self.store.upsert_swarm_peer(&SwarmPeerRecord {
+                    source_id: source_id.to_string(),
+                    game_id: game_id.to_string(),
+                    version: version.to_string(),
+                    peer_node_id: p.clone(),
+                    has_catalog: true,
+                    has_game: true,
+                    last_seen_at: Utc::now(),
+                });
+            }
+            candidates.extend(queried);
+        }
+
+        if let Ok(game_peers) = self
+            .store
+            .list_swarm_peers_for_game(source_id, game_id, version)
+        {
+            candidates.extend(game_peers.into_iter().map(|p| p.peer_node_id));
+        }
+
+        if let Ok(Some(stored)) = self.store.get_source(source_id)
+            && let Some(ref dht_cfg) = stored.document.payload.transports.dht_bep44
+        {
+            let dht_peers = self
+                .query_dht_swarm_peers(&dht_cfg.public_key, &dht_cfg.salt)
+                .await;
+            candidates.extend(dht_peers);
+        }
+
+        if let Ok(src_peers) = self.store.list_swarm_peers_for_source(source_id) {
+            candidates.extend(src_peers.into_iter().map(|p| p.peer_node_id));
+        }
+
+        candidates.extend(collect_social_peer_ids(&self.social_store).await);
+
+        let self_id = self.local_host.iroh_node_id().unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for peer in candidates {
+            let Ok(clean) = IrohNode::parse_node_id(&peer) else {
+                continue;
+            };
+            if clean == self_id || !seen.insert(clean.clone()) {
+                continue;
+            }
+            unique.push(clean);
+            if unique.len() >= 24 {
+                break;
+            }
+        }
+        unique
+    }
+
     pub async fn sync_stored_source(&self, stored: &StoredSource) -> Result<SyncResult, String> {
         let transports = &stored.document.payload.transports;
         let prefer_iroh_only = is_iroh_transport_label(stored.sync_state.transport_used.as_deref());
+        let pinned_keys: Vec<String> = stored
+            .document
+            .payload
+            .root_keys
+            .iter()
+            .map(|k| k.public_key.clone())
+            .collect();
+        let dht_pk = transports
+            .dht_bep44
+            .as_ref()
+            .map(|d| d.public_key.as_str())
+            .or_else(|| pinned_keys.first().map(String::as_str));
 
         if let Some(ref node_id) = transports.iroh_node_id
             && (prefer_iroh_only || transports.https_mirrors.is_empty())
         {
-            let iroh_node = self.ensure_iroh_node().await?;
-            let bundle = iroh_node
-                .fetch_catalog_bundle(node_id)
+            let (bundle, _) = self
+                .fetch_catalog_with_swarm_fallback(
+                    Some(node_id.as_str()),
+                    Some(&stored.source_id),
+                    dht_pk,
+                    Some(&pinned_keys),
+                    &[],
+                )
                 .await
                 .map_err(|e| format!("failed to sync {} over Internet P2P: {e}", stored.name))?;
-            return self.verify_and_ingest_bundle(bundle, None);
+            if bundle.source.payload.source_id != stored.source_id {
+                return Err(format!(
+                    "source_id mismatch while syncing {}: got {}",
+                    stored.source_id, bundle.source.payload.source_id
+                ));
+            }
+            let origin = bundle.source.payload.transports.iroh_node_id.clone();
+            let res = self.verify_and_ingest_bundle(bundle, Some(&pinned_keys))?;
+            self.register_replicated_source_if_ready(&res.source_id, origin)
+                .await;
+            return Ok(res);
         }
 
         let prefer_dht = self.settings.read().await.prefer_dht_fallback
@@ -680,8 +1102,16 @@ impl AppState {
             Ok(b) => b,
             Err(hybrid_err) => {
                 if let Some(ref node_id) = transports.iroh_node_id {
-                    let iroh_node = self.ensure_iroh_node().await?;
-                    iroh_node.fetch_catalog_bundle(node_id).await.map_err(|e| {
+                    self.fetch_catalog_with_swarm_fallback(
+                        Some(node_id.as_str()),
+                        Some(&stored.source_id),
+                        dht_pk,
+                        Some(&pinned_keys),
+                        &[],
+                    )
+                    .await
+                    .map(|(b, _)| b)
+                    .map_err(|e| {
                         format!(
                             "failed to sync {}: https/dht ({hybrid_err}), Internet P2P ({e})",
                             stored.name
@@ -693,7 +1123,17 @@ impl AppState {
             }
         };
 
-        self.verify_and_ingest_bundle(bundle, None)
+        if bundle.source.payload.source_id != stored.source_id {
+            return Err(format!(
+                "source_id mismatch while syncing {}: got {}",
+                stored.source_id, bundle.source.payload.source_id
+            ));
+        }
+        let origin = bundle.source.payload.transports.iroh_node_id.clone();
+        let res = self.verify_and_ingest_bundle(bundle, Some(&pinned_keys))?;
+        self.register_replicated_source_if_ready(&res.source_id, origin)
+            .await;
+        Ok(res)
     }
 
     pub async fn sync_all_stored_sources(&self) -> Result<Vec<SyncResult>, String> {
