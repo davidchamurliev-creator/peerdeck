@@ -1,12 +1,17 @@
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read, Write};
+#[cfg(any(target_os = "windows", test))]
+use std::io::{Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use opendepot_p2p::ContentEngine;
 use opendepot_spec::{
     DistributionInfo, ExternalIds, GameMetadata, LaunchConfig, ManifestDocument, ManifestPayload,
@@ -18,17 +23,27 @@ use opendepot_store::{
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::redirect::Policy;
+use tar::{Archive as TarArchive, EntryType};
 use tauri::{AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
 use tracing::{error, info, warn};
 use walkdir::WalkDir;
 use zip::ZipArchive;
+use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::metadata::{SafePublicDnsResolver, is_disallowed_ip, validate_artwork_url};
 use crate::state::{AppState, emit_if_window_exists};
 
-const MAX_ZIP_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-const MAX_ZIP_FILES: usize = 100_000;
+const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_FILES: usize = 100_000;
+const EXTRACT_STAGING_DIR_NAME: &str = ".peerdeck-extract";
+const EXTERNAL_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+#[cfg(any(target_os = "windows", test))]
+const SILENT_PROBE_HEAD_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "windows", test))]
+const SILENT_PROBE_TAIL_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const USER_AGENT: &str = "PeerDeck/0.1";
 
 const HELPER_EXE_BLACKLIST: &[&str] = &[
@@ -153,6 +168,8 @@ fn is_candidate_executable_file(path: &Path) -> bool {
                 | "7z"
                 | "tar"
                 | "gz"
+                | "tgz"
+                | "zst"
                 | "iso"
                 | "bin"
                 | "pak"
@@ -212,7 +229,7 @@ pub fn detect_best_game_executable(dir: &Path, title_hint: &str) -> DetectedExec
     let mut installer_candidates: Vec<(usize, u64, String)> = Vec::new();
 
     for entry in WalkDir::new(dir)
-        .max_depth(4)
+        .max_depth(6)
         .follow_links(false)
         .into_iter()
         .flatten()
@@ -228,6 +245,13 @@ pub fn detect_best_game_executable(dir: &Path, title_hint: &str) -> DetectedExec
         let Ok(rel) = path.strip_prefix(dir) else {
             continue;
         };
+        if rel.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(EXTRACT_STAGING_DIR_NAME))
+        }) {
+            continue;
+        }
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if validate_safe_relative_path(&rel_str).is_err() {
             continue;
@@ -269,7 +293,7 @@ pub fn detect_best_game_executable(dir: &Path, title_hint: &str) -> DetectedExec
         let overlap = title_tokens.intersection(&stem_tokens).count() as i64;
         score += overlap * 40;
 
-        score += (5usize.saturating_sub(depth.min(5)) as i64) * 15;
+        score += (6usize.saturating_sub(depth.min(6)) as i64) * 15;
 
         let size_mb = (size_bytes / (1024 * 1024)).min(50) as i64;
         score += size_mb * 2;
@@ -350,6 +374,9 @@ pub fn extract_zip_archives_in_dir(dir: &Path) -> Result<usize, String> {
         {
             continue;
         }
+        if is_inside_staging_dir(dir, entry.path()) {
+            continue;
+        }
         if entry
             .path()
             .extension()
@@ -363,6 +390,7 @@ pub fn extract_zip_archives_in_dir(dir: &Path) -> Result<usize, String> {
     if zip_paths.is_empty() {
         return Ok(0);
     }
+    zip_paths.sort();
 
     let canonical_root = fs::canonicalize(dir)
         .map_err(|e| format!("failed to resolve install directory {}: {e}", dir.display()))?;
@@ -450,9 +478,9 @@ fn extract_single_zip_archive(
         }
 
         *total_files += 1;
-        if *total_files > MAX_ZIP_FILES {
+        if *total_files > MAX_ARCHIVE_FILES {
             return Err(format!(
-                "zip archive exceeds maximum file count of {MAX_ZIP_FILES}"
+                "zip archive exceeds maximum file count of {MAX_ARCHIVE_FILES}"
             ));
         }
 
@@ -490,11 +518,11 @@ fn extract_single_zip_archive(
                 break;
             }
             *total_bytes = total_bytes.saturating_add(n as u64);
-            if *total_bytes > MAX_ZIP_EXTRACTED_BYTES {
+            if *total_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
                 drop(out);
                 let _ = fs::remove_file(&dest_path);
                 return Err(format!(
-                    "zip extraction exceeded maximum allowed size of {MAX_ZIP_EXTRACTED_BYTES} bytes"
+                    "zip extraction exceeded maximum allowed size of {MAX_ARCHIVE_EXTRACTED_BYTES} bytes"
                 ));
             }
             out.write_all(&buf[..n])
@@ -521,7 +549,7 @@ fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<(), String> {
             && meta.file_type().is_symlink()
         {
             return Err(format!(
-                "zip extraction target contains symlink component: {}",
+                "archive extraction target contains symlink component: {}",
                 current.display()
             ));
         }
@@ -529,13 +557,1141 @@ fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn working_dir_for_executable(executable_rel: &str) -> String {
-    Path::new(executable_rel)
-        .parent()
-        .and_then(|p| p.to_str())
-        .map(|s| s.replace('\\', "/"))
-        .filter(|s| !s.is_empty() && validate_safe_relative_path(s).is_ok())
-        .unwrap_or_else(|| ".".to_string())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TarCompression {
+    Gzip,
+    Zstd,
+}
+
+fn classify_tar_archive(path: &Path) -> Option<TarCompression> {
+    let lower = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some(TarCompression::Gzip)
+    } else if lower.ends_with(".tar.zst") {
+        Some(TarCompression::Zstd)
+    } else {
+        None
+    }
+}
+
+pub fn extract_tar_archives_in_dir(dir: &Path) -> Result<usize, String> {
+    if !dir.is_dir() {
+        return Err(format!("install directory does not exist: {}", dir.display()));
+    }
+
+    let existing = detect_best_game_executable(dir, "");
+    if existing.relative_path.is_some() && !existing.is_installer {
+        return Ok(0);
+    }
+
+    let mut tar_paths: Vec<(PathBuf, TarCompression)> = Vec::new();
+    for entry in WalkDir::new(dir)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.path_is_symlink() || entry.file_type().is_symlink() || !entry.file_type().is_file()
+        {
+            continue;
+        }
+        if is_inside_staging_dir(dir, entry.path()) {
+            continue;
+        }
+        if let Some(kind) = classify_tar_archive(entry.path()) {
+            tar_paths.push((entry.path().to_path_buf(), kind));
+        }
+    }
+
+    if tar_paths.is_empty() {
+        return Ok(0);
+    }
+    tar_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let canonical_root = fs::canonicalize(dir)
+        .map_err(|e| format!("failed to resolve install directory {}: {e}", dir.display()))?;
+
+    let mut extracted_archives = 0usize;
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+
+    for (tar_path, compression) in tar_paths {
+        extract_single_tar_archive(
+            &tar_path,
+            compression,
+            &canonical_root,
+            &mut total_bytes,
+            &mut total_files,
+        )?;
+        fs::remove_file(&tar_path).map_err(|e| {
+            format!(
+                "failed to remove extracted tar archive {}: {e}",
+                tar_path.display()
+            )
+        })?;
+        extracted_archives += 1;
+    }
+
+    Ok(extracted_archives)
+}
+
+fn extract_single_tar_archive(
+    tar_path: &Path,
+    compression: TarCompression,
+    canonical_root: &Path,
+    total_bytes: &mut u64,
+    total_files: &mut usize,
+) -> Result<(), String> {
+    let file = File::open(tar_path)
+        .map_err(|e| format!("failed to open tar archive {}: {e}", tar_path.display()))?;
+    let reader = BufReader::new(file);
+
+    match compression {
+        TarCompression::Gzip => {
+            let decoder = GzDecoder::new(reader);
+            let mut archive = TarArchive::new(decoder);
+            extract_tar_entries(&mut archive, canonical_root, total_bytes, total_files)
+        }
+        TarCompression::Zstd => {
+            let decoder = ZstdDecoder::new(reader)
+                .map_err(|e| format!("invalid zstd archive {}: {e}", tar_path.display()))?;
+            let mut archive = TarArchive::new(decoder);
+            extract_tar_entries(&mut archive, canonical_root, total_bytes, total_files)
+        }
+    }
+}
+
+fn extract_tar_entries<R: Read>(
+    archive: &mut TarArchive<R>,
+    canonical_root: &Path,
+    total_bytes: &mut u64,
+    total_files: &mut usize,
+) -> Result<(), String> {
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed reading tar archive entries: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("failed reading tar entry: {e}"))?;
+        let entry_type = entry.header().entry_type();
+
+        if entry_type.is_pax_global_extensions() || entry_type.is_pax_local_extensions() {
+            continue;
+        }
+
+        if entry_type.is_symlink()
+            || entry_type.is_hard_link()
+            || entry_type.is_character_special()
+            || entry_type.is_block_special()
+            || entry_type.is_fifo()
+            || !matches!(
+                entry_type,
+                EntryType::Regular | EntryType::Continuous | EntryType::Directory
+            )
+        {
+            return Err(format!(
+                "unsafe tar entry type rejected: {entry_type:?}"
+            ));
+        }
+
+        let raw_bytes = entry.path_bytes();
+        let raw_name = String::from_utf8_lossy(&raw_bytes).into_owned();
+        if raw_name.is_empty()
+            || raw_name.starts_with('/')
+            || raw_name.starts_with('\\')
+            || raw_name.contains('\0')
+            || raw_name.contains(':')
+        {
+            return Err(format!("unsafe tar entry path rejected: {raw_name}"));
+        }
+
+        let replaced = raw_name.replace('\\', "/");
+        if replaced.split('/').any(|seg| seg == "..") {
+            return Err(format!("unsafe tar entry traversal rejected: {raw_name}"));
+        }
+
+        let mut cleaned = replaced.as_str();
+        while let Some(rest) = cleaned.strip_prefix("./") {
+            cleaned = rest;
+        }
+        cleaned = cleaned.trim_end_matches('/');
+
+        if cleaned.is_empty() || cleaned == "." {
+            if entry_type.is_dir() {
+                continue;
+            }
+            return Err(format!("unsafe tar entry path rejected: {raw_name}"));
+        }
+
+        validate_safe_relative_path(cleaned)
+            .map_err(|e| format!("unsafe tar entry path {raw_name}: {e}"))?;
+
+        let rel_path = Path::new(cleaned);
+        if rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(format!("unsafe tar entry path rejected: {raw_name}"));
+        }
+
+        let dest_path = canonical_root.join(rel_path);
+        ensure_no_symlink_components(canonical_root, rel_path)?;
+
+        if entry_type.is_dir() {
+            fs::create_dir_all(&dest_path).map_err(|e| {
+                format!(
+                    "failed to create directory {}: {e}",
+                    dest_path.display()
+                )
+            })?;
+            continue;
+        }
+
+        *total_files += 1;
+        if *total_files > MAX_ARCHIVE_FILES {
+            return Err(format!(
+                "tar archive exceeds maximum file count of {MAX_ARCHIVE_FILES}"
+            ));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create parent directory {}: {e}", parent.display())
+            })?;
+            let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+                format!("failed to resolve parent directory {}: {e}", parent.display())
+            })?;
+            if !canonical_parent.starts_with(canonical_root) {
+                return Err(format!(
+                    "tar entry escapes target directory: {raw_name}"
+                ));
+            }
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&dest_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "refusing to overwrite symlink destination: {}",
+                dest_path.display()
+            ));
+        }
+
+        let mut out = File::create(&dest_path)
+            .map_err(|e| format!("failed to create extracted file {}: {e}", dest_path.display()))?;
+
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| format!("failed reading tar entry {raw_name}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            *total_bytes = total_bytes.saturating_add(n as u64);
+            if *total_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
+                drop(out);
+                let _ = fs::remove_file(&dest_path);
+                return Err(format!(
+                    "tar extraction exceeded maximum allowed size of {MAX_ARCHIVE_EXTRACTED_BYTES} bytes"
+                ));
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("failed writing extracted file {}: {e}", dest_path.display()))?;
+        }
+
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode()
+            && (mode & 0o111) != 0
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalArchiveKind {
+    SevenZip,
+    Rar,
+    Iso,
+}
+
+#[derive(Debug, Clone)]
+enum ExternalExtractor {
+    SevenZip(PathBuf),
+    #[cfg(target_os = "windows")]
+    Unrar(PathBuf),
+    #[cfg(not(target_os = "windows"))]
+    Unar(PathBuf),
+    Tar(PathBuf),
+}
+
+pub fn classify_external_archive_entrypoint(path: &Path) -> Option<ExternalArchiveKind> {
+    let lower = path.file_name()?.to_str()?.to_ascii_lowercase();
+
+    if let Some(dot_idx) = lower.rfind(".7z.") {
+        let suffix = &lower[dot_idx + 4..];
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return match suffix.parse::<u32>().ok() {
+                Some(1) => Some(ExternalArchiveKind::SevenZip),
+                _ => None,
+            };
+        }
+    }
+
+    if let Some(without_rar) = lower.strip_suffix(".rar") {
+        if let Some(part_idx) = without_rar.rfind(".part") {
+            let digits = &without_rar[part_idx + 5..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return match digits.parse::<u32>().ok() {
+                    Some(1) => Some(ExternalArchiveKind::Rar),
+                    _ => None,
+                };
+            }
+        }
+        return Some(ExternalArchiveKind::Rar);
+    }
+
+    if lower.ends_with(".7z") {
+        return Some(ExternalArchiveKind::SevenZip);
+    }
+
+    if lower.ends_with(".iso") {
+        return Some(ExternalArchiveKind::Iso);
+    }
+
+    None
+}
+
+pub fn filter_external_archive_entrypoints(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| classify_external_archive_entrypoint(p).is_some())
+        .cloned()
+        .collect();
+    out.sort();
+    out
+}
+
+fn is_inside_staging_dir(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).ok().is_some_and(|rel| {
+        rel.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(EXTRACT_STAGING_DIR_NAME))
+        })
+    })
+}
+
+fn collect_archive_volume_files(entrypoint: &Path) -> Vec<PathBuf> {
+    let mut files = vec![entrypoint.to_path_buf()];
+    let Some(parent) = entrypoint.parent() else {
+        return files;
+    };
+    let Some(lower) = entrypoint
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return files;
+    };
+
+    let Ok(entries) = fs::read_dir(parent) else {
+        return files;
+    };
+
+    if let Some(dot_idx) = lower.rfind(".7z.") {
+        let prefix = &lower[..dot_idx + 4];
+        let suffix = &lower[dot_idx + 4..];
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p == entrypoint || !p.is_file() {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let cand = name.to_ascii_lowercase();
+                    if let Some(rest) = cand.strip_prefix(prefix)
+                        && !rest.is_empty()
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+            return files;
+        }
+    }
+
+    if let Some(without_rar) = lower.strip_suffix(".rar") {
+        if let Some(part_idx) = without_rar.rfind(".part") {
+            let digits = &without_rar[part_idx + 5..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix = &without_rar[..part_idx + 5];
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p == entrypoint || !p.is_file() {
+                        continue;
+                    }
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let cand = name.to_ascii_lowercase();
+                        if let Some(cand_no_rar) = cand.strip_suffix(".rar")
+                            && let Some(cand_digits) = cand_no_rar.strip_prefix(prefix)
+                            && !cand_digits.is_empty()
+                            && cand_digits.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            files.push(p);
+                        }
+                    }
+                }
+                return files;
+            }
+        }
+
+        let old_prefix = format!("{without_rar}.r");
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == entrypoint || !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                let cand = name.to_ascii_lowercase();
+                if let Some(rest) = cand.strip_prefix(&old_prefix)
+                    && rest.len() == 2
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    files.push(p);
+                }
+            }
+        }
+    }
+
+    files
+}
+
+fn find_executable_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn discover_external_extractors(kind: ExternalArchiveKind) -> Vec<ExternalExtractor> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    let seven_zip_candidates = [
+        find_executable_in_path("7z.exe"),
+        Some(PathBuf::from(r"C:\Program Files\7-Zip\7z.exe")),
+        Some(PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe")),
+    ];
+    for candidate in seven_zip_candidates.into_iter().flatten() {
+        if candidate.is_file() && seen.insert(candidate.clone()) {
+            found.push(ExternalExtractor::SevenZip(candidate));
+            break;
+        }
+    }
+
+    if kind == ExternalArchiveKind::Rar {
+        let unrar_candidates = [
+            find_executable_in_path("UnRAR.exe"),
+            Some(PathBuf::from(r"C:\Program Files\WinRAR\UnRAR.exe")),
+            Some(PathBuf::from(r"C:\Program Files (x86)\WinRAR\UnRAR.exe")),
+        ];
+        for candidate in unrar_candidates.into_iter().flatten() {
+            if candidate.is_file() && seen.insert(candidate.clone()) {
+                found.push(ExternalExtractor::Unrar(candidate));
+                break;
+            }
+        }
+    }
+
+    let tar_candidates = [
+        Some(PathBuf::from(r"C:\Windows\System32\tar.exe")),
+        find_executable_in_path("tar.exe"),
+    ];
+    for candidate in tar_candidates.into_iter().flatten() {
+        if candidate.is_file() && seen.insert(candidate.clone()) {
+            found.push(ExternalExtractor::Tar(candidate));
+            break;
+        }
+    }
+
+    found
+}
+
+#[cfg(not(target_os = "windows"))]
+fn discover_external_extractors(_kind: ExternalArchiveKind) -> Vec<ExternalExtractor> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    let seven_zz_candidates = [
+        find_executable_in_path("7zz"),
+        Some(PathBuf::from("/opt/homebrew/bin/7zz")),
+        Some(PathBuf::from("/usr/local/bin/7zz")),
+    ];
+    for candidate in seven_zz_candidates.into_iter().flatten() {
+        if candidate.is_file() && seen.insert(candidate.clone()) {
+            found.push(ExternalExtractor::SevenZip(candidate));
+            break;
+        }
+    }
+
+    let seven_z_candidates = [
+        find_executable_in_path("7z"),
+        Some(PathBuf::from("/opt/homebrew/bin/7z")),
+        Some(PathBuf::from("/usr/local/bin/7z")),
+    ];
+    for candidate in seven_z_candidates.into_iter().flatten() {
+        if candidate.is_file() && seen.insert(candidate.clone()) {
+            found.push(ExternalExtractor::SevenZip(candidate));
+            break;
+        }
+    }
+
+    let unar_candidates = [
+        find_executable_in_path("unar"),
+        Some(PathBuf::from("/opt/homebrew/bin/unar")),
+        Some(PathBuf::from("/usr/local/bin/unar")),
+    ];
+    for candidate in unar_candidates.into_iter().flatten() {
+        if candidate.is_file() && seen.insert(candidate.clone()) {
+            found.push(ExternalExtractor::Unar(candidate));
+            break;
+        }
+    }
+
+    if let Some(candidate) = find_executable_in_path("bsdtar")
+        && seen.insert(candidate.clone())
+    {
+        found.push(ExternalExtractor::Tar(candidate));
+    }
+
+    if let Some(candidate) = find_executable_in_path("tar")
+        && seen.insert(candidate.clone())
+    {
+        found.push(ExternalExtractor::Tar(candidate));
+    }
+
+    found
+}
+
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("helper process timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("failed waiting for helper process: {e}")),
+        }
+    }
+}
+
+fn run_external_extractor(
+    extractor: &ExternalExtractor,
+    archive_path: &Path,
+    staging_dir: &Path,
+) -> Result<(), String> {
+    let mut cmd = match extractor {
+        ExternalExtractor::SevenZip(bin) => {
+            let mut c = Command::new(bin);
+            let mut out_arg = OsString::from("-o");
+            out_arg.push(staging_dir.as_os_str());
+            c.arg("x")
+                .arg("-y")
+                .arg("-aoa")
+                .arg("-bd")
+                .arg("-p")
+                .arg(out_arg)
+                .arg(archive_path);
+            c
+        }
+        #[cfg(target_os = "windows")]
+        ExternalExtractor::Unrar(bin) => {
+            let mut c = Command::new(bin);
+            let mut dest_arg = OsString::from(staging_dir.as_os_str());
+            dest_arg.push(std::path::MAIN_SEPARATOR.to_string());
+            c.arg("x")
+                .arg("-y")
+                .arg("-o+")
+                .arg("-p-")
+                .arg(archive_path)
+                .arg(dest_arg);
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        ExternalExtractor::Unar(bin) => {
+            let mut c = Command::new(bin);
+            c.arg("-f")
+                .arg("-q")
+                .arg("-D")
+                .arg("-o")
+                .arg(staging_dir)
+                .arg(archive_path);
+            c
+        }
+        ExternalExtractor::Tar(bin) => {
+            let mut c = Command::new(bin);
+            c.arg("-xf").arg(archive_path).arg("-C").arg(staging_dir);
+            c
+        }
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn archive extractor: {e}"))?;
+    let status = wait_child_with_timeout(&mut child, EXTERNAL_PROCESS_TIMEOUT)?;
+    if !status.success() {
+        return Err(format!(
+            "archive extractor exited with status {:?}",
+            status.code()
+        ));
+    }
+
+    let has_entries = fs::read_dir(staging_dir)
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false);
+    if !has_entries {
+        return Err("archive extractor completed without extracting any files".to_string());
+    }
+
+    Ok(())
+}
+
+pub fn audit_and_move_extracted_tree(staging_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    let canonical_staging = fs::canonicalize(staging_dir)
+        .map_err(|e| format!("failed to resolve staging directory {}: {e}", staging_dir.display()))?;
+    let canonical_target = fs::canonicalize(target_dir)
+        .map_err(|e| format!("failed to resolve target directory {}: {e}", target_dir.display()))?;
+
+    let mut dirs_to_create: Vec<PathBuf> = Vec::new();
+    let mut files_to_move: Vec<PathBuf> = Vec::new();
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+
+    let audit_result: Result<(), String> = (|| {
+        for entry_res in WalkDir::new(&canonical_staging).follow_links(false) {
+            let entry =
+                entry_res.map_err(|e| format!("failed scanning extracted staging directory: {e}"))?;
+            if entry.depth() == 0 {
+                continue;
+            }
+            let entry_path = entry.path();
+            let sym_meta = fs::symlink_metadata(entry_path).map_err(|e| {
+                format!(
+                    "failed inspecting extracted entry {}: {e}",
+                    entry_path.display()
+                )
+            })?;
+            if entry.path_is_symlink()
+                || entry.file_type().is_symlink()
+                || sym_meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "rejected symlink in extracted archive: {}",
+                    entry_path.display()
+                ));
+            }
+
+            let rel = entry_path.strip_prefix(&canonical_staging).map_err(|_| {
+                format!(
+                    "extracted entry escaped staging root: {}",
+                    entry_path.display()
+                )
+            })?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            validate_safe_relative_path(&rel_str)
+                .map_err(|e| format!("unsafe extracted archive path {rel_str}: {e}"))?;
+            if rel
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(format!("unsafe extracted archive path rejected: {rel_str}"));
+            }
+
+            ensure_no_symlink_components(&canonical_target, rel)?;
+
+            let canonical_entry = fs::canonicalize(entry_path).map_err(|e| {
+                format!(
+                    "failed resolving extracted entry {}: {e}",
+                    entry_path.display()
+                )
+            })?;
+            if !canonical_entry.starts_with(&canonical_staging) {
+                return Err(format!(
+                    "extracted entry resolved outside staging directory: {rel_str}"
+                ));
+            }
+
+            if sym_meta.is_dir() {
+                dirs_to_create.push(rel.to_path_buf());
+            } else if sym_meta.is_file() {
+                total_files += 1;
+                if total_files > MAX_ARCHIVE_FILES {
+                    return Err(format!(
+                        "extracted archive exceeds maximum file count of {MAX_ARCHIVE_FILES}"
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(sym_meta.len());
+                if total_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
+                    return Err(format!(
+                        "extracted archive exceeded maximum allowed size of {MAX_ARCHIVE_EXTRACTED_BYTES} bytes"
+                    ));
+                }
+                files_to_move.push(rel.to_path_buf());
+            } else {
+                return Err(format!(
+                    "rejected special file in extracted archive: {rel_str}"
+                ));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = audit_result {
+        let _ = fs::remove_dir_all(&canonical_staging);
+        return Err(err);
+    }
+
+    for rel_dir in dirs_to_create {
+        let dst = canonical_target.join(&rel_dir);
+        if let Ok(meta) = fs::symlink_metadata(&dst)
+            && meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_dir_all(&canonical_staging);
+            return Err(format!(
+                "refusing to write into symlink directory: {}",
+                dst.display()
+            ));
+        }
+        if let Err(err) = fs::create_dir_all(&dst) {
+            let _ = fs::remove_dir_all(&canonical_staging);
+            return Err(format!("failed creating directory {}: {err}", dst.display()));
+        }
+    }
+
+    for rel_file in files_to_move {
+        let src = canonical_staging.join(&rel_file);
+        let dst = canonical_target.join(&rel_file);
+        if let Some(parent) = dst.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                let _ = fs::remove_dir_all(&canonical_staging);
+                return Err(format!(
+                    "failed creating parent directory {}: {err}",
+                    parent.display()
+                ));
+            }
+            let canonical_parent = match fs::canonicalize(parent) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&canonical_staging);
+                    return Err(format!(
+                        "failed resolving parent directory {}: {err}",
+                        parent.display()
+                    ));
+                }
+            };
+            if !canonical_parent.starts_with(&canonical_target) {
+                let _ = fs::remove_dir_all(&canonical_staging);
+                return Err(format!(
+                    "extracted file destination escaped target directory: {}",
+                    dst.display()
+                ));
+            }
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&canonical_staging);
+                return Err(format!(
+                    "refusing to overwrite symlink destination: {}",
+                    dst.display()
+                ));
+            }
+            if meta.is_file() {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+
+        if fs::rename(&src, &dst).is_err() {
+            if let Err(err) = fs::copy(&src, &dst) {
+                let _ = fs::remove_dir_all(&canonical_staging);
+                return Err(format!(
+                    "failed moving extracted file {} to {}: {err}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+            let _ = fs::remove_file(&src);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&canonical_staging);
+    Ok(())
+}
+
+pub fn extract_external_archives_in_dir(dir: &Path) -> Result<usize, String> {
+    if !dir.is_dir() {
+        return Err(format!("install directory does not exist: {}", dir.display()));
+    }
+
+    let existing = detect_best_game_executable(dir, "");
+    if existing.relative_path.is_some() && !existing.is_installer {
+        return Ok(0);
+    }
+
+    let mut all_files: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(dir)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.path_is_symlink() || entry.file_type().is_symlink() || !entry.file_type().is_file()
+        {
+            continue;
+        }
+        if is_inside_staging_dir(dir, entry.path()) {
+            continue;
+        }
+        all_files.push(entry.path().to_path_buf());
+    }
+
+    let entrypoints = filter_external_archive_entrypoints(&all_files);
+    if entrypoints.is_empty() {
+        return Ok(0);
+    }
+
+    let canonical_root = fs::canonicalize(dir)
+        .map_err(|e| format!("failed to resolve install directory {}: {e}", dir.display()))?;
+    let staging_dir = canonical_root.join(EXTRACT_STAGING_DIR_NAME);
+
+    let mut extracted_archives = 0usize;
+
+    for archive_path in entrypoints {
+        let Some(kind) = classify_external_archive_entrypoint(&archive_path) else {
+            continue;
+        };
+        let extractors = discover_external_extractors(kind);
+        if extractors.is_empty() {
+            if existing.relative_path.is_some() {
+                warn!(
+                    archive = %archive_path.display(),
+                    "skipping external archive because no system extractor is installed"
+                );
+                continue;
+            }
+            return Err(format!(
+                "no supported archive extractor found for {}; install 7-Zip or WinRAR",
+                archive_path.display()
+            ));
+        }
+
+        let mut last_err = String::new();
+        let mut extracted_ok = false;
+        for extractor in &extractors {
+            let _ = fs::remove_dir_all(&staging_dir);
+            fs::create_dir_all(&staging_dir).map_err(|e| {
+                format!(
+                    "failed to create extraction staging directory {}: {e}",
+                    staging_dir.display()
+                )
+            })?;
+            match run_external_extractor(extractor, &archive_path, &staging_dir) {
+                Ok(()) => {
+                    extracted_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                    let _ = fs::remove_dir_all(&staging_dir);
+                }
+            }
+        }
+
+        if !extracted_ok {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if existing.relative_path.is_some() {
+                warn!(
+                    archive = %archive_path.display(),
+                    error = %last_err,
+                    "external archive extraction failed while installer already exists"
+                );
+                continue;
+            }
+            return Err(format!(
+                "failed to extract archive {}: {last_err}",
+                archive_path.display()
+            ));
+        }
+
+        audit_and_move_extracted_tree(&staging_dir, &canonical_root)?;
+
+        for volume_path in collect_archive_volume_files(&archive_path) {
+            if volume_path.is_file() {
+                fs::remove_file(&volume_path).map_err(|e| {
+                    format!(
+                        "failed to remove extracted archive volume {}: {e}",
+                        volume_path.display()
+                    )
+                })?;
+            }
+        }
+
+        extracted_archives += 1;
+    }
+
+    Ok(extracted_archives)
+}
+
+pub fn extract_all_archives_in_dir(dir: &Path, _title_hint: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    total += extract_zip_archives_in_dir(dir)?;
+    total += extract_tar_archives_in_dir(dir)?;
+    total += extract_external_archives_in_dir(dir)?;
+    Ok(total)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilentInstallerKind {
+    InnoSetup,
+    Nsis,
+    Unknown,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_silent_marker_in_slice(slice: &[u8]) -> SilentInstallerKind {
+    if contains_subslice(slice, b"Inno Setup Setup Data")
+        || contains_subslice(slice, b"JR.Inno.Setup")
+        || contains_subslice(slice, b"Inno Setup Messages")
+    {
+        return SilentInstallerKind::InnoSetup;
+    }
+    if contains_subslice(slice, b"NullsoftInst") || contains_subslice(slice, b"Nullsoft.NSIS") {
+        return SilentInstallerKind::Nsis;
+    }
+    SilentInstallerKind::Unknown
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn read_bounded(file: &mut File, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(limit.min(256 * 1024));
+    let mut limited = file.take(limit as u64);
+    limited.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn detect_silent_installer_kind(exe_path: &Path) -> SilentInstallerKind {
+    let Ok(mut file) = File::open(exe_path) else {
+        return SilentInstallerKind::Unknown;
+    };
+    let Ok(meta) = file.metadata() else {
+        return SilentInstallerKind::Unknown;
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return SilentInstallerKind::Unknown;
+    }
+
+    let head_len = file_len.min(SILENT_PROBE_HEAD_BYTES as u64) as usize;
+    let Ok(head) = read_bounded(&mut file, head_len) else {
+        return SilentInstallerKind::Unknown;
+    };
+    let head_kind = detect_silent_marker_in_slice(&head);
+    if head_kind != SilentInstallerKind::Unknown {
+        return head_kind;
+    }
+
+    if file_len > head_len as u64 {
+        let overlap = 64u64;
+        let tail_start = file_len
+            .saturating_sub(SILENT_PROBE_TAIL_BYTES as u64)
+            .max((head_len as u64).saturating_sub(overlap));
+        if file.seek(SeekFrom::Start(tail_start)).is_ok()
+            && let Ok(tail) = read_bounded(&mut file, SILENT_PROBE_TAIL_BYTES + overlap as usize)
+        {
+            return detect_silent_marker_in_slice(&tail);
+        }
+    }
+
+    SilentInstallerKind::Unknown
+}
+
+#[cfg(target_os = "windows")]
+fn maybe_run_silent_repack_installer(
+    install_dir: &Path,
+    rel_exe: &str,
+    title_hint: &str,
+) -> Option<DetectedExecutable> {
+    let full_exe = install_dir.join(rel_exe);
+    if !full_exe.is_file() {
+        return None;
+    }
+    let kind = detect_silent_installer_kind(&full_exe);
+    if !matches!(kind, SilentInstallerKind::InnoSetup | SilentInstallerKind::Nsis) {
+        return None;
+    }
+
+    let target = install_dir.join("installed");
+    if let Err(err) = fs::create_dir_all(&target) {
+        warn!(error = %err, "failed to create silent install target directory");
+        return None;
+    }
+
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(&full_exe);
+    cmd.current_dir(full_exe.parent().unwrap_or(install_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    match kind {
+        SilentInstallerKind::InnoSetup => {
+            let mut dir_arg = OsString::from("/DIR=");
+            dir_arg.push(target.as_os_str());
+            cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
+                .arg(dir_arg);
+        }
+        SilentInstallerKind::Nsis => {
+            cmd.arg("/S");
+            let target_str = target.to_string_lossy();
+            if target_str.contains('"')
+                || target_str.contains('\r')
+                || target_str.contains('\n')
+                || target_str.contains('\0')
+            {
+                return None;
+            }
+            cmd.raw_arg(format!("/D={target_str}"));
+        }
+        SilentInstallerKind::Unknown => return None,
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, exe = %full_exe.display(), "failed to spawn silent installer");
+            return None;
+        }
+    };
+
+    match wait_child_with_timeout(&mut child, EXTERNAL_PROCESS_TIMEOUT) {
+        Ok(status) if status.success() => {
+            let installed_detected = detect_best_game_executable(&target, title_hint);
+            if !installed_detected.is_installer
+                && let Some(inner_rel) = installed_detected.relative_path
+            {
+                let combined = format!("installed/{}", inner_rel.replace('\\', "/"));
+                if validate_safe_relative_path(&combined).is_ok()
+                    && install_dir.join(&combined).is_file()
+                {
+                    info!(
+                        installer = %rel_exe,
+                        executable = %combined,
+                        "silent repack installation completed"
+                    );
+                    return Some(DetectedExecutable {
+                        relative_path: Some(combined),
+                        is_installer: false,
+                    });
+                }
+            }
+            warn!(
+                installer = %rel_exe,
+                "silent installer finished without producing a game executable"
+            );
+            None
+        }
+        Ok(status) => {
+            warn!(
+                installer = %rel_exe,
+                code = ?status.code(),
+                "silent installer exited with non-zero status"
+            );
+            None
+        }
+        Err(err) => {
+            warn!(
+                installer = %rel_exe,
+                error = %err,
+                "silent installer failed or timed out"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn maybe_run_silent_repack_installer(
+    _install_dir: &Path,
+    _rel_exe: &str,
+    _title_hint: &str,
+) -> Option<DetectedExecutable> {
+    None
+}
+
+pub fn compute_working_dir_for_executable(rel_executable: &str) -> String {
+    let normalized = rel_executable.trim().replace('\\', "/");
+    let mut trimmed = normalized.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) => {
+            let clean_parent = parent.trim_end_matches('/');
+            if !clean_parent.is_empty() && validate_safe_relative_path(clean_parent).is_ok() {
+                clean_parent.to_string()
+            } else {
+                ".".to_string()
+            }
+        }
+        None => ".".to_string(),
+    }
 }
 
 fn measure_directory_size(dir: &Path) -> u64 {
@@ -577,8 +1733,15 @@ pub async fn finalize_external_download(
     let prep_dir = install_dir.clone();
 
     let prep_result = tokio::task::spawn_blocking(move || {
-        let extracted = extract_zip_archives_in_dir(&prep_dir)?;
-        let detected = detect_best_game_executable(&prep_dir, &title_hint);
+        let extracted = extract_all_archives_in_dir(&prep_dir, &title_hint)?;
+        let mut detected = detect_best_game_executable(&prep_dir, &title_hint);
+        if detected.is_installer
+            && let Some(ref rel_exe) = detected.relative_path
+            && let Some(silent_detected) =
+                maybe_run_silent_repack_installer(&prep_dir, rel_exe, &title_hint)
+        {
+            detected = silent_detected;
+        }
         let measured_size = measure_directory_size(&prep_dir);
         Ok::<(usize, DetectedExecutable, u64), String>((extracted, detected, measured_size))
     })
@@ -606,7 +1769,7 @@ pub async fn finalize_external_download(
         info!(
             download_id = %download_id,
             extracted_count,
-            "auto-extracted zip archive(s) in external game directory"
+            "auto-extracted archive(s) in external game directory"
         );
     }
 
@@ -640,7 +1803,7 @@ pub async fn finalize_external_download(
     let executable = detected
         .relative_path
         .unwrap_or_else(|| "game.exe".to_string());
-    let working_dir = working_dir_for_executable(&executable);
+    let working_dir = compute_working_dir_for_executable(&executable);
     let final_size = if measured_size > 0 {
         measured_size
     } else {
@@ -1309,5 +2472,245 @@ mod tests {
         assert!(zip_path.exists());
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    fn build_raw_tar_bytes(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, typeflag, payload) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            let copy_len = name_bytes.len().min(100);
+            header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+            header[100..108].copy_from_slice(b"0000755\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_octal = format!("{:011o}\0", payload.len());
+            header[124..136].copy_from_slice(size_octal.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = *typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let chksum: u32 = header.iter().map(|b| *b as u32).sum();
+            let chk_str = format!("{chksum:06o}\0 ");
+            header[148..156].copy_from_slice(chk_str.as_bytes());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(payload);
+            let rem = payload.len() % 512;
+            if rem != 0 {
+                out.resize(out.len() + (512 - rem), 0);
+            }
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    fn write_gzip_file(path: &Path, raw: &[u8]) {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let file = File::create(path).unwrap();
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    fn write_zstd_file(path: &Path, raw: &[u8]) {
+        let file = File::create(path).unwrap();
+        let mut enc = zstd::stream::write::Encoder::new(file, 1).unwrap();
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_tar_gz_and_zst_valid_and_rejects_traversal() {
+        let gz_dir = make_temp_dir("tar-gz-valid");
+        let gz_path = gz_dir.join("game.tar.gz");
+        let raw_valid = build_raw_tar_bytes(&[
+            ("./GameDir/Bin/Play.exe", b'0', b"MZ-tar-gz-game"),
+            ("./GameDir/readme.txt", b'0', b"tar gz ok"),
+        ]);
+        write_gzip_file(&gz_path, &raw_valid);
+
+        let gz_count = extract_tar_archives_in_dir(&gz_dir).unwrap();
+        assert_eq!(gz_count, 1);
+        assert!(!gz_path.exists());
+        assert_eq!(
+            fs::read(gz_dir.join("GameDir").join("Bin").join("Play.exe")).unwrap(),
+            b"MZ-tar-gz-game"
+        );
+        let _ = fs::remove_dir_all(&gz_dir);
+
+        let zst_dir = make_temp_dir("tar-zst-valid");
+        let zst_path = zst_dir.join("game.tar.zst");
+        let raw_zst = build_raw_tar_bytes(&[("ZstGame/Hero.exe", b'0', b"MZ-tar-zst-game")]);
+        write_zstd_file(&zst_path, &raw_zst);
+
+        let zst_count = extract_tar_archives_in_dir(&zst_dir).unwrap();
+        assert_eq!(zst_count, 1);
+        assert!(!zst_path.exists());
+        assert_eq!(
+            fs::read(zst_dir.join("ZstGame").join("Hero.exe")).unwrap(),
+            b"MZ-tar-zst-game"
+        );
+        let _ = fs::remove_dir_all(&zst_dir);
+
+        let parent = make_temp_dir("tar-slip-parent");
+        let target = parent.join("install");
+        fs::create_dir_all(&target).unwrap();
+        let malicious_gz = target.join("bad.tar.gz");
+        let raw_evil = build_raw_tar_bytes(&[("../evil.exe", b'0', b"evil")]);
+        write_gzip_file(&malicious_gz, &raw_evil);
+
+        assert!(extract_tar_archives_in_dir(&target).is_err());
+        assert!(!parent.join("evil.exe").exists());
+        assert!(malicious_gz.exists());
+
+        let _ = fs::remove_file(&malicious_gz);
+        let malicious_zst = target.join("bad.tar.zst");
+        write_zstd_file(&malicious_zst, &raw_evil);
+
+        assert!(extract_tar_archives_in_dir(&target).is_err());
+        assert!(!parent.join("evil.exe").exists());
+        assert!(malicious_zst.exists());
+
+        let _ = fs::remove_file(&malicious_zst);
+        let symlink_tar = target.join("symlink.tgz");
+        let raw_sym = build_raw_tar_bytes(&[("escape_link", b'2', b"")]);
+        write_gzip_file(&symlink_tar, &raw_sym);
+        assert!(extract_tar_archives_in_dir(&target).is_err());
+        assert!(symlink_tar.exists());
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn detect_silent_installer_kind_identifies_inno_nsis_and_unknown() {
+        let dir = make_temp_dir("silent-detect");
+
+        let inno_head = dir.join("inno_head.exe");
+        let mut head_bytes = vec![0u8; 4096];
+        head_bytes[512..533].copy_from_slice(b"Inno Setup Setup Data");
+        fs::write(&inno_head, &head_bytes).unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&inno_head),
+            SilentInstallerKind::InnoSetup
+        );
+
+        let inno_tail = dir.join("inno_tail.exe");
+        {
+            let mut f = File::create(&inno_tail).unwrap();
+            let zero_block = vec![0u8; 1024 * 1024];
+            for _ in 0..5 {
+                f.write_all(&zero_block).unwrap();
+            }
+            f.write_all(b"padding-JR.Inno.Setup-footer").unwrap();
+        }
+        assert_eq!(
+            detect_silent_installer_kind(&inno_tail),
+            SilentInstallerKind::InnoSetup
+        );
+
+        let nsis_bin = dir.join("nsis_setup.exe");
+        fs::write(&nsis_bin, b"MZ...header...NullsoftInst...payload").unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&nsis_bin),
+            SilentInstallerKind::Nsis
+        );
+
+        let normal_bin = dir.join("normal_game.exe");
+        fs::write(&normal_bin, b"MZ...ordinary-game-executable-bytes").unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&normal_bin),
+            SilentInstallerKind::Unknown
+        );
+
+        assert_eq!(
+            detect_silent_installer_kind(&dir.join("missing.exe")),
+            SilentInstallerKind::Unknown
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_working_dir_for_executable_handles_root_and_nested_paths() {
+        assert_eq!(compute_working_dir_for_executable("Game.exe"), ".");
+        assert_eq!(compute_working_dir_for_executable("./Game.exe"), ".");
+        assert_eq!(
+            compute_working_dir_for_executable("SubDir/Binaries/Win64/Game.exe"),
+            "SubDir/Binaries/Win64"
+        );
+        assert_eq!(
+            compute_working_dir_for_executable("SubDir\\Binaries\\Win64\\Game.exe"),
+            "SubDir/Binaries/Win64"
+        );
+        assert_eq!(
+            compute_working_dir_for_executable("../escape/Game.exe"),
+            "."
+        );
+    }
+
+    #[test]
+    fn multipart_archive_filter_only_picks_first_volume() {
+        let candidates = vec![
+            PathBuf::from("/dl/foo.part1.rar"),
+            PathBuf::from("/dl/foo.part2.rar"),
+            PathBuf::from("/dl/foo.part10.rar"),
+            PathBuf::from("/dl/alpha.part01.rar"),
+            PathBuf::from("/dl/alpha.part02.rar"),
+            PathBuf::from("/dl/bar.7z.001"),
+            PathBuf::from("/dl/bar.7z.002"),
+            PathBuf::from("/dl/bar.7z.003"),
+            PathBuf::from("/dl/single.rar"),
+            PathBuf::from("/dl/single.7z"),
+            PathBuf::from("/dl/disc.iso"),
+            PathBuf::from("/dl/notes.txt"),
+            PathBuf::from("/dl/bundle.zip"),
+        ];
+
+        let filtered = filter_external_archive_entrypoints(&candidates);
+        assert_eq!(
+            filtered,
+            vec![
+                PathBuf::from("/dl/alpha.part01.rar"),
+                PathBuf::from("/dl/bar.7z.001"),
+                PathBuf::from("/dl/disc.iso"),
+                PathBuf::from("/dl/foo.part1.rar"),
+                PathBuf::from("/dl/single.7z"),
+                PathBuf::from("/dl/single.rar"),
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_and_move_extracted_tree_moves_safe_files_and_rejects_symlinks() {
+        let dir = make_temp_dir("audit-move");
+        let staging = dir.join(EXTRACT_STAGING_DIR_NAME);
+        fs::create_dir_all(staging.join("Game/Bin")).unwrap();
+        fs::write(staging.join("Game/Bin/Play.exe"), b"MZ-safe").unwrap();
+
+        audit_and_move_extracted_tree(&staging, &dir).unwrap();
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(dir.join("Game/Bin/Play.exe")).unwrap(),
+            b"MZ-safe"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let bad_staging = dir.join(EXTRACT_STAGING_DIR_NAME);
+            fs::create_dir_all(&bad_staging).unwrap();
+            fs::write(bad_staging.join("legit.txt"), b"ok").unwrap();
+            symlink("/etc/passwd", bad_staging.join("escape_link")).unwrap();
+
+            assert!(audit_and_move_extracted_tree(&bad_staging, &dir).is_err());
+            assert!(!bad_staging.exists());
+            assert!(!dir.join("escape_link").exists());
+            assert!(!dir.join("legit.txt").exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronLeft,
+  ChevronRight,
   Download,
   Globe,
   Pause,
@@ -11,11 +13,12 @@ import * as api from "../api/client";
 import type {
   DownloadOptionView,
   DownloadView,
+  HydratedMetadataView,
   InstalledGameView,
   StoreGameGroupView
 } from "../types/opendepot";
 import { formatBytes, formatDateOnly, getCoverGradient } from "../utils/format";
-import type { NavigationHandlers } from "./HomeView";
+import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 interface StoreGameSheetProps {
@@ -24,6 +27,7 @@ interface StoreGameSheetProps {
   downloads: DownloadView[];
   installedGames: InstalledGameView[];
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
+  onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
   onLaunchInstalled: (sourceId: string, gameId: string) => Promise<void>;
   onJumpToHomeGame?: (sourceId: string, gameId: string) => void;
@@ -60,6 +64,7 @@ export function StoreGameSheet({
   downloads,
   installedGames,
   onRegisterModalNav,
+  onRegisterLocalOverlay,
   onClose,
   onLaunchInstalled,
   onJumpToHomeGame,
@@ -82,6 +87,8 @@ export function StoreGameSheet({
     summary: string | null;
     genres: string[];
   } | null>(null);
+  const [richDetails, setRichDetails] = useState<HydratedMetadataView | null>(null);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
 
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const requestIdRef = useRef(0);
@@ -90,12 +97,14 @@ export function StoreGameSheet({
   useEffect(() => {
     installingRef.current = false;
     setInstallingOptionId(null);
+    setLightboxIdx(null);
     if (!group) {
       setOptions([]);
       setLoadingOptions(false);
       setOptionsError(null);
       setFocusedRow(-1);
       setHydratedPatch(null);
+      setRichDetails(null);
       return;
     }
 
@@ -105,6 +114,7 @@ export function StoreGameSheet({
     setOptionsError(null);
     setFocusedRow(-1);
     setHydratedPatch(null);
+    setRichDetails(null);
 
     api
       .getStoreGameOptions(group.normalized_title)
@@ -129,32 +139,60 @@ export function StoreGameSheet({
         }
       });
 
-    if (!group.cover_url || !group.hero_url) {
-      api
-        .hydrateStoreMetadata([group.normalized_title])
-        .then((results) => {
-          if (requestIdRef.current !== reqId || results.length === 0) {
-            return;
-          }
-          const match = results[0];
-          setHydratedPatch({
-            normalized_title: group.normalized_title,
-            cover_url: match.cover_url,
-            hero_url: match.hero_url,
-            summary: match.summary,
-            genres: match.genres
-          });
-          onGroupHydrated?.({
-            ...group,
-            cover_url: match.cover_url ?? group.cover_url,
-            hero_url: match.hero_url ?? group.hero_url,
-            summary: match.summary ?? group.summary,
-            genres: match.genres.length > 0 ? match.genres : group.genres,
-            steam_app_id: match.steam_app_id ?? group.steam_app_id
-          });
-        })
-        .catch(() => {});
-    }
+    api
+      .getStoreGameRichDetails(group.normalized_title)
+      .then((details) => {
+        if (requestIdRef.current !== reqId || !details) {
+          return;
+        }
+        setRichDetails(details);
+        setHydratedPatch({
+          normalized_title: group.normalized_title,
+          cover_url: details.cover_url,
+          hero_url: details.hero_url,
+          summary: details.summary,
+          genres: details.genres
+        });
+        onGroupHydrated?.({
+          ...group,
+          cover_url: details.cover_url ?? group.cover_url,
+          hero_url: details.hero_url ?? group.hero_url,
+          summary: details.summary ?? group.summary,
+          genres: details.genres.length > 0 ? details.genres : group.genres,
+          steam_app_id: details.steam_app_id ?? group.steam_app_id
+        });
+      })
+      .catch(() => {
+        if (requestIdRef.current !== reqId) {
+          return;
+        }
+        if (!group.cover_url || !group.hero_url) {
+          api
+            .hydrateStoreMetadata([group.normalized_title])
+            .then((results) => {
+              if (requestIdRef.current !== reqId || results.length === 0) {
+                return;
+              }
+              const match = results[0];
+              setHydratedPatch({
+                normalized_title: group.normalized_title,
+                cover_url: match.cover_url,
+                hero_url: match.hero_url,
+                summary: match.summary,
+                genres: match.genres
+              });
+              onGroupHydrated?.({
+                ...group,
+                cover_url: match.cover_url ?? group.cover_url,
+                hero_url: match.hero_url ?? group.hero_url,
+                summary: match.summary ?? group.summary,
+                genres: match.genres.length > 0 ? match.genres : group.genres,
+                steam_app_id: match.steam_app_id ?? group.steam_app_id
+              });
+            })
+            .catch(() => {});
+        }
+      });
   }, [group?.normalized_title]);
 
   const effectiveGroup = useMemo(() => {
@@ -384,17 +422,44 @@ export function StoreGameSheet({
     }
   }, [navActive, focusedRow]);
 
+  const screenshots = useMemo(
+    () => (richDetails?.screenshots ?? []).filter(Boolean),
+    [richDetails?.screenshots]
+  );
+
   const navActionsRef = useRef<NavigationHandlers>({});
   navActionsRef.current = {
+    onLeft: () => {
+      if (lightboxIdx !== null) {
+        setLightboxIdx((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+      }
+    },
+    onRight: () => {
+      if (lightboxIdx !== null) {
+        setLightboxIdx((prev) =>
+          prev === null ? null : Math.min(screenshots.length - 1, prev + 1)
+        );
+      }
+    },
     onUp: () => {
+      if (lightboxIdx !== null) {
+        return;
+      }
       setFocusedRow((prev) => Math.max(-1, prev - 1));
     },
     onDown: () => {
+      if (lightboxIdx !== null) {
+        return;
+      }
       setFocusedRow((prev) =>
         Math.min(Math.max(-1, options.length - 1), prev + 1)
       );
     },
     onConfirm: () => {
+      if (lightboxIdx !== null) {
+        setLightboxIdx(null);
+        return;
+      }
       if (focusedRow === -1) {
         handlePrimaryCta().catch(() => {});
       } else {
@@ -404,7 +469,13 @@ export function StoreGameSheet({
         }
       }
     },
-    onBack: onClose
+    onBack: () => {
+      if (lightboxIdx !== null) {
+        setLightboxIdx(null);
+      } else {
+        onClose();
+      }
+    }
   };
 
   useEffect(() => {
@@ -412,6 +483,8 @@ export function StoreGameSheet({
       return;
     }
     onRegisterModalNav?.({
+      onLeft: () => navActionsRef.current.onLeft?.(),
+      onRight: () => navActionsRef.current.onRight?.(),
       onUp: () => navActionsRef.current.onUp?.(),
       onDown: () => navActionsRef.current.onDown?.(),
       onConfirm: () => navActionsRef.current.onConfirm?.(),
@@ -423,11 +496,49 @@ export function StoreGameSheet({
   }, [navActive, effectiveGroup, onRegisterModalNav]);
 
   useEffect(() => {
+    if (!navActive || !effectiveGroup || lightboxIdx === null) {
+      return;
+    }
+    onRegisterLocalOverlay?.({
+      dismiss: () => setLightboxIdx(null),
+      onPrev: () => navActionsRef.current.onLeft?.(),
+      onNext: () => navActionsRef.current.onRight?.(),
+      onConfirm: () => setLightboxIdx(null)
+    });
+    return () => {
+      onRegisterLocalOverlay?.(null);
+    };
+  }, [navActive, effectiveGroup, lightboxIdx, onRegisterLocalOverlay]);
+
+  useEffect(() => {
     if (!navActive || !effectiveGroup) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) {
+        return;
+      }
+      if (lightboxIdx !== null) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setLightboxIdx(null);
+        } else if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          event.stopPropagation();
+          navActionsRef.current.onLeft?.();
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          event.stopPropagation();
+          navActionsRef.current.onRight?.();
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          event.stopPropagation();
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          setLightboxIdx(null);
+        }
         return;
       }
       if (event.key === "ArrowUp") {
@@ -445,9 +556,9 @@ export function StoreGameSheet({
         navActionsRef.current.onConfirm?.();
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [navActive, effectiveGroup]);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [navActive, effectiveGroup, lightboxIdx]);
 
   if (!effectiveGroup) {
     return null;
@@ -509,6 +620,22 @@ export function StoreGameSheet({
                 <span>{formatBytes(effectiveGroup.best_size_bytes)}</span>
               )}
             </div>
+
+            {(richDetails?.developer ||
+              richDetails?.release_date ||
+              (richDetails?.metacritic_score !== null &&
+                richDetails?.metacritic_score !== undefined)) && (
+              <div className="ps-store-sheet-rich-meta">
+                {richDetails.developer && <span>{richDetails.developer}</span>}
+                {richDetails.release_date && (
+                  <span>{formatDateOnly(richDetails.release_date)}</span>
+                )}
+                {typeof richDetails.metacritic_score === "number" &&
+                  richDetails.metacritic_score > 0 && (
+                    <span>Metacritic {richDetails.metacritic_score}</span>
+                  )}
+              </div>
+            )}
 
             {effectiveGroup.summary && (
               <p className="ps-store-sheet-summary">{effectiveGroup.summary}</p>
@@ -603,6 +730,36 @@ export function StoreGameSheet({
         </div>
 
         <div className="ps-modal-body ps-store-sheet-body">
+          {screenshots.length > 0 && (
+            <div className="ps-store-media-section">
+              <div className="ps-store-options-head">
+                <h3 className="ps-store-options-heading">Official Screenshots</h3>
+                <span className="ps-store-options-count">
+                  {screenshots.length}{" "}
+                  {screenshots.length === 1 ? "capture" : "captures"}
+                </span>
+              </div>
+              <div className="ps-store-screenshots-rail" role="list">
+                {screenshots.map((shotUrl, idx) => (
+                  <button
+                    key={`${shotUrl}-${idx}`}
+                    type="button"
+                    role="listitem"
+                    className="ps-store-screenshot-thumb"
+                    onClick={() => setLightboxIdx(idx)}
+                    aria-label={`Preview screenshot ${idx + 1} of ${screenshots.length}`}
+                  >
+                    <SafeImage
+                      src={shotUrl}
+                      alt={`${effectiveGroup.title} screenshot ${idx + 1}`}
+                      className="ps-tile-art"
+                    />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="ps-store-options-head">
             <h3 className="ps-store-options-heading">Download Options</h3>
             <span className="ps-store-options-count">
@@ -678,6 +835,78 @@ export function StoreGameSheet({
           )}
         </div>
       </div>
+
+      {lightboxIdx !== null && screenshots[lightboxIdx] && (
+        <div
+          className="ps-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Official screenshot preview"
+          onClick={(event) => {
+            event.stopPropagation();
+            setLightboxIdx(null);
+          }}
+        >
+          <img
+            src={screenshots[lightboxIdx]}
+            alt={`${effectiveGroup.title} screenshot ${lightboxIdx + 1}`}
+            onClick={(event) => event.stopPropagation()}
+          />
+          <div
+            className="ps-lightbox-bar"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="ps-lightbox-meta">
+              <strong>{effectiveGroup.title}</strong>
+              <span>
+                Screenshot {lightboxIdx + 1} of {screenshots.length}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {screenshots.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className="ps-icon-btn"
+                    disabled={lightboxIdx === 0}
+                    onClick={() =>
+                      setLightboxIdx((prev) =>
+                        prev === null ? null : Math.max(0, prev - 1)
+                      )
+                    }
+                    aria-label="Previous screenshot"
+                  >
+                    <ChevronLeft size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ps-icon-btn"
+                    disabled={lightboxIdx === screenshots.length - 1}
+                    onClick={() =>
+                      setLightboxIdx((prev) =>
+                        prev === null
+                          ? null
+                          : Math.min(screenshots.length - 1, prev + 1)
+                      )
+                    }
+                    aria-label="Next screenshot"
+                  >
+                    <ChevronRight size={16} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="ps-icon-btn"
+                onClick={() => setLightboxIdx(null)}
+                aria-label="Close preview"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -157,6 +157,22 @@ pub struct ExternalDownloadRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaySessionRecord {
+    pub session_id: i64,
+    pub source_id: String,
+    pub game_id: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub duration_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DailyPlaytimePoint {
+    pub date: String,
+    pub seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CachedGameMetadata {
     pub normalized_title: String,
     pub steam_app_id: Option<u64>,
@@ -166,6 +182,14 @@ pub struct CachedGameMetadata {
     pub summary: Option<String>,
     pub genres: Vec<String>,
     pub fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    pub screenshots: Vec<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub metacritic_score: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -426,10 +450,34 @@ impl Store {
                 hero_url TEXT,
                 summary TEXT,
                 genres_json TEXT NOT NULL DEFAULT '[]',
-                fetched_at TEXT NOT NULL
-            );",
+                fetched_at TEXT NOT NULL,
+                screenshots_json TEXT NOT NULL DEFAULT '[]',
+                release_date TEXT,
+                developer TEXT,
+                metacritic_score INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS play_sessions (
+                session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL,
+                duration_seconds INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_play_sessions_game ON play_sessions(source_id, game_id, ended_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_play_sessions_ended ON play_sessions(ended_at DESC);",
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
+        ensure_column_exists(
+            &conn,
+            "metadata_cache",
+            "screenshots_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column_exists(&conn, "metadata_cache", "release_date", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "developer", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "metacritic_score", "INTEGER")?;
         Ok(())
     }
 
@@ -1648,7 +1696,8 @@ impl Store {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT normalized_title, steam_app_id, resolved_title,
-                    cover_url, hero_url, summary, genres_json, fetched_at
+                    cover_url, hero_url, summary, genres_json, fetched_at,
+                    screenshots_json, release_date, developer, metacritic_score
              FROM metadata_cache
              WHERE normalized_title = ?1",
         )?;
@@ -1668,15 +1717,22 @@ impl Store {
         } else {
             serde_json::to_string(&meta.genres)?
         };
+        let screenshots_json = if meta.screenshots.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&meta.screenshots)?
+        };
         let fetched_at = format_sortable_timestamp(meta.fetched_at);
         let steam_app_id = meta.steam_app_id.map(u64_to_i64);
+        let metacritic_score = meta.metacritic_score.map(i64::from);
 
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO metadata_cache (
                 normalized_title, steam_app_id, resolved_title,
-                cover_url, hero_url, summary, genres_json, fetched_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                cover_url, hero_url, summary, genres_json, fetched_at,
+                screenshots_json, release_date, developer, metacritic_score
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(normalized_title) DO UPDATE SET
                 steam_app_id = excluded.steam_app_id,
                 resolved_title = excluded.resolved_title,
@@ -1684,7 +1740,11 @@ impl Store {
                 hero_url = excluded.hero_url,
                 summary = excluded.summary,
                 genres_json = excluded.genres_json,
-                fetched_at = excluded.fetched_at",
+                fetched_at = excluded.fetched_at,
+                screenshots_json = excluded.screenshots_json,
+                release_date = excluded.release_date,
+                developer = excluded.developer,
+                metacritic_score = excluded.metacritic_score",
             params![
                 meta.normalized_title,
                 steam_app_id,
@@ -1693,7 +1753,11 @@ impl Store {
                 meta.hero_url,
                 meta.summary,
                 genres_json,
-                fetched_at
+                fetched_at,
+                screenshots_json,
+                meta.release_date,
+                meta.developer,
+                metacritic_score
             ],
         )?;
         tx.execute(
@@ -1718,6 +1782,100 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn record_play_session(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        started_at: DateTime<Utc>,
+        ended_at: DateTime<Utc>,
+        duration_seconds: u64,
+    ) -> Result<i64, StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO play_sessions (
+                source_id, game_id, started_at, ended_at, duration_seconds
+            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                source_id,
+                game_id,
+                format_sortable_timestamp(started_at),
+                format_sortable_timestamp(ended_at),
+                u64_to_i64(duration_seconds)
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_play_sessions(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PlaySessionRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let clamped_limit = limit.clamp(1, 100);
+        let mut stmt = conn.prepare(
+            "SELECT session_id, source_id, game_id, started_at, ended_at, duration_seconds
+             FROM play_sessions
+             WHERE source_id = ?1 AND game_id = ?2
+             ORDER BY ended_at DESC, session_id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![source_id, game_id, u64_to_i64(clamped_limit as u64)],
+            map_play_session_row,
+        )?;
+        collect_rows(rows)
+    }
+
+    pub fn get_daily_playtime(
+        &self,
+        source_id: Option<&str>,
+        game_id: Option<&str>,
+        days: usize,
+    ) -> Result<Vec<DailyPlaytimePoint>, StoreError> {
+        let conn = self.lock_conn()?;
+        let clamped_days = days.clamp(1, 90);
+        let today = Utc::now().date_naive();
+        let start_date = today - chrono::Duration::days((clamped_days - 1) as i64);
+        let end_exclusive_date = today + chrono::Duration::days(1);
+        let start_bound = format!("{}T00:00:00", start_date.format("%Y-%m-%d"));
+        let end_bound = format!("{}T00:00:00", end_exclusive_date.format("%Y-%m-%d"));
+
+        let mut stmt = conn.prepare(
+            "SELECT SUBSTR(ended_at, 1, 10) AS day, COALESCE(SUM(duration_seconds), 0)
+             FROM play_sessions
+             WHERE (?1 IS NULL OR source_id = ?1)
+               AND (?2 IS NULL OR game_id = ?2)
+               AND ended_at >= ?3
+               AND ended_at < ?4
+             GROUP BY day",
+        )?;
+        let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+        let rows = stmt.query_map(
+            params![source_id, game_id, start_bound, end_bound],
+            |row| {
+                let day: String = row.get(0)?;
+                let seconds: i64 = row.get(1)?;
+                Ok((day, i64_to_u64(seconds)))
+            },
+        )?;
+        for row in rows {
+            let (day, seconds) = row?;
+            totals.insert(day, seconds);
+        }
+
+        let mut points = Vec::with_capacity(clamped_days);
+        for offset in 0..clamped_days {
+            let date = (start_date + chrono::Duration::days(offset as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            let seconds = totals.get(&date).copied().unwrap_or(0);
+            points.push(DailyPlaytimePoint { date, seconds });
+        }
+        Ok(points)
     }
 }
 
@@ -2976,9 +3134,14 @@ fn map_cached_metadata_row(
     let summary: Option<String> = row.get(5)?;
     let genres_json: String = row.get(6)?;
     let fetched_at: String = row.get(7)?;
+    let screenshots_json: String = row.get(8)?;
+    let release_date: Option<String> = row.get(9)?;
+    let developer: Option<String> = row.get(10)?;
+    let metacritic_score: Option<i64> = row.get(11)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        let screenshots: Vec<String> = serde_json::from_str(&screenshots_json)?;
         Ok(CachedGameMetadata {
             normalized_title,
             steam_app_id: steam_app_id.map(i64_to_u64),
@@ -2988,6 +3151,32 @@ fn map_cached_metadata_row(
             summary,
             genres,
             fetched_at: parse_timestamp(&fetched_at)?,
+            screenshots,
+            release_date,
+            developer,
+            metacritic_score: metacritic_score.and_then(|v| u32::try_from(v).ok()),
+        })
+    })())
+}
+
+fn map_play_session_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<PlaySessionRecord, StoreError>> {
+    let session_id: i64 = row.get(0)?;
+    let source_id: String = row.get(1)?;
+    let game_id: String = row.get(2)?;
+    let started_at: String = row.get(3)?;
+    let ended_at: String = row.get(4)?;
+    let duration_seconds: i64 = row.get(5)?;
+
+    Ok((|| {
+        Ok(PlaySessionRecord {
+            session_id,
+            source_id,
+            game_id,
+            started_at: parse_timestamp(&started_at)?,
+            ended_at: parse_timestamp(&ended_at)?,
+            duration_seconds: i64_to_u64(duration_seconds),
         })
     })())
 }
@@ -4026,6 +4215,10 @@ mod tests {
             summary: Some("Open world sci-fi RPG".to_string()),
             genres: vec!["RPG".to_string(), "Action".to_string()],
             fetched_at: now,
+            screenshots: vec![],
+            release_date: None,
+            developer: None,
+            metacritic_score: None,
         };
         store.upsert_cached_metadata(&cached_cyber).unwrap();
         assert_eq!(
@@ -4255,6 +4448,10 @@ mod tests {
             summary: Some("Hand-drawn metroidvania".to_string()),
             genres: vec!["Metroidvania".to_string(), "Indie".to_string()],
             fetched_at: now + Duration::seconds(10),
+            screenshots: vec![],
+            release_date: None,
+            developer: None,
+            metacritic_score: None,
         };
         store.upsert_cached_metadata(&hk_meta).unwrap();
 
@@ -4382,5 +4579,224 @@ mod tests {
             .unwrap();
         assert_eq!(page_end.total_count, 100);
         assert!(page_end.items.is_empty());
+    }
+
+    #[test]
+    fn play_sessions_record_list_and_daily_rollup() {
+        let store = Store::open_in_memory().unwrap();
+        let today = Utc::now().date_naive();
+        let at_day = |days_ago: i64, hour: u32, minute: u32| {
+            (today - Duration::days(days_ago))
+                .and_hms_opt(hour, minute, 0)
+                .unwrap()
+                .and_utc()
+        };
+
+        let s1 = store
+            .record_play_session("src-a", "game-1", at_day(13, 10, 0), at_day(13, 10, 30), 1800)
+            .unwrap();
+        let s2 = store
+            .record_play_session("src-a", "game-1", at_day(5, 14, 0), at_day(5, 14, 20), 1200)
+            .unwrap();
+        let s3 = store
+            .record_play_session("src-a", "game-1", at_day(0, 9, 0), at_day(0, 9, 15), 900)
+            .unwrap();
+        let s4 = store
+            .record_play_session("src-a", "game-1", at_day(0, 15, 0), at_day(0, 15, 10), 600)
+            .unwrap();
+        let s5 = store
+            .record_play_session("src-a", "game-2", at_day(2, 11, 0), at_day(2, 11, 45), 2700)
+            .unwrap();
+        let s6 = store
+            .record_play_session("src-b", "game-1", at_day(0, 16, 0), at_day(0, 16, 5), 300)
+            .unwrap();
+        let s_old = store
+            .record_play_session("src-a", "game-1", at_day(20, 12, 0), at_day(20, 13, 0), 3600)
+            .unwrap();
+
+        assert!(s1 > 0 && s2 > s1 && s3 > s2 && s4 > s3 && s5 > s4 && s6 > s5 && s_old > s6);
+
+        let all_game1 = store.list_play_sessions("src-a", "game-1", 50).unwrap();
+        assert_eq!(all_game1.len(), 5);
+        assert_eq!(all_game1[0].session_id, s4);
+        assert_eq!(all_game1[0].duration_seconds, 600);
+        assert_eq!(all_game1[1].session_id, s3);
+        assert_eq!(all_game1[2].session_id, s2);
+        assert_eq!(all_game1[3].session_id, s1);
+        assert_eq!(all_game1[4].session_id, s_old);
+
+        let limited = store.list_play_sessions("src-a", "game-1", 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].session_id, s4);
+        assert_eq!(limited[1].session_id, s3);
+
+        let clamped_min = store.list_play_sessions("src-a", "game-1", 0).unwrap();
+        assert_eq!(clamped_min.len(), 1);
+        assert_eq!(clamped_min[0].session_id, s4);
+
+        let daily_all = store.get_daily_playtime(None, None, 14).unwrap();
+        assert_eq!(daily_all.len(), 14);
+        assert_eq!(
+            daily_all.first().unwrap().date,
+            (today - Duration::days(13)).format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(
+            daily_all.last().unwrap().date,
+            today.format("%Y-%m-%d").to_string()
+        );
+        for (idx, point) in daily_all.iter().enumerate() {
+            let expected_date = (today - Duration::days((13 - idx) as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            assert_eq!(point.date, expected_date);
+        }
+        assert_eq!(daily_all[0].seconds, 1800);
+        assert_eq!(daily_all[1].seconds, 0);
+        assert_eq!(daily_all[8].seconds, 1200);
+        assert_eq!(daily_all[11].seconds, 2700);
+        assert_eq!(daily_all[12].seconds, 0);
+        assert_eq!(daily_all[13].seconds, 1800);
+        assert_eq!(
+            daily_all.iter().map(|p| p.seconds).sum::<u64>(),
+            1800 + 1200 + 2700 + 900 + 600 + 300
+        );
+
+        let daily_src_a = store.get_daily_playtime(Some("src-a"), None, 14).unwrap();
+        assert_eq!(daily_src_a.len(), 14);
+        assert_eq!(daily_src_a[13].seconds, 1500);
+        assert_eq!(daily_src_a[11].seconds, 2700);
+
+        let daily_game1 = store
+            .get_daily_playtime(Some("src-a"), Some("game-1"), 14)
+            .unwrap();
+        assert_eq!(daily_game1.len(), 14);
+        assert_eq!(daily_game1[0].seconds, 1800);
+        assert_eq!(daily_game1[8].seconds, 1200);
+        assert_eq!(daily_game1[11].seconds, 0);
+        assert_eq!(daily_game1[13].seconds, 1500);
+
+        let clamped_one = store.get_daily_playtime(None, None, 0).unwrap();
+        assert_eq!(clamped_one.len(), 1);
+        assert_eq!(clamped_one[0].date, today.format("%Y-%m-%d").to_string());
+        assert_eq!(clamped_one[0].seconds, 1800);
+
+        let clamped_max = store.get_daily_playtime(None, None, 200).unwrap();
+        assert_eq!(clamped_max.len(), 90);
+        assert_eq!(
+            clamped_max.last().unwrap().date,
+            today.format("%Y-%m-%d").to_string()
+        );
+    }
+
+    #[test]
+    fn metadata_cache_rich_steam_fields_and_migration_idempotency() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy-metadata.db");
+        let legacy_fetched_at = Utc::now() - Duration::hours(2);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE metadata_cache (
+                    normalized_title TEXT PRIMARY KEY,
+                    steam_app_id INTEGER,
+                    resolved_title TEXT NOT NULL,
+                    cover_url TEXT,
+                    hero_url TEXT,
+                    summary TEXT,
+                    genres_json TEXT NOT NULL DEFAULT '[]',
+                    fetched_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO metadata_cache (
+                    normalized_title, steam_app_id, resolved_title,
+                    cover_url, hero_url, summary, genres_json, fetched_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "hades",
+                    1_145_360i64,
+                    "Hades",
+                    Some("https://cdn.example/hades-cover.jpg"),
+                    Some("https://cdn.example/hades-hero.jpg"),
+                    Some("Rogue-like dungeon crawler"),
+                    "[\"Action\",\"Indie\"]",
+                    format_sortable_timestamp(legacy_fetched_at)
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let migrated_legacy = store.get_cached_metadata("hades").unwrap().unwrap();
+        assert_eq!(migrated_legacy.normalized_title, "hades");
+        assert_eq!(migrated_legacy.steam_app_id, Some(1_145_360));
+        assert_eq!(migrated_legacy.resolved_title, "Hades");
+        assert!(migrated_legacy.screenshots.is_empty());
+        assert_eq!(migrated_legacy.release_date, None);
+        assert_eq!(migrated_legacy.developer, None);
+        assert_eq!(migrated_legacy.metacritic_score, None);
+
+        let now = Utc::now();
+        let rich = CachedGameMetadata {
+            normalized_title: "baldurs gate 3".to_string(),
+            steam_app_id: Some(1_086_940),
+            resolved_title: "Baldur's Gate 3".to_string(),
+            cover_url: Some("https://cdn.example/bg3-cover.jpg".to_string()),
+            hero_url: Some("https://cdn.example/bg3-hero.jpg".to_string()),
+            summary: Some("Party-based RPG set in the Forgotten Realms".to_string()),
+            genres: vec!["RPG".to_string(), "Strategy".to_string()],
+            fetched_at: now,
+            screenshots: vec![
+                "https://cdn.example/bg3-s1.jpg".to_string(),
+                "https://cdn.example/bg3-s2.jpg".to_string(),
+            ],
+            release_date: Some("3 Aug, 2023".to_string()),
+            developer: Some("Larian Studios".to_string()),
+            metacritic_score: Some(96),
+        };
+        store.upsert_cached_metadata(&rich).unwrap();
+        assert_eq!(
+            store.get_cached_metadata("baldurs gate 3").unwrap(),
+            Some(rich.clone())
+        );
+
+        let updated = CachedGameMetadata {
+            screenshots: vec!["https://cdn.example/bg3-s3.jpg".to_string()],
+            metacritic_score: Some(97),
+            ..rich.clone()
+        };
+        store.upsert_cached_metadata(&updated).unwrap();
+        assert_eq!(
+            store.get_cached_metadata("baldurs gate 3").unwrap(),
+            Some(updated.clone())
+        );
+        drop(store);
+
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_cached_metadata("baldurs gate 3").unwrap(),
+            Some(updated)
+        );
+        let legacy_after_reopen = reopened.get_cached_metadata("hades").unwrap().unwrap();
+        assert!(legacy_after_reopen.screenshots.is_empty());
+        assert_eq!(legacy_after_reopen.developer, None);
+
+        let legacy_json = serde_json::json!({
+            "normalized_title": "celeste",
+            "steam_app_id": 504230,
+            "resolved_title": "Celeste",
+            "cover_url": null,
+            "hero_url": null,
+            "summary": "Precision platformer",
+            "genres": ["Indie", "Platformer"],
+            "fetched_at": now
+        });
+        let deserialized: CachedGameMetadata = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(deserialized.normalized_title, "celeste");
+        assert!(deserialized.screenshots.is_empty());
+        assert_eq!(deserialized.release_date, None);
+        assert_eq!(deserialized.developer, None);
+        assert_eq!(deserialized.metacritic_score, None);
     }
 }

@@ -25,7 +25,7 @@ export interface UpdaterController {
 
 export function useUpdater(): UpdaterController {
   const [status, setStatus] = useState<UpdaterStatus>("idle");
-  const [currentVersion, setCurrentVersion] = useState("0.5.0");
+  const [currentVersion, setCurrentVersion] = useState("1.0.0");
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
   const [releaseNotes, setReleaseNotes] = useState<string | null>(null);
   const [progressPercent, setProgressPercent] = useState<number | null>(null);

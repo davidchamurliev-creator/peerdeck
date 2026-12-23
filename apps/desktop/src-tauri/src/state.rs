@@ -591,32 +591,7 @@ impl AppState {
         raw: Option<&str>,
         mirrors: &[String],
     ) -> Option<String> {
-        let value = raw.map(str::trim).filter(|s| !s.is_empty())?;
-        if value.starts_with("http://")
-            || value.starts_with("https://")
-            || value.starts_with("data:")
-        {
-            return Some(value.to_string());
-        }
-        let expanded = expand_tilde_path(value);
-        let candidate = if expanded.is_absolute() {
-            expanded
-        } else {
-            self.local_host.source_dir().join(value)
-        };
-        if candidate.is_file() {
-            return file_to_data_url(&candidate);
-        }
-        if !Path::new(value).is_absolute() && validate_safe_relative_path(value).is_ok() {
-            for mirror in mirrors {
-                let base = mirror.trim().trim_end_matches('/');
-                if base.starts_with("http://") || base.starts_with("https://") {
-                    let rel = value.trim_start_matches('/');
-                    return Some(format!("{base}/{rel}"));
-                }
-            }
-        }
-        None
+        resolve_artwork_display_url_for_dir(self.local_host.source_dir(), raw, mirrors)
     }
 
     pub fn verify_and_ingest_bundle(
@@ -1751,6 +1726,39 @@ pub fn validate_safe_id_segment(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn resolve_artwork_display_url_for_dir(
+    local_source_dir: &Path,
+    raw: Option<&str>,
+    mirrors: &[String],
+) -> Option<String> {
+    let value = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with("data:")
+    {
+        return Some(value.to_string());
+    }
+    let expanded = expand_tilde_path(value);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        local_source_dir.join(value)
+    };
+    if candidate.is_file() {
+        return file_to_data_url(&candidate);
+    }
+    if !Path::new(value).is_absolute() && validate_safe_relative_path(value).is_ok() {
+        for mirror in mirrors {
+            let base = mirror.trim().trim_end_matches('/');
+            if base.starts_with("http://") || base.starts_with("https://") {
+                let rel = value.trim_start_matches('/');
+                return Some(format!("{base}/{rel}"));
+            }
+        }
+    }
+    None
+}
+
 pub fn file_to_data_url(path: &Path) -> Option<String> {
     file_to_data_url_and_dimensions(path).map(|(url, _, _)| url)
 }
@@ -2201,5 +2209,6 @@ fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettin
         autostart_minimized: false,
         unload_webview_on_close: true,
         prefer_dht_fallback: true,
+        auto_capture_souvenirs: true,
     })
 }

@@ -23,6 +23,8 @@ pub const MAX_EXTERNAL_JSON_BYTES: usize = 50 * 1024 * 1024;
 const MAX_EXTERNAL_ENTRIES: usize = 50_000;
 const MAX_HYDRATE_BATCH: usize = 12;
 const MAX_HYDRATE_CONCURRENCY: usize = 4;
+const MAX_STEAM_APPDETAILS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STEAM_SCREENSHOTS: usize = 8;
 const USER_AGENT: &str = "PeerDeck/0.1";
 
 #[derive(Debug, Deserialize)]
@@ -67,11 +69,39 @@ struct SteamAppDetailsData {
     header_image: Option<String>,
     #[serde(default)]
     genres: Vec<SteamGenreItem>,
+    #[serde(default)]
+    screenshots: Vec<SteamScreenshotItem>,
+    #[serde(default)]
+    release_date: Option<SteamReleaseDate>,
+    #[serde(default)]
+    developers: Vec<String>,
+    #[serde(default)]
+    metacritic: Option<SteamMetacritic>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SteamGenreItem {
     description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamScreenshotItem {
+    #[serde(default)]
+    path_full: Option<String>,
+    #[serde(default)]
+    path_thumbnail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamReleaseDate {
+    #[serde(default)]
+    date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamMetacritic {
+    #[serde(default)]
+    score: Option<u32>,
 }
 
 pub fn compute_external_source_id(url: &str) -> String {
@@ -329,6 +359,94 @@ pub async fn hydrate_batch_metadata(
     results
 }
 
+pub async fn hydrate_rich_game_details(
+    store: &Arc<Store>,
+    normalized_title: &str,
+    sgdb_key: Option<&str>,
+) -> Result<HydratedMetadataView, String> {
+    let norm = normalize_game_title(normalized_title);
+    if norm.is_empty() {
+        return Err("normalized_title cannot be empty".to_string());
+    }
+
+    if let Ok(Some(mut cached)) = store.get_cached_metadata(&norm) {
+        if cached.screenshots.is_empty()
+            && let Some(app_id) = cached.steam_app_id
+            && let Ok(http) = build_safe_http_client(8)
+            && let Some(details) = fetch_steam_app_details(&http, app_id).await
+        {
+            apply_steam_details_to_cached(&mut cached, app_id, details);
+            cached.fetched_at = Utc::now();
+            let _ = store.upsert_cached_metadata(&cached);
+        }
+        return Ok(cached_to_view(cached));
+    }
+
+    let query_title = store
+        .list_external_options_for_title(&norm)
+        .ok()
+        .and_then(|opts| opts.into_iter().next().map(|o| o.clean_title))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            let clean = clean_release_title(normalized_title);
+            if clean.is_empty() {
+                norm.clone()
+            } else {
+                clean
+            }
+        });
+
+    let http_client = build_safe_http_client(8).ok();
+    let meta = fetch_and_cache_single_metadata(
+        store,
+        http_client.as_ref(),
+        &norm,
+        &query_title,
+        sgdb_key,
+    )
+    .await;
+    Ok(cached_to_view(meta))
+}
+
+fn apply_steam_details_to_cached(
+    cached: &mut CachedGameMetadata,
+    app_id: u64,
+    details: ParsedSteamDetails,
+) {
+    if let Some(name) = details.name.filter(|s| !s.trim().is_empty()) {
+        cached.resolved_title = name;
+    }
+    if let Some(desc) = details.short_description.filter(|s| !s.trim().is_empty()) {
+        cached.summary = Some(desc);
+    }
+    if !details.genres.is_empty() {
+        cached.genres = details.genres;
+    }
+    if !details.screenshots.is_empty() {
+        cached.screenshots = details.screenshots;
+    }
+    if let Some(date) = details.release_date {
+        cached.release_date = Some(date);
+    }
+    if let Some(dev) = details.developer {
+        cached.developer = Some(dev);
+    }
+    if let Some(score) = details.metacritic_score {
+        cached.metacritic_score = Some(score);
+    }
+    if cached.cover_url.is_none() {
+        cached.cover_url = Some(format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900_2x.jpg"
+        ))
+        .or(details.header_image);
+    }
+    if cached.hero_url.is_none() {
+        cached.hero_url = Some(format!(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_hero.jpg"
+        ));
+    }
+}
+
 async fn fetch_and_cache_single_metadata(
     store: &Store,
     client: Option<&reqwest::Client>,
@@ -346,52 +464,35 @@ async fn fetch_and_cache_single_metadata(
         .or_else(|| pick_best_steam_candidate(&candidates, norm));
     let steam_app_id = steam_candidate.and_then(|c| c.external_id.parse::<u64>().ok());
 
-    let mut resolved_title = best
-        .map(|c| c.title.clone())
-        .unwrap_or_else(|| query_title.to_string());
-    let mut cover_url = best.map(|c| c.cover_url.clone());
-    let mut hero_url = best.and_then(|c| c.hero_url.clone());
-    let mut summary = best.and_then(|c| c.summary.clone());
-    let mut genres = best.map(|c| c.genres.clone()).unwrap_or_default();
+    let mut meta = CachedGameMetadata {
+        normalized_title: norm.to_string(),
+        steam_app_id,
+        resolved_title: best
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| query_title.to_string()),
+        cover_url: best.map(|c| c.cover_url.clone()),
+        hero_url: best.and_then(|c| c.hero_url.clone()),
+        summary: best.and_then(|c| c.summary.clone()),
+        genres: best.map(|c| c.genres.clone()).unwrap_or_default(),
+        fetched_at: Utc::now(),
+        screenshots: Vec::new(),
+        release_date: None,
+        developer: None,
+        metacritic_score: None,
+    };
 
     if let Some(app_id) = steam_app_id
         && let Some(http) = client
         && let Some(details) = fetch_steam_app_details(http, app_id).await
     {
-        if let Some(name) = details.name.filter(|s| !s.trim().is_empty()) {
-            resolved_title = name;
-        }
-        if let Some(desc) = details.short_description.filter(|s| !s.trim().is_empty()) {
-            summary = Some(desc);
-        }
-        if !details.genres.is_empty() {
-            genres = details.genres;
-        }
-        if cover_url.is_none() {
-            cover_url = Some(format!(
-                "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900_2x.jpg"
-            ))
-            .or(details.header_image);
-        }
-        if hero_url.is_none() {
-            hero_url = Some(format!(
-                "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_hero.jpg"
-            ));
-        }
+        apply_steam_details_to_cached(&mut meta, app_id, details);
     }
 
-    let meta = CachedGameMetadata {
-        normalized_title: norm.to_string(),
-        steam_app_id,
-        resolved_title,
-        cover_url,
-        hero_url,
-        summary,
-        genres,
-        fetched_at: Utc::now(),
-    };
-
-    if meta.cover_url.is_some() || meta.hero_url.is_some() || meta.steam_app_id.is_some() {
+    if meta.cover_url.is_some()
+        || meta.hero_url.is_some()
+        || meta.steam_app_id.is_some()
+        || !meta.screenshots.is_empty()
+    {
         let _ = store.upsert_cached_metadata(&meta);
     }
     meta
@@ -402,6 +503,22 @@ struct ParsedSteamDetails {
     short_description: Option<String>,
     header_image: Option<String>,
     genres: Vec<String>,
+    screenshots: Vec<String>,
+    release_date: Option<String>,
+    developer: Option<String>,
+    metacritic_score: Option<u32>,
+}
+
+fn validate_https_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = validate_artwork_url(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 async fn fetch_steam_app_details(
@@ -411,11 +528,28 @@ async fn fetch_steam_app_details(
     let url = format!(
         "https://store.steampowered.com/api/appdetails?appids={app_id}&l=english"
     );
-    let resp = client.get(&url).send().await.ok()?;
+    let mut resp = client.get(&url).send().await.ok()?;
+    if let Some(remote) = resp.remote_addr()
+        && is_disallowed_ip(remote.ip())
+    {
+        return None;
+    }
     if !resp.status().is_success() {
         return None;
     }
-    let map: HashMap<String, SteamAppDetailsEnvelope> = resp.json().await.ok()?;
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_STEAM_APPDETAILS_BYTES as u64
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_STEAM_APPDETAILS_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let map: HashMap<String, SteamAppDetailsEnvelope> = serde_json::from_slice(&buf).ok()?;
     let env = map.get(&app_id.to_string())?;
     if !env.success {
         return None;
@@ -430,14 +564,55 @@ async fn fetch_steam_app_details(
     let header_image = data
         .header_image
         .as_deref()
+        .and_then(validate_https_media_url);
+    let mut seen_shots = HashSet::new();
+    let mut screenshots = Vec::new();
+    for shot in &data.screenshots {
+        if screenshots.len() >= MAX_STEAM_SCREENSHOTS {
+            break;
+        }
+        let candidate = shot
+            .path_full
+            .as_deref()
+            .and_then(validate_https_media_url)
+            .or_else(|| {
+                shot.path_thumbnail
+                    .as_deref()
+                    .and_then(validate_https_media_url)
+            });
+        if let Some(valid_url) = candidate
+            && seen_shots.insert(valid_url.clone())
+        {
+            screenshots.push(valid_url);
+        }
+    }
+    let release_date = data
+        .release_date
+        .as_ref()
+        .and_then(|r| r.date.as_deref())
         .map(str::trim)
-        .filter(|u| validate_artwork_url(u).is_ok())
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let developer = data
+        .developers
+        .iter()
+        .map(|d| d.trim())
+        .find(|d| !d.is_empty())
+        .map(str::to_string);
+    let metacritic_score = data
+        .metacritic
+        .as_ref()
+        .and_then(|m| m.score)
+        .filter(|&s| s <= 100);
     Some(ParsedSteamDetails {
         name: data.name.clone(),
         short_description: data.short_description.clone(),
         header_image,
         genres,
+        screenshots,
+        release_date,
+        developer,
+        metacritic_score,
     })
 }
 
@@ -487,6 +662,10 @@ fn cached_to_view(meta: CachedGameMetadata) -> HydratedMetadataView {
         hero_url: meta.hero_url,
         summary: meta.summary,
         genres: meta.genres,
+        screenshots: meta.screenshots,
+        release_date: meta.release_date,
+        developer: meta.developer,
+        metacritic_score: meta.metacritic_score,
     }
 }
 

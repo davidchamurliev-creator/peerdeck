@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Award,
   Check,
   Copy,
   Edit3,
@@ -10,7 +11,8 @@ import {
   UserPlus,
   X
 } from "lucide-react";
-import type { SocialStateView } from "../types/opendepot";
+import * as api from "../api/client";
+import type { FriendTrophySummaryView, SocialStateView } from "../types/opendepot";
 import { formatDateTime } from "../utils/format";
 
 interface FriendsModalProps {
@@ -48,6 +50,9 @@ export function FriendsModal({
   const [joinInviteInput, setJoinInviteInput] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [trophySummaries, setTrophySummaries] = useState<
+    Record<string, FriendTrophySummaryView | "loading" | "offline">
+  >({});
 
   useEffect(() => {
     if (social) {
@@ -55,9 +60,36 @@ export function FriendsModal({
     }
   }, [social]);
 
+  useEffect(() => {
+    if (!open) {
+      setTrophySummaries({});
+    }
+  }, [open]);
+
   if (!open) {
     return null;
   }
+
+  const handleToggleFriendTrophies = async (nodeId: string) => {
+    if (trophySummaries[nodeId]) {
+      setTrophySummaries((prev) => {
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
+      return;
+    }
+    setTrophySummaries((prev) => ({ ...prev, [nodeId]: "loading" }));
+    try {
+      const summary = await api.getFriendTrophySummary(nodeId);
+      setTrophySummaries((prev) => ({
+        ...prev,
+        [nodeId]: summary.reachable ? summary : "offline"
+      }));
+    } catch {
+      setTrophySummaries((prev) => ({ ...prev, [nodeId]: "offline" }));
+    }
+  };
 
   const copyValue = async (key: string, value: string) => {
     try {
@@ -349,56 +381,79 @@ export function FriendsModal({
                   </div>
                 ) : (
                   <div className="ps-row-list">
-                    {social.friends.map((friend) => (
-                      <div key={friend.node_id} className="ps-row-item">
-                        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-                          <div className="ps-avatar">
-                            {friend.display_name.slice(0, 2).toUpperCase()}
-                          </div>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 15, fontWeight: 500 }}>
-                              {friend.display_name}
+                    {social.friends.map((friend) => {
+                      const trophyEntry = trophySummaries[friend.node_id];
+                      return (
+                        <div key={friend.node_id} className="ps-row-item">
+                          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                            <div className="ps-avatar">
+                              {friend.display_name.slice(0, 2).toUpperCase()}
                             </div>
-                            <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                              {friend.status === "playing" && friend.current_game
-                                ? `Playing ${friend.current_game}`
-                                : friend.status === "online"
-                                ? "Online"
-                                : friend.status === "away"
-                                ? "Away"
-                                : `Last seen ${formatDateTime(friend.last_seen_at)}`}
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 15, fontWeight: 500 }}>
+                                {friend.display_name}
+                              </div>
+                              <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                                {friend.status === "playing" && friend.current_game
+                                  ? `Playing ${friend.current_game}`
+                                  : friend.status === "online"
+                                  ? "Online"
+                                  : friend.status === "away"
+                                  ? "Away"
+                                  : `Last seen ${formatDateTime(friend.last_seen_at)}`}
+                              </div>
+                              {trophyEntry && (
+                                <div className="ps-friend-trophy-line">
+                                  {trophyEntry === "loading"
+                                    ? "Loading trophies..."
+                                    : trophyEntry === "offline"
+                                    ? "Offline"
+                                    : `Level ${trophyEntry.level}, ${trophyEntry.platinum_count} ${trophyEntry.platinum_count === 1 ? "Platinum" : "Platinums"}, ${trophyEntry.total_unlocked} ${trophyEntry.total_unlocked === 1 ? "Trophy" : "Trophies"}`}
+                                </div>
+                              )}
                             </div>
                           </div>
-                        </div>
 
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="ps-btn ps-btn-sm"
-                            disabled={busy === friend.node_id}
-                            onClick={async () => {
-                              setBusy(friend.node_id);
-                              try {
-                                await onSyncFriendGames(friend.share_code);
-                              } finally {
-                                setBusy(null);
-                              }
-                            }}
-                          >
-                            <RefreshCw size={13} />
-                            <span>Sync Games</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="ps-btn ps-btn-ghost ps-btn-sm"
-                            onClick={() => onRemoveFriend(friend.node_id)}
-                            aria-label={`Remove ${friend.display_name}`}
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className={`ps-btn ps-btn-sm ${trophyEntry ? "ps-btn-primary" : ""}`}
+                              disabled={trophyEntry === "loading"}
+                              onClick={() => {
+                                handleToggleFriendTrophies(friend.node_id).catch(() => {});
+                              }}
+                            >
+                              <Award size={13} />
+                              <span>Trophies</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-sm"
+                              disabled={busy === friend.node_id}
+                              onClick={async () => {
+                                setBusy(friend.node_id);
+                                try {
+                                  await onSyncFriendGames(friend.share_code);
+                                } finally {
+                                  setBusy(null);
+                                }
+                              }}
+                            >
+                              <RefreshCw size={13} />
+                              <span>Sync Games</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-ghost ps-btn-sm"
+                              onClick={() => onRemoveFriend(friend.node_id)}
+                              aria-label={`Remove ${friend.display_name}`}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

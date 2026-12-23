@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
+  Award,
   Search,
   Settings,
   SlidersHorizontal,
@@ -22,6 +23,8 @@ interface TopNavBarProps {
   hasDownloadsIndicator: boolean;
   friendsOpen: boolean;
   onOpenFriends: () => void;
+  trophiesOpen: boolean;
+  onOpenTrophies: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
   controlCenterOpen: boolean;
@@ -51,6 +54,8 @@ export function TopNavBar({
   hasDownloadsIndicator,
   friendsOpen,
   onOpenFriends,
+  trophiesOpen,
+  onOpenTrophies,
   settingsOpen,
   onOpenSettings,
   controlCenterOpen,
@@ -176,7 +181,17 @@ export function TopNavBar({
 
           <button
             type="button"
-            className={`ps-topbar-icon-btn ${settingsOpen ? "active" : ""} ${focused && focusIndex === 5 ? "focused" : ""}`}
+            className={`ps-topbar-icon-btn ${trophiesOpen ? "active" : ""} ${focused && focusIndex === 5 ? "focused" : ""}`}
+            onClick={onOpenTrophies}
+            aria-label="Trophies"
+            title="Trophies"
+          >
+            <Award size={19} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-topbar-icon-btn ${settingsOpen ? "active" : ""} ${focused && focusIndex === 6 ? "focused" : ""}`}
             onClick={onOpenSettings}
             aria-label="Settings"
             title="Settings"
@@ -186,7 +201,7 @@ export function TopNavBar({
 
           <button
             type="button"
-            className={`ps-topbar-icon-btn ${controlCenterOpen ? "active" : ""} ${focused && focusIndex === 6 ? "focused" : ""}`}
+            className={`ps-topbar-icon-btn ${controlCenterOpen ? "active" : ""} ${focused && focusIndex === 7 ? "focused" : ""}`}
             onClick={onToggleControlCenter}
             aria-label="Control Center"
             aria-expanded={controlCenterOpen}

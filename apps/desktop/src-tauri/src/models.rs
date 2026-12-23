@@ -5,6 +5,10 @@ fn default_peerdeck_kind() -> String {
     "peerdeck".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceView {
     pub source_id: String,
@@ -126,6 +130,25 @@ pub struct AppSettings {
     pub autostart_minimized: bool,
     pub unload_webview_on_close: bool,
     pub prefer_dht_fallback: bool,
+    #[serde(default = "default_true")]
+    pub auto_capture_souvenirs: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            install_dir: String::new(),
+            seed_after_download: true,
+            upload_limit_kbps: 4096,
+            download_limit_kbps: 0,
+            pause_downloads_while_playing: true,
+            steamgriddb_api_key: None,
+            autostart_minimized: false,
+            unload_webview_on_close: true,
+            prefer_dht_fallback: true,
+            auto_capture_souvenirs: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,4 +503,105 @@ pub struct HydratedMetadataView {
     pub hero_url: Option<String>,
     pub summary: Option<String>,
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub screenshots: Vec<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub metacritic_score: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaySessionView {
+    pub session_id: i64,
+    pub source_id: String,
+    pub game_id: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyPlaytimePointView {
+    pub date: String,
+    pub seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaytimeAnalyticsView {
+    pub total_seconds: u64,
+    pub last_14_days_seconds: u64,
+    pub session_count: usize,
+    pub sessions: Vec<PlaySessionView>,
+    pub daily: Vec<DailyPlaytimePointView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameTrophyProgressRow {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub unlocked_count: usize,
+    pub total_count: usize,
+    pub completion_percent: f64,
+    pub bronze_count: usize,
+    pub silver_count: usize,
+    pub gold_count: usize,
+    pub has_platinum: bool,
+    pub last_unlocked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentTrophyUnlockView {
+    pub source_id: String,
+    pub game_id: String,
+    pub game_title: String,
+    pub trophy_id: String,
+    pub title: String,
+    pub description: String,
+    pub tier: String,
+    pub unlocked_at: String,
+    pub rarity_percent: f64,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrophyShowcaseView {
+    pub level: u32,
+    pub level_progress_percent: f64,
+    pub total_points: u64,
+    pub total_unlocked: usize,
+    pub total_available: usize,
+    pub bronze_count: usize,
+    pub silver_count: usize,
+    pub gold_count: usize,
+    pub platinum_count: usize,
+    pub games: Vec<GameTrophyProgressRow>,
+    pub recent_unlocks: Vec<RecentTrophyUnlockView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FriendTrophySummaryView {
+    pub node_id: String,
+    pub display_name: String,
+    pub reachable: bool,
+    pub level: u32,
+    pub total_points: u64,
+    pub total_unlocked: usize,
+    pub platinum_count: usize,
+    pub gold_count: usize,
+    pub silver_count: usize,
+    pub bronze_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupImportSummaryView {
+    pub sources_restored: usize,
+    pub external_sources_restored: usize,
+    pub properties_restored: usize,
+    pub settings_restored: bool,
 }

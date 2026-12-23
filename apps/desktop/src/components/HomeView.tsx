@@ -228,11 +228,14 @@ interface HomeViewProps {
   gamepadStatus: GamepadStatus;
   pinnedNotesGameId: string | null;
   keyboardEnabled: boolean;
+  customWelcomeWallpaper: string | null;
   onWelcomeBackdropChange: (mode: WelcomeBackdropMode) => void;
+  onCustomWelcomeWallpaperChange: (dataUrl: string | null) => void;
   onOpenStore: () => void;
   onOpenAllGames: () => void;
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
+  onOpenTrophiesShowcase: () => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
@@ -274,11 +277,14 @@ export function HomeView({
   gamepadStatus,
   pinnedNotesGameId,
   keyboardEnabled,
+  customWelcomeWallpaper,
   onWelcomeBackdropChange,
+  onCustomWelcomeWallpaperChange,
   onOpenStore,
   onOpenAllGames,
   onOpenDownloads,
   onOpenFriends,
+  onOpenTrophiesShowcase,
   onLaunchGame,
   onDownloadGame,
   onPauseDownload,
@@ -1120,10 +1126,13 @@ export function HomeView({
             sources={sources}
             catalog={catalog}
             catalogCount={catalogCount}
+            customWallpaper={customWelcomeWallpaper}
             onBackdropChange={onWelcomeBackdropChange}
+            onCustomWallpaperChange={onCustomWelcomeWallpaperChange}
             onRegisterLocalOverlay={onRegisterLocalOverlay}
             onOpenStorageSettings={onOpenStorageSettings}
             onOpenFriends={onOpenFriends}
+            onOpenTrophiesShowcase={onOpenTrophiesShowcase}
             onOpenDownloads={onOpenDownloads}
             onOpenStore={onOpenStore}
             onOpenProperties={onOpenProperties}
@@ -1426,6 +1435,7 @@ export function HomeView({
             onOpenProperties={onOpenProperties}
             onOpenStorageSettings={onOpenStorageSettings}
             onOpenFriends={onOpenFriends}
+            onOpenTrophiesShowcase={onOpenTrophiesShowcase}
             onVerifyGame={onVerifyGame}
             onOpenTrustDetail={onOpenTrustDetail}
             onUninstallGame={onUninstallGame}

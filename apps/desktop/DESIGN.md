@@ -32,14 +32,14 @@
 ## 4. Exact 1-to-1 PlayStation 5 Home Screen Anatomy (`Games` View)
 - Viewport: `100vh`, `overflow: hidden`, fluid safe padding (`--ps-pad-x`).
 - 3-Tier Spatial Vertical Navigation across 5 focus zones (`topbar`, `rail`, `actions`, `hub`, `welcome`) with full keyboard and gamepad parity:
-  - `topbar`: 7 focusable items (`Games`, `Host`, `Search`, `Downloads`, `Friends`, `Settings`, `Control Center`); `ArrowDown` or `Escape` returns to `rail`.
+  - `topbar`: 8 focusable items (`Games`, `Host`, `Search`, `Downloads`, `Friends`, `Trophies`, `Settings`, `Control Center`); `ArrowDown` or `Escape` returns to `rail`.
   - `rail`: `ArrowUp` enters `topbar`; `ArrowLeft`/`ArrowRight` moves tiles; `ArrowDown` enters `welcome` on Welcome tile or `actions` on Store, Library, or Game tiles; `Enter` quick-activates.
   - `actions`: `ArrowLeft`/`ArrowRight` switches between Primary CTA and Secondary circle button (`More` or `+`); `ArrowUp` or `Escape` returns to `rail`; `ArrowDown` on a Game tile expands into `hub`.
   - `hub`: card-by-card 2D navigation across all 6 horizontal Game Hub card rows; `ArrowUp` from row 0 or `Escape` collapses back to `actions`.
   - `welcome`: 2D grid navigation across visible widgets and `Edit Widgets` using computed grid column count; `ArrowUp` from top row or `Escape` returns to `rail`.
 - Top Bar (`--ps-topbar-height`):
   - Left: only 2 quiet tabs (`Games`, `Host`). Active tab `#ffffff` weight `500`, inactive `rgba(255,255,255,0.5)` weight `300`.
-  - Right: optional active search filter chip with clear `X` when filtered, minimal monochrome icons with zero boxes/borders (Search, Downloads with tiny crisp white dot only when active or update ready, Friends, Settings, Control Center), and light-weight clock (`12:55`).
+  - Right: optional active search filter chip with clear `X` when filtered, minimal monochrome icons with zero boxes/borders (Search, Downloads with tiny crisp white dot only when active or update ready, Friends, Trophies, Settings, Control Center), and light-weight clock (`12:55`).
 - Upper-Left Tile Rail (horizontal scrollable strip with smooth snap):
   - Tile 0 (ALWAYS far left): **Store** tile (`--ps-tile-idle` square idle, `--ps-tile-selected` focused, `16px` radius, clean matte `#16181f` surface with crisp white shopping bag icon and quiet label below only when focused).
   - Tile 1: **Welcome Hub** tile (clean minimal monochrome hub icon inside `.ps-tile-system`, caption `Welcome` when focused). Default initial focus whenever at least 1 source or game exists; falls back to `Store` only when completely empty.
@@ -56,7 +56,7 @@
     - If 1+ sources connected: short quiet line (`N games ready from M sources`) + white pill **`Open Store`** + round **`+`** button to quickly paste another link.
   - When **Welcome Hub tile** is focused:
     - Calm customizable PS5 Welcome Hub widget grid directly beneath the rail with generous whitespace and translucent matte cards (`rgba(20, 22, 28, 0.64)`, `backdrop-filter: blur(24px)`).
-    - Top-right unobtrusive **`Edit Widgets`** pill toggles widget visibility, left/right order, and Welcome Hub backdrop (`PS5 Midnight`, `Latest Game Art`, `Minimal Mist`), persisted to `localStorage`.
+    - Top-right unobtrusive **`Edit Widgets`** pill toggles widget visibility, left/right order, and Welcome Hub backdrop (`PS5 Midnight`, `Latest Game Art`, `Minimal Mist`, or `Custom Image` uploaded locally, canvas-resized to max 1920px JPEG, and persisted in `localStorage`), persisted to `localStorage`.
     - 7 toggleable widgets: Storage, Friends Online, Trophies, Downloads and Network, Media Gallery, Controller and System, Quick Store and Sources.
   - When a **Game tile** is focused (above the fold):
     - Bottom-left:
@@ -79,7 +79,7 @@
 - Hero stage collapses smoothly; a compact sticky top-left game header appears (`44px` rounded square cover icon + clean medium game title on the left, compact Play/Download pill + More circle + Back pill on the right).
 - Full-bleed game artwork remains clearly visible behind the entire scrolled Game Hub using a gentle directional translucent scrim rather than solid opaque black blocks.
 - 6 clean horizontal card rows with quiet section headers, crisp pure white `2px solid #ffffff` hover/focus rings, card-by-card arrow/gamepad navigation, and translucent dark bottom caption strips:
-  1. **Overview and Playtime**: Playtime, Last Played, Version and Status, Cloud P2P Saves with 1-click sync.
+  1. **Overview and Playtime**: Playtime, Last Played, 14-Day Activity Sparkbar (14 vertical hairline bars showing recent session hours and count), Version and Status, and Cloud P2P Saves with 1-click sync.
   2. **Trophies**: Completion summary card and horizontal trophy cards with subtle metallic tier icons.
   3. **Screenshots**: 16:9 media cards with translucent dark bottom caption bars and fullscreen lightbox preview.
   4. **Mods and Add-ons**: Square add-on cards with name, version, and clean enable/disable switch.
@@ -91,16 +91,16 @@
 - **High-Scale Virtualized Store & Multi-Source Sheet:**
   - `StoreView` virtualizes poster grid rows with `@tanstack/react-virtual` and responsive `ResizeObserver` columns (scaling across 960px, 1280px, 1440p, 4K, and ultrawide) backed by paginated `search_store_catalog` queries (150ms search debounce, infinite pagination, quiet total count, calm monochrome source chips with `JSON` label for external catalogs, and monochrome sort/genre selectors).
   - Visible poster rows lacking artwork automatically batch-hydrate up to 12 titles via `hydrate_store_metadata` (220ms debounce) and patch cover/hero artwork in place without layout shifts.
-  - Selecting any Store title opens `StoreGameSheet`, a monochrome PS5 modal featuring a full-bleed hero backdrop with dark scrim, quiet `Verified Peerdeck` or `External Source` indicator, a 1-click primary white pill (`Install`, `Play`, or `Downloading XX%` / `Paused XX%`), and borderless translucent download option rows (`Verified Swarm`, `Magnet`, `Direct`) with per-row 1-click install and full keyboard/gamepad navigation.
+  - Selecting any Store title opens `StoreGameSheet`, a monochrome PS5 modal featuring a full-bleed hero backdrop with dark scrim, quiet `Verified Peerdeck` or `External Source` indicator, quiet monochrome Developer, Release Date, and Metacritic score row, a horizontal 16:9 Official Screenshots Carousel with fullscreen lightbox preview, a 1-click primary white pill (`Install`, `Play`, or `Downloading XX%` / `Paused XX%`), and borderless translucent download option rows (`Verified Swarm`, `Magnet`, `Direct`) with per-row 1-click install and full keyboard/gamepad navigation.
 - **Host Flow (`Host` top tab only):** Clean separated studio screen with Share Code (`iroh:...`) 1-click copy, `+ Add Game`, `Scan Folder`, shared games management (artwork/unshare), and active upload peers.
-- **Settings (`Settings` gear):** Clean PS5-style left-menu + right-panel overlay housing `Storage` (multi-drive manager), `Downloads`, `Updates`, `System` (autostart, tray unload, UI Sound Effects toggle and volume slider, SteamGridDB key).
+- **Settings (`Settings` gear):** Clean PS5-style left-menu + right-panel overlay housing `Storage` (multi-drive manager), `Downloads`, `Updates`, `System` (autostart, tray unload, Auto-Capture Trophy Souvenirs toggle, UI Sound Effects toggle and volume slider, SteamGridDB key, and Portable Backup JSON export, clipboard copy, and restore).
 - **Executable Auto-Detection (`Properties -> General`):** Single-click `Auto-Detect Executable` button calls `rescan_installed_game_executable` to rebind the primary game binary after running external installers.
 
 ## 7. Control Center Dock, Procedural Audio Engine, and Game Library
 - **PS5 Control Center Bottom Dock (`ControlCenter.tsx`):**
   - Floating monochrome obsidian pill dock anchored bottom-center (`rgba(18, 20, 26, 0.86)`, `backdrop-filter: blur(28px)`, `1px solid rgba(255,255,255,0.12)` hairline, crisp `#ffffff` focus ring).
   - Opened via `Tab` (when not typing in a text field and no modal is open) or the monochrome Control Center button in `TopNavBar`.
-  - Houses 7 monochrome dock actions: `Home` (jumps to Welcome Hub), `Switcher` (floating 3-game recently played strip with 1-click launch), `Downloads` (crisp white active indicator dot), `Friends` (monochrome online count), `Sound` (1-click UI sound mute toggle), `Controller` (connected gamepad name or `Keyboard and Mouse`), and `Settings`.
+  - Houses 8 monochrome dock actions: `Home` (jumps to Welcome Hub), `Switcher` (floating 3-game recently played strip with 1-click launch), `Downloads` (crisp white active indicator dot), `Friends` (monochrome online count), `Trophies` (opens the PS5 Trophy Showcase), `Sound` (1-click UI sound mute toggle), `Controller` (connected gamepad name or `Keyboard and Mouse`), and `Settings`.
   - Registers with `App.tsx`'s `localOverlayRef` so keyboard arrows, Enter, Escape, Tab, and Gamepad D-pad, Confirm, and Back operate cleanly.
 - **Procedural PS5 Audio Engine (`utils/sound.ts`):**
   - Pure Web Audio API synthesis with zero external audio assets and lazy `AudioContext` initialization on first user gesture; safely no-ops when muted or unavailable.
@@ -109,3 +109,20 @@
 - **Upgraded Game Library (`AllGamesView.tsx`):**
   - Monochrome PS5 filter strip with `All`, `Installed`, `Favorites`, `Seeding` (active seeding transfers or local shares), and dynamic custom collection pills derived from `installedGames[].collections`.
   - Monochrome sort selector (`Recently Played`, `Playtime`, `A-Z`, `Trophies`) paired with quiet per-card playtime or trophy progress subtitle and a 1-click monochrome Favorite star toggle on installed poster cards, preserving full 2D keyboard and gamepad grid navigation.
+
+## 8. Trophy Showcase, Playtime Analytics, Souvenirs, Adaptive Prompt Bar, and Portable Backup
+- **PS5 Trophy Showcase & Platinum Hall (`TrophiesShowcaseModal.tsx`):**
+  - Accessible from the Welcome Hub Trophies widget, Top Bar Trophies button, Control Center dock, and Game Hub Trophies header.
+  - Features a light-weight PS5 Trophy Level banner with progress bar to the next level and subtle metallic Platinum, Gold, Silver, and Bronze totals.
+  - Three keyboard/gamepad navigable tabs (`Games`, `Platinum Hall`, `Recent Unlocks`) showing per-game completion bars, 100% Platinum completions, and recent trophy unlocks with real icons and rarity percentages. Selecting any entry opens that title's trophy view.
+- **Friend Trophy Comparison (`FriendsModal.tsx`):**
+  - Each friend row offers a quiet `Trophies` action calling `get_friend_trophy_summary` and expanding a monochrome inline summary (`Level X, Y Platinums, Z Trophies` or `Offline` when unreachable).
+- **Playtime Analytics (`GameHubSection.tsx`):**
+  - Overview and Playtime fetches 14-day session analytics via `get_playtime_analytics` and displays a monochrome 14-Day Activity Sparkbar with recent hours and session totals.
+- **Auto-Capture Trophy Souvenirs & Portable Backup (`SettingsModal.tsx -> System`):**
+  - `Auto-Capture Trophy Souvenirs` persists `auto_capture_souvenirs` in `AppSettings` to automatically capture screenshot moments when trophies unlock.
+  - `Portable Backup` exports Peerdeck settings, sources (Peerdeck and external JSON), and game profiles (launch options, favorites, collections, and notes) via `export_peerdeck_backup` as a downloadable `peerdeck-backup-YYYY-MM-DD.json` file (or clipboard JSON) and restores via `import_peerdeck_backup` with full state refresh.
+- **Adaptive Bottom-Right Controller Prompt Bar (`PSPromptBar.tsx`):**
+  - Borderless, pointer-events-none floating hint strip at bottom-right adapting glyphs automatically to connected input hardware (`X`/`O`/`Options` for PlayStation controllers, `A`/`B`/`Menu` for Xbox controllers, and `Enter`/`Esc`/`Tab` for keyboard) with context-aware navigation hints.
+- **Vite & React.lazy Code-Splitting (`vite.config.ts`, `App.tsx`):**
+  - Splits `react`/`react-dom` (`vendor-react`), `lucide-react` (`vendor-icons`), and `@tanstack/react-virtual` (`vendor-virtual`) while lazy-loading secondary views and modals via `React.lazy` and `Suspense` so every production chunk stays well under 500 kB with zero chunk-size warnings.

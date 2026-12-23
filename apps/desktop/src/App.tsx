@@ -1,14 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import * as api from "./api/client";
-import { AddGameModal } from "./components/AddGameModal";
-import { AllGamesView } from "./components/AllGamesView";
-import { ControlCenter } from "./components/ControlCenter";
-import { DownloadsDrawer } from "./components/DownloadsDrawer";
 import { FloatingNotesWidget } from "./components/FloatingNotesWidget";
-import { FriendsModal } from "./components/FriendsModal";
-import { GameDetailModal } from "./components/GameDetailModal";
-import { GamePropertiesModal } from "./components/GamePropertiesModal";
 import {
   buildHomeTiles,
   buildUnifiedGames,
@@ -22,18 +15,16 @@ import {
   type UnifiedGameItem
 } from "./components/HomeView";
 import {
+  loadCustomWelcomeWallpaper,
   loadWelcomeHubConfig,
   type WelcomeBackdropMode
 } from "./components/WelcomeHubPanel";
-import { HostView } from "./components/HostView";
 import {
   InstallDialog,
   type InstallDialogTarget
 } from "./components/InstallDialog";
+import { PSPromptBar } from "./components/PSPromptBar";
 import { SafeImage } from "./components/SafeImage";
-import { SettingsModal } from "./components/SettingsModal";
-import { StoreGameSheet } from "./components/StoreGameSheet";
-import { StoreView } from "./components/StoreView";
 import { TopNavBar } from "./components/TopNavBar";
 import {
   TrophyToast,
@@ -41,6 +32,47 @@ import {
 } from "./components/TrophyToast";
 import { useGamepad } from "./hooks/useGamepad";
 import { useUpdater } from "./hooks/useUpdater";
+
+const AddGameModal = lazy(() =>
+  import("./components/AddGameModal").then((m) => ({ default: m.AddGameModal }))
+);
+const AllGamesView = lazy(() =>
+  import("./components/AllGamesView").then((m) => ({ default: m.AllGamesView }))
+);
+const ControlCenter = lazy(() =>
+  import("./components/ControlCenter").then((m) => ({ default: m.ControlCenter }))
+);
+const DownloadsDrawer = lazy(() =>
+  import("./components/DownloadsDrawer").then((m) => ({ default: m.DownloadsDrawer }))
+);
+const FriendsModal = lazy(() =>
+  import("./components/FriendsModal").then((m) => ({ default: m.FriendsModal }))
+);
+const GameDetailModal = lazy(() =>
+  import("./components/GameDetailModal").then((m) => ({ default: m.GameDetailModal }))
+);
+const GamePropertiesModal = lazy(() =>
+  import("./components/GamePropertiesModal").then((m) => ({
+    default: m.GamePropertiesModal
+  }))
+);
+const HostView = lazy(() =>
+  import("./components/HostView").then((m) => ({ default: m.HostView }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const StoreGameSheet = lazy(() =>
+  import("./components/StoreGameSheet").then((m) => ({ default: m.StoreGameSheet }))
+);
+const StoreView = lazy(() =>
+  import("./components/StoreView").then((m) => ({ default: m.StoreView }))
+);
+const TrophiesShowcaseModal = lazy(() =>
+  import("./components/TrophiesShowcaseModal").then((m) => ({
+    default: m.TrophiesShowcaseModal
+  }))
+);
 import type {
   AppSettings,
   CatalogEntryView,
@@ -90,7 +122,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   steamgriddb_api_key: "",
   autostart_minimized: false,
   unload_webview_on_close: true,
-  prefer_dht_fallback: true
+  prefer_dht_fallback: true,
+  auto_capture_souvenirs: true
 };
 
 const DEFAULT_DAEMON: DaemonStatus = {
@@ -113,6 +146,9 @@ export function App() {
   const [hubRefreshVersion, setHubRefreshVersion] = useState(0);
   const [welcomeBackdrop, setWelcomeBackdrop] = useState<WelcomeBackdropMode>(
     () => loadWelcomeHubConfig(1).backdrop
+  );
+  const [customWelcomeWallpaper, setCustomWelcomeWallpaper] = useState<string | null>(
+    () => loadCustomWelcomeWallpaper()
   );
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   const localOverlayRef = useRef<LocalOverlayHandlers | null>(null);
@@ -179,6 +215,7 @@ export function App() {
   const [allGamesOpen, setAllGamesOpen] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [friendsOpen, setFriendsOpen] = useState(false);
+  const [trophiesOpen, setTrophiesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] =
@@ -887,6 +924,59 @@ export function App() {
     [settings, pushToast]
   );
 
+  const handleExportBackup = useCallback(async (): Promise<string | null> => {
+    try {
+      const json = await api.exportPeerdeckBackup();
+      pushToast("success", "Backup exported.");
+      return json;
+    } catch (error) {
+      pushToast(
+        "error",
+        error instanceof Error ? error.message : "Failed to export backup."
+      );
+      return null;
+    }
+  }, [pushToast]);
+
+  const handleImportBackup = useCallback(
+    async (backupJson: string) => {
+      try {
+        const summary = await api.importPeerdeckBackup(backupJson);
+        await refreshAll();
+        const totalSources =
+          summary.sources_restored + summary.external_sources_restored;
+        pushToast(
+          "success",
+          `Backup restored (${totalSources} ${totalSources === 1 ? "source" : "sources"}, ${summary.properties_restored} ${summary.properties_restored === 1 ? "profile" : "profiles"}).`
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Failed to import backup."
+        );
+      }
+    },
+    [refreshAll, pushToast]
+  );
+
+  const handleOpenGameTrophies = useCallback(
+    (sourceId: string, gameId: string) => {
+      const installed = installedGames.find(
+        (g) => g.source_id === sourceId && g.game_id === gameId
+      );
+      if (installed) {
+        setPropertiesTarget({ game: installed, tab: "trophies" });
+        return;
+      }
+      setSection("games");
+      setHubExpanded(false);
+      setFocusZone("rail");
+      setSearchQuery("");
+      setSelectedTileId(getGameKey(sourceId, gameId));
+    },
+    [installedGames]
+  );
+
   const anyOverlayOpen =
     installTarget !== null ||
     propertiesTarget !== null ||
@@ -895,6 +985,7 @@ export function App() {
     storeSheetGame !== null ||
     addGameOpen ||
     settingsOpen ||
+    trophiesOpen ||
     friendsOpen ||
     downloadsOpen ||
     storeOpen ||
@@ -917,6 +1008,9 @@ export function App() {
     } else if (settingsOpen) {
       playBackTick();
       setSettingsOpen(false);
+    } else if (trophiesOpen) {
+      playBackTick();
+      setTrophiesOpen(false);
     } else if (friendsOpen) {
       playBackTick();
       setFriendsOpen(false);
@@ -946,6 +1040,7 @@ export function App() {
     detailLoading,
     addGameOpen,
     settingsOpen,
+    trophiesOpen,
     friendsOpen,
     downloadsOpen,
     storeSheetGame,
@@ -1014,9 +1109,12 @@ export function App() {
         setFriendsOpen(true);
       } else if (idx === 5) {
         playConfirmChime();
+        setTrophiesOpen(true);
+      } else if (idx === 6) {
+        playConfirmChime();
         setSettingsInitialSection("storage");
         setSettingsOpen(true);
-      } else if (idx === 6) {
+      } else if (idx === 7) {
         toggleControlCenter();
       }
     },
@@ -1102,7 +1200,7 @@ export function App() {
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
         setTopBarFocusIdx((prev) => {
-          const next = Math.min(6, prev + 1);
+          const next = Math.min(7, prev + 1);
           if (next !== prev) {
             playFocusTick();
           }
@@ -1185,7 +1283,7 @@ export function App() {
       }
       if (focusZone === "topbar") {
         setTopBarFocusIdx((prev) => {
-          const next = Math.min(6, prev + 1);
+          const next = Math.min(7, prev + 1);
           if (next !== prev) {
             playFocusTick();
           }
@@ -1345,25 +1443,34 @@ export function App() {
   const isWelcomeTile = section === "games" && activeTile?.kind === "welcome";
   const latestPlayedGame = allUnifiedGames[0] ?? null;
   const showGameBackdrop = section === "games" && activeHeroGame !== null;
+  const showWelcomeCustom =
+    isWelcomeTile &&
+    welcomeBackdrop === "custom" &&
+    Boolean(customWelcomeWallpaper);
   const showWelcomeGameArt =
     isWelcomeTile && welcomeBackdrop === "latest_game" && latestPlayedGame !== null;
-  const showWelcomeMidnight = isWelcomeTile && welcomeBackdrop === "obsidian";
+  const showWelcomeMidnight =
+    isWelcomeTile &&
+    (welcomeBackdrop === "obsidian" ||
+      (welcomeBackdrop === "custom" && !customWelcomeWallpaper));
   const showWelcomeMist = isWelcomeTile && welcomeBackdrop === "minimal_mist";
   const backdropTargetGame = showGameBackdrop
     ? activeHeroGame
     : showWelcomeGameArt
       ? latestPlayedGame
       : null;
-  const heroArtUrl = backdropTargetGame
-    ? backdropTargetGame.heroUrl || backdropTargetGame.coverUrl || null
-    : null;
+  const heroArtUrl = showWelcomeCustom
+    ? customWelcomeWallpaper
+    : backdropTargetGame
+      ? backdropTargetGame.heroUrl || backdropTargetGame.coverUrl || null
+      : null;
   const fallbackHero = getCoverGradient(backdropTargetGame?.title ?? "Peerdeck");
   const isHubBackdrop = showGameBackdrop && hubExpanded;
 
   return (
     <div className="ps-shell">
       <div
-        className={`ps-backdrop-layer ${isHubBackdrop ? "hub-expanded" : ""} ${showWelcomeGameArt ? "welcome-art" : ""}`}
+        className={`ps-backdrop-layer ${isHubBackdrop ? "hub-expanded" : ""} ${showWelcomeGameArt || showWelcomeCustom ? "welcome-art" : ""}`}
         aria-hidden="true"
       >
         {backdropTargetGame && (
@@ -1432,6 +1539,11 @@ export function App() {
           playConfirmChime();
           setFriendsOpen(true);
         }}
+        trophiesOpen={trophiesOpen}
+        onOpenTrophies={() => {
+          playConfirmChime();
+          setTrophiesOpen(true);
+        }}
         settingsOpen={settingsOpen}
         onOpenSettings={() => {
           playConfirmChime();
@@ -1479,11 +1591,17 @@ export function App() {
             gamepadStatus={gamepadStatus}
             pinnedNotesGameId={pinnedNotes?.gameId ?? null}
             keyboardEnabled={!anyOverlayOpen && !searchOpen && !controlCenterOpen}
+            customWelcomeWallpaper={customWelcomeWallpaper}
             onWelcomeBackdropChange={setWelcomeBackdrop}
+            onCustomWelcomeWallpaperChange={setCustomWelcomeWallpaper}
             onOpenStore={() => setStoreOpen(true)}
             onOpenAllGames={() => setAllGamesOpen(true)}
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
+            onOpenTrophiesShowcase={() => {
+              playConfirmChime();
+              setTrophiesOpen(true);
+            }}
             onLaunchGame={handleLaunch}
             onDownloadGame={handleDownloadUnified}
             onPauseDownload={handlePauseDownload}
@@ -1505,376 +1623,457 @@ export function App() {
         )}
 
         {section === "host" && (
-          <HostView
-            shareInfo={shareInfo}
-            installedGames={installedGames}
-            uploadPeers={uploadPeers}
-            onStartSharing={handleStartSharing}
-            onOpenAddGame={(mode) => {
-              setAddGameInitialTab(mode);
-              setAddGameOpen(true);
+          <Suspense fallback={null}>
+            <HostView
+              shareInfo={shareInfo}
+              installedGames={installedGames}
+              uploadPeers={uploadPeers}
+              onStartSharing={handleStartSharing}
+              onOpenAddGame={(mode) => {
+                setAddGameInitialTab(mode);
+                setAddGameOpen(true);
+              }}
+              onEditGame={(game, tab) => setPropertiesTarget({ game, tab })}
+              onStopLocalSeed={async (game) => {
+                try {
+                  await api.stopSeedingLocalGame(game.game_id);
+                  await refreshAll();
+                  pushToast(
+                    "info",
+                    `Stopped local seeding for ${game.title}. Swarm peers will keep serving it.`
+                  );
+                } catch (error) {
+                  pushToast(
+                    "error",
+                    error instanceof Error
+                      ? error.message
+                      : "Failed to stop local seeding."
+                  );
+                }
+              }}
+              onUnshareGame={handleUnshareGame}
+            />
+          </Suspense>
+        )}
+      </main>
+
+      <Suspense fallback={null}>
+        {storeOpen && (
+          <StoreView
+            open={storeOpen}
+            navActive={
+              storeOpen &&
+              !storeSheetGame &&
+              !detailGame &&
+              !detailLoading &&
+              !installTarget &&
+              !propertiesTarget &&
+              !addGameOpen &&
+              !settingsOpen &&
+              !trophiesOpen &&
+              !friendsOpen &&
+              !downloadsOpen
+            }
+            sources={sources}
+            catalogVersion={hubRefreshVersion}
+            syncingAll={syncingAll}
+            hydratedGroup={lastHydratedStoreGroup}
+            onRegisterModalNav={registerModalNav}
+            onClose={() => {
+              setStoreSheetGame(null);
+              setStoreOpen(false);
             }}
-            onEditGame={(game, tab) => setPropertiesTarget({ game, tab })}
-            onStopLocalSeed={async (game) => {
+            onSyncAll={handleSyncAll}
+            onSyncSource={handleSyncSource}
+            onAddIroh={handleAddIroh}
+            onAddHttps={handleAddHttps}
+            onAddDht={handleAddDht}
+            onRemoveSource={handleRemoveSource}
+            onSelectGame={(group) => setStoreSheetGame(group)}
+            onNotify={pushToast}
+          />
+        )}
+
+        {storeSheetGame && (
+          <StoreGameSheet
+            group={storeSheetGame}
+            navActive={
+              storeSheetGame !== null &&
+              !detailGame &&
+              !detailLoading &&
+              !installTarget &&
+              !propertiesTarget &&
+              !addGameOpen &&
+              !settingsOpen &&
+              !trophiesOpen &&
+              !friendsOpen &&
+              !downloadsOpen
+            }
+            downloads={downloads}
+            installedGames={installedGames}
+            onRegisterModalNav={registerModalNav}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setStoreSheetGame(null)}
+            onLaunchInstalled={handleLaunch}
+            onJumpToHomeGame={(sourceId, gameId) => {
+              setStoreSheetGame(null);
+              setStoreOpen(false);
+              setSection("games");
+              setHubExpanded(false);
+              setFocusZone("rail");
+              setSearchQuery("");
+              setSelectedTileId(getGameKey(sourceId, gameId));
+            }}
+            onInstallPeerdeck={handleInstallPeerdeckOption}
+            onInstallExternal={handleInstallExternalOption}
+            onPauseDownload={handlePauseDownload}
+            onResumeDownload={handleResumeDownload}
+            onOpenTrustDetail={(sourceId, gameId) => {
+              openGameDetail(sourceId, gameId).catch(() => {});
+            }}
+            onGroupHydrated={(updated) => {
+              setLastHydratedStoreGroup(updated);
+              setStoreSheetGame((prev) =>
+                prev && prev.normalized_title === updated.normalized_title
+                  ? updated
+                  : prev
+              );
+            }}
+          />
+        )}
+
+        {allGamesOpen && (
+          <AllGamesView
+            open={allGamesOpen}
+            navActive={
+              allGamesOpen &&
+              !storeOpen &&
+              !storeSheetGame &&
+              !detailGame &&
+              !detailLoading &&
+              !installTarget &&
+              !propertiesTarget &&
+              !addGameOpen &&
+              !settingsOpen &&
+              !trophiesOpen &&
+              !friendsOpen &&
+              !downloadsOpen
+            }
+            games={allUnifiedGames}
+            downloads={downloads}
+            onRegisterModalNav={registerModalNav}
+            onClose={() => setAllGamesOpen(false)}
+            onSelectGame={(game) => {
+              setSection("games");
+              setHubExpanded(false);
+              setFocusZone("rail");
+              setSearchQuery("");
+              setSelectedTileId(game.key);
+              setAllGamesOpen(false);
+            }}
+            onToggleFavorite={handleToggleFavorite}
+          />
+        )}
+
+        {downloadsOpen && (
+          <DownloadsDrawer
+            open={downloadsOpen}
+            downloads={downloads}
+            settings={settings}
+            updater={updater}
+            onClose={() => setDownloadsOpen(false)}
+            onPauseDownload={handlePauseDownload}
+            onResumeDownload={handleResumeDownload}
+            onCancelDownload={handleCancelDownload}
+            onTogglePauseWhilePlaying={handleTogglePauseWhilePlaying}
+          />
+        )}
+
+        {friendsOpen && (
+          <FriendsModal
+            open={friendsOpen}
+            social={social}
+            onClose={() => setFriendsOpen(false)}
+            onSetDisplayName={async (name) => {
               try {
-                await api.stopSeedingLocalGame(game.game_id);
-                await refreshAll();
+                setSocial(await api.setDisplayName(name));
+                pushToast("success", `Display name updated to ${name}.`);
+              } catch (error) {
                 pushToast(
-                  "info",
-                  `Stopped local seeding for ${game.title}. Swarm peers will keep serving it.`
+                  "error",
+                  error instanceof Error ? error.message : "Failed to update display name."
                 );
+              }
+            }}
+            onAddFriend={async (code, displayName) => {
+              try {
+                setSocial(await api.addFriend(code, displayName));
+                pushToast("success", "Friend added.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to add friend."
+                );
+              }
+            }}
+            onRemoveFriend={async (nodeId) => {
+              try {
+                setSocial(await api.removeFriend(nodeId));
+                pushToast("info", "Friend removed.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to remove friend."
+                );
+              }
+            }}
+            onSyncFriendGames={async (shareCode) => {
+              try {
+                await handleAddIroh(shareCode);
               } catch (error) {
                 pushToast(
                   "error",
                   error instanceof Error
                     ? error.message
-                    : "Failed to stop local seeding."
+                    : "Failed to sync shared games."
                 );
               }
             }}
-            onUnshareGame={handleUnshareGame}
+            onCreateCircle={async (name) => {
+              try {
+                await api.createCircle(name);
+                setSocial(await api.getSocialState());
+                pushToast("success", `Created circle ${name}.`);
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to create circle."
+                );
+              }
+            }}
+            onJoinCircle={async (inviteCode) => {
+              try {
+                await api.joinCircle(inviteCode);
+                setSocial(await api.getSocialState());
+                pushToast("success", "Joined circle.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to join circle."
+                );
+              }
+            }}
+            onLeaveCircle={async (circleId) => {
+              try {
+                await api.leaveCircle(circleId);
+                setSocial(await api.getSocialState());
+                pushToast("info", "Left circle.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to leave circle."
+                );
+              }
+            }}
+            onRegenerateCircleInvite={async (circleId) => {
+              try {
+                const code = await api.createCircleInvite(circleId);
+                setSocial(await api.getSocialState());
+                pushToast("success", "Invite code rotated.");
+                return code;
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to rotate invite."
+                );
+                return "";
+              }
+            }}
           />
         )}
-      </main>
 
-      <StoreView
-        open={storeOpen}
-        navActive={
-          storeOpen &&
-          !storeSheetGame &&
-          !detailGame &&
-          !detailLoading &&
-          !installTarget &&
-          !propertiesTarget &&
-          !addGameOpen &&
-          !settingsOpen &&
-          !friendsOpen &&
-          !downloadsOpen
-        }
-        sources={sources}
-        catalogVersion={hubRefreshVersion}
-        syncingAll={syncingAll}
-        hydratedGroup={lastHydratedStoreGroup}
-        onRegisterModalNav={registerModalNav}
-        onClose={() => {
-          setStoreSheetGame(null);
-          setStoreOpen(false);
-        }}
-        onSyncAll={handleSyncAll}
-        onSyncSource={handleSyncSource}
-        onAddIroh={handleAddIroh}
-        onAddHttps={handleAddHttps}
-        onAddDht={handleAddDht}
-        onRemoveSource={handleRemoveSource}
-        onSelectGame={(group) => setStoreSheetGame(group)}
-        onNotify={pushToast}
-      />
+        {trophiesOpen && (
+          <TrophiesShowcaseModal
+            open={trophiesOpen}
+            navActive={
+              trophiesOpen &&
+              !installTarget &&
+              !propertiesTarget &&
+              !detailGame &&
+              !detailLoading &&
+              !addGameOpen &&
+              !settingsOpen
+            }
+            onRegisterModalNav={registerModalNav}
+            onClose={() => setTrophiesOpen(false)}
+            onOpenGameTrophies={handleOpenGameTrophies}
+          />
+        )}
 
-      <StoreGameSheet
-        group={storeSheetGame}
-        navActive={
-          storeSheetGame !== null &&
-          !detailGame &&
-          !detailLoading &&
-          !installTarget &&
-          !propertiesTarget &&
-          !addGameOpen &&
-          !settingsOpen &&
-          !friendsOpen &&
-          !downloadsOpen
-        }
-        downloads={downloads}
-        installedGames={installedGames}
-        onRegisterModalNav={registerModalNav}
-        onClose={() => setStoreSheetGame(null)}
-        onLaunchInstalled={handleLaunch}
-        onJumpToHomeGame={(sourceId, gameId) => {
-          setStoreSheetGame(null);
-          setStoreOpen(false);
-          setSection("games");
-          setHubExpanded(false);
-          setFocusZone("rail");
-          setSearchQuery("");
-          setSelectedTileId(getGameKey(sourceId, gameId));
-        }}
-        onInstallPeerdeck={handleInstallPeerdeckOption}
-        onInstallExternal={handleInstallExternalOption}
-        onPauseDownload={handlePauseDownload}
-        onResumeDownload={handleResumeDownload}
-        onOpenTrustDetail={(sourceId, gameId) => {
-          openGameDetail(sourceId, gameId).catch(() => {});
-        }}
-        onGroupHydrated={(updated) => {
-          setLastHydratedStoreGroup(updated);
-          setStoreSheetGame((prev) =>
-            prev && prev.normalized_title === updated.normalized_title
-              ? updated
-              : prev
-          );
-        }}
-      />
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            initialSection={settingsInitialSection}
+            settings={settings}
+            autostartEnabled={autostartEnabled}
+            daemonStatus={daemonStatus}
+            folders={libraryFolders}
+            installedGames={installedGames}
+            updater={updater}
+            onClose={() => setSettingsOpen(false)}
+            onSaveSettings={handleSaveSettings}
+            onPickFolder={api.pickFolder}
+            onAddFolder={async (label, path) => {
+              try {
+                await api.addLibraryFolder(label, path);
+                setLibraryFolders(await api.listLibraryFolders());
+                pushToast("success", `Added folder ${label}.`);
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to add folder."
+                );
+              }
+            }}
+            onRemoveFolder={async (folderId) => {
+              try {
+                await api.removeLibraryFolder(folderId);
+                setLibraryFolders(await api.listLibraryFolders());
+                pushToast("info", "Folder removed.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to remove folder."
+                );
+              }
+            }}
+            onSetDefaultFolder={async (folderId) => {
+              try {
+                setLibraryFolders(await api.setDefaultLibraryFolder(folderId));
+                pushToast("success", "Default drive updated.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to set default drive."
+                );
+              }
+            }}
+            onMoveGame={async (sourceId, gameId, targetFolderId) => {
+              try {
+                await api.moveInstalledGame(sourceId, gameId, targetFolderId);
+                await refreshAll();
+                pushToast("success", "Game moved.");
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error ? error.message : "Failed to move game."
+                );
+              }
+            }}
+            onVerifyGame={handleVerifyAll}
+            onOpenFolder={handleOpenFolder}
+            onUninstallGame={handleUninstallGame}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
+          />
+        )}
 
-      <AllGamesView
-        open={allGamesOpen}
-        navActive={
-          allGamesOpen &&
-          !storeOpen &&
-          !storeSheetGame &&
-          !detailGame &&
-          !detailLoading &&
-          !installTarget &&
-          !propertiesTarget &&
-          !addGameOpen &&
-          !settingsOpen &&
-          !friendsOpen &&
-          !downloadsOpen
-        }
-        games={allUnifiedGames}
-        downloads={downloads}
-        onRegisterModalNav={registerModalNav}
-        onClose={() => setAllGamesOpen(false)}
-        onSelectGame={(game) => {
-          setSection("games");
-          setHubExpanded(false);
-          setFocusZone("rail");
-          setSearchQuery("");
-          setSelectedTileId(game.key);
-          setAllGamesOpen(false);
-        }}
-        onToggleFavorite={handleToggleFavorite}
-      />
+        {addGameOpen && (
+          <AddGameModal
+            open={addGameOpen}
+            initialTab={addGameInitialTab}
+            onClose={() => setAddGameOpen(false)}
+            onAdded={handleGamesAdded}
+          />
+        )}
 
-      <DownloadsDrawer
-        open={downloadsOpen}
-        downloads={downloads}
-        settings={settings}
-        updater={updater}
-        onClose={() => setDownloadsOpen(false)}
-        onPauseDownload={handlePauseDownload}
-        onResumeDownload={handleResumeDownload}
-        onCancelDownload={handleCancelDownload}
-        onTogglePauseWhilePlaying={handleTogglePauseWhilePlaying}
-      />
+        {(detailGame || detailLoading) && (
+          <GameDetailModal
+            detail={detailGame}
+            loading={detailLoading}
+            activeDownload={detailActiveDownload}
+            onClose={() => {
+              setDetailGame(null);
+              setDetailLoading(false);
+            }}
+            onRequestInstall={(detail) => {
+              handleRequestDownload({
+                sourceId: detail.source_id,
+                gameId: detail.game_id,
+                title: detail.title,
+                version: detail.version,
+                sizeBytes: detail.total_size_bytes
+              });
+            }}
+            onLaunch={handleLaunch}
+            onOpenDownloads={() => setDownloadsOpen(true)}
+          />
+        )}
 
-      <FriendsModal
-        open={friendsOpen}
-        social={social}
-        onClose={() => setFriendsOpen(false)}
-        onSetDisplayName={async (name) => {
-          try {
-            setSocial(await api.setDisplayName(name));
-            pushToast("success", `Display name updated to ${name}.`);
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to update display name."
-            );
-          }
-        }}
-        onAddFriend={async (code, displayName) => {
-          try {
-            setSocial(await api.addFriend(code, displayName));
-            pushToast("success", "Friend added.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to add friend."
-            );
-          }
-        }}
-        onRemoveFriend={async (nodeId) => {
-          try {
-            setSocial(await api.removeFriend(nodeId));
-            pushToast("info", "Friend removed.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to remove friend."
-            );
-          }
-        }}
-        onSyncFriendGames={async (shareCode) => {
-          try {
-            await handleAddIroh(shareCode);
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error
-                ? error.message
-                : "Failed to sync shared games."
-            );
-          }
-        }}
-        onCreateCircle={async (name) => {
-          try {
-            await api.createCircle(name);
-            setSocial(await api.getSocialState());
-            pushToast("success", `Created circle ${name}.`);
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to create circle."
-            );
-          }
-        }}
-        onJoinCircle={async (inviteCode) => {
-          try {
-            await api.joinCircle(inviteCode);
-            setSocial(await api.getSocialState());
-            pushToast("success", "Joined circle.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to join circle."
-            );
-          }
-        }}
-        onLeaveCircle={async (circleId) => {
-          try {
-            await api.leaveCircle(circleId);
-            setSocial(await api.getSocialState());
-            pushToast("info", "Left circle.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to leave circle."
-            );
-          }
-        }}
-        onRegenerateCircleInvite={async (circleId) => {
-          try {
-            const code = await api.createCircleInvite(circleId);
-            setSocial(await api.getSocialState());
-            pushToast("success", "Invite code rotated.");
-            return code;
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to rotate invite."
-            );
-            return "";
-          }
-        }}
-      />
+        {propertiesTarget && (
+          <GamePropertiesModal
+            game={propertiesTarget.game}
+            initialTab={propertiesTarget.tab}
+            pinnedNotesGameId={pinnedNotes?.gameId ?? null}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => {
+              setPropertiesTarget(null);
+              setHubRefreshVersion((v) => v + 1);
+            }}
+            onUpdated={refreshAll}
+            onTogglePinNotes={(game, notes) => handleTogglePinNotes(game, notes)}
+            onNotesSaved={(gameId, nextNotes) => {
+              setPinnedNotes((prev) =>
+                prev && prev.gameId === gameId ? { ...prev, notes: nextNotes } : prev
+              );
+              setHubRefreshVersion((v) => v + 1);
+            }}
+            onTriggerTrophyToast={showTrophyToast}
+            onNotify={pushToast}
+          />
+        )}
 
-      <SettingsModal
-        open={settingsOpen}
-        initialSection={settingsInitialSection}
-        settings={settings}
-        autostartEnabled={autostartEnabled}
-        daemonStatus={daemonStatus}
-        folders={libraryFolders}
-        installedGames={installedGames}
-        updater={updater}
-        onClose={() => setSettingsOpen(false)}
-        onSaveSettings={handleSaveSettings}
-        onPickFolder={api.pickFolder}
-        onAddFolder={async (label, path) => {
-          try {
-            await api.addLibraryFolder(label, path);
-            setLibraryFolders(await api.listLibraryFolders());
-            pushToast("success", `Added folder ${label}.`);
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to add folder."
-            );
-          }
-        }}
-        onRemoveFolder={async (folderId) => {
-          try {
-            await api.removeLibraryFolder(folderId);
-            setLibraryFolders(await api.listLibraryFolders());
-            pushToast("info", "Folder removed.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to remove folder."
-            );
-          }
-        }}
-        onSetDefaultFolder={async (folderId) => {
-          try {
-            setLibraryFolders(await api.setDefaultLibraryFolder(folderId));
-            pushToast("success", "Default drive updated.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to set default drive."
-            );
-          }
-        }}
-        onMoveGame={async (sourceId, gameId, targetFolderId) => {
-          try {
-            await api.moveInstalledGame(sourceId, gameId, targetFolderId);
-            await refreshAll();
-            pushToast("success", "Game moved.");
-          } catch (error) {
-            pushToast(
-              "error",
-              error instanceof Error ? error.message : "Failed to move game."
-            );
-          }
-        }}
-        onVerifyGame={handleVerifyAll}
-        onOpenFolder={handleOpenFolder}
-        onUninstallGame={handleUninstallGame}
-      />
-
-      <AddGameModal
-        open={addGameOpen}
-        initialTab={addGameInitialTab}
-        onClose={() => setAddGameOpen(false)}
-        onAdded={handleGamesAdded}
-      />
-
-      <GameDetailModal
-        detail={detailGame}
-        loading={detailLoading}
-        activeDownload={detailActiveDownload}
-        onClose={() => {
-          setDetailGame(null);
-          setDetailLoading(false);
-        }}
-        onRequestInstall={(detail) => {
-          handleRequestDownload({
-            sourceId: detail.source_id,
-            gameId: detail.game_id,
-            title: detail.title,
-            version: detail.version,
-            sizeBytes: detail.total_size_bytes
-          });
-        }}
-        onLaunch={handleLaunch}
-        onOpenDownloads={() => setDownloadsOpen(true)}
-      />
+        {controlCenterOpen && !anyOverlayOpen && (
+          <ControlCenter
+            open={controlCenterOpen && !anyOverlayOpen}
+            installedGames={installedGames}
+            hasDownloadsIndicator={hasDownloadsIndicator}
+            activeDownloadsCount={activeDownloadsCount}
+            onlineFriendsCount={onlineFriendsCount}
+            gamepadStatus={gamepadStatus}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setControlCenterOpen(false)}
+            onJumpHome={() => {
+              setSection("games");
+              setHubExpanded(false);
+              setStoreSheetGame(null);
+              setStoreOpen(false);
+              setAllGamesOpen(false);
+              setSearchQuery("");
+              setSelectedTileId(
+                sources.length > 0 || allUnifiedGames.length > 0
+                  ? WELCOME_TILE_ID
+                  : STORE_TILE_ID
+              );
+              setFocusZone("rail");
+            }}
+            onLaunchGame={handleLaunch}
+            onOpenDownloads={() => setDownloadsOpen(true)}
+            onOpenFriends={() => setFriendsOpen(true)}
+            onOpenTrophiesShowcase={() => setTrophiesOpen(true)}
+            onOpenSettings={() => {
+              setSettingsInitialSection("storage");
+              setSettingsOpen(true);
+            }}
+          />
+        )}
+      </Suspense>
 
       <InstallDialog
         target={installTarget}
         folders={libraryFolders}
         onClose={() => setInstallTarget(null)}
         onConfirm={handleConfirmInstall}
-      />
-
-      <GamePropertiesModal
-        game={propertiesTarget?.game ?? null}
-        initialTab={propertiesTarget?.tab ?? "general"}
-        pinnedNotesGameId={pinnedNotes?.gameId ?? null}
-        onRegisterLocalOverlay={registerLocalOverlay}
-        onClose={() => {
-          setPropertiesTarget(null);
-          setHubRefreshVersion((v) => v + 1);
-        }}
-        onUpdated={refreshAll}
-        onTogglePinNotes={(game, notes) => handleTogglePinNotes(game, notes)}
-        onNotesSaved={(gameId, nextNotes) => {
-          setPinnedNotes((prev) =>
-            prev && prev.gameId === gameId ? { ...prev, notes: nextNotes } : prev
-          );
-          setHubRefreshVersion((v) => v + 1);
-        }}
-        onTriggerTrophyToast={showTrophyToast}
-        onNotify={pushToast}
       />
 
       {pinnedNotes && (
@@ -1886,36 +2085,15 @@ export function App() {
         />
       )}
 
-      <ControlCenter
-        open={controlCenterOpen && !anyOverlayOpen}
-        installedGames={installedGames}
-        hasDownloadsIndicator={hasDownloadsIndicator}
-        activeDownloadsCount={activeDownloadsCount}
-        onlineFriendsCount={onlineFriendsCount}
+      <PSPromptBar
         gamepadStatus={gamepadStatus}
-        onRegisterLocalOverlay={registerLocalOverlay}
-        onClose={() => setControlCenterOpen(false)}
-        onJumpHome={() => {
-          setSection("games");
-          setHubExpanded(false);
-          setStoreSheetGame(null);
-          setStoreOpen(false);
-          setAllGamesOpen(false);
-          setSearchQuery("");
-          setSelectedTileId(
-            sources.length > 0 || allUnifiedGames.length > 0
-              ? WELCOME_TILE_ID
-              : STORE_TILE_ID
-          );
-          setFocusZone("rail");
-        }}
-        onLaunchGame={handleLaunch}
-        onOpenDownloads={() => setDownloadsOpen(true)}
-        onOpenFriends={() => setFriendsOpen(true)}
-        onOpenSettings={() => {
-          setSettingsInitialSection("storage");
-          setSettingsOpen(true);
-        }}
+        section={section}
+        focusZone={focusZone}
+        activeTileKind={activeTile?.kind ?? null}
+        hubExpanded={hubExpanded}
+        anyOverlayOpen={anyOverlayOpen}
+        controlCenterOpen={controlCenterOpen && !anyOverlayOpen}
+        searchOpen={searchOpen}
       />
 
       <TrophyToast

@@ -12,6 +12,7 @@ mod installer;
 mod local_host;
 mod metadata;
 mod models;
+mod souvenirs;
 mod state;
 mod swarm;
 mod tray;
@@ -114,6 +115,10 @@ fn main() {
             commands::search_store_catalog,
             commands::get_store_game_options,
             commands::hydrate_store_metadata,
+            commands::get_store_game_rich_details,
+            commands::get_playtime_analytics,
+            commands::export_peerdeck_backup,
+            commands::import_peerdeck_backup,
             commands::install_external_game,
             commands::rescan_installed_game_executable,
             commands_storage::list_library_folders,
@@ -136,6 +141,8 @@ fn main() {
             commands_social_saves::auto_detect_save_folder,
             commands_social_saves::get_game_trophies,
             commands_social_saves::sync_game_trophies,
+            commands_social_saves::get_trophy_showcase,
+            commands_social_saves::get_friend_trophy_summary,
             commands_social_saves::list_screenshots,
             commands_social_saves::import_screenshot,
             commands_social_saves::delete_screenshot,

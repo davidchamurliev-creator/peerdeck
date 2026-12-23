@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FolderOpen,
@@ -11,6 +12,7 @@ import {
   RefreshCw,
   Save,
   Trash2,
+  Upload,
   X
 } from "lucide-react";
 import type { UpdaterController } from "../hooks/useUpdater";
@@ -54,6 +56,8 @@ interface SettingsModalProps {
   onVerifyGame: (game: InstalledGameView) => Promise<void>;
   onOpenFolder: (game: InstalledGameView) => Promise<void>;
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
+  onExportBackup: () => Promise<string | null>;
+  onImportBackup: (backupJson: string) => Promise<void>;
 }
 
 const SPEED_PRESETS = [
@@ -81,7 +85,9 @@ export function SettingsModal({
   onMoveGame,
   onVerifyGame,
   onOpenFolder,
-  onUninstallGame
+  onUninstallGame,
+  onExportBackup,
+  onImportBackup
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -92,9 +98,11 @@ export function SettingsModal({
   const [newFolderLabel, setNewFolderLabel] = useState("");
   const [newFolderPath, setNewFolderPath] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [backupCopied, setBackupCopied] = useState(false);
   const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
     getSoundPrefs()
   );
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -721,6 +729,28 @@ export function SettingsModal({
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        Auto-Capture Trophy Souvenirs
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        Automatically save a screenshot moment whenever you unlock a trophy.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${(draft.auto_capture_souvenirs ?? true) ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          auto_capture_souvenirs: !(draft.auto_capture_souvenirs ?? true)
+                        })
+                      }
+                      aria-label="Toggle auto-capture trophy souvenirs"
+                    />
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
                         UI Sound Effects
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
@@ -791,6 +821,104 @@ export function SettingsModal({
                     }
                     placeholder="Optional key for community artwork search"
                   />
+                </div>
+
+                <div className="ps-backup-block">
+                  <div>
+                    <div style={{ fontSize: 15, fontWeight: 500 }}>Portable Backup</div>
+                    <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                      Export or restore settings, sources (Peerdeck and external JSON), and game profiles (launch options, favorites, collections, and notes).
+                    </div>
+                  </div>
+                  <div className="ps-backup-actions">
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-sm"
+                      disabled={busyKey === "export-backup"}
+                      onClick={async () => {
+                        setBusyKey("export-backup");
+                        try {
+                          const json = await onExportBackup();
+                          if (json) {
+                            const stamp = new Date().toISOString().slice(0, 10);
+                            const blob = new Blob([json], {
+                              type: "application/json;charset=utf-8"
+                            });
+                            const url = URL.createObjectURL(blob);
+                            const link = document.createElement("a");
+                            link.href = url;
+                            link.download = `peerdeck-backup-${stamp}.json`;
+                            document.body.appendChild(link);
+                            link.click();
+                            link.remove();
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                          }
+                        } finally {
+                          setBusyKey(null);
+                        }
+                      }}
+                    >
+                      <Download size={14} />
+                      <span>
+                        {busyKey === "export-backup" ? "Exporting..." : "Export Backup"}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-ghost ps-btn-sm"
+                      disabled={busyKey === "copy-backup"}
+                      onClick={async () => {
+                        setBusyKey("copy-backup");
+                        try {
+                          const json = await onExportBackup();
+                          if (json && navigator.clipboard) {
+                            await navigator.clipboard.writeText(json);
+                            setBackupCopied(true);
+                            window.setTimeout(() => setBackupCopied(false), 1800);
+                          }
+                        } finally {
+                          setBusyKey(null);
+                        }
+                      }}
+                    >
+                      {backupCopied ? <Check size={14} /> : <Copy size={14} />}
+                      <span>{backupCopied ? "Copied" : "Copy JSON"}</span>
+                    </button>
+
+                    <input
+                      ref={backupInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      style={{ display: "none" }}
+                      onChange={async (event) => {
+                        const file = event.target.files?.[0];
+                        event.target.value = "";
+                        if (!file) {
+                          return;
+                        }
+                        setBusyKey("import-backup");
+                        try {
+                          const text = await file.text();
+                          await onImportBackup(text);
+                        } finally {
+                          setBusyKey(null);
+                        }
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-sm"
+                      disabled={busyKey === "import-backup"}
+                      onClick={() => backupInputRef.current?.click()}
+                    >
+                      <Upload size={14} />
+                      <span>
+                        {busyKey === "import-backup" ? "Importing..." : "Import Backup"}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ fontSize: 12.5, color: "var(--ps-text-muted)" }}>

@@ -34,6 +34,7 @@ import type {
   GameSwarmStatusView,
   GameTrophiesView,
   InstalledGameView,
+  PlaytimeAnalyticsView,
   PropertiesTab,
   SaveBackupView,
   ScreenshotView,
@@ -76,6 +77,7 @@ interface GameHubSectionProps {
   onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
   onOpenStorageSettings: () => void;
   onOpenFriends: () => void;
+  onOpenTrophiesShowcase?: () => void;
   onVerifyGame: (game: InstalledGameView) => Promise<void>;
   onOpenTrustDetail: (sourceId: string, gameId: string) => Promise<void>;
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
@@ -147,6 +149,7 @@ export function GameHubSection({
   onOpenProperties,
   onOpenStorageSettings,
   onOpenFriends,
+  onOpenTrophiesShowcase,
   onVerifyGame,
   onOpenTrustDetail,
   onUninstallGame,
@@ -161,6 +164,8 @@ export function GameHubSection({
   const [mods, setMods] = useState<GameModView[]>([]);
   const [backups, setBackups] = useState<SaveBackupView[]>([]);
   const [swarmStatus, setSwarmStatus] = useState<GameSwarmStatusView | null>(null);
+  const [playtimeAnalytics, setPlaytimeAnalytics] =
+    useState<PlaytimeAnalyticsView | null>(null);
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
@@ -204,6 +209,7 @@ export function GameHubSection({
       setMods([]);
       setBackups([]);
       setSwarmStatus(null);
+      setPlaytimeAnalytics(null);
       setSyncingSaves(false);
       setSyncingTrophies(false);
       setTogglingModId(null);
@@ -227,7 +233,8 @@ export function GameHubSection({
           shotsRes,
           modsRes,
           backupsRes,
-          swarmRes
+          swarmRes,
+          analyticsRes
         ] = await Promise.allSettled([
           api.getGameDetail(game.sourceId, game.gameId),
           api.getGameProperties(game.sourceId, game.gameId),
@@ -235,7 +242,12 @@ export function GameHubSection({
           api.listScreenshots(game.gameId),
           api.listGameMods(game.sourceId, game.gameId),
           api.listSaveBackups(game.gameId),
-          api.getGameSwarmStatus(game.sourceId, game.gameId)
+          api.getGameSwarmStatus(game.sourceId, game.gameId),
+          api.getPlaytimeAnalytics({
+            sourceId: game.sourceId,
+            gameId: game.gameId,
+            days: 14
+          })
         ]);
         if (!active || activeGameKeyRef.current !== requestGameKey) {
           return;
@@ -247,6 +259,9 @@ export function GameHubSection({
         setMods(modsRes.status === "fulfilled" ? modsRes.value : []);
         setBackups(backupsRes.status === "fulfilled" ? backupsRes.value : []);
         setSwarmStatus(swarmRes.status === "fulfilled" ? swarmRes.value : null);
+        setPlaytimeAnalytics(
+          analyticsRes.status === "fulfilled" ? analyticsRes.value : null
+        );
       } else {
         const [detailRes, swarmRes] = await Promise.allSettled([
           api.getGameDetail(game.sourceId, game.gameId),
@@ -257,6 +272,7 @@ export function GameHubSection({
         }
         setDetail(detailRes.status === "fulfilled" ? detailRes.value : null);
         setSwarmStatus(swarmRes.status === "fulfilled" ? swarmRes.value : null);
+        setPlaytimeAnalytics(null);
         setProperties(null);
         setTrophies(null);
         setScreenshots([]);
@@ -804,7 +820,7 @@ export function GameHubSection({
       friendsPlayingThis.length > 0
         ? matchingFriends.length
         : 1 + Math.min(4, matchingFriends.length);
-    return [4, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
+    return [5, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
   }, [
     trophies?.trophies.length,
     screenshots.length,
@@ -836,13 +852,13 @@ export function GameHubSection({
 
   const activateFocusedCard = useCallback(() => {
     if (focusedSection === 0) {
-      if (focusedCard === 0 || focusedCard === 1) {
+      if (focusedCard === 0 || focusedCard === 1 || focusedCard === 2) {
         if (game.installedRecord) {
           onOpenProperties(game.installedRecord, "general");
         }
-      } else if (focusedCard === 2) {
-        onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
       } else if (focusedCard === 3) {
+        onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+      } else if (focusedCard === 4) {
         if (game.installed) {
           handleSyncSaves();
         }
@@ -1223,11 +1239,84 @@ export function GameHubSection({
 
             <div
               ref={(el) => setCardRef(0, 2, el)}
-              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 2) ? "focused" : ""}`}
+              className={`ps-hub-card ps-hub-info-card ps-hub-spark-card ${isCardFocused(0, 2) ? "focused" : ""}`}
               onMouseEnter={() => {
                 if (expanded && isFocused) {
                   setFocusedSection(0);
                   setFocusedCard(2);
+                }
+              }}
+              onClick={() => {
+                if (!expanded) {
+                  return;
+                }
+                if (game.installedRecord) {
+                  onOpenProperties(game.installedRecord, "general");
+                }
+              }}
+            >
+              <div className="ps-hub-card-kicker">
+                <span>14-Day Activity</span>
+              </div>
+              <div className="ps-hub-spark-bars" aria-label="14 day playtime sparkbar">
+                {(() => {
+                  const rawDays = playtimeAnalytics?.daily ?? [];
+                  const points =
+                    rawDays.length >= 14
+                      ? rawDays.slice(-14)
+                      : [
+                          ...Array.from({ length: 14 - rawDays.length }, (_, i) => ({
+                            date: `day-${i}`,
+                            seconds: 0,
+                            sessions: 0
+                          })),
+                          ...rawDays
+                        ];
+                  const maxSec = Math.max(
+                    1,
+                    ...points.map((pt) => pt.seconds)
+                  );
+                  return points.map((pt) => {
+                    const heightPct =
+                      pt.seconds > 0
+                        ? Math.max(14, Math.round((pt.seconds / maxSec) * 100))
+                        : 8;
+                    return (
+                      <span
+                        key={pt.date}
+                        className={`ps-hub-spark-bar ${pt.seconds > 0 ? "active" : ""}`}
+                        style={{ height: `${heightPct}%` }}
+                        title={
+                          pt.seconds > 0
+                            ? `${pt.date}, ${formatHubPlaytime(pt.seconds)}`
+                            : `${pt.date}, 0 min`
+                        }
+                      />
+                    );
+                  });
+                })()}
+              </div>
+              <div className="ps-hub-card-footer-row">
+                <span className="ps-hub-card-value-sm">
+                  {playtimeAnalytics && playtimeAnalytics.last_14_days_seconds > 0
+                    ? formatHubPlaytime(playtimeAnalytics.last_14_days_seconds)
+                    : "No recent play"}
+                </span>
+                <span className="ps-hub-card-sub">
+                  {playtimeAnalytics
+                    ? `${playtimeAnalytics.session_count} ${playtimeAnalytics.session_count === 1 ? "session" : "sessions"}`
+                    : "Last 14 days"}
+                </span>
+              </div>
+            </div>
+
+            <div
+              ref={(el) => setCardRef(0, 3, el)}
+              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 3) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (expanded && isFocused) {
+                  setFocusedSection(0);
+                  setFocusedCard(3);
                 }
               }}
               onClick={() => {
@@ -1254,14 +1343,14 @@ export function GameHubSection({
             </div>
 
             <div
-              ref={(el) => setCardRef(0, 3, el)}
-              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 3) ? "focused" : ""}`}
+              ref={(el) => setCardRef(0, 4, el)}
+              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 4) ? "focused" : ""}`}
               role={game.installedRecord ? "button" : undefined}
               tabIndex={game.installedRecord ? 0 : undefined}
               onMouseEnter={() => {
                 if (expanded && isFocused) {
                   setFocusedSection(0);
-                  setFocusedCard(3);
+                  setFocusedCard(4);
                 }
               }}
               onClick={
@@ -1326,7 +1415,18 @@ export function GameHubSection({
         </section>
 
         <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">Trophies</h2>
+          <div className="ps-hub-section-head">
+            <h2 className="ps-hub-section-title">Trophies</h2>
+            {expanded && onOpenTrophiesShowcase && (
+              <button
+                type="button"
+                className="ps-hub-section-link"
+                onClick={onOpenTrophiesShowcase}
+              >
+                All Trophies
+              </button>
+            )}
+          </div>
           <div className="ps-hub-row">
             {game.installedRecord ? (
               <div

@@ -87,6 +87,10 @@ export interface HydratedMetadataView {
   hero_url: string | null;
   summary: string | null;
   genres: string[];
+  screenshots?: string[];
+  release_date?: string | null;
+  developer?: string | null;
+  metacritic_score?: number | null;
 }
 
 export interface CatalogEntryView {
@@ -179,6 +183,7 @@ export interface AppSettings {
   autostart_minimized?: boolean;
   unload_webview_on_close: boolean;
   prefer_dht_fallback: boolean;
+  auto_capture_souvenirs?: boolean;
 }
 
 export interface SyncResult {
@@ -445,6 +450,90 @@ export interface SocialStateView {
   friend_code: string;
   friends: FriendView[];
   circle: PeerdeckCircleView | null;
+}
+
+export interface PlaySessionView {
+  session_id: number;
+  source_id: string;
+  game_id: string;
+  started_at: string;
+  ended_at: string;
+  duration_seconds: number;
+}
+
+export interface DailyPlaytimePointView {
+  date: string;
+  seconds: number;
+}
+
+export interface PlaytimeAnalyticsView {
+  total_seconds: number;
+  last_14_days_seconds: number;
+  session_count: number;
+  sessions: PlaySessionView[];
+  daily: DailyPlaytimePointView[];
+}
+
+export interface GameTrophyProgressRow {
+  source_id: string;
+  game_id: string;
+  title: string;
+  cover_url: string | null;
+  unlocked_count: number;
+  total_count: number;
+  completion_percent: number;
+  bronze_count: number;
+  silver_count: number;
+  gold_count: number;
+  has_platinum: boolean;
+  last_unlocked_at: string | null;
+}
+
+export interface RecentTrophyUnlockView {
+  source_id: string;
+  game_id: string;
+  game_title: string;
+  trophy_id: string;
+  title: string;
+  description: string;
+  tier: TrophyTier | string;
+  unlocked_at: string;
+  rarity_percent: number;
+  icon_url?: string | null;
+}
+
+export interface TrophyShowcaseView {
+  level: number;
+  level_progress_percent: number;
+  total_points: number;
+  total_unlocked: number;
+  total_available: number;
+  bronze_count: number;
+  silver_count: number;
+  gold_count: number;
+  platinum_count: number;
+  games: GameTrophyProgressRow[];
+  recent_unlocks: RecentTrophyUnlockView[];
+}
+
+export interface FriendTrophySummaryView {
+  node_id: string;
+  display_name: string;
+  reachable: boolean;
+  level: number;
+  total_points: number;
+  total_unlocked: number;
+  platinum_count: number;
+  gold_count: number;
+  silver_count: number;
+  bronze_count: number;
+}
+
+export interface BackupImportSummaryView {
+  sources_restored: number;
+  external_sources_restored: number;
+  properties_restored: number;
+  settings_restored: boolean;
 }
 
 export type NavSection = "games" | "host";

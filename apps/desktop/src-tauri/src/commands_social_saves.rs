@@ -22,15 +22,17 @@ use tauri::{AppHandle, State};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::models::{
-    CircleMemberView, FriendView, GameModView, GameTrophiesView, PeerdeckCircleView,
-    SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView, SocialStateView,
+    CircleMemberView, FriendTrophySummaryView, FriendView, GameModView, GameTrophiesView,
+    PeerdeckCircleView, SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView,
+    SocialStateView, TrophyShowcaseView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
     file_to_data_url_and_dimensions, map_connection_type, validate_safe_id_segment,
 };
 use crate::trophies_sync::{
-    auto_detect_save_dir_blocking, emit_trophy_unlocked_events, has_local_trophy_schema,
+    TrophyRpcResponse, auto_detect_save_dir_blocking, build_trophy_showcase_blocking,
+    emit_trophy_unlocked_events, fetch_friend_trophy_summary_rpc, has_local_trophy_schema,
     hydrate_steam_trophy_schema, resolve_local_steam_app_id, resolve_steam_app_id,
     sync_trophies_with_social_peers, trophy_state_to_view,
 };
@@ -938,6 +940,98 @@ pub async fn sync_game_trophies(
     .map_err(|e| format!("failed to load trophies: {e}"))?;
 
     Ok(trophy_state_to_view(trophy_state))
+}
+
+#[tauri::command]
+pub async fn get_trophy_showcase(
+    state: State<'_, AppState>,
+) -> Result<TrophyShowcaseView, String> {
+    let store = Arc::clone(&state.store);
+    let trophies_dir = state.trophies_dir.clone();
+    let local_source_dir = state.local_host.source_dir().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        build_trophy_showcase_blocking(&store, &trophies_dir, &local_source_dir)
+    })
+    .await
+    .map_err(|e| format!("trophy showcase task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_friend_trophy_summary(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<FriendTrophySummaryView, String> {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        return Err("friend node_id cannot be empty".to_string());
+    }
+    let clean_node_id = IrohNode::parse_node_id(trimmed)
+        .unwrap_or_else(|_| trimmed.strip_prefix("iroh:").unwrap_or(trimmed).to_string());
+
+    let display_name = {
+        let guard = state.social_store.lock().await;
+        guard
+            .list_friends()
+            .into_iter()
+            .find(|f| f.node_id.trim().eq_ignore_ascii_case(&clean_node_id))
+            .map(|f| f.display_name)
+            .or_else(|| {
+                guard.list_circles().into_iter().find_map(|c| {
+                    c.members
+                        .into_iter()
+                        .find(|m| m.node_id.trim().eq_ignore_ascii_case(&clean_node_id))
+                        .map(|m| m.display_name)
+                })
+            })
+            .unwrap_or_else(|| {
+                let short: String = clean_node_id.chars().take(8).collect();
+                format!("Peer {short}")
+            })
+    };
+
+    let offline_view = FriendTrophySummaryView {
+        node_id: clean_node_id.clone(),
+        display_name: display_name.clone(),
+        reachable: false,
+        level: 1,
+        total_points: 0,
+        total_unlocked: 0,
+        platinum_count: 0,
+        gold_count: 0,
+        silver_count: 0,
+        bronze_count: 0,
+    };
+
+    let Ok(iroh_node) = state.ensure_iroh_node().await else {
+        return Ok(offline_view);
+    };
+
+    let Some(TrophyRpcResponse::Summary {
+        level,
+        total_points,
+        total_unlocked,
+        platinum_count,
+        gold_count,
+        silver_count,
+        bronze_count,
+    }) = fetch_friend_trophy_summary_rpc(&iroh_node, &clean_node_id).await
+    else {
+        return Ok(offline_view);
+    };
+
+    Ok(FriendTrophySummaryView {
+        node_id: clean_node_id,
+        display_name,
+        reachable: true,
+        level,
+        total_points,
+        total_unlocked,
+        platinum_count,
+        gold_count,
+        silver_count,
+        bronze_count,
+    })
 }
 
 #[tauri::command]

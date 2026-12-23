@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Gamepad2,
   HardDrive,
+  ImagePlus,
   RotateCcw,
   ShoppingBag,
   SlidersHorizontal,
@@ -36,6 +37,7 @@ import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 export const WELCOME_HUB_STORAGE_KEY = "peerdeck.welcomeHub.v1";
+export const WELCOME_CUSTOM_WALLPAPER_KEY = "peerdeck.welcomeWallpaper.v1";
 
 export type WelcomeWidgetId =
   | "storage"
@@ -46,12 +48,82 @@ export type WelcomeWidgetId =
   | "controller"
   | "store";
 
-export type WelcomeBackdropMode = "obsidian" | "latest_game" | "minimal_mist";
+export type WelcomeBackdropMode =
+  | "obsidian"
+  | "latest_game"
+  | "minimal_mist"
+  | "custom";
 
 export interface WelcomeHubConfig {
   order: WelcomeWidgetId[];
   enabled: Record<WelcomeWidgetId, boolean>;
   backdrop: WelcomeBackdropMode;
+}
+
+export function loadCustomWelcomeWallpaper(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const value = window.localStorage.getItem(WELCOME_CUSTOM_WALLPAPER_KEY);
+    return value && value.startsWith("data:image/") ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCustomWelcomeWallpaper(dataUrl: string | null): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    if (!dataUrl) {
+      window.localStorage.removeItem(WELCOME_CUSTOM_WALLPAPER_KEY);
+    } else {
+      window.localStorage.setItem(WELCOME_CUSTOM_WALLPAPER_KEY, dataUrl);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resizeWallpaperFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Unable to read image file."));
+    reader.onload = () => {
+      const src = typeof reader.result === "string" ? reader.result : "";
+      if (!src) {
+        reject(new Error("Image file is empty."));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => reject(new Error("Unsupported image format."));
+      img.onload = () => {
+        const maxSide = 1920;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("Unable to process image."));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        try {
+          resolve(canvas.toDataURL("image/jpeg", 0.85));
+        } catch {
+          reject(new Error("Unable to encode image."));
+        }
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 const ALL_WIDGET_IDS: WelcomeWidgetId[] = [
@@ -77,7 +149,8 @@ const WIDGET_LABELS: Record<WelcomeWidgetId, string> = {
 const BACKDROP_OPTIONS: ReadonlyArray<{ id: WelcomeBackdropMode; label: string }> = [
   { id: "obsidian", label: "PS5 Midnight" },
   { id: "latest_game", label: "Latest Game Art" },
-  { id: "minimal_mist", label: "Minimal Mist" }
+  { id: "minimal_mist", label: "Minimal Mist" },
+  { id: "custom", label: "Custom Image" }
 ];
 
 export function createDefaultWelcomeHubConfig(sourcesCount: number): WelcomeHubConfig {
@@ -127,7 +200,8 @@ export function loadWelcomeHubConfig(sourcesCount: number): WelcomeHubConfig {
     const backdrop: WelcomeBackdropMode =
       parsed.backdrop === "obsidian" ||
       parsed.backdrop === "latest_game" ||
-      parsed.backdrop === "minimal_mist"
+      parsed.backdrop === "minimal_mist" ||
+      parsed.backdrop === "custom"
         ? parsed.backdrop
         : fallback.backdrop;
     return { order, enabled, backdrop };
@@ -177,10 +251,13 @@ interface WelcomeHubPanelProps {
   sources: SourceView[];
   catalog: CatalogEntryView[];
   catalogCount: number;
+  customWallpaper: string | null;
   onBackdropChange: (mode: WelcomeBackdropMode) => void;
+  onCustomWallpaperChange: (dataUrl: string | null) => void;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onOpenStorageSettings: () => void;
   onOpenFriends: () => void;
+  onOpenTrophiesShowcase: () => void;
   onOpenDownloads: () => void;
   onOpenStore: () => void;
   onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
@@ -212,10 +289,13 @@ export function WelcomeHubPanel({
   sources,
   catalog,
   catalogCount,
+  customWallpaper,
   onBackdropChange,
+  onCustomWallpaperChange,
   onRegisterLocalOverlay,
   onOpenStorageSettings,
   onOpenFriends,
+  onOpenTrophiesShowcase,
   onOpenDownloads,
   onOpenStore,
   onOpenProperties,
@@ -246,6 +326,7 @@ export function WelcomeHubPanel({
   const gridRef = useRef<HTMLDivElement | null>(null);
   const widgetRefs = useRef<Array<HTMLDivElement | null>>([]);
   const editBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const wasFocusedRef = useRef(false);
 
   const sortedInstalled = useMemo(() => {
@@ -537,9 +618,7 @@ export function WelcomeHubPanel({
         onOpenFriends();
         break;
       case "trophies":
-        if (topInstalledGame) {
-          onOpenProperties(topInstalledGame, "trophies");
-        }
+        onOpenTrophiesShowcase();
         break;
       case "downloads":
         onOpenDownloads();
@@ -562,6 +641,7 @@ export function WelcomeHubPanel({
     visibleWidgets,
     onOpenStorageSettings,
     onOpenFriends,
+    onOpenTrophiesShowcase,
     topInstalledGame,
     onOpenProperties,
     onOpenDownloads,
@@ -799,40 +879,31 @@ export function WelcomeHubPanel({
     }
 
     if (id === "trophies") {
-      const canOpenTrophies = topInstalledGame !== null;
       return (
         <div
           key={id}
           ref={(el) => {
             widgetRefs.current[idx] = el;
           }}
-          role={canOpenTrophies ? "button" : undefined}
-          tabIndex={canOpenTrophies ? 0 : undefined}
-          className={`ps-welcome-card ${canOpenTrophies ? "" : "static"} ${focusedCard ? "focused" : ""}`}
+          role="button"
+          tabIndex={0}
+          className={`ps-welcome-card ${focusedCard ? "focused" : ""}`}
           onMouseEnter={() => {
             if (isFocused) {
               setFocusIdx(idx);
             }
           }}
-          onClick={
-            canOpenTrophies
-              ? () => onOpenProperties(topInstalledGame, "trophies")
-              : undefined
-          }
-          onKeyDown={
-            canOpenTrophies
-              ? (e) => {
-                  if (e.target !== e.currentTarget) {
-                    return;
-                  }
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onOpenProperties(topInstalledGame, "trophies");
-                  }
-                }
-              : undefined
-          }
+          onClick={onOpenTrophiesShowcase}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) {
+              return;
+            }
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenTrophiesShowcase();
+            }
+          }}
         >
           <div className="ps-welcome-card-head">
             <Award size={16} strokeWidth={1.7} />
@@ -1126,13 +1197,75 @@ export function WelcomeHubPanel({
                   key={option.id}
                   type="button"
                   className={`ps-welcome-pill ${config.backdrop === option.id ? "active" : ""}`}
-                  onClick={() =>
-                    updateConfig((prev) => ({ ...prev, backdrop: option.id }))
-                  }
+                  onClick={() => {
+                    if (option.id === "custom" && !customWallpaper) {
+                      wallpaperInputRef.current?.click();
+                    } else {
+                      updateConfig((prev) => ({ ...prev, backdrop: option.id }));
+                    }
+                  }}
                 >
                   {option.label}
                 </button>
               ))}
+              <input
+                ref={wallpaperInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: "none" }}
+                onChange={async (event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (!file) {
+                    return;
+                  }
+                  try {
+                    const dataUrl = await resizeWallpaperFile(file);
+                    const stored = saveCustomWelcomeWallpaper(dataUrl);
+                    if (!stored) {
+                      onNotify(
+                        "error",
+                        "Image is too large for browser storage. Try a smaller image."
+                      );
+                      return;
+                    }
+                    onCustomWallpaperChange(dataUrl);
+                    updateConfig((prev) => ({ ...prev, backdrop: "custom" }));
+                    onNotify("success", "Custom Welcome wallpaper updated.");
+                  } catch (error) {
+                    onNotify(
+                      "error",
+                      error instanceof Error
+                        ? error.message
+                        : "Unable to load custom wallpaper."
+                    );
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="ps-welcome-pill"
+                onClick={() => wallpaperInputRef.current?.click()}
+              >
+                <ImagePlus size={13} strokeWidth={1.8} />
+                <span>Choose Image</span>
+              </button>
+              {customWallpaper && (
+                <button
+                  type="button"
+                  className="ps-welcome-pill"
+                  onClick={() => {
+                    saveCustomWelcomeWallpaper(null);
+                    onCustomWallpaperChange(null);
+                    if (config.backdrop === "custom") {
+                      updateConfig((prev) => ({ ...prev, backdrop: "obsidian" }));
+                    }
+                    onNotify("info", "Custom wallpaper cleared.");
+                  }}
+                >
+                  Clear
+                </button>
+              )}
             </div>
             <button
               type="button"

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -14,7 +14,8 @@ use opendepot_runner::{
     uninstall_game_dir, verify_installed_files,
 };
 use opendepot_saves::{
-    DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup, sync_local_emulator_trophies,
+    DEFAULT_MAX_BACKUPS, TrophyUnlockedEvent, create_save_snapshot, store_rolling_backup,
+    sync_local_emulator_trophies,
 };
 use opendepot_social::PresenceActivity;
 use opendepot_spec::{
@@ -22,28 +23,33 @@ use opendepot_spec::{
     ManifestPayload, RevocationList, SCHEMA_VERSION, TrustStatus, TrustSummary,
 };
 use opendepot_store::{
-    DownloadRecord, ExternalSourceRecord, InstalledGameRecord, SwarmPeerRecord,
-    normalize_game_title,
+    DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
+    SwarmPeerRecord, normalize_game_title,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tracing::{error, info, warn};
 
 use crate::autostart;
 use crate::commands_social_saves::resolve_save_dir_for_game;
 use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
-use crate::external_sources::{fetch_hydra_source_json, hydrate_batch_metadata};
+use crate::external_sources::{
+    fetch_hydra_source_json, hydrate_batch_metadata, hydrate_rich_game_details,
+};
 use crate::installer::{
-    detect_best_game_executable, is_installer_executable, spawn_http_external_download,
-    working_dir_for_executable,
+    compute_working_dir_for_executable, detect_best_game_executable, is_installer_executable,
+    spawn_http_external_download,
 };
 use crate::local_host::probe_lan_peers;
 use crate::metadata::validate_artwork_url;
 use crate::models::{
-    AppSettings, AttestationView, CatalogEntryView, DaemonStatus, DownloadOptionView, DownloadView,
-    GameDetailView, GameSwarmStatusView, HydratedMetadataView, InstalledGameView, LaunchResult,
+    AppSettings, AttestationView, BackupImportSummaryView, CatalogEntryView, DaemonStatus,
+    DailyPlaytimePointView, DownloadOptionView, DownloadView, GameDetailView, GameSwarmStatusView,
+    HydratedMetadataView, InstalledGameView, LaunchResult, PlaySessionView, PlaytimeAnalyticsView,
     SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult, VerifyResult,
 };
+use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
     AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, current_os_name,
     emit_if_window_exists, external_source_to_view, is_iroh_transport_label, map_connection_type,
@@ -53,6 +59,10 @@ use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 use crate::trophies_sync::{
     emit_trophy_unlocked_events, push_trophies_to_social_peers, resolve_local_steam_app_id,
 };
+
+const MAX_BACKUP_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BACKUP_SOURCES: usize = 100;
+const SOUVENIR_COOLDOWN_SECS: i64 = 10;
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -1137,7 +1147,7 @@ pub async fn launch_game(
             {
                 effective_exec = found.clone();
                 doc.payload.launch.executable = found.clone();
-                doc.payload.launch.working_dir = working_dir_for_executable(&found);
+                doc.payload.launch.working_dir = compute_working_dir_for_executable(&found);
                 let _ = state.store.save_manifest(&doc);
             }
         }
@@ -1163,7 +1173,7 @@ pub async fn launch_game(
         }
 
         doc.payload.launch.executable = effective_exec.clone();
-        doc.payload.launch.working_dir = working_dir_for_executable(&effective_exec);
+        doc.payload.launch.working_dir = compute_working_dir_for_executable(&effective_exec);
         let was_installer = is_installer_executable(&effective_exec);
         (doc, None, was_installer)
     } else {
@@ -1247,6 +1257,7 @@ pub async fn launch_game(
         emit_if_window_exists(&app, "library-updated", views);
     }
 
+    let session_started_at = Utc::now();
     let app_handle = app.clone();
     let src_for_task = source_id.clone();
     let game_for_task = game_id.clone();
@@ -1262,8 +1273,10 @@ pub async fn launch_game(
         .filter(|id| *id > 0)
         .or_else(|| resolve_local_steam_app_id(&state.store, &source_id, &game_id, &installed.title));
     let exit_notify = Arc::new(tokio::sync::Notify::new());
+    let last_souvenir_unix = Arc::new(AtomicI64::new(0));
 
     let watcher_notify = Arc::clone(&exit_notify);
+    let watcher_last_souvenir = Arc::clone(&last_souvenir_unix);
     let watcher_app = app.clone();
     let watcher_install_dir = install_path.clone();
     let watcher_trophies_dir = state.trophies_dir.clone();
@@ -1290,6 +1303,13 @@ pub async fn launch_game(
             {
                 emit_trophy_unlocked_events(&watcher_app, &watcher_title, &events);
                 let st = watcher_app.state::<AppState>();
+                maybe_spawn_souvenir_capture(
+                    &st,
+                    &watcher_last_souvenir,
+                    &watcher_game_id,
+                    &events,
+                )
+                .await;
                 if let Ok(views) = st.build_installed_views() {
                     emit_if_window_exists(&watcher_app, "library-updated", views);
                 }
@@ -1320,6 +1340,7 @@ pub async fn launch_game(
             && !events.is_empty()
         {
             emit_trophy_unlocked_events(&app_handle, &title_for_trophies, &events);
+            maybe_spawn_souvenir_capture(&st, &last_souvenir_unix, &game_for_task, &events).await;
             unlocked_on_exit = true;
         }
 
@@ -1334,11 +1355,23 @@ pub async fn launch_game(
 
         match outcome {
             Ok(elapsed_secs) => {
+                let ended_at = Utc::now();
                 if let Err(err) =
                     st.store
-                        .add_playtime(&src_for_task, &game_for_task, elapsed_secs, Utc::now())
+                        .add_playtime(&src_for_task, &game_for_task, elapsed_secs, ended_at)
                 {
                     error!(error = %err, "failed to record playtime");
+                }
+                if elapsed_secs >= 5
+                    && let Err(err) = st.store.record_play_session(
+                        &src_for_task,
+                        &game_for_task,
+                        session_started_at,
+                        ended_at,
+                        elapsed_secs,
+                    )
+                {
+                    error!(error = %err, "failed to record play session");
                 }
                 if is_external && launched_was_installer {
                     let rescan_dir = install_path.clone();
@@ -1354,7 +1387,7 @@ pub async fn launch_game(
                             .unwrap_or(false)
                     {
                         manifest.payload.launch.executable = new_exec.clone();
-                        manifest.payload.launch.working_dir = working_dir_for_executable(&new_exec);
+                        manifest.payload.launch.working_dir = compute_working_dir_for_executable(&new_exec);
                         let _ = st.store.save_manifest(&manifest);
                     }
                 }
@@ -2950,6 +2983,391 @@ pub async fn hydrate_store_metadata(
 }
 
 #[tauri::command]
+pub async fn get_store_game_rich_details(
+    state: State<'_, AppState>,
+    normalized_title: String,
+) -> Result<HydratedMetadataView, String> {
+    let sgdb_key = state.settings.read().await.steamgriddb_api_key.clone();
+    hydrate_rich_game_details(&state.store, &normalized_title, sgdb_key.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_playtime_analytics(
+    state: State<'_, AppState>,
+    source_id: Option<String>,
+    game_id: Option<String>,
+    days: Option<usize>,
+) -> Result<PlaytimeAnalyticsView, String> {
+    let src_ref = source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let game_ref = game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let window_days = days.unwrap_or(14).clamp(1, 90);
+
+    let daily_records = state
+        .store
+        .get_daily_playtime(src_ref, game_ref, window_days)
+        .map_err(|e| e.to_string())?;
+    let last_14_days_seconds: u64 = daily_records
+        .iter()
+        .fold(0u64, |acc, pt| acc.saturating_add(pt.seconds));
+    let daily: Vec<DailyPlaytimePointView> = daily_records
+        .into_iter()
+        .map(|pt| DailyPlaytimePointView {
+            date: pt.date,
+            seconds: pt.seconds,
+        })
+        .collect();
+
+    let sessions: Vec<PlaySessionView> = if let (Some(sid), Some(gid)) = (src_ref, game_ref) {
+        state
+            .store
+            .list_play_sessions(sid, gid, 50)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|rec| PlaySessionView {
+                session_id: rec.session_id,
+                source_id: rec.source_id,
+                game_id: rec.game_id,
+                started_at: rec.started_at.to_rfc3339(),
+                ended_at: rec.ended_at.to_rfc3339(),
+                duration_seconds: rec.duration_seconds,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let total_seconds = if let (Some(sid), Some(gid)) = (src_ref, game_ref) {
+        state
+            .store
+            .get_installed_game(sid, gid)
+            .map_err(|e| e.to_string())?
+            .map(|g| g.playtime_seconds)
+            .unwrap_or(0)
+    } else {
+        state
+            .store
+            .list_installed_games()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|g| src_ref.is_none_or(|sid| g.source_id == sid))
+            .filter(|g| game_ref.is_none_or(|gid| g.game_id == gid))
+            .fold(0u64, |acc, g| acc.saturating_add(g.playtime_seconds))
+    };
+
+    Ok(PlaytimeAnalyticsView {
+        total_seconds,
+        last_14_days_seconds,
+        session_count: sessions.len(),
+        sessions,
+        daily,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupExternalSource {
+    name: String,
+    url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PeerdeckBackupDocument {
+    version: u32,
+    exported_at: String,
+    #[serde(default)]
+    settings: Option<AppSettings>,
+    #[serde(default)]
+    peerdeck_sources: Vec<String>,
+    #[serde(default)]
+    external_sources: Vec<BackupExternalSource>,
+    #[serde(default)]
+    game_properties: Vec<GamePropertiesRecord>,
+}
+
+fn build_backup_json_from_store(
+    store: &Store,
+    settings: &AppSettings,
+    self_iroh_id: Option<&str>,
+) -> Result<String, String> {
+    let sources = store.list_sources().map_err(|e| e.to_string())?;
+    let mut peerdeck_sources = Vec::new();
+    for stored in sources {
+        if let Some(ref origin) = stored.document.payload.transports.iroh_node_id {
+            let dht_pk = stored
+                .document
+                .payload
+                .transports
+                .dht_bep44
+                .as_ref()
+                .map(|d| d.public_key.as_str())
+                .or_else(|| {
+                    stored
+                        .document
+                        .payload
+                        .root_keys
+                        .first()
+                        .map(|k| k.public_key.as_str())
+                });
+            let mut peers = Vec::new();
+            if let Some(self_id) = self_iroh_id
+                && self_id != origin
+            {
+                peers.push(self_id.to_string());
+            }
+            if let Ok(known) = store.list_swarm_peers_for_source(&stored.source_id) {
+                peers.extend(known.into_iter().map(|p| p.peer_node_id));
+            }
+            peerdeck_sources.push(IrohNode::format_swarm_share_code(
+                origin,
+                dht_pk,
+                &peers,
+                Some(&stored.source_id),
+            ));
+        } else if let Some(mirror) = stored
+            .document
+            .payload
+            .transports
+            .https_mirrors
+            .first()
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+        {
+            peerdeck_sources.push(mirror.to_string());
+        }
+    }
+
+    let external_sources: Vec<BackupExternalSource> = store
+        .list_external_sources()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|ext| BackupExternalSource {
+            name: ext.name,
+            url: ext.url,
+        })
+        .collect();
+
+    let game_properties = store
+        .list_all_game_properties()
+        .map_err(|e| e.to_string())?;
+
+    let doc = PeerdeckBackupDocument {
+        version: 1,
+        exported_at: Utc::now().to_rfc3339(),
+        settings: Some(settings.clone()),
+        peerdeck_sources,
+        external_sources,
+        game_properties,
+    };
+
+    serde_json::to_string_pretty(&doc).map_err(|e| format!("failed to serialize backup: {e}"))
+}
+
+fn parse_and_restore_backup_local(
+    store: &Store,
+    backup_json: &str,
+) -> Result<(PeerdeckBackupDocument, usize), String> {
+    if backup_json.len() > MAX_BACKUP_JSON_BYTES {
+        return Err(format!(
+            "backup payload exceeds maximum size of {} bytes",
+            MAX_BACKUP_JSON_BYTES
+        ));
+    }
+
+    let doc: PeerdeckBackupDocument = serde_json::from_str(backup_json)
+        .map_err(|e| format!("invalid backup JSON format: {e}"))?;
+    if doc.version != 1 {
+        return Err(format!("unsupported backup version: {}", doc.version));
+    }
+
+    let mut properties_restored = 0usize;
+    for prop in &doc.game_properties {
+        if validate_safe_id_segment(&prop.source_id).is_err()
+            || validate_safe_id_segment(&prop.game_id).is_err()
+        {
+            continue;
+        }
+        store
+            .upsert_game_properties(prop)
+            .map_err(|e| format!("failed to restore game properties: {e}"))?;
+        properties_restored += 1;
+    }
+
+    Ok((doc, properties_restored))
+}
+
+#[tauri::command]
+pub async fn export_peerdeck_backup(state: State<'_, AppState>) -> Result<String, String> {
+    let settings = state.settings.read().await.clone();
+    let self_iroh_id = state.local_host.iroh_node_id();
+    build_backup_json_from_store(&state.store, &settings, self_iroh_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn import_peerdeck_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    backup_json: String,
+) -> Result<BackupImportSummaryView, String> {
+    let (doc, properties_restored) = parse_and_restore_backup_local(&state.store, &backup_json)?;
+
+    let settings_restored = if let Some(mut incoming_settings) = doc.settings {
+        let current_install_dir = state.settings.read().await.install_dir.clone();
+        if incoming_settings.install_dir.trim().is_empty() {
+            incoming_settings.install_dir = current_install_dir;
+        }
+        state.save_settings(incoming_settings).await?;
+        true
+    } else {
+        false
+    };
+
+    let existing_ext_urls: HashSet<String> = state
+        .store
+        .list_external_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.url.trim().to_string())
+        .collect();
+
+    let mut external_sources_restored = 0usize;
+    for ext in doc.external_sources.into_iter().take(MAX_BACKUP_SOURCES) {
+        let trimmed_url = ext.url.trim();
+        if trimmed_url.is_empty()
+            || existing_ext_urls.contains(trimmed_url)
+            || validate_artwork_url(trimmed_url).is_err()
+        {
+            continue;
+        }
+        match add_external_json_source(&app, &state, trimmed_url).await {
+            Ok(_) => external_sources_restored += 1,
+            Err(err) => {
+                warn!(url = %trimmed_url, error = %err, "failed to restore external source from backup");
+            }
+        }
+    }
+
+    let existing_sources = state.store.list_sources().unwrap_or_default();
+    let existing_source_ids: HashSet<String> = existing_sources
+        .iter()
+        .map(|s| s.source_id.clone())
+        .collect();
+    let existing_mirrors: HashSet<String> = existing_sources
+        .iter()
+        .flat_map(|s| s.document.payload.transports.https_mirrors.iter())
+        .map(|m| m.trim().to_string())
+        .collect();
+
+    let mut sources_restored = 0usize;
+    for link in doc.peerdeck_sources.into_iter().take(MAX_BACKUP_SOURCES) {
+        let trimmed = link.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            if existing_mirrors.contains(trimmed) || validate_artwork_url(trimmed).is_err() {
+                continue;
+            }
+            match HttpsCatalogTransport::fetch_bundle(trimmed).await {
+                Ok(bundle) => {
+                    if !existing_source_ids.contains(&bundle.source.payload.source_id)
+                        && state.verify_and_ingest_bundle(bundle, None).is_ok()
+                    {
+                        sources_restored += 1;
+                    }
+                }
+                Err(err) => {
+                    warn!(url = %trimmed, error = %err, "failed to restore HTTPS source from backup");
+                }
+            }
+        } else if let Ok(parsed) = IrohNode::parse_share_code(trimmed) {
+            if let Some(ref expected_sid) = parsed.source_id
+                && existing_source_ids.contains(expected_sid)
+            {
+                continue;
+            }
+            let pinned_keys = parsed
+                .dht_public_key
+                .as_deref()
+                .map(|pk| vec![normalize_dht_public_key(pk)]);
+            match state
+                .fetch_catalog_with_swarm_fallback(
+                    Some(parsed.node_id.as_str()),
+                    parsed.source_id.as_deref(),
+                    parsed.dht_public_key.as_deref(),
+                    pinned_keys.as_deref(),
+                    &parsed.bootstrap_peers,
+                )
+                .await
+            {
+                Ok((bundle, _)) => {
+                    if state
+                        .verify_and_ingest_bundle(bundle, pinned_keys.as_deref())
+                        .is_ok()
+                    {
+                        sources_restored += 1;
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to restore swarm source from backup");
+                }
+            }
+        }
+    }
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+
+    Ok(BackupImportSummaryView {
+        sources_restored,
+        external_sources_restored,
+        properties_restored,
+        settings_restored,
+    })
+}
+
+async fn maybe_spawn_souvenir_capture(
+    state: &AppState,
+    last_souvenir_unix: &AtomicI64,
+    game_id: &str,
+    events: &[TrophyUnlockedEvent],
+) {
+    let Some(first) = events.first() else {
+        return;
+    };
+    if !state.settings.read().await.auto_capture_souvenirs {
+        return;
+    }
+    let now_unix = Utc::now().timestamp();
+    let prev = last_souvenir_unix.load(Ordering::Relaxed);
+    if prev > 0 && now_unix.saturating_sub(prev) < SOUVENIR_COOLDOWN_SECS {
+        return;
+    }
+    if last_souvenir_unix
+        .compare_exchange(prev, now_unix, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let screenshots_dir = state.screenshots_dir.clone();
+    let gid = game_id.to_string();
+    let caption = format!("Trophy Unlocked: {}", first.trophy.title);
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(err) = capture_souvenir_screenshot_blocking(&screenshots_dir, &gid, &caption) {
+            warn!(game_id = %gid, error = %err, "auto trophy souvenir capture skipped");
+        }
+    }));
+}
+
+#[tauri::command]
 pub async fn install_external_game(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3193,7 +3611,7 @@ pub async fn rescan_installed_game_executable(
                 launch: LaunchConfig {
                     executable: rel_exec.clone(),
                     args: Vec::new(),
-                    working_dir: working_dir_for_executable(&rel_exec),
+                    working_dir: compute_working_dir_for_executable(&rel_exec),
                     env: BTreeMap::new(),
                     prerequisites: Vec::new(),
                     linux_compat: None,
@@ -3206,7 +3624,7 @@ pub async fn rescan_installed_game_executable(
     };
 
     manifest.payload.launch.executable = rel_exec.clone();
-    manifest.payload.launch.working_dir = working_dir_for_executable(&rel_exec);
+    manifest.payload.launch.working_dir = compute_working_dir_for_executable(&rel_exec);
 
     state
         .store
@@ -3231,4 +3649,117 @@ pub async fn rescan_installed_game_executable(
     }
 
     Ok(rel_exec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_export_excludes_private_keys_and_import_rejects_oversized_payloads() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-demo001".to_string(),
+                name: "Demo Feed".to_string(),
+                url: "https://example.org/feed.json".to_string(),
+                entry_count: 10,
+                last_synced_at: Utc::now(),
+            })
+            .unwrap();
+        store
+            .upsert_game_properties(&GamePropertiesRecord {
+                source_id: "src-local".to_string(),
+                game_id: "celeste".to_string(),
+                launch_args: "--fullscreen".to_string(),
+                favorite: true,
+                collections: vec!["Favorites".to_string()],
+                note_markdown: "Great platformer".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let settings = AppSettings {
+            install_dir: "/games".to_string(),
+            auto_capture_souvenirs: true,
+            ..AppSettings::default()
+        };
+
+        let exported = build_backup_json_from_store(&store, &settings, Some("node-public-id"))
+            .unwrap();
+        assert!(!exported.contains("private_key"));
+        assert!(!exported.contains("signing_key"));
+        assert!(!exported.contains("secret_key"));
+        assert!(!exported.contains("iroh.key"));
+        assert!(exported.contains("\"version\": 1"));
+        assert!(exported.contains("https://example.org/feed.json"));
+        assert!(exported.contains("celeste"));
+
+        let oversized = "x".repeat(MAX_BACKUP_JSON_BYTES + 1);
+        let err = parse_and_restore_backup_local(&store, &oversized).unwrap_err();
+        assert!(err.contains("exceeds maximum size"));
+
+        let target_store = Store::open_in_memory().unwrap();
+        let (parsed_doc, restored_props) =
+            parse_and_restore_backup_local(&target_store, &exported).unwrap();
+        assert_eq!(parsed_doc.version, 1);
+        assert_eq!(restored_props, 1);
+        let restored = target_store
+            .get_game_properties("src-local", "celeste")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.launch_args, "--fullscreen");
+        assert!(restored.favorite);
+        assert_eq!(restored.collections, vec!["Favorites".to_string()]);
+    }
+
+    #[test]
+    fn backup_import_skips_unsafe_property_ids() {
+        let store = Store::open_in_memory().unwrap();
+        let malicious = serde_json::json!({
+            "version": 1,
+            "exported_at": "2026-01-01T00:00:00Z",
+            "settings": null,
+            "peerdeck_sources": [],
+            "external_sources": [],
+            "game_properties": [
+                {
+                    "source_id": "../escape",
+                    "game_id": "bad",
+                    "launch_args": "",
+                    "env": {},
+                    "favorite": false,
+                    "hidden": false,
+                    "collections": [],
+                    "note_markdown": ""
+                },
+                {
+                    "source_id": "src-ok",
+                    "game_id": "good-game",
+                    "launch_args": "-novid",
+                    "env": {},
+                    "favorite": true,
+                    "hidden": false,
+                    "collections": [],
+                    "note_markdown": ""
+                }
+            ]
+        })
+        .to_string();
+
+        let (_, restored) = parse_and_restore_backup_local(&store, &malicious).unwrap();
+        assert_eq!(restored, 1);
+        assert!(
+            store
+                .get_game_properties("../escape", "bad")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_game_properties("src-ok", "good-game")
+                .unwrap()
+                .is_some()
+        );
+    }
 }

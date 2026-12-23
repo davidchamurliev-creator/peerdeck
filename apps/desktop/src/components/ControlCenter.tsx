@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
+  Award,
   Gamepad2,
   Home,
   Keyboard,
@@ -31,6 +32,7 @@ type DockItemId =
   | "switcher"
   | "downloads"
   | "friends"
+  | "trophies"
   | "sound"
   | "controller"
   | "settings";
@@ -48,6 +50,7 @@ interface ControlCenterProps {
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
+  onOpenTrophiesShowcase: () => void;
   onOpenSettings: () => void;
 }
 
@@ -56,6 +59,7 @@ const DOCK_ORDER: readonly DockItemId[] = [
   "switcher",
   "downloads",
   "friends",
+  "trophies",
   "sound",
   "controller",
   "settings"
@@ -82,6 +86,7 @@ export function ControlCenter({
   onLaunchGame,
   onOpenDownloads,
   onOpenFriends,
+  onOpenTrophiesShowcase,
   onOpenSettings
 }: ControlCenterProps) {
   const [focusedIdx, setFocusedIdx] = useState(0);
@@ -183,6 +188,12 @@ export function ControlCenter({
         onOpenFriends();
         return;
       }
+      if (itemId === "trophies") {
+        playConfirmChime();
+        onClose();
+        onOpenTrophiesShowcase();
+        return;
+      }
       if (itemId === "sound") {
         const nextEnabled = !soundPrefs.enabled;
         const updated = setSoundPrefs({ enabled: nextEnabled });
@@ -211,6 +222,7 @@ export function ControlCenter({
       recentGames.length,
       onOpenDownloads,
       onOpenFriends,
+      onOpenTrophiesShowcase,
       soundPrefs.enabled,
       onOpenSettings
     ]
@@ -381,6 +393,8 @@ export function ControlCenter({
         return onlineFriendsCount > 0
           ? `Friends (${onlineFriendsCount} online)`
           : "Friends";
+      case "trophies":
+        return "Trophies";
       case "sound":
         return soundPrefs.enabled ? "UI Sound On" : "UI Sound Muted";
       case "controller":
@@ -561,10 +575,24 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!soundPrefs.enabled ? "muted" : ""} ${!inSwitcher && focusedIdx === 4 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 4 ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
               setFocusedIdx(4);
+            }}
+            onClick={() => activateDockItem("trophies")}
+            aria-label="Trophies"
+            title="Trophies"
+          >
+            <Award size={20} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!soundPrefs.enabled ? "muted" : ""} ${!inSwitcher && focusedIdx === 5 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(5);
             }}
             onClick={() => activateDockItem("sound")}
             aria-label={soundPrefs.enabled ? "Mute UI sound" : "Unmute UI sound"}
@@ -580,10 +608,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${controllerInfoOpen ? "active" : ""} ${!inSwitcher && focusedIdx === 5 ? "focused" : ""}`}
+            className={`ps-dock-item ${controllerInfoOpen ? "active" : ""} ${!inSwitcher && focusedIdx === 6 ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(5);
+              setFocusedIdx(6);
             }}
             onClick={() => activateDockItem("controller")}
             aria-label={controllerLabel}
@@ -599,10 +627,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!inSwitcher && focusedIdx === 6 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 7 ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(6);
+              setFocusedIdx(7);
             }}
             onClick={() => activateDockItem("settings")}
             aria-label="Settings"

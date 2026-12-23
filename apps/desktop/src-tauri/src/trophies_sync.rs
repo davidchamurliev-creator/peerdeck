@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use opendepot_p2p::{AppChannelHandler, IrohNode};
 use opendepot_saves::{
     GameTrophyState, MAX_TROPHY_WIRE_BYTES, TrophyDefinition, TrophyTier, TrophyUnlockedEvent,
-    export_trophy_progress_bytes, import_and_merge_trophy_progress, tier_from_rarity,
+    export_trophy_progress_bytes, import_and_merge_trophy_progress, load_game_trophies,
+    summarize_trophies, tier_from_rarity,
 };
 use opendepot_social::{PresenceActivity, SocialStore};
 use opendepot_store::{CachedGameMetadata, Store, clean_release_title, normalize_game_title};
@@ -23,8 +24,12 @@ use walkdir::WalkDir;
 
 use crate::commands_social_saves::is_authorized_save_peer;
 use crate::metadata::{SafePublicDnsResolver, is_disallowed_ip, validate_artwork_url};
-use crate::models::{GameTrophiesView, TrophyView};
-use crate::state::{emit_if_window_exists, validate_safe_id_segment};
+use crate::models::{
+    GameTrophiesView, GameTrophyProgressRow, RecentTrophyUnlockView, TrophyShowcaseView, TrophyView,
+};
+use crate::state::{
+    emit_if_window_exists, resolve_artwork_display_url_for_dir, validate_safe_id_segment,
+};
 
 pub const CHANNEL_TROPHIES: &str = "peerdeck/trophies/v1";
 
@@ -48,13 +53,25 @@ pub enum TrophyRpcRequest {
         game_id: String,
         progress_hex: String,
     },
+    Summary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TrophyRpcResponse {
-    Progress { progress_hex: String },
+    Progress {
+        progress_hex: String,
+    },
     Ack,
+    Summary {
+        level: u32,
+        total_points: u64,
+        total_unlocked: usize,
+        platinum_count: usize,
+        gold_count: usize,
+        silver_count: usize,
+        bronze_count: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +181,18 @@ pub fn make_trophies_channel_handler(
 
                     serde_json::to_vec(&TrophyRpcResponse::Ack)
                         .map_err(|e| format!("failed to serialize trophy ack: {e}"))
+                }
+                TrophyRpcRequest::Summary => {
+                    let store_for_task = Arc::clone(&store);
+                    let dir = trophies_dir.clone();
+                    let summary_resp = tokio::task::spawn_blocking(move || {
+                        compute_local_trophy_summary_blocking(&store_for_task, &dir)
+                    })
+                    .await
+                    .map_err(|e| format!("trophy summary task failed: {e}"))??;
+
+                    serde_json::to_vec(&summary_resp)
+                        .map_err(|e| format!("failed to serialize trophy summary: {e}"))
                 }
             }
         })
@@ -846,6 +875,10 @@ pub async fn resolve_steam_app_id(
                 summary: None,
                 genres: Vec::new(),
                 fetched_at: Utc::now(),
+                screenshots: Vec::new(),
+                release_date: None,
+                developer: None,
+                metacritic_score: None,
             });
         meta.steam_app_id = Some(app_id);
         let _ = store.upsert_cached_metadata(&meta);
@@ -1152,10 +1185,298 @@ async fn push_trophies_to_peers_inner(
     while push_set.join_next().await.is_some() {}
 }
 
+pub fn compute_ps5_trophy_level(
+    bronze: usize,
+    silver: usize,
+    gold: usize,
+    platinum: usize,
+) -> (u32, f64, u64) {
+    let total_points = (bronze as u64)
+        .saturating_mul(15)
+        .saturating_add((silver as u64).saturating_mul(30))
+        .saturating_add((gold as u64).saturating_mul(90))
+        .saturating_add((platinum as u64).saturating_mul(300));
+
+    let mut remaining = total_points;
+    let mut level: u32 = 1;
+    let brackets: [(u32, u64); 4] = [(99, 60), (100, 90), (100, 450), (699, 900)];
+
+    for (span, step) in brackets {
+        let bracket_total = (span as u64).saturating_mul(step);
+        if remaining >= bracket_total {
+            remaining -= bracket_total;
+            level = level.saturating_add(span);
+        } else {
+            let gained = (remaining / step) as u32;
+            let into_level = remaining % step;
+            level = level.saturating_add(gained);
+            let progress = ((into_level as f64) / (step as f64)) * 100.0;
+            return (level.min(999), progress.clamp(0.0, 100.0), total_points);
+        }
+    }
+
+    (999, 100.0, total_points)
+}
+
+fn resolve_game_cover_for_showcase(
+    store: &Store,
+    local_source_dir: &Path,
+    rec: &opendepot_store::InstalledGameRecord,
+    props: Option<&opendepot_store::GamePropertiesRecord>,
+) -> Option<String> {
+    let source = store.get_source(&rec.source_id).ok().flatten();
+    let manifest = store
+        .get_manifest(&rec.source_id, &rec.game_id, &rec.version, &rec.platform)
+        .ok()
+        .flatten();
+    let mirrors: Vec<String> = source
+        .as_ref()
+        .map(|s| s.document.payload.transports.https_mirrors.clone())
+        .unwrap_or_default();
+
+    let manifest_cover = if rec.source_id.starts_with("ext-") {
+        let cached = store
+            .get_cached_metadata(&normalize_game_title(&rec.title))
+            .ok()
+            .flatten();
+        manifest
+            .as_ref()
+            .and_then(|doc| doc.payload.metadata.cover_url.clone())
+            .or_else(|| cached.and_then(|c| c.cover_url))
+    } else {
+        manifest.and_then(|doc| doc.payload.metadata.cover_url)
+    };
+
+    let raw_cover = props
+        .and_then(|p| p.custom_cover_path.as_deref())
+        .or(manifest_cover.as_deref());
+
+    resolve_artwork_display_url_for_dir(local_source_dir, raw_cover, &mirrors)
+}
+
+pub fn build_trophy_showcase_blocking(
+    store: &Store,
+    trophies_dir: &Path,
+    local_source_dir: &Path,
+) -> Result<TrophyShowcaseView, String> {
+    let installed_games = store.list_installed_games().map_err(|e| e.to_string())?;
+    let all_props = store.list_all_game_properties().unwrap_or_default();
+    let props_map: HashMap<(String, String), _> = all_props
+        .into_iter()
+        .map(|p| ((p.source_id.clone(), p.game_id.clone()), p))
+        .collect();
+
+    let mut total_bronze = 0usize;
+    let mut total_silver = 0usize;
+    let mut total_gold = 0usize;
+    let mut total_platinum = 0usize;
+    let mut total_unlocked = 0usize;
+    let mut total_available = 0usize;
+    let mut seen_game_ids = HashSet::new();
+
+    let mut game_rows: Vec<(Option<DateTime<Utc>>, GameTrophyProgressRow)> =
+        Vec::with_capacity(installed_games.len());
+    let mut recent_items: Vec<(Option<DateTime<Utc>>, RecentTrophyUnlockView)> = Vec::new();
+
+    for rec in installed_games {
+        if validate_safe_id_segment(&rec.game_id).is_err() {
+            continue;
+        }
+        let Ok(trophy_state) =
+            load_game_trophies(Path::new(&rec.install_path), trophies_dir, &rec.game_id)
+        else {
+            continue;
+        };
+
+        let summary = summarize_trophies(&trophy_state);
+        let has_platinum = summary.platinum || (summary.total > 0 && summary.unlocked == summary.total);
+
+        let progress_map: HashMap<&str, &opendepot_saves::TrophyProgress> = trophy_state
+            .progress
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+
+        let mut last_unlocked_at: Option<DateTime<Utc>> = None;
+        let is_first_for_game_id = seen_game_ids.insert(rec.game_id.clone());
+
+        if is_first_for_game_id {
+            total_bronze += summary.bronze;
+            total_silver += summary.silver;
+            total_gold += summary.gold;
+            if has_platinum {
+                total_platinum += 1;
+            }
+            total_unlocked += summary.unlocked;
+            total_available += summary.total;
+        }
+
+        for def in &trophy_state.definitions {
+            if let Some(prog) = progress_map.get(def.id.as_str())
+                && prog.unlocked
+            {
+                if let Some(ts) = prog.unlocked_at {
+                    last_unlocked_at = Some(match last_unlocked_at {
+                        Some(existing) => existing.max(ts),
+                        None => ts,
+                    });
+                }
+                if is_first_for_game_id {
+                    let rarity_percent = def
+                        .global_rarity_percent
+                        .filter(|v| v.is_finite())
+                        .unwrap_or_else(|| fallback_rarity_for_tier(def.tier));
+                    recent_items.push((
+                        prog.unlocked_at,
+                        RecentTrophyUnlockView {
+                            source_id: rec.source_id.clone(),
+                            game_id: rec.game_id.clone(),
+                            game_title: rec.title.clone(),
+                            trophy_id: def.id.clone(),
+                            title: def.title.clone(),
+                            description: def.description.clone(),
+                            tier: tier_to_str(def.tier).to_string(),
+                            unlocked_at: prog
+                                .unlocked_at
+                                .map(|ts| ts.to_rfc3339())
+                                .unwrap_or_default(),
+                            rarity_percent,
+                            icon_url: def.icon_url.as_deref().and_then(validate_https_icon_url),
+                        },
+                    ));
+                }
+            }
+        }
+
+        let props = props_map.get(&(rec.source_id.clone(), rec.game_id.clone()));
+        let cover_url = resolve_game_cover_for_showcase(store, local_source_dir, &rec, props);
+
+        game_rows.push((
+            last_unlocked_at,
+            GameTrophyProgressRow {
+                source_id: rec.source_id,
+                game_id: rec.game_id,
+                title: rec.title,
+                cover_url,
+                unlocked_count: summary.unlocked,
+                total_count: summary.total,
+                completion_percent: summary.completion_percent,
+                bronze_count: summary.bronze,
+                silver_count: summary.silver,
+                gold_count: summary.gold,
+                has_platinum,
+                last_unlocked_at: last_unlocked_at.map(|ts| ts.to_rfc3339()),
+            },
+        ));
+    }
+
+    recent_items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+    });
+    let recent_unlocks: Vec<RecentTrophyUnlockView> = recent_items
+        .into_iter()
+        .take(20)
+        .map(|(_, item)| item)
+        .collect();
+
+    game_rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.completion_percent.total_cmp(&a.1.completion_percent))
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+    });
+    let games: Vec<GameTrophyProgressRow> = game_rows.into_iter().map(|(_, row)| row).collect();
+
+    let (level, level_progress_percent, total_points) =
+        compute_ps5_trophy_level(total_bronze, total_silver, total_gold, total_platinum);
+
+    Ok(TrophyShowcaseView {
+        level,
+        level_progress_percent,
+        total_points,
+        total_unlocked,
+        total_available,
+        bronze_count: total_bronze,
+        silver_count: total_silver,
+        gold_count: total_gold,
+        platinum_count: total_platinum,
+        games,
+        recent_unlocks,
+    })
+}
+
+fn compute_local_trophy_summary_blocking(
+    store: &Store,
+    trophies_dir: &Path,
+) -> Result<TrophyRpcResponse, String> {
+    let installed_games = store.list_installed_games().map_err(|e| e.to_string())?;
+    let mut bronze_count = 0usize;
+    let mut silver_count = 0usize;
+    let mut gold_count = 0usize;
+    let mut platinum_count = 0usize;
+    let mut total_unlocked = 0usize;
+    let mut seen_game_ids = HashSet::new();
+
+    for rec in installed_games {
+        if validate_safe_id_segment(&rec.game_id).is_err() || !seen_game_ids.insert(rec.game_id.clone())
+        {
+            continue;
+        }
+        let Ok(trophy_state) =
+            load_game_trophies(Path::new(&rec.install_path), trophies_dir, &rec.game_id)
+        else {
+            continue;
+        };
+        let summary = summarize_trophies(&trophy_state);
+        let has_platinum = summary.platinum || (summary.total > 0 && summary.unlocked == summary.total);
+        bronze_count += summary.bronze;
+        silver_count += summary.silver;
+        gold_count += summary.gold;
+        if has_platinum {
+            platinum_count += 1;
+        }
+        total_unlocked += summary.unlocked;
+    }
+
+    let (level, _, total_points) =
+        compute_ps5_trophy_level(bronze_count, silver_count, gold_count, platinum_count);
+
+    Ok(TrophyRpcResponse::Summary {
+        level,
+        total_points,
+        total_unlocked,
+        platinum_count,
+        gold_count,
+        silver_count,
+        bronze_count,
+    })
+}
+
+pub async fn fetch_friend_trophy_summary_rpc(
+    iroh_node: &IrohNode,
+    peer_node_id: &str,
+) -> Option<TrophyRpcResponse> {
+    let payload = serde_json::to_vec(&TrophyRpcRequest::Summary).ok()?;
+    let res = tokio::time::timeout(
+        TROPHY_RPC_TIMEOUT,
+        iroh_node.send_channel_rpc(peer_node_id, CHANNEL_TROPHIES, payload),
+    )
+    .await;
+    match res {
+        Ok(Ok(reply_bytes)) if reply_bytes.len() <= MAX_TROPHY_RESPONSE_BYTES => {
+            match serde_json::from_slice::<TrophyRpcResponse>(&reply_bytes) {
+                Ok(resp @ TrophyRpcResponse::Summary { .. }) => Some(resp),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendepot_saves::{load_game_trophies, save_cached_trophy_definitions, unlock_trophy};
+    use opendepot_saves::{save_cached_trophy_definitions, unlock_trophy};
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -1325,7 +1646,9 @@ mod tests {
                 let raw = hex::decode(&progress_hex).unwrap();
                 assert!(!raw.is_empty());
             }
-            TrophyRpcResponse::Ack => panic!("expected progress response"),
+            TrophyRpcResponse::Ack | TrophyRpcResponse::Summary { .. } => {
+                panic!("expected progress response")
+            }
         }
 
         let push_req = serde_json::to_vec(&TrophyRpcRequest::Push {
@@ -1378,6 +1701,167 @@ mod tests {
         let found_saves =
             auto_detect_save_dir_blocking(&install_dir, "UniqueNonExistentTitleXYZ999", None);
         assert_eq!(found_saves.as_deref(), Some(empty_saves.as_path()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_ps5_trophy_level_follows_ps5_curve_and_caps_at_999() {
+        let (lvl0, pct0, pts0) = compute_ps5_trophy_level(0, 0, 0, 0);
+        assert_eq!(lvl0, 1);
+        assert!((pct0 - 0.0).abs() < 1e-6);
+        assert_eq!(pts0, 0);
+
+        let (lvl_mid, pct_mid, pts_mid) = compute_ps5_trophy_level(2, 0, 0, 0);
+        assert_eq!(pts_mid, 30);
+        assert_eq!(lvl_mid, 1);
+        assert!((pct_mid - 50.0).abs() < 1e-6);
+
+        let (lvl_combo, pct_combo, pts_combo) = compute_ps5_trophy_level(1, 1, 1, 1);
+        assert_eq!(pts_combo, 15 + 30 + 90 + 300);
+        assert_eq!(lvl_combo, 1 + (435 / 60) as u32);
+        assert!((pct_combo - 25.0).abs() < 1e-6);
+
+        let (lvl_100, pct_100, pts_100) = compute_ps5_trophy_level(396, 0, 0, 0);
+        assert_eq!(pts_100, 5940);
+        assert_eq!(lvl_100, 100);
+        assert!((pct_100 - 0.0).abs() < 1e-6);
+
+        let (lvl_200, pct_200, pts_200) = compute_ps5_trophy_level(0, 498, 0, 0);
+        assert_eq!(pts_200, 14940);
+        assert_eq!(lvl_200, 200);
+        assert!((pct_200 - 0.0).abs() < 1e-6);
+
+        let (lvl_300, pct_300, pts_300) = compute_ps5_trophy_level(0, 0, 666, 0);
+        assert_eq!(pts_300, 59940);
+        assert_eq!(lvl_300, 300);
+        assert!((pct_300 - 0.0).abs() < 1e-6);
+
+        let (lvl_cap, pct_cap, pts_cap) = compute_ps5_trophy_level(0, 0, 0, 5000);
+        assert_eq!(pts_cap, 1_500_000);
+        assert_eq!(lvl_cap, 999);
+        assert!((pct_cap - 100.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn trophies_channel_summary_requires_authorization_and_returns_ps5_level() {
+        let root = unique_temp_dir("trophies-summary");
+        let db_path = root.join("test.db");
+        let trophies_dir = root.join("trophies");
+        let install_dir = root.join("game-install");
+        fs::create_dir_all(&trophies_dir).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+
+        let defs = vec![
+            TrophyDefinition {
+                id: "t_bronze".to_string(),
+                title: "First Win".to_string(),
+                description: "Win once".to_string(),
+                tier: TrophyTier::Bronze,
+                hidden: false,
+                icon_path: None,
+                icon_url: Some("https://cdn.example.com/bronze.png".to_string()),
+                icon_gray_url: None,
+                global_rarity_percent: Some(60.0),
+            },
+            TrophyDefinition {
+                id: "t_gold".to_string(),
+                title: "Legend".to_string(),
+                description: "Complete everything".to_string(),
+                tier: TrophyTier::Gold,
+                hidden: false,
+                icon_path: None,
+                icon_url: Some("http://insecure.example.com/gold.png".to_string()),
+                icon_gray_url: None,
+                global_rarity_percent: Some(2.0),
+            },
+        ];
+        save_cached_trophy_definitions(&trophies_dir, "hades", &defs).unwrap();
+        let mut st = load_game_trophies(&install_dir, &trophies_dir, "hades").unwrap();
+        unlock_trophy(&trophies_dir, &mut st, "t_bronze", Utc::now()).unwrap();
+        unlock_trophy(&trophies_dir, &mut st, "t_gold", Utc::now()).unwrap();
+
+        let store = Arc::new(Store::open(&db_path).unwrap());
+        store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-local".to_string(),
+                game_id: "hades".to_string(),
+                version: "1.0.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Hades".to_string(),
+                install_path: install_dir.to_string_lossy().to_string(),
+                size_bytes: 1024,
+                playtime_seconds: 120,
+                last_played_at: None,
+                installed_at: Utc::now(),
+            })
+            .unwrap();
+
+        let showcase = build_trophy_showcase_blocking(&store, &trophies_dir, &root).unwrap();
+        assert_eq!(showcase.bronze_count, 1);
+        assert_eq!(showcase.gold_count, 1);
+        assert_eq!(showcase.platinum_count, 1);
+        assert_eq!(showcase.total_unlocked, 2);
+        assert_eq!(showcase.total_available, 2);
+        assert_eq!(showcase.total_points, 15 + 90 + 300);
+        assert_eq!(showcase.games.len(), 1);
+        assert!(showcase.games[0].has_platinum);
+        assert_eq!(showcase.recent_unlocks.len(), 2);
+        assert!(
+            showcase
+                .recent_unlocks
+                .iter()
+                .all(|u| u.icon_url.as_deref().is_none_or(|url| url.starts_with("https://")))
+        );
+
+        let social_path = root.join("social.json");
+        let mut social = SocialStore::load_or_init(&social_path, "host-node-id", "Host").unwrap();
+        social
+            .add_friend("friend-node-01", "Alice", None)
+            .unwrap();
+        let circle = social.create_circle("Squad").unwrap();
+        social
+            .add_circle_member(&circle.circle_id, "circle-member-02", "Bob", None)
+            .unwrap();
+        let social_store = Arc::new(AsyncMutex::new(social));
+
+        let handler = make_trophies_channel_handler(
+            Arc::clone(&store),
+            trophies_dir.clone(),
+            Arc::clone(&social_store),
+        );
+
+        let req = serde_json::to_vec(&TrophyRpcRequest::Summary).unwrap();
+
+        let stranger_res = (handler)("stranger-node-99".to_string(), req.clone()).await;
+        assert!(stranger_res.is_err());
+
+        let circle_res = (handler)("circle-member-02".to_string(), req.clone()).await;
+        assert!(circle_res.is_ok());
+
+        let friend_res = (handler)("friend-node-01".to_string(), req).await;
+        assert!(friend_res.is_ok());
+        let resp: TrophyRpcResponse = serde_json::from_slice(&friend_res.unwrap()).unwrap();
+        match resp {
+            TrophyRpcResponse::Summary {
+                level,
+                total_points,
+                total_unlocked,
+                platinum_count,
+                gold_count,
+                silver_count,
+                bronze_count,
+            } => {
+                assert_eq!(total_points, 405);
+                assert_eq!(level, 7);
+                assert_eq!(total_unlocked, 2);
+                assert_eq!(platinum_count, 1);
+                assert_eq!(gold_count, 1);
+                assert_eq!(silver_count, 0);
+                assert_eq!(bronze_count, 1);
+            }
+            _ => panic!("expected summary response"),
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

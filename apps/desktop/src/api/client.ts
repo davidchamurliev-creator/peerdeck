@@ -4,22 +4,29 @@ import type {
   AddLocalGameRequest,
   AppSettings,
   ArtworkCandidate,
+  BackupImportSummaryView,
   BulkScanResult,
   CatalogEntryView,
   DaemonStatus,
+  DailyPlaytimePointView,
   DownloadOptionView,
   DownloadView,
   FolderScanResult,
+  FriendTrophySummaryView,
   GameDetailView,
   GameModView,
   GameProperties,
   GameSwarmStatusView,
   GameTrophiesView,
+  GameTrophyProgressRow,
   HydratedMetadataView,
   InstalledGameView,
   LaunchResult,
   LibraryFolderView,
   PeerdeckCircleView,
+  PlaySessionView,
+  PlaytimeAnalyticsView,
+  RecentTrophyUnlockView,
   SaveBackupView,
   SaveSyncResult,
   ScreenshotView,
@@ -29,6 +36,8 @@ import type {
   StoreGameGroupView,
   StoreSearchPageView,
   SyncResult,
+  TrophyShowcaseView,
+  TrophyTier,
   TrophyView,
   UpdateLocalGameRequest,
   UploadPeerView,
@@ -1222,7 +1231,8 @@ function createInitialDemoStore(): DemoStore {
     steamgriddb_api_key: "",
     autostart_minimized: true,
     unload_webview_on_close: true,
-    prefer_dht_fallback: true
+    prefer_dht_fallback: true,
+    auto_capture_souvenirs: true
   };
 
   const shareInfo: ShareInfo = {
@@ -3413,4 +3423,632 @@ export async function rescanInstalledGameExecutable(
     existing.custom_executable = null;
   }
   return detected;
+}
+
+function hashSeed(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash;
+}
+
+function trophyTierPoints(tier: TrophyTier): number {
+  switch (tier) {
+    case "platinum":
+      return 300;
+    case "gold":
+      return 90;
+    case "silver":
+      return 30;
+    default:
+      return 15;
+  }
+}
+
+export async function getStoreGameRichDetails(
+  normalizedTitle: string
+): Promise<HydratedMetadataView | null> {
+  if (isTauriRuntime()) {
+    return invoke<HydratedMetadataView | null>("get_store_game_rich_details", {
+      normalizedTitle
+    });
+  }
+  const store = getDemoStore();
+  const norm = normalizeDemoTitle(normalizedTitle);
+  const existing = store.hydratedMeta[norm];
+  if (existing && existing.screenshots && existing.screenshots.length > 0) {
+    return {
+      ...existing,
+      genres: [...existing.genres],
+      screenshots: [...existing.screenshots]
+    };
+  }
+
+  const game = store.games.find((item) => normalizeDemoTitle(item.title) === norm);
+  const ext = store.externalOptions.find((item) => item.normalized_title === norm);
+  const displayTitle = existing?.resolved_title ?? game?.title ?? ext?.title ?? normalizedTitle;
+  const seed = hashSeed(norm || displayTitle);
+  const developers = [
+    "Orbital Works Interactive",
+    "Northstar Foundry",
+    "Meridian Softworks",
+    "Signal Studio",
+    "Monolith Lab"
+  ];
+  const developer =
+    game?.source_name ?? developers[seed % developers.length];
+  const releaseDate =
+    game?.release_date ??
+    (ext?.upload_date ? ext.upload_date.slice(0, 10) : "2026-10-18");
+  const metacriticScore = 82 + (seed % 14);
+
+  const screenshots = [
+    buildDemoArtworkSvg(
+      displayTitle,
+      "Official Capture 01",
+      "#10141c",
+      "#232b3a",
+      "#d8dde6",
+      true
+    ),
+    buildDemoArtworkSvg(
+      displayTitle,
+      "Official Capture 02",
+      "#13161e",
+      "#2a3140",
+      "#cfd5e0",
+      true
+    ),
+    buildDemoArtworkSvg(
+      displayTitle,
+      "Official Capture 03",
+      "#0d1118",
+      "#1f2735",
+      "#e2e5ec",
+      true
+    ),
+    buildDemoArtworkSvg(
+      displayTitle,
+      "Official Capture 04",
+      "#14171f",
+      "#2b303c",
+      "#d5dae4",
+      true
+    )
+  ];
+
+  const cover =
+    existing?.cover_url ??
+    game?.cover_url ??
+    buildDemoArtworkSvg(
+      displayTitle,
+      ext?.genres[0] ?? "Catalog Release",
+      "#131720",
+      "#242b38",
+      "#d5dae4",
+      false
+    );
+  const hero =
+    existing?.hero_url ??
+    game?.hero_url ??
+    screenshots[0];
+
+  const rich: HydratedMetadataView = {
+    normalized_title: norm,
+    steam_app_id: existing?.steam_app_id ?? ext?.steam_app_id ?? null,
+    resolved_title: displayTitle,
+    cover_url: cover,
+    hero_url: hero,
+    summary: existing?.summary ?? game?.summary ?? ext?.summary ?? null,
+    genres:
+      existing?.genres.length
+        ? [...existing.genres]
+        : game?.genres.length
+        ? [...game.genres]
+        : ext?.genres.length
+        ? [...ext.genres]
+        : [],
+    screenshots,
+    release_date: releaseDate,
+    developer,
+    metacritic_score: metacriticScore
+  };
+
+  store.hydratedMeta[norm] = rich;
+  return {
+    ...rich,
+    genres: [...rich.genres],
+    screenshots: [...screenshots]
+  };
+}
+
+export async function getPlaytimeAnalytics(params?: {
+  sourceId?: string | null;
+  gameId?: string | null;
+  days?: number;
+}): Promise<PlaytimeAnalyticsView> {
+  const days = Math.max(1, Math.min(90, params?.days ?? 14));
+  if (isTauriRuntime()) {
+    return invoke<PlaytimeAnalyticsView>("get_playtime_analytics", {
+      sourceId: params?.sourceId ?? null,
+      gameId: params?.gameId ?? null,
+      days
+    });
+  }
+
+  const store = getDemoStore();
+  const targetGames = params?.gameId
+    ? store.installed.filter(
+        (g) =>
+          g.game_id === params.gameId &&
+          (!params.sourceId || g.source_id === params.sourceId)
+      )
+    : store.installed;
+
+  const totalSeconds = targetGames.reduce(
+    (sum, g) => sum + (g.playtime_seconds ?? 0),
+    0
+  );
+  const seed = hashSeed(params?.gameId ?? "peerdeck-all");
+  const today = new Date();
+  const daily: DailyPlaytimePointView[] = [];
+  const sessions: PlaySessionView[] = [];
+  let last14DaysSeconds = 0;
+  let sessionCount = 0;
+  let nextSessionId = 1;
+
+  for (let offset = days - 1; offset >= 0; offset -= 1) {
+    const dayDate = new Date(today);
+    dayDate.setDate(today.getDate() - offset);
+    const isoDate = dayDate.toISOString().slice(0, 10);
+    const dayHash = hashSeed(`${seed}-${offset}`);
+    const active = totalSeconds > 0 && dayHash % 3 !== 0;
+    const baseSeconds = active
+      ? Math.min(
+          Math.max(1200, Math.round(totalSeconds * 0.08)),
+          1800 + (dayHash % 7200)
+        )
+      : 0;
+    const daySessions = active ? 1 + (dayHash % 2) : 0;
+    daily.push({
+      date: isoDate,
+      seconds: baseSeconds
+    });
+    last14DaysSeconds += baseSeconds;
+    sessionCount += daySessions;
+    if (active && targetGames[0]) {
+      const target = targetGames[dayHash % targetGames.length];
+      const ended = new Date(dayDate);
+      ended.setHours(21, dayHash % 50, 0, 0);
+      const started = new Date(ended.getTime() - baseSeconds * 1000);
+      sessions.push({
+        session_id: nextSessionId,
+        source_id: target.source_id,
+        game_id: target.game_id,
+        started_at: started.toISOString(),
+        ended_at: ended.toISOString(),
+        duration_seconds: baseSeconds
+      });
+      nextSessionId += 1;
+    }
+  }
+
+  sessions.reverse();
+
+  return {
+    total_seconds: totalSeconds,
+    last_14_days_seconds: last14DaysSeconds,
+    session_count: sessionCount,
+    sessions: sessions.slice(0, 8),
+    daily
+  };
+}
+
+export async function getTrophyShowcase(): Promise<TrophyShowcaseView> {
+  if (isTauriRuntime()) {
+    return invoke<TrophyShowcaseView>("get_trophy_showcase");
+  }
+  const store = getDemoStore();
+  let totalPoints = 0;
+  let totalUnlocked = 0;
+  let totalAvailable = 0;
+  let platinumCount = 0;
+  let goldCount = 0;
+  let silverCount = 0;
+  let bronzeCount = 0;
+
+  const games: GameTrophyProgressRow[] = [];
+  const recentUnlocks: RecentTrophyUnlockView[] = [];
+
+  for (const inst of store.installed) {
+    const view = store.trophiesByGame[inst.game_id];
+    const trophyList = view?.trophies ?? [];
+    let gPlat = 0;
+    let gGold = 0;
+    let gSilver = 0;
+    let gBronze = 0;
+    let lastUnlockedAt: string | null = null;
+
+    for (const trophy of trophyList) {
+      if (!trophy.unlocked) {
+        continue;
+      }
+      totalPoints += trophyTierPoints(trophy.tier);
+      if (trophy.tier === "platinum") {
+        gPlat += 1;
+      } else if (trophy.tier === "gold") {
+        gGold += 1;
+      } else if (trophy.tier === "silver") {
+        gSilver += 1;
+      } else {
+        gBronze += 1;
+      }
+      if (trophy.unlocked_at) {
+        if (!lastUnlockedAt || trophy.unlocked_at > lastUnlockedAt) {
+          lastUnlockedAt = trophy.unlocked_at;
+        }
+        recentUnlocks.push({
+          source_id: inst.source_id,
+          game_id: inst.game_id,
+          game_title: inst.title,
+          trophy_id: trophy.trophy_id,
+          title: trophy.title,
+          description: trophy.description,
+          tier: trophy.tier,
+          unlocked_at: trophy.unlocked_at,
+          rarity_percent: trophy.rarity_percent,
+          icon_url: trophy.icon_url ?? null
+        });
+      }
+    }
+
+    const unlockedCount = Math.max(
+      gPlat + gGold + gSilver + gBronze,
+      view?.unlocked_count ?? inst.trophies_unlocked ?? 0
+    );
+    const totalCount = Math.max(
+      trophyList.length,
+      view?.total_count ?? inst.trophies_total ?? 0
+    );
+    const extraBronze = Math.max(
+      0,
+      unlockedCount - (gPlat + gGold + gSilver + gBronze)
+    );
+    gBronze += extraBronze;
+    totalPoints += extraBronze * 15;
+
+    platinumCount += gPlat;
+    goldCount += gGold;
+    silverCount += gSilver;
+    bronzeCount += gBronze;
+    totalUnlocked += unlockedCount;
+    totalAvailable += totalCount;
+
+    const completionPercent =
+      totalCount > 0 ? Math.round((unlockedCount / totalCount) * 100) : 0;
+    const hasPlatinum =
+      gPlat > 0 || (totalCount > 0 && unlockedCount >= totalCount);
+
+    games.push({
+      source_id: inst.source_id,
+      game_id: inst.game_id,
+      title: inst.title,
+      cover_url: inst.cover_url,
+      unlocked_count: unlockedCount,
+      total_count: totalCount,
+      completion_percent: completionPercent,
+      bronze_count: gBronze,
+      silver_count: gSilver,
+      gold_count: gGold,
+      has_platinum: hasPlatinum,
+      last_unlocked_at: lastUnlockedAt
+    });
+  }
+
+  games.sort((a, b) => {
+    if (b.completion_percent !== a.completion_percent) {
+      return b.completion_percent - a.completion_percent;
+    }
+    return a.title.localeCompare(b.title);
+  });
+
+  recentUnlocks.sort(
+    (a, b) => Date.parse(b.unlocked_at) - Date.parse(a.unlocked_at)
+  );
+
+  const pointsPerLevel = 60;
+  const level = 1 + Math.floor(totalPoints / pointsPerLevel);
+  const currentRemainder = totalPoints % pointsPerLevel;
+  const levelProgressPercent = Math.round(
+    (currentRemainder / pointsPerLevel) * 100
+  );
+
+  return {
+    level,
+    level_progress_percent: levelProgressPercent,
+    total_points: totalPoints,
+    total_unlocked: totalUnlocked,
+    total_available: totalAvailable,
+    bronze_count: bronzeCount,
+    silver_count: silverCount,
+    gold_count: goldCount,
+    platinum_count: platinumCount,
+    games,
+    recent_unlocks: recentUnlocks.slice(0, 24)
+  };
+}
+
+export async function getFriendTrophySummary(
+  nodeId: string
+): Promise<FriendTrophySummaryView> {
+  if (isTauriRuntime()) {
+    return invoke<FriendTrophySummaryView>("get_friend_trophy_summary", {
+      nodeId
+    });
+  }
+  const store = getDemoStore();
+  const friend = store.social.friends.find((f) => f.node_id === nodeId);
+  if (!friend || friend.status === "offline") {
+    return {
+      node_id: nodeId,
+      display_name: friend?.display_name ?? "Friend",
+      reachable: false,
+      level: 0,
+      total_points: 0,
+      total_unlocked: 0,
+      platinum_count: 0,
+      gold_count: 0,
+      silver_count: 0,
+      bronze_count: 0
+    };
+  }
+  const seed = hashSeed(friend.node_id);
+  const platinums = 1 + (seed % 4);
+  const golds = 6 + (seed % 18);
+  const silvers = 18 + (seed % 32);
+  const bronzes = 42 + (seed % 64);
+  const totalUnlocked = platinums + golds + silvers + bronzes;
+  const totalPoints = platinums * 300 + golds * 90 + silvers * 30 + bronzes * 15;
+  const level = 8 + (seed % 19);
+
+  return {
+    node_id: friend.node_id,
+    display_name: friend.display_name,
+    reachable: true,
+    level,
+    total_points: totalPoints,
+    total_unlocked: totalUnlocked,
+    platinum_count: platinums,
+    gold_count: golds,
+    silver_count: silvers,
+    bronze_count: bronzes
+  };
+}
+
+export async function exportPeerdeckBackup(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("export_peerdeck_backup");
+  }
+  const store = getDemoStore();
+  const peerdeckSources: string[] = [];
+  const externalSources: Array<{ name: string; url: string }> = [];
+  for (const source of store.sources) {
+    if (source.source_kind === "external_json") {
+      if (source.https_mirrors[0]) {
+        externalSources.push({
+          name: source.name,
+          url: source.https_mirrors[0]
+        });
+      }
+    } else if (source.iroh_node_id) {
+      peerdeckSources.push(`peerdeck://${source.iroh_node_id}`);
+    } else if (source.https_mirrors[0]) {
+      peerdeckSources.push(source.https_mirrors[0]);
+    }
+  }
+  const gameProperties = Object.values(store.propertiesByGame).map((prop) => {
+    const env: Record<string, string> = {};
+    for (const line of prop.env_vars.split("\n")) {
+      const idx = line.indexOf("=");
+      if (idx > 0) {
+        const key = line.slice(0, idx).trim();
+        const val = line.slice(idx + 1).trim();
+        if (key) {
+          env[key] = val;
+        }
+      }
+    }
+    return {
+      source_id: prop.source_id,
+      game_id: prop.game_id,
+      launch_args: prop.launch_options,
+      env,
+      custom_executable: prop.custom_executable,
+      custom_cover_path: prop.cover_url,
+      custom_hero_path: prop.hero_url,
+      proton_version: prop.proton_version,
+      save_dir_override: prop.save_folder_path || null,
+      favorite: prop.favorite,
+      hidden: false,
+      collections: [...prop.collections],
+      note_markdown: prop.notes
+    };
+  });
+  const payload = {
+    version: 1,
+    exported_at: new Date().toISOString(),
+    settings: store.settings,
+    peerdeck_sources: peerdeckSources,
+    external_sources: externalSources,
+    game_properties: gameProperties
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export async function importPeerdeckBackup(
+  backupJson: string
+): Promise<BackupImportSummaryView> {
+  if (isTauriRuntime()) {
+    return invoke<BackupImportSummaryView>("import_peerdeck_backup", {
+      backupJson
+    });
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(backupJson);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Backup file must be a JSON object.");
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(
+      error instanceof Error ? error.message : "Invalid backup JSON file."
+    );
+  }
+
+  if (parsed.version !== 1) {
+    throw new Error(`Unsupported backup version: ${String(parsed.version ?? "unknown")}`);
+  }
+
+  const store = getDemoStore();
+  let sourcesRestored = 0;
+  let externalSourcesRestored = 0;
+  let propertiesRestored = 0;
+  let settingsRestored = false;
+
+  if (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)) {
+    store.settings = {
+      ...store.settings,
+      ...(parsed.settings as Partial<AppSettings>)
+    };
+    settingsRestored = true;
+  }
+
+  if (Array.isArray(parsed.external_sources)) {
+    const existingUrls = new Set(
+      store.sources
+        .filter((s) => s.source_kind === "external_json" && Boolean(s.https_mirrors[0]))
+        .map((s) => s.https_mirrors[0])
+    );
+    for (const item of parsed.external_sources as Array<{ name?: string; url?: string }>) {
+      const url = typeof item?.url === "string" ? item.url.trim() : "";
+      if (!url || existingUrls.has(url)) {
+        continue;
+      }
+      existingUrls.add(url);
+      const name = typeof item?.name === "string" && item.name.trim() ? item.name.trim() : url;
+      store.sources.push({
+        source_id: `ext-${Date.now()}-${externalSourcesRestored}`,
+        name,
+        description: `External JSON catalog (${url})`,
+        seq: 1,
+        expires_at: new Date(Date.now() + 365 * 86400 * 1000).toISOString(),
+        https_mirrors: [url],
+        iroh_node_id: null,
+        dht_public_key: null,
+        quorum_required: 0,
+        curators_total: 0,
+        entry_count: 0,
+        last_synced_at: new Date().toISOString(),
+        transport_used: "https",
+        source_kind: "external_json"
+      });
+      externalSourcesRestored += 1;
+    }
+  }
+
+  if (Array.isArray(parsed.peerdeck_sources)) {
+    const existingLinks = new Set<string>();
+    for (const s of store.sources) {
+      if (s.iroh_node_id) {
+        existingLinks.add(`peerdeck://${s.iroh_node_id}`);
+      }
+      for (const m of s.https_mirrors) {
+        existingLinks.add(m);
+      }
+    }
+    for (const rawLink of parsed.peerdeck_sources) {
+      const link = typeof rawLink === "string" ? rawLink.trim() : "";
+      if (!link || existingLinks.has(link)) {
+        continue;
+      }
+      existingLinks.add(link);
+      const isIroh = link.startsWith("peerdeck://") || link.startsWith("opendepot://");
+      store.sources.push({
+        source_id: `src-restored-${Date.now()}-${sourcesRestored}`,
+        name: isIroh ? "Restored Swarm Source" : link,
+        description: "Restored from Peerdeck portable backup.",
+        seq: 1,
+        expires_at: new Date(Date.now() + 365 * 86400 * 1000).toISOString(),
+        https_mirrors: isIroh ? [] : [link],
+        iroh_node_id: isIroh ? link.replace(/^(peerdeck|opendepot):\/\//, "") : null,
+        dht_public_key: null,
+        quorum_required: 1,
+        curators_total: 1,
+        entry_count: 0,
+        last_synced_at: new Date().toISOString(),
+        transport_used: isIroh ? "iroh" : "https",
+        source_kind: "peerdeck"
+      });
+      sourcesRestored += 1;
+    }
+  }
+
+  if (Array.isArray(parsed.game_properties)) {
+    for (const rawProp of parsed.game_properties as Array<Record<string, unknown>>) {
+      const sourceId = typeof rawProp?.source_id === "string" ? rawProp.source_id : "";
+      const gameId = typeof rawProp?.game_id === "string" ? rawProp.game_id : "";
+      if (!sourceId || !gameId) {
+        continue;
+      }
+      const existing = store.propertiesByGame[gameId];
+      const envObj =
+        rawProp.env && typeof rawProp.env === "object" && !Array.isArray(rawProp.env)
+          ? (rawProp.env as Record<string, string>)
+          : {};
+      const envText = Object.entries(envObj)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("\n");
+      store.propertiesByGame[gameId] = {
+        source_id: sourceId,
+        game_id: gameId,
+        title: existing?.title ?? gameId,
+        version: existing?.version ?? "1.0.0",
+        summary: existing?.summary ?? "",
+        executable: existing?.executable ?? `${gameId}.exe`,
+        custom_executable:
+          typeof rawProp.custom_executable === "string" ? rawProp.custom_executable : null,
+        launch_options: typeof rawProp.launch_args === "string" ? rawProp.launch_args : "",
+        env_vars: envText,
+        proton_version:
+          typeof rawProp.proton_version === "string" ? rawProp.proton_version : "Native",
+        save_folder_path:
+          typeof rawProp.save_dir_override === "string" ? rawProp.save_dir_override : "",
+        notes: typeof rawProp.note_markdown === "string" ? rawProp.note_markdown : "",
+        favorite: Boolean(rawProp.favorite),
+        collections: Array.isArray(rawProp.collections)
+          ? rawProp.collections.filter((c): c is string => typeof c === "string")
+          : [],
+        cover_url:
+          typeof rawProp.custom_cover_path === "string"
+            ? rawProp.custom_cover_path
+            : (existing?.cover_url ?? null),
+        hero_url:
+          typeof rawProp.custom_hero_path === "string"
+            ? rawProp.custom_hero_path
+            : (existing?.hero_url ?? null),
+        is_local_share: existing?.is_local_share ?? false
+      };
+      propertiesRestored += 1;
+    }
+  }
+
+  return {
+    sources_restored: sourcesRestored,
+    external_sources_restored: externalSourcesRestored,
+    properties_restored: propertiesRestored,
+    settings_restored: settingsRestored
+  };
 }
