@@ -4,8 +4,11 @@ import type { LibraryFolderView } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
 
 export interface InstallDialogTarget {
+  kind?: "peerdeck" | "external";
   sourceId: string;
   gameId: string;
+  downloadKey?: string;
+  uriIndex?: number;
   title: string;
   version: string;
   sizeBytes: number;
@@ -16,8 +19,7 @@ interface InstallDialogProps {
   folders: LibraryFolderView[];
   onClose: () => void;
   onConfirm: (
-    sourceId: string,
-    gameId: string,
+    target: InstallDialogTarget,
     folderId: string | null
   ) => Promise<boolean>;
 }
@@ -44,13 +46,14 @@ export function InstallDialog({
   }
 
   const chosenFolder = folders.find((f) => f.folder_id === selectedFolderId) ?? null;
+  const knownSize = target.sizeBytes > 0;
   const insufficientSpace =
-    chosenFolder !== null && chosenFolder.free_bytes < target.sizeBytes;
+    knownSize && chosenFolder !== null && chosenFolder.free_bytes < target.sizeBytes;
 
   const handleInstall = async () => {
     setSubmitting(true);
     try {
-      const started = await onConfirm(target.sourceId, target.gameId, selectedFolderId);
+      const started = await onConfirm(target, selectedFolderId);
       if (started) {
         onClose();
       }
@@ -72,7 +75,9 @@ export function InstallDialog({
           <div>
             <h2 className="ps-modal-title">{target.title}</h2>
             <div className="ps-modal-subtitle">
-              Choose drive, required space {formatBytes(target.sizeBytes)}
+              {knownSize
+                ? `Choose drive, required space ${formatBytes(target.sizeBytes)}`
+                : "Choose installation drive"}
             </div>
           </div>
           <button
@@ -88,7 +93,7 @@ export function InstallDialog({
         <div className="ps-modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {folders.map((folder) => {
             const selected = folder.folder_id === selectedFolderId;
-            const enough = folder.free_bytes >= target.sizeBytes;
+            const enough = !knownSize || folder.free_bytes >= target.sizeBytes;
             const peerPct =
               folder.total_bytes > 0
                 ? (folder.peerdeck_bytes / folder.total_bytes) * 100
@@ -148,9 +153,11 @@ export function InstallDialog({
                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: enough ? "var(--ps-text-secondary)" : "var(--ps-danger-text)" }}>
                   <span>{formatBytes(folder.free_bytes)} free</span>
                   <span>
-                    {enough
-                      ? `${formatBytes(folder.free_bytes - target.sizeBytes)} remaining`
-                      : "Insufficient space"}
+                    {!knownSize
+                      ? `${formatBytes(folder.total_bytes)} total`
+                      : enough
+                        ? `${formatBytes(folder.free_bytes - target.sizeBytes)} remaining`
+                        : "Insufficient space"}
                   </span>
                 </div>
               </button>

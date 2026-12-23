@@ -94,6 +94,9 @@ function formatTrustLabel(status: string | undefined, revoked: boolean): string 
   if (revoked || status === "revoked") {
     return "Revoked";
   }
+  if (status === "external") {
+    return "External Source";
+  }
   if (status === "verified") {
     return "Verified";
   }
@@ -946,18 +949,23 @@ export function GameHubSection({
       .slice(0, 3);
   }, [properties?.notes]);
 
+  const effectiveTrustStatus =
+    detail?.trust_status ??
+    game.installedRecord?.trust_status ??
+    game.catalogRecord?.trust_status;
+
   const curatorsList = useMemo(() => {
     const list = detail?.curators ?? game.catalogRecord?.curators ?? [];
     if (list.length > 0) {
       return list.join(", ");
     }
+    if (effectiveTrustStatus === "external") {
+      return "External Source";
+    }
     return game.installedRecord?.is_local_share ? "Local Owner" : "Peerdeck Source";
-  }, [detail, game.catalogRecord, game.installedRecord]);
+  }, [detail, game.catalogRecord, game.installedRecord, effectiveTrustStatus]);
 
-  const trustStatusLabel = formatTrustLabel(
-    detail?.trust_status ?? game.installedRecord?.trust_status ?? game.catalogRecord?.trust_status,
-    game.revoked
-  );
+  const trustStatusLabel = formatTrustLabel(effectiveTrustStatus, game.revoked);
 
   const gradient = getCoverGradient(game.title);
   const activeShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;

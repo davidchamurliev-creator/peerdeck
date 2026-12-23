@@ -174,6 +174,7 @@ export function GamePropertiesModal({
   const [collectionsInput, setCollectionsInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [rescanningExe, setRescanningExe] = useState(false);
 
   const [artQuery, setArtQuery] = useState("");
   const [artCandidates, setArtCandidates] = useState<ArtworkCandidate[]>([]);
@@ -309,6 +310,39 @@ export function GamePropertiesModal({
       );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRescanExecutable = async () => {
+    if (!props || rescanningExe) {
+      return;
+    }
+    setRescanningExe(true);
+    try {
+      const detected = await api.rescanInstalledGameExecutable(
+        game.source_id,
+        game.game_id
+      );
+      setProps((prev) =>
+        prev
+          ? {
+              ...prev,
+              executable: detected,
+              custom_executable: null
+            }
+          : prev
+      );
+      await onUpdated();
+      onNotify("success", `Detected executable: ${detected}`);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Could not detect game executable."
+      );
+    } finally {
+      setRescanningExe(false);
     }
   };
 
@@ -660,17 +694,32 @@ export function GamePropertiesModal({
                     </div>
                     <div className="ps-field">
                       <label className="ps-label">Custom Executable</label>
-                      <input
-                        className="ps-input ps-mono"
-                        value={props.custom_executable ?? ""}
-                        onChange={(event) =>
-                          setProps({
-                            ...props,
-                            custom_executable: event.target.value || null
-                          })
-                        }
-                        placeholder={props.executable}
-                      />
+                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <input
+                          className="ps-input ps-mono"
+                          style={{ flex: 1, minWidth: 0 }}
+                          value={props.custom_executable ?? ""}
+                          onChange={(event) =>
+                            setProps({
+                              ...props,
+                              custom_executable: event.target.value || null
+                            })
+                          }
+                          placeholder={props.executable}
+                        />
+                        <button
+                          type="button"
+                          className="ps-btn ps-btn-sm"
+                          style={{ flexShrink: 0 }}
+                          disabled={rescanningExe}
+                          onClick={handleRescanExecutable}
+                        >
+                          <Search size={13} />
+                          <span>
+                            {rescanningExe ? "Scanning..." : "Auto-Detect Executable"}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   </div>
 

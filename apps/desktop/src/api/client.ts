@@ -7,6 +7,7 @@ import type {
   BulkScanResult,
   CatalogEntryView,
   DaemonStatus,
+  DownloadOptionView,
   DownloadView,
   FolderScanResult,
   GameDetailView,
@@ -14,6 +15,7 @@ import type {
   GameProperties,
   GameSwarmStatusView,
   GameTrophiesView,
+  HydratedMetadataView,
   InstalledGameView,
   LaunchResult,
   LibraryFolderView,
@@ -24,13 +26,15 @@ import type {
   ShareInfo,
   SocialStateView,
   SourceView,
+  StoreGameGroupView,
+  StoreSearchPageView,
   SyncResult,
   TrophyView,
   UpdateLocalGameRequest,
   UploadPeerView,
   VerifyResult
 } from "../types/opendepot";
-import { buildDemoArtworkSvg } from "../utils/format";
+import { buildDemoArtworkSvg, formatBytes } from "../utils/format";
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
@@ -40,9 +44,29 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in (window as TauriWindow);
 }
 
+interface DemoExternalOption {
+  option_id: string;
+  normalized_title: string;
+  title: string;
+  source_id: string;
+  source_name: string;
+  download_key: string;
+  raw_title: string;
+  protocol: "magnet" | "http";
+  uri: string;
+  file_size_text: string;
+  file_size_bytes: number;
+  upload_date: string | null;
+  genres: string[];
+  summary: string | null;
+  steam_app_id: number | null;
+}
+
 interface DemoStore {
   sources: SourceView[];
   games: GameDetailView[];
+  externalOptions: DemoExternalOption[];
+  hydratedMeta: Record<string, HydratedMetadataView>;
   installed: InstalledGameView[];
   downloads: DownloadView[];
   settings: AppSettings;
@@ -56,6 +80,14 @@ interface DemoStore {
   modsByGame: Record<string, GameModView[]>;
   social: SocialStateView;
   autostartEnabled: boolean;
+}
+
+function normalizeDemoTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function createInitialDemoStore(): DemoStore {
@@ -183,7 +215,8 @@ function createInitialDemoStore(): DemoStore {
       curators_total: 3,
       last_synced_at: "2026-12-17T06:15:00Z",
       transport_used: "HTTPS",
-      entry_count: 5
+      entry_count: 5,
+      source_kind: "peerdeck"
     },
     {
       source_id: "src-libre-arcade",
@@ -200,7 +233,24 @@ function createInitialDemoStore(): DemoStore {
       curators_total: 4,
       last_synced_at: "2026-12-17T05:42:00Z",
       transport_used: "DHT BEP 44",
-      entry_count: 3
+      entry_count: 3,
+      source_kind: "peerdeck"
+    },
+    {
+      source_id: "src-hydra-community",
+      name: "Hydra Repack Index",
+      description: "Community external JSON download index.",
+      seq: 1,
+      expires_at: "2027-12-31T00:00:00Z",
+      https_mirrors: ["https://hydralinks.example/sources/community.json"],
+      dht_public_key: null,
+      iroh_node_id: null,
+      quorum_required: 0,
+      curators_total: 0,
+      last_synced_at: "2026-12-17T07:00:00Z",
+      transport_used: "HTTPS JSON",
+      entry_count: 5,
+      source_kind: "external_json"
     }
   ];
 
@@ -1188,9 +1238,100 @@ function createInitialDemoStore(): DemoStore {
     shared_games_count: 1
   };
 
+  const externalOptions: DemoExternalOption[] = [
+    {
+      option_id: "ext-hollow-signal-mirror",
+      normalized_title: normalizeDemoTitle("Hollow Signal"),
+      title: "Hollow Signal",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:hollow-signal-repack",
+      raw_title: "Hollow Signal v2.1.0 Multi-Language Repack",
+      protocol: "magnet",
+      uri: "magnet:?xt=urn:btih:4c1f8b3a2e9d076c5b1a8e4f2d9c0a6e3b7d1f5a",
+      file_size_text: "2.84 GB",
+      file_size_bytes: 3_050_000_000,
+      upload_date: "2026-12-11T10:00:00Z",
+      genres: ["Adventure", "Puzzle", "Sci-Fi"],
+      summary:
+        "Atmospheric deep-sea sonar mystery where you decode drifting beacons and repair abandoned research rigs.",
+      steam_app_id: null
+    },
+    {
+      option_id: "ext-solstice-vanguard-1",
+      normalized_title: normalizeDemoTitle("Solstice Vanguard"),
+      title: "Solstice Vanguard",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:solstice-vanguard-1",
+      raw_title: "Solstice Vanguard Deluxe Edition v1.08",
+      protocol: "magnet",
+      uri: "magnet:?xt=urn:btih:aa1234bc5678de901234fa5678bc901234de5678",
+      file_size_text: "42.6 GB",
+      file_size_bytes: 45_741_000_000,
+      upload_date: "2026-12-16T18:30:00Z",
+      genres: ["Action", "RPG"],
+      summary: "Open-world tactical action RPG across fractured orbital megastructures.",
+      steam_app_id: 2410200
+    },
+    {
+      option_id: "ext-solstice-vanguard-2",
+      normalized_title: normalizeDemoTitle("Solstice Vanguard"),
+      title: "Solstice Vanguard",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:solstice-vanguard-2",
+      raw_title: "Solstice Vanguard Direct Archive v1.08",
+      protocol: "http",
+      uri: "https://cdn.example/solstice-vanguard-1.08.zip",
+      file_size_text: "48.1 GB",
+      file_size_bytes: 51_646_000_000,
+      upload_date: "2026-12-15T12:00:00Z",
+      genres: ["Action", "RPG"],
+      summary: "Open-world tactical action RPG across fractured orbital megastructures.",
+      steam_app_id: 2410200
+    },
+    {
+      option_id: "ext-iron-meridian",
+      normalized_title: normalizeDemoTitle("Iron Meridian"),
+      title: "Iron Meridian",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:iron-meridian",
+      raw_title: "Iron Meridian Complete Pack v2.4",
+      protocol: "magnet",
+      uri: "magnet:?xt=urn:btih:bb1234bc5678de901234fa5678bc901234de5678",
+      file_size_text: "18.4 GB",
+      file_size_bytes: 19_756_000_000,
+      upload_date: "2026-12-14T09:15:00Z",
+      genres: ["Strategy", "Simulation"],
+      summary: "Continental railway engineering and logistics simulator with dynamic weather.",
+      steam_app_id: 2410201
+    },
+    {
+      option_id: "ext-nocturne-drift",
+      normalized_title: normalizeDemoTitle("Nocturne Drift"),
+      title: "Nocturne Drift",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:nocturne-drift",
+      raw_title: "Nocturne Drift Portable Build v1.3",
+      protocol: "http",
+      uri: "https://cdn.example/nocturne-drift-1.3.zip",
+      file_size_text: "6.2 GB",
+      file_size_bytes: 6_657_000_000,
+      upload_date: "2026-12-10T21:00:00Z",
+      genres: ["Racing", "Arcade"],
+      summary: "Midnight mountain pass time-attack racer with full controller telemetry.",
+      steam_app_id: 2410202
+    }
+  ];
+
   return {
     sources,
     games,
+    externalOptions,
+    hydratedMeta: {},
     installed,
     downloads,
     settings,
@@ -1277,21 +1418,45 @@ export async function addSourceHttps(url: string): Promise<SourceView> {
   }
   const store = getDemoStore();
   const host = url.replace(/^https?:\/\//, "").split("/")[0] || "custom-source";
+  const isExternalJson = /\.json($|\?)/i.test(url) || /hydra/i.test(url);
+  const sourceId = `src-${Date.now()}`;
   const created: SourceView = {
-    source_id: `src-${Date.now()}`,
-    name: host,
-    description: `Subscribed via HTTPS mirror ${url}`,
+    source_id: sourceId,
+    name: isExternalJson ? `${host} Index` : host,
+    description: isExternalJson
+      ? `External JSON index loaded from ${url}`
+      : `Subscribed via HTTPS mirror ${url}`,
     seq: 1,
     expires_at: "2027-12-31T00:00:00Z",
     https_mirrors: [url],
     dht_public_key: null,
     iroh_node_id: null,
-    quorum_required: 2,
-    curators_total: 2,
+    quorum_required: isExternalJson ? 0 : 2,
+    curators_total: isExternalJson ? 0 : 2,
     last_synced_at: new Date().toISOString(),
-    transport_used: "HTTPS",
-    entry_count: 0
+    transport_used: isExternalJson ? "HTTPS JSON" : "HTTPS",
+    entry_count: isExternalJson ? 1 : 0,
+    source_kind: isExternalJson ? "external_json" : "peerdeck"
   };
+  if (isExternalJson) {
+    store.externalOptions.push({
+      option_id: `ext-${sourceId}-1`,
+      normalized_title: normalizeDemoTitle("Atlas Signal"),
+      title: "Atlas Signal",
+      source_id: sourceId,
+      source_name: created.name,
+      download_key: `ext:${sourceId}:atlas-signal`,
+      raw_title: "Atlas Signal Definitive Build v1.2",
+      protocol: "magnet",
+      uri: "magnet:?xt=urn:btih:cc1234bc5678de901234fa5678bc901234de5678",
+      file_size_text: "9.4 GB",
+      file_size_bytes: 10_093_000_000,
+      upload_date: new Date().toISOString(),
+      genres: ["Adventure", "Sci-Fi"],
+      summary: "Deep-space relay expedition imported from an external JSON source.",
+      steam_app_id: null
+    });
+  }
   store.sources = [created, ...store.sources];
   return created;
 }
@@ -1334,6 +1499,9 @@ export async function removeSource(sourceId: string): Promise<void> {
   const store = getDemoStore();
   store.sources = store.sources.filter((item) => item.source_id !== sourceId);
   store.games = store.games.filter((item) => item.source_id !== sourceId);
+  store.externalOptions = store.externalOptions.filter(
+    (item) => item.source_id !== sourceId
+  );
 }
 
 export async function syncSource(sourceId: string): Promise<SyncResult> {
@@ -2869,4 +3037,330 @@ export async function stopSeedingLocalGame(gameId: string): Promise<void> {
   store.downloads = store.downloads.filter(
     (dl) => !(dl.game_id === gameId && dl.state === "seeding")
   );
+}
+
+export async function searchStoreCatalog(params?: {
+  query?: string;
+  sourceId?: string | null;
+  genre?: string | null;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<StoreSearchPageView> {
+  if (isTauriRuntime()) {
+    return invoke<StoreSearchPageView>("search_store_catalog", {
+      query: params?.query ?? null,
+      sourceId: params?.sourceId ?? null,
+      genre: params?.genre ?? null,
+      sort: params?.sort ?? null,
+      limit: params?.limit ?? 120,
+      offset: params?.offset ?? 0
+    });
+  }
+
+  const store = getDemoStore();
+  const q = params?.query?.trim().toLowerCase() ?? "";
+  const sourceFilter = params?.sourceId ?? null;
+  const genreFilter = params?.genre?.trim().toLowerCase() ?? "";
+  const sortMode = params?.sort ?? "recent";
+  const limit = Math.max(1, params?.limit ?? 120);
+  const offset = Math.max(0, params?.offset ?? 0);
+
+  const installedSet = new Set(
+    store.installed.map((item) => normalizeDemoTitle(item.title))
+  );
+  const groups = new Map<string, StoreGameGroupView>();
+
+  for (const game of store.games) {
+    if (sourceFilter && game.source_id !== sourceFilter) {
+      continue;
+    }
+    const norm = normalizeDemoTitle(game.title);
+    const hydrated = store.hydratedMeta[norm];
+    const existing = groups.get(norm);
+    const isInstalled = game.installed || installedSet.has(norm);
+    if (!existing) {
+      groups.set(norm, {
+        normalized_title: norm,
+        title: hydrated?.resolved_title ?? game.title,
+        cover_url: hydrated?.cover_url ?? game.cover_url,
+        hero_url: hydrated?.hero_url ?? game.hero_url ?? null,
+        summary: hydrated?.summary ?? game.summary,
+        genres: hydrated?.genres.length ? hydrated.genres : [...game.genres],
+        steam_app_id: hydrated?.steam_app_id ?? null,
+        installed: isInstalled,
+        best_trust_status: "verified",
+        option_count: 1,
+        best_size_bytes: game.total_size_bytes,
+        latest_upload_date: game.release_date,
+        primary_source_id: game.source_id,
+        primary_game_id: game.game_id,
+        primary_download_key: null,
+        primary_source_name: game.source_name
+      });
+    } else {
+      existing.option_count += 1;
+      existing.installed = existing.installed || isInstalled;
+      existing.best_size_bytes = Math.max(existing.best_size_bytes, game.total_size_bytes);
+      if (game.release_date && (!existing.latest_upload_date || game.release_date > existing.latest_upload_date)) {
+        existing.latest_upload_date = game.release_date;
+      }
+    }
+  }
+
+  for (const ext of store.externalOptions) {
+    if (sourceFilter && ext.source_id !== sourceFilter) {
+      continue;
+    }
+    const norm = ext.normalized_title;
+    const hydrated = store.hydratedMeta[norm];
+    const existing = groups.get(norm);
+    const isInstalled = installedSet.has(norm);
+    if (!existing) {
+      groups.set(norm, {
+        normalized_title: norm,
+        title: hydrated?.resolved_title ?? ext.title,
+        cover_url: hydrated?.cover_url ?? null,
+        hero_url: hydrated?.hero_url ?? null,
+        summary: hydrated?.summary ?? ext.summary,
+        genres: hydrated?.genres.length ? hydrated.genres : [...ext.genres],
+        steam_app_id: hydrated?.steam_app_id ?? ext.steam_app_id,
+        installed: isInstalled,
+        best_trust_status: "external",
+        option_count: 1,
+        best_size_bytes: ext.file_size_bytes,
+        latest_upload_date: ext.upload_date,
+        primary_source_id: ext.source_id,
+        primary_game_id: null,
+        primary_download_key: ext.download_key,
+        primary_source_name: ext.source_name
+      });
+    } else {
+      existing.option_count += 1;
+      existing.installed = existing.installed || isInstalled;
+      if (ext.upload_date && (!existing.latest_upload_date || ext.upload_date > existing.latest_upload_date)) {
+        existing.latest_upload_date = ext.upload_date;
+      }
+    }
+  }
+
+  let list = Array.from(groups.values());
+
+  if (q) {
+    list = list.filter((item) => {
+      const hay = `${item.title} ${item.summary ?? ""} ${item.genres.join(" ")} ${item.primary_source_name}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  if (genreFilter) {
+    list = list.filter((item) =>
+      item.genres.some((g) => g.toLowerCase() === genreFilter)
+    );
+  }
+
+  list.sort((a, b) => {
+    if (sortMode === "title") {
+      return a.title.localeCompare(b.title);
+    }
+    if (sortMode === "sources") {
+      if (b.option_count !== a.option_count) {
+        return b.option_count - a.option_count;
+      }
+      return a.title.localeCompare(b.title);
+    }
+    if (sortMode === "size") {
+      if (b.best_size_bytes !== a.best_size_bytes) {
+        return b.best_size_bytes - a.best_size_bytes;
+      }
+      return a.title.localeCompare(b.title);
+    }
+    const aDate = a.latest_upload_date ? Date.parse(a.latest_upload_date) : 0;
+    const bDate = b.latest_upload_date ? Date.parse(b.latest_upload_date) : 0;
+    if (bDate !== aDate) {
+      return bDate - aDate;
+    }
+    return a.title.localeCompare(b.title);
+  });
+
+  return {
+    total_count: list.length,
+    items: list.slice(offset, offset + limit)
+  };
+}
+
+export async function getStoreGameOptions(
+  normalizedTitle: string
+): Promise<DownloadOptionView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadOptionView[]>("get_store_game_options", {
+      normalizedTitle
+    });
+  }
+  const store = getDemoStore();
+  const norm = normalizeDemoTitle(normalizedTitle);
+  const options: DownloadOptionView[] = [];
+
+  for (const game of store.games) {
+    if (normalizeDemoTitle(game.title) !== norm) {
+      continue;
+    }
+    options.push({
+      option_id: `pd:${game.source_id}:${game.game_id}`,
+      source_id: game.source_id,
+      source_name: game.source_name,
+      game_id: game.game_id,
+      download_key: null,
+      raw_title: `${game.title} v${game.version}`,
+      trust_status: game.trust_status,
+      protocol: "peerdeck_swarm",
+      uri: game.infohash,
+      uri_index: 0,
+      file_size_text: formatBytes(game.total_size_bytes),
+      file_size_bytes: game.total_size_bytes,
+      upload_date: game.release_date
+    });
+  }
+
+  for (const ext of store.externalOptions) {
+    if (ext.normalized_title !== norm) {
+      continue;
+    }
+    options.push({
+      option_id: ext.option_id,
+      source_id: ext.source_id,
+      source_name: ext.source_name,
+      game_id: null,
+      download_key: ext.download_key,
+      raw_title: ext.raw_title,
+      trust_status: "external",
+      protocol: ext.protocol,
+      uri: ext.uri,
+      uri_index: 0,
+      file_size_text: ext.file_size_text,
+      file_size_bytes: ext.file_size_bytes,
+      upload_date: ext.upload_date
+    });
+  }
+
+  return options;
+}
+
+export async function hydrateStoreMetadata(
+  titles: string[]
+): Promise<HydratedMetadataView[]> {
+  if (isTauriRuntime()) {
+    return invoke<HydratedMetadataView[]>("hydrate_store_metadata", { titles });
+  }
+  const store = getDemoStore();
+  const results: HydratedMetadataView[] = [];
+  for (const rawTitle of titles) {
+    const norm = normalizeDemoTitle(rawTitle);
+    const existing = store.hydratedMeta[norm];
+    if (existing) {
+      results.push({ ...existing, genres: [...existing.genres] });
+      continue;
+    }
+    const ext = store.externalOptions.find((item) => item.normalized_title === norm);
+    const displayTitle = ext?.title ?? rawTitle;
+    const cover = buildDemoArtworkSvg(
+      displayTitle,
+      ext?.genres[0] ?? "Community Catalog",
+      "#131720",
+      "#242b38",
+      "#d5dae4",
+      false
+    );
+    const hero = buildDemoArtworkSvg(
+      displayTitle,
+      ext?.source_name ?? "External Catalog",
+      "#0e1118",
+      "#1e2430",
+      "#d5dae4",
+      true
+    );
+    const hydrated: HydratedMetadataView = {
+      normalized_title: norm,
+      steam_app_id: ext?.steam_app_id ?? null,
+      resolved_title: displayTitle,
+      cover_url: cover,
+      hero_url: hero,
+      summary: ext?.summary ?? null,
+      genres: ext?.genres ? [...ext.genres] : []
+    };
+    store.hydratedMeta[norm] = hydrated;
+    results.push({ ...hydrated, genres: [...hydrated.genres] });
+  }
+  return results;
+}
+
+export async function installExternalGame(
+  downloadKey: string,
+  uriIndex?: number | null,
+  targetFolderId?: string | null
+): Promise<DownloadView> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView>("install_external_game", {
+      downloadKey,
+      uriIndex: uriIndex ?? null,
+      targetFolderId: targetFolderId ?? null
+    });
+  }
+  const store = getDemoStore();
+  const option = store.externalOptions.find(
+    (item) => item.download_key === downloadKey
+  );
+  const title = option?.title ?? downloadKey;
+  const gameId = option?.option_id ?? `ext-${Date.now()}`;
+  const sourceId = option?.source_id ?? "src-hydra-community";
+  const existing = store.downloads.find(
+    (dl) => dl.source_id === sourceId && dl.game_id === gameId
+  );
+  if (existing) {
+    return { ...existing };
+  }
+  const chosenFolder =
+    store.libraryFolders.find((f) => f.folder_id === targetFolderId) ??
+    store.libraryFolders.find((f) => f.is_default) ??
+    store.libraryFolders[0];
+  const totalBytes = option?.file_size_bytes ?? 12_000_000_000;
+  const download: DownloadView = {
+    download_id: `dl-ext-${Date.now()}`,
+    source_id: sourceId,
+    game_id: gameId,
+    title,
+    version: "external",
+    state: "downloading",
+    progress_percent: 8,
+    downloaded_bytes: Math.floor(totalBytes * 0.08),
+    total_bytes: totalBytes,
+    download_speed_bps: 31_500_000,
+    upload_speed_bps: 0,
+    peers: option?.protocol === "magnet" ? 24 : 1,
+    error_message: null,
+    connection_type: option?.protocol === "http" ? "http_seed" : "internet_direct",
+    target_folder_id: chosenFolder?.folder_id ?? null
+  };
+  store.downloads = [download, ...store.downloads];
+  return download;
+}
+
+export async function rescanInstalledGameExecutable(
+  sourceId: string,
+  gameId: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("rescan_installed_game_executable", {
+      sourceId,
+      gameId
+    });
+  }
+  const store = getDemoStore();
+  const existing = store.propertiesByGame[gameId];
+  const detected = `bin/${gameId}.exe`;
+  if (existing) {
+    existing.executable = detected;
+    existing.custom_executable = null;
+  }
+  return detected;
 }

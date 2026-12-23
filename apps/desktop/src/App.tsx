@@ -11,6 +11,7 @@ import { GamePropertiesModal } from "./components/GamePropertiesModal";
 import {
   buildHomeTiles,
   buildUnifiedGames,
+  getGameKey,
   HomeView,
   STORE_TILE_ID,
   WELCOME_TILE_ID,
@@ -30,6 +31,7 @@ import {
 } from "./components/InstallDialog";
 import { SafeImage } from "./components/SafeImage";
 import { SettingsModal } from "./components/SettingsModal";
+import { StoreGameSheet } from "./components/StoreGameSheet";
 import { StoreView } from "./components/StoreView";
 import { TopNavBar } from "./components/TopNavBar";
 import {
@@ -42,6 +44,7 @@ import type {
   AppSettings,
   CatalogEntryView,
   DaemonStatus,
+  DownloadOptionView,
   DownloadView,
   GameDetailView,
   InstalledGameView,
@@ -52,6 +55,7 @@ import type {
   ShareInfo,
   SocialStateView,
   SourceView,
+  StoreGameGroupView,
   TrophyView,
   UploadPeerView
 } from "./types/opendepot";
@@ -153,6 +157,9 @@ export function App() {
   const [syncingAll, setSyncingAll] = useState(false);
 
   const [storeOpen, setStoreOpen] = useState(false);
+  const [storeSheetGame, setStoreSheetGame] = useState<StoreGameGroupView | null>(null);
+  const [lastHydratedStoreGroup, setLastHydratedStoreGroup] =
+    useState<StoreGameGroupView | null>(null);
   const [allGamesOpen, setAllGamesOpen] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [friendsOpen, setFriendsOpen] = useState(false);
@@ -269,6 +276,7 @@ export function App() {
         await api.subscribeSources((items) => {
           if (active) {
             setSources(items);
+            setHubRefreshVersion((v) => v + 1);
             api
               .listCatalog()
               .then((nextCatalog) => {
@@ -292,6 +300,7 @@ export function App() {
         await api.subscribeLibrary((items) => {
           if (active) {
             setInstalledGames(items);
+            setHubRefreshVersion((v) => v + 1);
             api
               .listCatalog()
               .then((nextCatalog) => {
@@ -416,12 +425,21 @@ export function App() {
 
   const handleConfirmInstall = useCallback(
     async (
-      sourceId: string,
-      gameId: string,
+      target: InstallDialogTarget,
       folderId: string | null
     ): Promise<boolean> => {
       try {
-        const dl = await api.installGame(sourceId, gameId, folderId);
+        if (target.kind === "external" && target.downloadKey) {
+          await api.installExternalGame(
+            target.downloadKey,
+            target.uriIndex ?? 0,
+            folderId
+          );
+          setDownloads(await api.listDownloads());
+          pushToast("success", `Installing ${target.title}...`);
+          return true;
+        }
+        const dl = await api.installGame(target.sourceId, target.gameId, folderId);
         setDownloads(await api.listDownloads());
         setDetailGame(null);
         pushToast("success", `Downloading ${dl.title}`);
@@ -440,16 +458,50 @@ export function App() {
   const handleRequestDownload = useCallback(
     async (target: InstallDialogTarget) => {
       if (libraryFolders.length <= 1) {
-        await handleConfirmInstall(
-          target.sourceId,
-          target.gameId,
-          libraryFolders[0]?.folder_id ?? null
-        );
+        await handleConfirmInstall(target, libraryFolders[0]?.folder_id ?? null);
       } else {
         setInstallTarget(target);
       }
     },
     [libraryFolders, handleConfirmInstall]
+  );
+
+  const handleInstallPeerdeckOption = useCallback(
+    async (option: DownloadOptionView, group: StoreGameGroupView) => {
+      if (!option.game_id) {
+        return;
+      }
+      await handleRequestDownload({
+        kind: "peerdeck",
+        sourceId: option.source_id,
+        gameId: option.game_id,
+        title: group.title,
+        version: "latest",
+        sizeBytes: option.file_size_bytes || group.best_size_bytes
+      });
+    },
+    [handleRequestDownload]
+  );
+
+  const handleInstallExternalOption = useCallback(
+    async (
+      downloadKey: string,
+      uriIndex: number,
+      option: DownloadOptionView | null,
+      group: StoreGameGroupView
+    ) => {
+      await handleRequestDownload({
+        kind: "external",
+        sourceId: option?.source_id ?? group.primary_source_id,
+        gameId: option?.option_id ?? group.primary_game_id ?? downloadKey,
+        downloadKey,
+        uriIndex,
+        title: group.title,
+        version: "external",
+        sizeBytes: option?.file_size_bytes ?? group.best_size_bytes
+      });
+    },
+    [handleRequestDownload]
   );
 
   const handleDownloadUnified = useCallback(
@@ -793,6 +845,7 @@ export function App() {
     propertiesTarget !== null ||
     detailGame !== null ||
     detailLoading ||
+    storeSheetGame !== null ||
     addGameOpen ||
     settingsOpen ||
     friendsOpen ||
@@ -816,6 +869,8 @@ export function App() {
       setFriendsOpen(false);
     } else if (downloadsOpen) {
       setDownloadsOpen(false);
+    } else if (storeSheetGame) {
+      setStoreSheetGame(null);
     } else if (storeOpen) {
       setStoreOpen(false);
     } else if (allGamesOpen) {
@@ -835,6 +890,7 @@ export function App() {
     settingsOpen,
     friendsOpen,
     downloadsOpen,
+    storeSheetGame,
     storeOpen,
     allGamesOpen,
     searchOpen,
@@ -846,12 +902,14 @@ export function App() {
     if (idx === 0) {
       setSection("games");
       setHubExpanded(false);
+      setStoreSheetGame(null);
       setStoreOpen(false);
       setAllGamesOpen(false);
       setFocusZone("rail");
     } else if (idx === 1) {
       setSection("host");
       setHubExpanded(false);
+      setStoreSheetGame(null);
       setStoreOpen(false);
       setAllGamesOpen(false);
       setFocusZone("rail");
@@ -1102,6 +1160,11 @@ export function App() {
     );
   }, [detailGame, downloads]);
 
+  const totalStoreGamesCount = useMemo(() => {
+    const sourceSum = sources.reduce((sum, s) => sum + (s.entry_count || 0), 0);
+    return Math.max(catalog.length, sourceSum);
+  }, [catalog.length, sources]);
+
   const isWelcomeTile = section === "games" && activeTile?.kind === "welcome";
   const latestPlayedGame = allUnifiedGames[0] ?? null;
   const showGameBackdrop = section === "games" && activeHeroGame !== null;
@@ -1145,6 +1208,7 @@ export function App() {
           setSection(next);
           setHubExpanded(false);
           setFocusZone("rail");
+          setStoreSheetGame(null);
           setStoreOpen(false);
           setAllGamesOpen(false);
         }}
@@ -1200,7 +1264,7 @@ export function App() {
             onRegisterHomeNav={registerHomeNav}
             sources={sources}
             catalog={catalog}
-            catalogCount={catalog.length}
+            catalogCount={totalStoreGamesCount}
             installedGames={installedGames}
             libraryFolders={libraryFolders}
             downloads={downloads}
@@ -1272,6 +1336,7 @@ export function App() {
         open={storeOpen}
         navActive={
           storeOpen &&
+          !storeSheetGame &&
           !detailGame &&
           !detailLoading &&
           !installTarget &&
@@ -1281,19 +1346,67 @@ export function App() {
           !friendsOpen &&
           !downloadsOpen
         }
-        entries={catalog}
         sources={sources}
+        catalogVersion={hubRefreshVersion}
         syncingAll={syncingAll}
+        hydratedGroup={lastHydratedStoreGroup}
         onRegisterModalNav={registerModalNav}
-        onClose={() => setStoreOpen(false)}
+        onClose={() => {
+          setStoreSheetGame(null);
+          setStoreOpen(false);
+        }}
         onSyncAll={handleSyncAll}
         onSyncSource={handleSyncSource}
         onAddIroh={handleAddIroh}
         onAddHttps={handleAddHttps}
         onAddDht={handleAddDht}
         onRemoveSource={handleRemoveSource}
-        onSelectGame={(entry) => openGameDetail(entry.source_id, entry.game_id)}
+        onSelectGame={(group) => setStoreSheetGame(group)}
         onNotify={pushToast}
+      />
+
+      <StoreGameSheet
+        group={storeSheetGame}
+        navActive={
+          storeSheetGame !== null &&
+          !detailGame &&
+          !detailLoading &&
+          !installTarget &&
+          !propertiesTarget &&
+          !addGameOpen &&
+          !settingsOpen &&
+          !friendsOpen &&
+          !downloadsOpen
+        }
+        downloads={downloads}
+        installedGames={installedGames}
+        onRegisterModalNav={registerModalNav}
+        onClose={() => setStoreSheetGame(null)}
+        onLaunchInstalled={handleLaunch}
+        onJumpToHomeGame={(sourceId, gameId) => {
+          setStoreSheetGame(null);
+          setStoreOpen(false);
+          setSection("games");
+          setHubExpanded(false);
+          setFocusZone("rail");
+          setSearchQuery("");
+          setSelectedTileId(getGameKey(sourceId, gameId));
+        }}
+        onInstallPeerdeck={handleInstallPeerdeckOption}
+        onInstallExternal={handleInstallExternalOption}
+        onPauseDownload={handlePauseDownload}
+        onResumeDownload={handleResumeDownload}
+        onOpenTrustDetail={(sourceId, gameId) => {
+          openGameDetail(sourceId, gameId).catch(() => {});
+        }}
+        onGroupHydrated={(updated) => {
+          setLastHydratedStoreGroup(updated);
+          setStoreSheetGame((prev) =>
+            prev && prev.normalized_title === updated.normalized_title
+              ? updated
+              : prev
+          );
+        }}
       />
 
       <AllGamesView
@@ -1301,6 +1414,7 @@ export function App() {
         navActive={
           allGamesOpen &&
           !storeOpen &&
+          !storeSheetGame &&
           !detailGame &&
           !detailLoading &&
           !installTarget &&

@@ -1015,11 +1015,55 @@ textarea,
   color: var(--ps-text);
 }
 
+.ps-store-header-left {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  min-width: 0;
+}
+
+.ps-store-header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.ps-store-meta-count {
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--ps-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ps-store-search-input {
+  width: 240px;
+  height: 38px;
+  font-size: 14px;
+}
+
+.ps-store-controls-stage {
+  width: 100%;
+  max-width: var(--ps-stage-max);
+  margin-inline: auto;
+  padding: 0 var(--ps-pad-x) 18px;
+  flex-shrink: 0;
+}
+
 .ps-store-connect-bar {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 20px;
+  margin-bottom: 16px;
+}
+
+.ps-store-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
 }
 
 .ps-sources-strip {
@@ -1027,7 +1071,95 @@ textarea,
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 28px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ps-store-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ps-store-select {
+  height: 34px;
+  padding: 0 28px 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ps-text);
+  font-size: 13px;
+  font-weight: 400;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease;
+}
+
+.ps-store-select:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ps-store-select:focus {
+  border-color: var(--ps-white);
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.ps-store-select option {
+  background: #14161d;
+  color: var(--ps-text);
+}
+
+.ps-source-kind-tag {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  opacity: 0.78;
+}
+
+.ps-source-chip.active .ps-source-kind-tag {
+  background: rgba(10, 11, 14, 0.12);
+}
+
+.ps-store-virtual-scroll {
+  padding-top: 6px;
+}
+
+.ps-store-grid-stage {
+  width: 100%;
+  min-height: 100%;
+}
+
+.ps-store-virtual-canvas {
+  position: relative;
+  width: 100%;
+}
+
+.ps-store-virtual-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  display: grid;
+  gap: 20px;
+  padding: 4px 4px 24px;
+}
+
+.ps-store-empty {
+  padding: 72px 0;
+  text-align: center;
+  color: var(--ps-text-secondary);
+}
+
+.ps-store-loading-more {
+  padding: 18px 0 32px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ps-text-muted);
 }
 
 .ps-source-chip {
@@ -1126,6 +1258,205 @@ textarea,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ps-poster-sub {
+  margin-top: -6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ps-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-store-sheet {
+  width: min(860px, 100%);
+}
+
+.ps-store-sheet-hero {
+  position: relative;
+  min-height: 268px;
+  padding: 28px 32px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ps-store-sheet-hero-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+.ps-store-sheet-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(10, 11, 14, 0.24) 0%,
+    rgba(14, 16, 21, 0.96) 100%
+  );
+  pointer-events: none;
+}
+
+.ps-store-sheet-close {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  z-index: 2;
+}
+
+.ps-store-sheet-hero-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ps-store-sheet-title {
+  margin: 0;
+  font-size: 34px;
+  line-height: 1.1;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+  color: var(--ps-text);
+}
+
+.ps-store-sheet-meta {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ps-text-secondary);
+}
+
+.ps-store-sheet-trust {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ps-text);
+}
+
+.ps-store-sheet-summary {
+  margin: 2px 0 0;
+  font-size: 14px;
+  color: var(--ps-text-secondary);
+  max-width: 660px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ps-store-sheet-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.ps-store-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ps-store-options-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ps-store-options-heading {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.ps-store-options-count {
+  font-size: 12.5px;
+  color: var(--ps-text-muted);
+}
+
+.ps-store-options-empty {
+  padding: 28px 0;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ps-text-secondary);
+}
+
+.ps-store-options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ps-store-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  transition: background 150ms ease;
+}
+
+.ps-store-option-row:hover {
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.ps-store-option-row.focused {
+  background: rgba(255, 255, 255, 0.1);
+  outline: 2px solid var(--ps-white);
+  outline-offset: -2px;
+}
+
+.ps-store-option-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ps-store-option-title {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--ps-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-store-option-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ps-text-secondary);
+}
+
+.ps-store-protocol-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--ps-text);
+  font-size: 11px;
+  font-weight: 400;
 }
 
 .ps-host-view {
@@ -2905,6 +3236,7 @@ button.ps-hub-card,
   .ps-topbar,
   .ps-overlay-header,
   .ps-overlay-body,
+  .ps-store-controls-stage,
   .ps-host-view,
   .ps-home-lower,
   .ps-welcome-hub,

@@ -6,7 +6,9 @@ mod commands_artwork;
 mod commands_social_saves;
 mod commands_storage;
 mod dev_control;
+mod external_sources;
 mod gamepad;
+mod installer;
 mod local_host;
 mod metadata;
 mod models;
@@ -108,6 +110,11 @@ fn main() {
             commands::get_daemon_status,
             commands::get_source_swarm_link,
             commands::get_game_swarm_status,
+            commands::search_store_catalog,
+            commands::get_store_game_options,
+            commands::hydrate_store_metadata,
+            commands::install_external_game,
+            commands::rescan_installed_game_executable,
             commands_storage::list_library_folders,
             commands_storage::add_library_folder,
             commands_storage::remove_library_folder,

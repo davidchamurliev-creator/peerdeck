@@ -1,5 +1,6 @@
 export type TrustStatus =
   | "verified"
+  | "external"
   | "insufficient_quorum"
   | "revoked"
   | "expired"
@@ -35,6 +36,57 @@ export interface SourceView {
   last_synced_at: string | null;
   transport_used: string;
   entry_count: number;
+  source_kind?: "peerdeck" | "external_json" | string;
+}
+
+export interface StoreGameGroupView {
+  normalized_title: string;
+  title: string;
+  cover_url: string | null;
+  hero_url: string | null;
+  summary: string | null;
+  genres: string[];
+  steam_app_id: number | null;
+  installed: boolean;
+  best_trust_status: TrustStatus;
+  option_count: number;
+  best_size_bytes: number;
+  latest_upload_date: string | null;
+  primary_source_id: string;
+  primary_game_id: string | null;
+  primary_download_key: string | null;
+  primary_source_name: string;
+}
+
+export interface StoreSearchPageView {
+  total_count: number;
+  items: StoreGameGroupView[];
+}
+
+export interface DownloadOptionView {
+  option_id: string;
+  source_id: string;
+  source_name: string;
+  game_id: string | null;
+  download_key: string | null;
+  raw_title: string;
+  trust_status: TrustStatus;
+  protocol: "peerdeck_swarm" | "magnet" | "http";
+  uri: string | null;
+  uri_index: number;
+  file_size_text: string;
+  file_size_bytes: number;
+  upload_date: string | null;
+}
+
+export interface HydratedMetadataView {
+  normalized_title: string;
+  steam_app_id: number | null;
+  resolved_title: string;
+  cover_url: string | null;
+  hero_url: string | null;
+  summary: string | null;
+  genres: string[];
 }
 
 export interface CatalogEntryView {

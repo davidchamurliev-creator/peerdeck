@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDownToLine, Check, ChevronLeft, RefreshCw, Share2, X } from "lucide-react";
 import * as api from "../api/client";
-import type { CatalogEntryView, SourceView } from "../types/opendepot";
+import type { SourceView, StoreGameGroupView } from "../types/opendepot";
 import { getCoverGradient } from "../utils/format";
 import { connectSmartSource } from "../utils/sources";
 import type { NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
+type StoreSortMode = "recent" | "title" | "sources" | "size";
+
+const PAGE_SIZE = 120;
+const GRID_GAP = 20;
+const ROW_BOTTOM_PAD = 24;
+const CARD_META_HEIGHT = 46;
+
 interface StoreViewProps {
   open: boolean;
   navActive?: boolean;
-  entries: CatalogEntryView[];
   sources: SourceView[];
+  catalogVersion: number;
   syncingAll: boolean;
+  hydratedGroup?: StoreGameGroupView | null;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onClose: () => void;
   onSyncAll: () => Promise<void>;
@@ -21,16 +30,26 @@ interface StoreViewProps {
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
   onRemoveSource: (sourceId: string) => Promise<void>;
-  onSelectGame: (entry: CatalogEntryView) => void;
+  onSelectGame: (group: StoreGameGroupView) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
+}
+
+function computeColumns(width: number): number {
+  if (width <= 0) {
+    return 5;
+  }
+  const minCard = width >= 1600 ? 196 : width >= 1180 ? 184 : 172;
+  const cols = Math.floor((width + GRID_GAP) / (minCard + GRID_GAP));
+  return Math.max(2, Math.min(7, cols));
 }
 
 export function StoreView({
   open,
   navActive = open,
-  entries,
   sources,
+  catalogVersion,
   syncingAll,
+  hydratedGroup,
   onRegisterModalNav,
   onClose,
   onSyncAll,
@@ -45,48 +64,408 @@ export function StoreView({
   const [sourceInput, setSourceInput] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
+  const [activeGenre, setActiveGenre] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<StoreSortMode>("recent");
   const [searchFilter, setSearchFilter] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [copiedSourceId, setCopiedSourceId] = useState<string | null>(null);
   const [focusedIdx, setFocusedIdx] = useState(0);
 
-  const gridRef = useRef<HTMLDivElement | null>(null);
-  const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const wasOpenRef = useRef(false);
+  const [items, setItems] = useState<StoreGameGroupView[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [loadingInitial, setLoadingInitial] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [exhausted, setExhausted] = useState(false);
+  const [knownGenres, setKnownGenres] = useState<string[]>([]);
 
-  const handleCopySwarmLink = async (source: SourceView) => {
-    try {
-      const link = await api.getSourceSwarmLink(source.source_id);
-      await navigator.clipboard.writeText(link);
-      setCopiedSourceId(source.source_id);
-      onNotify("success", `Swarm link copied for ${source.name}.`);
-      window.setTimeout(() => {
-        setCopiedSourceId((prev) => (prev === source.source_id ? null : prev));
-      }, 1800);
-    } catch (error) {
-      onNotify(
-        "error",
-        error instanceof Error ? error.message : "Failed to build swarm link."
-      );
-    }
-  };
+  const [containerWidth, setContainerWidth] = useState(1120);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const gridMeasureRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const isOpenRef = useRef(open);
+  isOpenRef.current = open;
+  const queryRequestIdRef = useRef(0);
+  const hydrationGenerationRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const loadedTitlesRef = useRef<Set<string>>(new Set());
+  const hydratedRequestedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      isOpenRef.current = false;
+    };
+  }, []);
 
   const effectiveSourceId =
     activeSourceId && sources.some((s) => s.source_id === activeSourceId)
       ? activeSourceId
       : null;
 
-  const filteredEntries = useMemo(() => {
-    const q = searchFilter.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (effectiveSourceId && entry.source_id !== effectiveSourceId) {
-        return false;
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchFilter.trim());
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchFilter]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const target = gridMeasureRef.current ?? scrollRef.current;
+    if (!target) {
+      return;
+    }
+    const updateWidth = () => {
+      const nextWidth = target.clientWidth;
+      if (nextWidth > 0) {
+        setContainerWidth((prev) =>
+          Math.abs(prev - nextWidth) > 2 ? nextWidth : prev
+        );
       }
-      if (q && !entry.title.toLowerCase().includes(q)) {
-        return false;
+    };
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [open]);
+
+  const columns = useMemo(() => computeColumns(containerWidth), [containerWidth]);
+
+  const rowHeight = useMemo(() => {
+    const cardWidth = Math.max(
+      120,
+      (containerWidth - GRID_GAP * (columns - 1)) / columns
+    );
+    return Math.round(cardWidth + CARD_META_HEIGHT + ROW_BOTTOM_PAD);
+  }, [containerWidth, columns]);
+
+  const rowCount = Math.ceil(items.length / columns);
+  const hasMore = !exhausted && items.length < totalCount;
+
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 3
+  });
+
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [rowHeight, columns, rowVirtualizer]);
+
+  const mergeGenres = useCallback((batch: StoreGameGroupView[]) => {
+    setKnownGenres((prev) => {
+      let changed = false;
+      const set = new Set(prev);
+      for (const item of batch) {
+        for (const genre of item.genres) {
+          const clean = genre.trim();
+          if (clean && !set.has(clean)) {
+            set.add(clean);
+            changed = true;
+          }
+        }
       }
-      return true;
+      if (!changed) {
+        return prev;
+      }
+      return Array.from(set).sort((a, b) => a.localeCompare(b));
     });
-  }, [entries, effectiveSourceId, searchFilter]);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const reqId = queryRequestIdRef.current + 1;
+    queryRequestIdRef.current = reqId;
+    hydrationGenerationRef.current += 1;
+    loadingMoreRef.current = false;
+    loadedTitlesRef.current = new Set();
+    setExhausted(false);
+    setLoadingInitial(true);
+    setLoadingMore(false);
+
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+
+    api
+      .searchStoreCatalog({
+        query: debouncedQuery || undefined,
+        sourceId: effectiveSourceId,
+        genre: activeGenre,
+        sort: sortBy,
+        limit: PAGE_SIZE,
+        offset: 0
+      })
+      .then((page) => {
+        if (queryRequestIdRef.current !== reqId) {
+          return;
+        }
+        loadedTitlesRef.current = new Set(
+          page.items.map((item) => item.normalized_title)
+        );
+        setItems(page.items);
+        setTotalCount(page.total_count);
+        setExhausted(
+          page.items.length === 0 || page.items.length >= page.total_count
+        );
+        setFocusedIdx(0);
+        mergeGenres(page.items);
+      })
+      .catch((error) => {
+        if (queryRequestIdRef.current !== reqId) {
+          return;
+        }
+        loadedTitlesRef.current = new Set();
+        setItems([]);
+        setTotalCount(0);
+        setExhausted(true);
+        onNotify(
+          "error",
+          error instanceof Error ? error.message : "Failed to load store catalog."
+        );
+      })
+      .finally(() => {
+        if (queryRequestIdRef.current === reqId) {
+          setLoadingInitial(false);
+        }
+      });
+  }, [
+    open,
+    debouncedQuery,
+    effectiveSourceId,
+    activeGenre,
+    sortBy,
+    catalogVersion,
+    sources.length,
+    mergeGenres,
+    onNotify
+  ]);
+
+  const loadMore = useCallback(() => {
+    if (!open || loadingInitial || loadingMoreRef.current || !hasMore) {
+      return;
+    }
+    const reqId = queryRequestIdRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+
+    api
+      .searchStoreCatalog({
+        query: debouncedQuery || undefined,
+        sourceId: effectiveSourceId,
+        genre: activeGenre,
+        sort: sortBy,
+        limit: PAGE_SIZE,
+        offset: items.length
+      })
+      .then((page) => {
+        if (queryRequestIdRef.current !== reqId) {
+          return;
+        }
+        setTotalCount(page.total_count);
+        if (page.items.length === 0) {
+          setExhausted(true);
+          return;
+        }
+        const additions = page.items.filter(
+          (item) => !loadedTitlesRef.current.has(item.normalized_title)
+        );
+        if (additions.length === 0) {
+          setExhausted(true);
+          return;
+        }
+        for (const item of additions) {
+          loadedTitlesRef.current.add(item.normalized_title);
+        }
+        setItems((prev) => [...prev, ...additions]);
+        mergeGenres(additions);
+      })
+      .catch(() => {
+        if (queryRequestIdRef.current === reqId) {
+          setExhausted(true);
+        }
+      })
+      .finally(() => {
+        if (queryRequestIdRef.current === reqId) {
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
+        }
+      });
+  }, [
+    open,
+    loadingInitial,
+    hasMore,
+    debouncedQuery,
+    effectiveSourceId,
+    activeGenre,
+    sortBy,
+    items.length,
+    mergeGenres
+  ]);
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const lastVirtualRowIndex =
+    virtualRows.length > 0 ? virtualRows[virtualRows.length - 1].index : -1;
+
+  useEffect(() => {
+    if (
+      open &&
+      hasMore &&
+      !loadingInitial &&
+      !loadingMore &&
+      lastVirtualRowIndex >= rowCount - 3 &&
+      rowCount > 0
+    ) {
+      loadMore();
+    }
+  }, [
+    open,
+    hasMore,
+    loadingInitial,
+    loadingMore,
+    lastVirtualRowIndex,
+    rowCount,
+    loadMore
+  ]);
+
+  const visibleMissingTitles = useMemo(() => {
+    if (!open || virtualRows.length === 0 || items.length === 0) {
+      return [];
+    }
+    const firstRow = Math.max(0, virtualRows[0].index);
+    const lastRow = Math.min(rowCount - 1, virtualRows[virtualRows.length - 1].index + 1);
+    const batch: string[] = [];
+    for (let row = firstRow; row <= lastRow && batch.length < 12; row += 1) {
+      const start = row * columns;
+      const end = Math.min(items.length, start + columns);
+      for (let i = start; i < end && batch.length < 12; i += 1) {
+        const candidate = items[i];
+        if (
+          candidate &&
+          candidate.cover_url === null &&
+          !hydratedRequestedRef.current.has(candidate.normalized_title)
+        ) {
+          batch.push(candidate.normalized_title);
+        }
+      }
+    }
+    return batch;
+  }, [open, virtualRows, items, rowCount, columns]);
+
+  const visibleMissingKey = visibleMissingTitles.join("\n");
+
+  useEffect(() => {
+    if (!open || !visibleMissingKey) {
+      return;
+    }
+    const batch = visibleMissingKey.split("\n").filter(Boolean);
+    if (batch.length === 0) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!isOpenRef.current) {
+        return;
+      }
+      const fresh = batch.filter(
+        (title) => !hydratedRequestedRef.current.has(title)
+      );
+      if (fresh.length === 0) {
+        return;
+      }
+      for (const title of fresh) {
+        hydratedRequestedRef.current.add(title);
+      }
+      const generation = hydrationGenerationRef.current;
+      api
+        .hydrateStoreMetadata(fresh)
+        .then((results) => {
+          if (
+            !isOpenRef.current ||
+            hydrationGenerationRef.current !== generation ||
+            results.length === 0
+          ) {
+            return;
+          }
+          const byKey = new Map(
+            results.map((meta) => [meta.normalized_title, meta])
+          );
+          setItems((prev) => {
+            let changed = false;
+            const next = prev.map((item) => {
+              const meta = byKey.get(item.normalized_title);
+              if (!meta) {
+                return item;
+              }
+              changed = true;
+              return {
+                ...item,
+                cover_url: meta.cover_url ?? item.cover_url,
+                hero_url: meta.hero_url ?? item.hero_url,
+                summary: meta.summary ?? item.summary,
+                genres: meta.genres.length > 0 ? meta.genres : item.genres,
+                steam_app_id: meta.steam_app_id ?? item.steam_app_id
+              };
+            });
+            return changed ? next : prev;
+          });
+          setKnownGenres((prev) => {
+            let changed = false;
+            const set = new Set(prev);
+            for (const meta of results) {
+              for (const g of meta.genres) {
+                const clean = g.trim();
+                if (clean && !set.has(clean)) {
+                  set.add(clean);
+                  changed = true;
+                }
+              }
+            }
+            return changed
+              ? Array.from(set).sort((a, b) => a.localeCompare(b))
+              : prev;
+          });
+        })
+        .catch(() => {
+          for (const title of fresh) {
+            hydratedRequestedRef.current.delete(title);
+          }
+        });
+    }, 220);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, visibleMissingKey]);
+
+  useEffect(() => {
+    if (!hydratedGroup) {
+      return;
+    }
+    setItems((prev) => {
+      let changed = false;
+      const next = prev.map((item) => {
+        if (item.normalized_title !== hydratedGroup.normalized_title) {
+          return item;
+        }
+        changed = true;
+        return {
+          ...item,
+          cover_url: hydratedGroup.cover_url ?? item.cover_url,
+          hero_url: hydratedGroup.hero_url ?? item.hero_url,
+          summary: hydratedGroup.summary ?? item.summary,
+          genres:
+            hydratedGroup.genres.length > 0 ? hydratedGroup.genres : item.genres,
+          steam_app_id: hydratedGroup.steam_app_id ?? item.steam_app_id
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [hydratedGroup]);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -97,52 +476,37 @@ export function StoreView({
 
   useEffect(() => {
     setFocusedIdx((prev) => {
-      if (filteredEntries.length === 0) {
+      if (items.length === 0) {
         return 0;
       }
-      return Math.min(prev, filteredEntries.length - 1);
+      return Math.min(prev, items.length - 1);
     });
-  }, [filteredEntries.length]);
-
-  const getColumnCount = useCallback(() => {
-    if (!gridRef.current) {
-      return 1;
-    }
-    const cols = window
-      .getComputedStyle(gridRef.current)
-      .gridTemplateColumns.trim()
-      .split(/\s+/)
-      .filter(Boolean).length;
-    return Math.max(1, cols);
-  }, []);
-
-  const scrollCardIntoView = useCallback((idx: number) => {
-    const node = cardRefs.current[idx];
-    if (node) {
-      node.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-  }, []);
+  }, [items.length]);
 
   const moveFocus = useCallback(
     (nextIdx: number) => {
-      if (filteredEntries.length === 0) {
+      if (items.length === 0) {
         return;
       }
-      const clamped = Math.max(0, Math.min(filteredEntries.length - 1, nextIdx));
+      const clamped = Math.max(0, Math.min(items.length - 1, nextIdx));
       setFocusedIdx(clamped);
-      scrollCardIntoView(clamped);
+      const targetRow = Math.floor(clamped / columns);
+      rowVirtualizer.scrollToIndex(targetRow, { align: "auto" });
+      if (hasMore && clamped >= items.length - columns * 2) {
+        loadMore();
+      }
     },
-    [filteredEntries.length, scrollCardIntoView]
+    [items.length, columns, rowVirtualizer, hasMore, loadMore]
   );
 
   const navActionsRef = useRef<NavigationHandlers>({});
   navActionsRef.current = {
     onLeft: () => moveFocus(focusedIdx - 1),
     onRight: () => moveFocus(focusedIdx + 1),
-    onUp: () => moveFocus(focusedIdx - getColumnCount()),
-    onDown: () => moveFocus(focusedIdx + getColumnCount()),
+    onUp: () => moveFocus(focusedIdx - columns),
+    onDown: () => moveFocus(focusedIdx + columns),
     onConfirm: () => {
-      const target = filteredEntries[focusedIdx];
+      const target = items[focusedIdx];
       if (target) {
         onSelectGame(target);
       }
@@ -182,7 +546,7 @@ export function StoreView({
           target.isContentEditable);
 
       if (inField) {
-        if (event.key === "ArrowDown" && filteredEntries.length > 0) {
+        if (event.key === "ArrowDown" && items.length > 0) {
           event.preventDefault();
           target.blur();
           moveFocus(0);
@@ -194,7 +558,7 @@ export function StoreView({
         return;
       }
 
-      if (filteredEntries.length === 0) {
+      if (items.length === 0) {
         return;
       }
       if (event.key === "ArrowLeft") {
@@ -210,6 +574,13 @@ export function StoreView({
         event.preventDefault();
         navActionsRef.current.onDown?.();
       } else if (event.key === "Enter") {
+        if (
+          target &&
+          target.tagName === "BUTTON" &&
+          !target.classList.contains("ps-poster-card")
+        ) {
+          return;
+        }
         event.preventDefault();
         navActionsRef.current.onConfirm?.();
       }
@@ -217,11 +588,24 @@ export function StoreView({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [navActive, filteredEntries.length, moveFocus, onClose]);
+  }, [navActive, items.length, moveFocus, onClose]);
 
-  if (!open) {
-    return null;
-  }
+  const handleCopySwarmLink = async (source: SourceView) => {
+    try {
+      const link = await api.getSourceSwarmLink(source.source_id);
+      await navigator.clipboard.writeText(link);
+      setCopiedSourceId(source.source_id);
+      onNotify("success", `Swarm link copied for ${source.name}.`);
+      window.setTimeout(() => {
+        setCopiedSourceId((prev) => (prev === source.source_id ? null : prev));
+      }, 1800);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Failed to build swarm link."
+      );
+    }
+  };
 
   const handleConnect = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -246,25 +630,38 @@ export function StoreView({
     }
   };
 
+  if (!open) {
+    return null;
+  }
+
   return (
-    <div className="ps-fullscreen-overlay" role="dialog" aria-modal="true" aria-label="Store">
+    <div
+      className="ps-fullscreen-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Store"
+    >
       <div className="ps-overlay-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 24 }}>
+        <div className="ps-store-header-left">
           <button type="button" className="ps-back-btn" onClick={onClose}>
             <ChevronLeft size={20} strokeWidth={1.8} />
             <span>Games</span>
           </button>
           <h1 className="ps-section-title">Store</h1>
+          {totalCount > 0 && (
+            <span className="ps-store-meta-count">
+              {totalCount.toLocaleString()} {totalCount === 1 ? "game" : "games"}
+            </span>
+          )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <div className="ps-store-header-right">
           <input
-            className="ps-inline-input"
-            style={{ width: 240, height: 38, fontSize: 14 }}
+            className="ps-inline-input ps-store-search-input"
             value={searchFilter}
             onChange={(event) => setSearchFilter(event.target.value)}
-            placeholder="Filter catalog..."
-            aria-label="Filter catalog"
+            placeholder="Search catalog..."
+            aria-label="Search catalog"
           />
           {sources.length > 0 && (
             <button
@@ -280,13 +677,13 @@ export function StoreView({
         </div>
       </div>
 
-      <div className="ps-overlay-body">
+      <div className="ps-store-controls-stage">
         <form className="ps-store-connect-bar" onSubmit={handleConnect}>
           <input
             className="ps-inline-input"
             value={sourceInput}
             onChange={(event) => setSourceInput(event.target.value)}
-            placeholder="Paste source link, iroh code, or peerdeck://swarm link"
+            placeholder="Paste Peerdeck swarm link, iroh code, or Hydra JSON URL"
             aria-label="Source link or share code"
           />
           <button
@@ -298,126 +695,206 @@ export function StoreView({
           </button>
         </form>
 
-        {sources.length > 0 && (
-          <div className="ps-sources-strip" aria-label="Connected sources">
-            <div className={`ps-source-chip ${effectiveSourceId === null ? "active" : ""}`}>
-              <button
-                type="button"
-                className="ps-source-chip-btn"
-                onClick={() => setActiveSourceId(null)}
+        <div className="ps-store-toolbar">
+          {sources.length > 0 && (
+            <div className="ps-sources-strip" aria-label="Connected sources">
+              <div
+                className={`ps-source-chip ${effectiveSourceId === null ? "active" : ""}`}
               >
-                <span>All Sources</span>
-              </button>
-            </div>
-            {sources.map((source) => {
-              const selected = effectiveSourceId === source.source_id;
-              return (
-                <div
-                  key={source.source_id}
-                  className={`ps-source-chip ${selected ? "active" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="ps-source-chip-btn"
-                    onClick={() =>
-                      setActiveSourceId(selected ? null : source.source_id)
-                    }
-                  >
-                    <span>{source.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="ps-source-chip-action"
-                    onClick={() => handleCopySwarmLink(source)}
-                    aria-label={`Copy swarm link for ${source.name}`}
-                    title="Copy swarm link for friends"
-                  >
-                    {copiedSourceId === source.source_id ? (
-                      <Check size={12} />
-                    ) : (
-                      <Share2 size={12} />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="ps-source-chip-action"
-                    onClick={() => onSyncSource(source.source_id)}
-                    aria-label={`Refresh ${source.name}`}
-                    title="Refresh source"
-                  >
-                    <RefreshCw size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="ps-source-chip-action"
-                    onClick={() => {
-                      if (selected) {
-                        setActiveSourceId(null);
-                      }
-                      onRemoveSource(source.source_id);
-                    }}
-                    aria-label={`Remove ${source.name}`}
-                    title="Remove source"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {filteredEntries.length === 0 ? (
-          <div style={{ padding: "72px 0", textAlign: "center", color: "var(--ps-text-secondary)" }}>
-            {sources.length === 0
-              ? "Paste a friend share code or source link above to browse games."
-              : "No games match your current filter."}
-          </div>
-        ) : (
-          <div ref={gridRef} className="ps-poster-grid">
-            {filteredEntries.map((entry, idx) => {
-              const gradient = getCoverGradient(entry.title);
-              const isFocused = navActive && idx === focusedIdx;
-              return (
                 <button
-                  key={`${entry.source_id}::${entry.game_id}`}
-                  ref={(el) => {
-                    cardRefs.current[idx] = el;
-                  }}
                   type="button"
-                  className={`ps-poster-card ${isFocused ? "focused" : ""}`}
-                  onMouseEnter={() => setFocusedIdx(idx)}
-                  onClick={() => {
-                    setFocusedIdx(idx);
-                    onSelectGame(entry);
-                  }}
+                  className="ps-source-chip-btn"
+                  onClick={() => setActiveSourceId(null)}
                 >
-                  <div className="ps-poster-thumb">
-                    <SafeImage
-                      src={entry.cover_url}
-                      alt={entry.title}
-                      className="ps-tile-art"
-                      fallback={
-                        <div
-                          className="ps-tile-monogram"
-                          style={{ background: gradient.background }}
-                        >
-                          {gradient.monogram}
-                        </div>
-                      }
-                    />
-                    {!entry.installed && (
-                      <span className="ps-tile-download-glyph" aria-hidden="true">
-                        <ArrowDownToLine size={13} strokeWidth={2} />
-                      </span>
-                    )}
-                  </div>
-                  <span className="ps-poster-title">{entry.title}</span>
+                  <span>All Sources</span>
                 </button>
-              );
-            })}
+              </div>
+              {sources.map((source) => {
+                const selected = effectiveSourceId === source.source_id;
+                const isExternalJson = source.source_kind === "external_json";
+                return (
+                  <div
+                    key={source.source_id}
+                    className={`ps-source-chip ${selected ? "active" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="ps-source-chip-btn"
+                      onClick={() =>
+                        setActiveSourceId(selected ? null : source.source_id)
+                      }
+                    >
+                      <span>{source.name}</span>
+                      {isExternalJson && (
+                        <span className="ps-source-kind-tag">JSON</span>
+                      )}
+                    </button>
+                    {!isExternalJson && (
+                      <button
+                        type="button"
+                        className="ps-source-chip-action"
+                        onClick={() => handleCopySwarmLink(source)}
+                        aria-label={`Copy swarm link for ${source.name}`}
+                        title="Copy swarm link for friends"
+                      >
+                        {copiedSourceId === source.source_id ? (
+                          <Check size={12} />
+                        ) : (
+                          <Share2 size={12} />
+                        )}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ps-source-chip-action"
+                      onClick={() => onSyncSource(source.source_id)}
+                      aria-label={`Refresh ${source.name}`}
+                      title="Refresh source"
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ps-source-chip-action"
+                      onClick={() => {
+                        if (selected) {
+                          setActiveSourceId(null);
+                        }
+                        onRemoveSource(source.source_id);
+                      }}
+                      aria-label={`Remove ${source.name}`}
+                      title="Remove source"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="ps-store-filters">
+            {knownGenres.length > 0 && (
+              <select
+                className="ps-store-select"
+                value={activeGenre ?? ""}
+                onChange={(event) =>
+                  setActiveGenre(event.target.value ? event.target.value : null)
+                }
+                aria-label="Filter by genre"
+              >
+                <option value="">All Genres</option>
+                {knownGenres.map((genre) => (
+                  <option key={genre} value={genre}>
+                    {genre}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <select
+              className="ps-store-select"
+              value={sortBy}
+              onChange={(event) => setSortBy(event.target.value as StoreSortMode)}
+              aria-label="Sort games"
+            >
+              <option value="recent">Recent</option>
+              <option value="title">A-Z</option>
+              <option value="sources">Most Sources</option>
+              <option value="size">Largest</option>
+            </select>
           </div>
-        )}
+        </div>
+      </div>
+
+      <div ref={scrollRef} className="ps-overlay-body ps-store-virtual-scroll">
+        <div ref={gridMeasureRef} className="ps-store-grid-stage">
+          {loadingInitial && items.length === 0 ? (
+            <div className="ps-store-empty">Loading catalog...</div>
+          ) : items.length === 0 ? (
+            <div className="ps-store-empty">
+              {sources.length === 0
+                ? "Paste a Peerdeck swarm link, iroh code, or Hydra JSON URL above to browse games."
+                : "No games match your current filter."}
+            </div>
+          ) : (
+            <>
+              <div
+                className="ps-store-virtual-canvas"
+                style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+              >
+                {virtualRows.map((virtualRow) => {
+                  const startIdx = virtualRow.index * columns;
+                  const rowItems = items.slice(startIdx, startIdx + columns);
+                  return (
+                    <div
+                      key={virtualRow.key}
+                      className="ps-store-virtual-row"
+                      style={{
+                        gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+                        transform: `translateY(${virtualRow.start}px)`
+                      }}
+                    >
+                      {rowItems.map((group, colIdx) => {
+                        const idx = startIdx + colIdx;
+                        const gradient = getCoverGradient(group.title);
+                        const isFocused = navActive && idx === focusedIdx;
+                        const subText = group.installed
+                          ? "Installed"
+                          : group.option_count > 1
+                            ? `${group.option_count} sources`
+                            : group.primary_source_name;
+
+                        return (
+                          <button
+                            key={group.normalized_title}
+                            type="button"
+                            className={`ps-poster-card ${isFocused ? "focused" : ""}`}
+                            onMouseEnter={() => setFocusedIdx(idx)}
+                            onClick={() => {
+                              setFocusedIdx(idx);
+                              onSelectGame(group);
+                            }}
+                          >
+                            <div className="ps-poster-thumb">
+                              <SafeImage
+                                src={group.cover_url}
+                                alt={group.title}
+                                className="ps-tile-art"
+                                fallback={
+                                  <div
+                                    className="ps-tile-monogram"
+                                    style={{ background: gradient.background }}
+                                  >
+                                    {gradient.monogram}
+                                  </div>
+                                }
+                              />
+                              {!group.installed && (
+                                <span
+                                  className="ps-tile-download-glyph"
+                                  aria-hidden="true"
+                                >
+                                  <ArrowDownToLine size={13} strokeWidth={2} />
+                                </span>
+                              )}
+                            </div>
+                            <span className="ps-poster-title">{group.title}</span>
+                            <span className="ps-poster-sub">{subText}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {loadingMore && (
+                <div className="ps-store-loading-more">Loading more games...</div>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

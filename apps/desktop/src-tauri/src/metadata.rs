@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use opendepot_spec::validate_safe_relative_path;
@@ -90,6 +91,35 @@ struct SgdbMediaItem {
     url: String,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SafePublicDnsResolver;
+
+impl reqwest::dns::Resolve for SafePublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lookup = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS lookup returned no addresses",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_disallowed_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("resolved address {} is not a public IP", addr.ip()),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     let redirect_policy = Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
@@ -104,6 +134,7 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(timeout_secs))
+        .dns_resolver(Arc::new(SafePublicDnsResolver))
         .redirect(redirect_policy)
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
@@ -425,7 +456,7 @@ fn steam_fallback_urls(primary_url: &str) -> Vec<String> {
     urls
 }
 
-fn validate_artwork_url(raw: &str) -> Result<reqwest::Url, String> {
+pub fn validate_artwork_url(raw: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid artwork URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("artwork URL must use http:// or https://".to_string());
@@ -455,7 +486,7 @@ fn validate_artwork_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-fn is_disallowed_ip(ip: IpAddr) -> bool {
+pub fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_disallowed_ipv4(v4),
         IpAddr::V6(v6) => is_disallowed_ipv6(v6),
@@ -465,7 +496,9 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
-    ip.is_loopback()
+    let is_this_network = octets[0] == 0;
+    is_this_network
+        || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
@@ -1233,6 +1266,8 @@ mod tests {
         assert!(validate_artwork_url("file:///etc/passwd").is_err());
         assert!(validate_artwork_url("ftp://example.com/a.jpg").is_err());
         assert!(validate_artwork_url("http://127.0.0.1/secret.png").is_err());
+        assert!(validate_artwork_url("http://0.0.0.1/this-net.png").is_err());
+        assert!(validate_artwork_url("http://[::ffff:0.0.0.1]/this-net.png").is_err());
         assert!(validate_artwork_url("http://localhost:8080/a.png").is_err());
         assert!(validate_artwork_url("http://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_artwork_url("http://10.0.0.1/internal.jpg").is_err());

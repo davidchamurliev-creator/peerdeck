@@ -33,6 +33,8 @@ function formatTrustLabel(status: GameDetailView["trust_status"]): string {
   switch (status) {
     case "verified":
       return "Verified";
+    case "external":
+      return "External Source";
     case "insufficient_quorum":
       return "Low Quorum";
     case "revoked":

@@ -2,7 +2,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, SourceDocument, TrustSummary};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -126,6 +126,69 @@ pub struct SwarmPeerRecord {
     pub has_catalog: bool,
     pub has_game: bool,
     pub last_seen_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalSourceRecord {
+    pub source_id: String,
+    pub name: String,
+    pub url: String,
+    pub entry_count: usize,
+    pub last_synced_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalDownloadRecord {
+    pub download_key: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub raw_title: String,
+    pub clean_title: String,
+    pub normalized_title: String,
+    pub file_size_text: String,
+    pub file_size_bytes: u64,
+    pub uris: Vec<String>,
+    pub upload_date: Option<String>,
+    pub steam_app_id: Option<u64>,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub summary: Option<String>,
+    pub genres: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedGameMetadata {
+    pub normalized_title: String,
+    pub steam_app_id: Option<u64>,
+    pub resolved_title: String,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub summary: Option<String>,
+    pub genres: Vec<String>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoreGroupSummary {
+    pub normalized_title: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub summary: Option<String>,
+    pub genres: Vec<String>,
+    pub steam_app_id: Option<u64>,
+    pub option_count: usize,
+    pub best_size_bytes: u64,
+    pub latest_upload_date: Option<String>,
+    pub primary_download_key: String,
+    pub primary_source_id: String,
+    pub primary_source_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalSearchPage {
+    pub total_count: usize,
+    pub items: Vec<StoreGroupSummary>,
 }
 
 pub struct Store {
@@ -314,7 +377,57 @@ impl Store {
                 ON swarm_peers (source_id, last_seen_at DESC);
 
             CREATE INDEX IF NOT EXISTS idx_swarm_peers_last_seen
-                ON swarm_peers (last_seen_at);",
+                ON swarm_peers (last_seen_at);
+
+            CREATE TABLE IF NOT EXISTS external_sources (
+                source_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                entry_count INTEGER NOT NULL DEFAULT 0,
+                last_synced_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS external_downloads (
+                download_key TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                raw_title TEXT NOT NULL,
+                clean_title TEXT NOT NULL,
+                normalized_title TEXT NOT NULL,
+                file_size_text TEXT NOT NULL,
+                file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                uris_json TEXT NOT NULL,
+                upload_date TEXT,
+                steam_app_id INTEGER,
+                cover_url TEXT,
+                hero_url TEXT,
+                summary TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                FOREIGN KEY (source_id) REFERENCES external_sources(source_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_source ON external_downloads(source_id);
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_norm ON external_downloads(normalized_title);
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_upload ON external_downloads(upload_date DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS external_downloads_fts USING fts5(
+                download_key UNINDEXED,
+                source_id UNINDEXED,
+                clean_title,
+                raw_title,
+                source_name
+            );
+
+            CREATE TABLE IF NOT EXISTS metadata_cache (
+                normalized_title TEXT PRIMARY KEY,
+                steam_app_id INTEGER,
+                resolved_title TEXT NOT NULL,
+                cover_url TEXT,
+                hero_url TEXT,
+                summary TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                fetched_at TEXT NOT NULL
+            );",
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
         Ok(())
@@ -1231,6 +1344,381 @@ impl Store {
         )?;
         Ok(deleted)
     }
+
+    pub fn upsert_external_source(&self, record: &ExternalSourceRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let last_synced_at = format_sortable_timestamp(record.last_synced_at);
+        conn.execute(
+            "INSERT INTO external_sources (
+                source_id, name, url, entry_count, last_synced_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(source_id) DO UPDATE SET
+                name = excluded.name,
+                url = excluded.url,
+                entry_count = excluded.entry_count,
+                last_synced_at = excluded.last_synced_at",
+            params![
+                record.source_id,
+                record.name,
+                record.url,
+                u64_to_i64(record.entry_count as u64),
+                last_synced_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_external_sources(&self) -> Result<Vec<ExternalSourceRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, name, url, entry_count, last_synced_at
+             FROM external_sources
+             ORDER BY name COLLATE NOCASE ASC, source_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_external_source_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn get_external_source(
+        &self,
+        source_id: &str,
+    ) -> Result<Option<ExternalSourceRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, name, url, entry_count, last_synced_at
+             FROM external_sources
+             WHERE source_id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![source_id], map_external_source_row)
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn remove_external_source(&self, source_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM external_downloads_fts WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.execute(
+            "DELETE FROM external_downloads WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.execute(
+            "DELETE FROM external_sources WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_external_downloads(
+        &self,
+        source_id: &str,
+        entries: &[ExternalDownloadRecord],
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM external_downloads_fts WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.execute(
+            "DELETE FROM external_downloads WHERE source_id = ?1",
+            params![source_id],
+        )?;
+
+        let mut inserted = 0usize;
+        {
+            let mut insert_dl = tx.prepare(
+                "INSERT INTO external_downloads (
+                    download_key, source_id, source_name, raw_title, clean_title,
+                    normalized_title, file_size_text, file_size_bytes, uris_json,
+                    upload_date, steam_app_id, cover_url, hero_url, summary, genres_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(download_key) DO UPDATE SET
+                    source_id = excluded.source_id,
+                    source_name = excluded.source_name,
+                    raw_title = excluded.raw_title,
+                    clean_title = excluded.clean_title,
+                    normalized_title = excluded.normalized_title,
+                    file_size_text = excluded.file_size_text,
+                    file_size_bytes = excluded.file_size_bytes,
+                    uris_json = excluded.uris_json,
+                    upload_date = excluded.upload_date,
+                    steam_app_id = excluded.steam_app_id,
+                    cover_url = excluded.cover_url,
+                    hero_url = excluded.hero_url,
+                    summary = excluded.summary,
+                    genres_json = excluded.genres_json",
+            )?;
+            let mut insert_fts = tx.prepare(
+                "INSERT INTO external_downloads_fts (
+                    download_key, source_id, clean_title, raw_title, source_name
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+
+            let mut seen_keys = HashSet::with_capacity(entries.len());
+            for entry in entries {
+                if !seen_keys.insert(entry.download_key.as_str()) {
+                    continue;
+                }
+                let uris_json = serde_json::to_string(&entry.uris)?;
+                let genres_json = if entry.genres.is_empty() {
+                    "[]".to_string()
+                } else {
+                    serde_json::to_string(&entry.genres)?
+                };
+                insert_dl.execute(params![
+                    entry.download_key,
+                    source_id,
+                    entry.source_name,
+                    entry.raw_title,
+                    entry.clean_title,
+                    entry.normalized_title,
+                    entry.file_size_text,
+                    u64_to_i64(entry.file_size_bytes),
+                    uris_json,
+                    entry.upload_date,
+                    entry.steam_app_id.map(u64_to_i64),
+                    entry.cover_url,
+                    entry.hero_url,
+                    entry.summary,
+                    genres_json
+                ])?;
+                insert_fts.execute(params![
+                    entry.download_key,
+                    source_id,
+                    entry.clean_title,
+                    entry.raw_title,
+                    entry.source_name
+                ])?;
+                inserted += 1;
+            }
+        }
+
+        tx.execute(
+            "UPDATE external_downloads
+             SET steam_app_id = COALESCE(m.steam_app_id, external_downloads.steam_app_id),
+                 cover_url = COALESCE(m.cover_url, external_downloads.cover_url),
+                 hero_url = COALESCE(m.hero_url, external_downloads.hero_url),
+                 summary = COALESCE(m.summary, external_downloads.summary),
+                 genres_json = CASE
+                     WHEN m.genres_json != '[]' AND m.genres_json != '' THEN m.genres_json
+                     ELSE external_downloads.genres_json
+                 END
+             FROM metadata_cache AS m
+             WHERE external_downloads.source_id = ?1
+               AND external_downloads.normalized_title = m.normalized_title",
+            params![source_id],
+        )?;
+
+        tx.execute(
+            "UPDATE external_sources SET entry_count = ?1 WHERE source_id = ?2",
+            params![u64_to_i64(inserted as u64), source_id],
+        )?;
+
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn search_external_grouped(
+        &self,
+        query: &str,
+        source_id: Option<&str>,
+        genre: Option<&str>,
+        sort: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ExternalSearchPage, StoreError> {
+        self.search_external_grouped_excluding(query, source_id, genre, sort, limit, offset, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_external_grouped_excluding(
+        &self,
+        query: &str,
+        source_id: Option<&str>,
+        genre: Option<&str>,
+        sort: &str,
+        limit: usize,
+        offset: usize,
+        exclude_normalized_titles: &[String],
+    ) -> Result<ExternalSearchPage, StoreError> {
+        let conn = self.lock_conn()?;
+        let trimmed = query.trim();
+        let genre_filter = genre.map(str::trim).filter(|g| !g.is_empty());
+        let clamped_limit = limit.clamp(1, 200);
+        let order_clause = external_group_order_clause(sort);
+        let exclude_json = if exclude_normalized_titles.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(exclude_normalized_titles)?)
+        };
+
+        if trimmed.is_empty() {
+            return run_external_grouped_all(
+                &conn,
+                source_id,
+                genre_filter,
+                exclude_json.as_deref(),
+                order_clause,
+                clamped_limit,
+                offset,
+            );
+        }
+
+        let use_like = contains_special_search_chars(trimmed);
+        if !use_like
+            && let Some(fts_query) = build_fts5_prefix_query(trimmed)
+            && let Ok(page) = run_external_grouped_fts(
+                &conn,
+                &fts_query,
+                source_id,
+                genre_filter,
+                exclude_json.as_deref(),
+                order_clause,
+                clamped_limit,
+                offset,
+            )
+        {
+            return Ok(page);
+        }
+
+        run_external_grouped_like(
+            &conn,
+            trimmed,
+            source_id,
+            genre_filter,
+            exclude_json.as_deref(),
+            order_clause,
+            clamped_limit,
+            offset,
+        )
+    }
+
+    pub fn list_external_options_for_title(
+        &self,
+        normalized_title: &str,
+    ) -> Result<Vec<ExternalDownloadRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT download_key, source_id, source_name, raw_title, clean_title,
+                    normalized_title, file_size_text, file_size_bytes, uris_json,
+                    upload_date, steam_app_id, cover_url, hero_url, summary, genres_json
+             FROM external_downloads
+             WHERE normalized_title = ?1
+             ORDER BY upload_date DESC, file_size_bytes DESC, download_key ASC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map(params![normalized_title], map_external_download_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn get_external_download_by_key(
+        &self,
+        download_key: &str,
+    ) -> Result<Option<ExternalDownloadRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT download_key, source_id, source_name, raw_title, clean_title,
+                    normalized_title, file_size_text, file_size_bytes, uris_json,
+                    upload_date, steam_app_id, cover_url, hero_url, summary, genres_json
+             FROM external_downloads
+             WHERE download_key = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![download_key], map_external_download_row)
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_cached_metadata(
+        &self,
+        normalized_title: &str,
+    ) -> Result<Option<CachedGameMetadata>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT normalized_title, steam_app_id, resolved_title,
+                    cover_url, hero_url, summary, genres_json, fetched_at
+             FROM metadata_cache
+             WHERE normalized_title = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![normalized_title], map_cached_metadata_row)
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_cached_metadata(&self, meta: &CachedGameMetadata) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let genres_json = if meta.genres.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&meta.genres)?
+        };
+        let fetched_at = format_sortable_timestamp(meta.fetched_at);
+        let steam_app_id = meta.steam_app_id.map(u64_to_i64);
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO metadata_cache (
+                normalized_title, steam_app_id, resolved_title,
+                cover_url, hero_url, summary, genres_json, fetched_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(normalized_title) DO UPDATE SET
+                steam_app_id = excluded.steam_app_id,
+                resolved_title = excluded.resolved_title,
+                cover_url = excluded.cover_url,
+                hero_url = excluded.hero_url,
+                summary = excluded.summary,
+                genres_json = excluded.genres_json,
+                fetched_at = excluded.fetched_at",
+            params![
+                meta.normalized_title,
+                steam_app_id,
+                meta.resolved_title,
+                meta.cover_url,
+                meta.hero_url,
+                meta.summary,
+                genres_json,
+                fetched_at
+            ],
+        )?;
+        tx.execute(
+            "UPDATE external_downloads
+             SET steam_app_id = COALESCE(?2, steam_app_id),
+                 cover_url = COALESCE(?3, cover_url),
+                 hero_url = COALESCE(?4, hero_url),
+                 summary = COALESCE(?5, summary),
+                 genres_json = CASE
+                     WHEN ?6 != '[]' AND ?6 != '' THEN ?6
+                     ELSE genres_json
+                 END
+             WHERE normalized_title = ?1",
+            params![
+                meta.normalized_title,
+                steam_app_id,
+                meta.cover_url,
+                meta.hero_url,
+                meta.summary,
+                genres_json
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn ensure_column_exists(
@@ -1632,6 +2120,917 @@ fn parse_opt_timestamp(raw: Option<String>) -> Result<Option<DateTime<Utc>>, Sto
         Some(s) => Ok(Some(parse_timestamp(&s)?)),
         None => Ok(None),
     }
+}
+
+pub fn clean_release_title(raw: &str) -> String {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return String::new();
+    }
+
+    let without_brackets = strip_bracket_groups(trimmed_raw);
+    let without_parens = strip_release_paren_groups(&without_brackets);
+    let stripped = strip_trailing_release_metadata(&without_parens);
+    let cleaned = collapse_spaces(&trim_title_edges(&stripped));
+
+    if cleaned.is_empty() {
+        trimmed_raw.to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn normalize_game_title(raw: &str) -> String {
+    let cleaned = clean_release_title(raw);
+    let mut out = String::with_capacity(cleaned.len() + 8);
+    for ch in cleaned.to_lowercase().chars() {
+        if ch == '&' {
+            out.push_str(" and ");
+        } else if ch.is_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+    }
+    collapse_spaces(&out)
+}
+
+pub fn parse_human_file_size(raw: &str) -> u64 {
+    let trimmed = raw.trim().trim_start_matches('~').trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+
+    let mut num_end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+            num_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return 0;
+    }
+
+    let num_part = &trimmed[..num_end];
+    let unit_part = trimmed[num_end..].trim().to_lowercase();
+    let normalized_num = if num_part.contains('.') && num_part.contains(',') {
+        num_part.replace(',', "")
+    } else if num_part.contains(',') {
+        num_part.replace(',', ".")
+    } else {
+        num_part.to_string()
+    };
+
+    let value: f64 = match normalized_num.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        _ => return 0,
+    };
+
+    let multiplier: f64 = match unit_part.as_str() {
+        "" | "b" | "byte" | "bytes" => 1.0,
+        "k" | "kb" | "kib" | "кб" => 1024.0,
+        "m" | "mb" | "mib" | "мб" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" | "гб" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" | "тб" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return 0,
+    };
+
+    let bytes = value * multiplier;
+    if !bytes.is_finite() || bytes <= 0.0 {
+        return 0;
+    }
+    if bytes >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        bytes.round() as u64
+    }
+}
+
+fn strip_bracket_groups(input: &str) -> String {
+    let mut current = input.to_string();
+    loop {
+        let mut found: Option<(usize, usize)> = None;
+        let mut open_idx: Option<usize> = None;
+        for (idx, ch) in current.char_indices() {
+            if ch == '[' {
+                open_idx = Some(idx);
+            } else if ch == ']'
+                && let Some(start) = open_idx
+            {
+                let inner = &current[start + 1..idx];
+                let remove = start > 0 || is_release_group_noise(inner);
+                if remove {
+                    found = Some((start, idx + 1));
+                    break;
+                }
+                open_idx = None;
+            }
+        }
+        if let Some((start, end)) = found {
+            let mut next = String::with_capacity(current.len());
+            next.push_str(&current[..start]);
+            next.push(' ');
+            next.push_str(&current[end..]);
+            current = next;
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn strip_release_paren_groups(input: &str) -> String {
+    let mut current = input.to_string();
+    loop {
+        let mut found: Option<(usize, usize)> = None;
+        let mut open_idx: Option<usize> = None;
+        for (idx, ch) in current.char_indices() {
+            if ch == '(' {
+                open_idx = Some(idx);
+            } else if ch == ')'
+                && let Some(start) = open_idx
+            {
+                let inner = &current[start + 1..idx];
+                if is_release_group_noise(inner) {
+                    found = Some((start, idx + 1));
+                    break;
+                }
+                open_idx = None;
+            }
+        }
+        if let Some((start, end)) = found {
+            let mut next = String::with_capacity(current.len());
+            next.push_str(&current[..start]);
+            next.push(' ');
+            next.push_str(&current[end..]);
+            current = next;
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn is_release_group_noise(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if starts_with_version_token(&lower)
+        || is_pure_version(&lower)
+        || starts_with_build_token(&lower)
+    {
+        return true;
+    }
+
+    let noise_phrases = [
+        "repack",
+        "fitgirl",
+        "dodi",
+        "xatab",
+        "chovka",
+        "elamigos",
+        "steam-rip",
+        "steamrip",
+        "steam rip",
+        "portable",
+        "drm-free",
+        "drm free",
+        "pre-installed",
+        "preinstalled",
+        "all dlcs",
+        "all dlc",
+        "online-fix",
+        "crackfix",
+        "early access",
+        "репак",
+    ];
+    if noise_phrases
+        .iter()
+        .any(|phrase| contains_word_phrase(&lower, phrase))
+    {
+        return true;
+    }
+
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '+')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+
+    let strong_tokens = [
+        "gog", "dlc", "dlcs", "rus", "eng", "build", "codex", "rune", "flt", "tenoke", "empress",
+        "skidrow", "plaza", "hoodlum", "goldberg",
+    ];
+    if tokens.iter().any(|t| {
+        strong_tokens.contains(t)
+            || (t.starts_with("multi")
+                && t.len() > 5
+                && t[5..].chars().all(|c| c.is_ascii_digit()))
+            || is_version_word(t)
+    }) {
+        return true;
+    }
+
+    let weak_tokens = [
+        "gog", "dlc", "dlcs", "rip", "rus", "eng", "ru", "en", "multi", "p", "l", "u", "build",
+        "update", "hotfix", "patch", "crack", "x64", "x86", "64-bit", "32-bit", "win64", "bonus",
+        "ost", "by", "from", "incl", "with", "and", "+",
+    ];
+    tokens
+        .iter()
+        .all(|t| weak_tokens.contains(t) || is_pure_version(t))
+}
+
+fn strip_trailing_release_metadata(input: &str) -> String {
+    let mut current = collapse_spaces(&trim_title_edges(input));
+    loop {
+        let mut changed = false;
+
+        if let Some(cut) = find_repack_credit_start(&current) {
+            current.truncate(cut);
+            current = collapse_spaces(&trim_title_edges(&current));
+            changed = true;
+        }
+
+        if let Some(next) = strip_trailing_paren_year(&current) {
+            current = collapse_spaces(&trim_title_edges(next));
+            changed = true;
+        }
+
+        if let Some(next) = strip_trailing_plus_dlc(&current) {
+            current = collapse_spaces(&trim_title_edges(next));
+            changed = true;
+        }
+
+        if let Some(next) = strip_trailing_build(&current) {
+            current = collapse_spaces(&trim_title_edges(next));
+            changed = true;
+        }
+
+        if let Some(next) = strip_trailing_version(&current) {
+            current = collapse_spaces(&trim_title_edges(next));
+            changed = true;
+        }
+
+        if let Some(next) = strip_trailing_release_tag(&current) {
+            current = collapse_spaces(&trim_title_edges(next));
+            changed = true;
+        }
+
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
+fn find_repack_credit_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (idx, _) in s.char_indices() {
+        let prev_ok = idx == 0
+            || matches!(
+                bytes.get(idx - 1),
+                Some(b' ' | b'\t' | b'-' | b':' | b'/' | b'|' | b',' | b'+')
+            );
+        if !prev_ok {
+            continue;
+        }
+        let rest = &s[idx..];
+        let after_repack = if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("repack") {
+            &rest[6..]
+        } else {
+            continue;
+        };
+        if after_repack.is_empty()
+            || !after_repack
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            continue;
+        }
+        let after_ws = after_repack.trim_start();
+        let credit_match = starts_with_keyword_followed_by_boundary(after_ws, "by")
+            || starts_with_keyword_followed_by_boundary(after_ws, "from")
+            || starts_with_keyword_followed_by_boundary(after_ws, "от");
+        if credit_match {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn starts_with_keyword_followed_by_boundary(s: &str, keyword: &str) -> bool {
+    let mut s_chars = s.chars();
+    for k_ch in keyword.chars() {
+        let Some(c) = s_chars.next() else {
+            return false;
+        };
+        if c.to_lowercase().to_string() != k_ch.to_lowercase().to_string() {
+            return false;
+        }
+    }
+    match s_chars.next() {
+        None => true,
+        Some(next) => next.is_whitespace() || next == ':',
+    }
+}
+
+fn strip_trailing_paren_year(s: &str) -> Option<&str> {
+    if !s.ends_with(')') {
+        return None;
+    }
+    let open = s.rfind('(')?;
+    let inner = s[open + 1..s.len() - 1].trim();
+    if inner.len() == 4
+        && inner.chars().all(|c| c.is_ascii_digit())
+        && let Ok(year) = inner.parse::<u16>()
+        && (1970..=2099).contains(&year)
+    {
+        return Some(&s[..open]);
+    }
+    None
+}
+
+fn strip_trailing_plus_dlc(s: &str) -> Option<&str> {
+    let plus_idx = s.rfind('+')?;
+    let after = s[plus_idx + 1..].trim().to_lowercase();
+    if after.is_empty() {
+        return Some(&s[..plus_idx]);
+    }
+    let words: Vec<&str> = after.split_whitespace().collect();
+    let is_dlc_tail = match words.as_slice() {
+        ["dlc"] | ["dlcs"] | ["bonus"] | ["bonuses"] => true,
+        ["all", "dlc"] | ["all", "dlcs"] | ["all", "bonus"] | ["all", "bonuses"] => true,
+        [num, "dlc"] | [num, "dlcs"] | [num, "bonus"] | [num, "bonuses"]
+            if num.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            true
+        }
+        ["all", num, "dlc"] | ["all", num, "dlcs"] if num.chars().all(|c| c.is_ascii_digit()) => {
+            true
+        }
+        _ => false,
+    };
+    if is_dlc_tail {
+        Some(&s[..plus_idx])
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_build(s: &str) -> Option<&str> {
+    let (prefix, last) = s.rsplit_once(char::is_whitespace)?;
+    let last_trimmed = last.trim();
+    if !last_trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let prefix_trimmed = prefix.trim_end();
+    if let Some((before_build, maybe_build)) = prefix_trimmed.rsplit_once(char::is_whitespace) {
+        if maybe_build.eq_ignore_ascii_case("build") {
+            return Some(before_build);
+        }
+    } else if prefix_trimmed.eq_ignore_ascii_case("build") {
+        return Some("");
+    }
+    None
+}
+
+fn strip_trailing_version(s: &str) -> Option<&str> {
+    let (prefix, last) = match s.rsplit_once(char::is_whitespace) {
+        Some((p, l)) => (p, l),
+        None => ("", s),
+    };
+    let last_lower = last.to_lowercase();
+    if is_version_word(&last_lower) {
+        return Some(prefix);
+    }
+    if is_pure_version(&last_lower) {
+        let prefix_trimmed = prefix.trim_end();
+        if let Some((before_v, maybe_v)) = prefix_trimmed.rsplit_once(char::is_whitespace) {
+            if matches!(maybe_v.to_lowercase().as_str(), "v" | "ver" | "ver.") {
+                return Some(before_v);
+            }
+        } else if matches!(prefix_trimmed.to_lowercase().as_str(), "v" | "ver" | "ver.") {
+            return Some("");
+        }
+    }
+    None
+}
+
+fn strip_trailing_release_tag(s: &str) -> Option<&str> {
+    let suffixes = [
+        "fitgirl repack",
+        "dodi repack",
+        "xatab repack",
+        "pre-installed",
+        "preinstalled",
+        "steam-rip",
+        "steamrip",
+        "steam rip",
+        "drm-free",
+        "drm free",
+        "portable",
+        "all dlcs",
+        "all dlc",
+        "gog-rip",
+        "gog rip",
+        "rus/eng",
+        "eng/rus",
+        "rus+eng",
+        "eng+rus",
+        "repack",
+        "gog",
+    ];
+    for suffix in suffixes {
+        if s.len() >= suffix.len() {
+            let cut = s.len() - suffix.len();
+            if s.is_char_boundary(cut) && s[cut..].eq_ignore_ascii_case(suffix) {
+                let boundary_ok = cut == 0
+                    || s[..cut]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_whitespace() || matches!(c, '-' | ':' | '/' | '|' | ',' | '+'));
+                if boundary_ok {
+                    return Some(&s[..cut]);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn starts_with_version_token(lower: &str) -> bool {
+    let rest = if let Some(r) = lower.strip_prefix("version") {
+        r
+    } else if let Some(r) = lower.strip_prefix("ver.") {
+        r
+    } else if let Some(r) = lower.strip_prefix("ver") {
+        r
+    } else if let Some(r) = lower.strip_prefix('v') {
+        r
+    } else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '.']);
+    let token = rest
+        .split(|c: char| c.is_whitespace() || matches!(c, '+' | '/' | '|' | ',' | ';'))
+        .next()
+        .unwrap_or("");
+    has_dotted_digits_prefix(token)
+}
+
+fn starts_with_build_token(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("build") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '.', ':', '#']);
+    rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn is_version_word(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix('v') else {
+        return false;
+    };
+    has_dotted_digits_prefix(rest)
+}
+
+fn has_dotted_digits_prefix(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    let mut first_digits = 0;
+    while chars.peek().is_some_and(char::is_ascii_digit) {
+        chars.next();
+        first_digits += 1;
+    }
+    if first_digits == 0 || chars.next() != Some('.') {
+        return false;
+    }
+    chars.peek().is_some_and(char::is_ascii_digit)
+}
+
+fn is_pure_version(lower: &str) -> bool {
+    if !lower.contains('.') {
+        return false;
+    }
+    let mut parts = lower.split('.');
+    parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(phrase) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let after_idx = abs + phrase.len();
+        let after_ok = after_idx == haystack.len()
+            || !haystack[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + phrase.len();
+    }
+    false
+}
+
+fn trim_title_edges(s: &str) -> String {
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | ':' | '/' | '|' | ',' | '+')
+    })
+    .to_string()
+}
+
+fn collapse_spaces(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn external_group_order_clause(sort: &str) -> &'static str {
+    match sort {
+        "title" => "title COLLATE NOCASE ASC, normalized_title ASC",
+        "size" => "best_size_bytes DESC, title COLLATE NOCASE ASC, normalized_title ASC",
+        "sources" | "options" => "option_count DESC, title COLLATE NOCASE ASC, normalized_title ASC",
+        _ => "latest_upload_date DESC, title COLLATE NOCASE ASC, normalized_title ASC",
+    }
+}
+
+fn build_external_grouped_sql(
+    from_where: &str,
+    order_clause: &str,
+    limit_param: &str,
+    offset_param: &str,
+) -> String {
+    format!(
+        "WITH ranked AS (
+            SELECT
+                d.normalized_title,
+                d.clean_title,
+                d.download_key,
+                d.source_id,
+                d.source_name,
+                d.cover_url,
+                d.hero_url,
+                d.summary,
+                d.genres_json,
+                d.steam_app_id,
+                COUNT(*) OVER (PARTITION BY d.normalized_title) AS option_count,
+                MAX(d.file_size_bytes) OVER (PARTITION BY d.normalized_title) AS best_size_bytes,
+                MAX(d.upload_date) OVER (PARTITION BY d.normalized_title) AS latest_upload_date,
+                MAX(NULLIF(d.cover_url, '')) OVER (PARTITION BY d.normalized_title) AS any_cover_url,
+                MAX(NULLIF(d.hero_url, '')) OVER (PARTITION BY d.normalized_title) AS any_hero_url,
+                MAX(NULLIF(d.summary, '')) OVER (PARTITION BY d.normalized_title) AS any_summary,
+                MAX(d.steam_app_id) OVER (PARTITION BY d.normalized_title) AS any_steam_app_id,
+                MAX(CASE WHEN d.genres_json != '[]' AND d.genres_json != '' THEN d.genres_json END)
+                    OVER (PARTITION BY d.normalized_title) AS any_genres_json,
+                ROW_NUMBER() OVER (
+                    PARTITION BY d.normalized_title
+                    ORDER BY
+                        CASE WHEN d.cover_url IS NOT NULL AND d.cover_url != '' THEN 0 ELSE 1 END ASC,
+                        CASE WHEN d.hero_url IS NOT NULL AND d.hero_url != '' THEN 0 ELSE 1 END ASC,
+                        CASE WHEN d.upload_date IS NOT NULL THEN 0 ELSE 1 END ASC,
+                        d.upload_date DESC,
+                        d.file_size_bytes DESC,
+                        d.download_key ASC
+                ) AS rn
+            {from_where}
+        ),
+        grouped AS (
+            SELECT
+                r.normalized_title,
+                COALESCE(NULLIF(mc.resolved_title, ''), r.clean_title) AS title,
+                COALESCE(NULLIF(r.cover_url, ''), r.any_cover_url, NULLIF(mc.cover_url, '')) AS cover_url,
+                COALESCE(NULLIF(r.hero_url, ''), r.any_hero_url, NULLIF(mc.hero_url, '')) AS hero_url,
+                COALESCE(NULLIF(r.summary, ''), r.any_summary, NULLIF(mc.summary, '')) AS summary,
+                COALESCE(
+                    CASE WHEN r.genres_json != '[]' AND r.genres_json != '' THEN r.genres_json END,
+                    r.any_genres_json,
+                    CASE WHEN mc.genres_json != '[]' AND mc.genres_json != '' THEN mc.genres_json END,
+                    '[]'
+                ) AS genres_json,
+                COALESCE(r.steam_app_id, r.any_steam_app_id, mc.steam_app_id) AS steam_app_id,
+                r.option_count,
+                r.best_size_bytes,
+                r.latest_upload_date,
+                r.download_key AS primary_download_key,
+                r.source_id AS primary_source_id,
+                r.source_name AS primary_source_name
+            FROM ranked r
+            LEFT JOIN metadata_cache mc ON mc.normalized_title = r.normalized_title
+            WHERE r.rn = 1
+        )
+        SELECT
+            normalized_title,
+            title,
+            cover_url,
+            hero_url,
+            summary,
+            genres_json,
+            steam_app_id,
+            option_count,
+            best_size_bytes,
+            latest_upload_date,
+            primary_download_key,
+            primary_source_id,
+            primary_source_name,
+            COUNT(*) OVER() AS total_count
+        FROM grouped
+        ORDER BY {order_clause}
+        LIMIT {limit_param} OFFSET {offset_param}"
+    )
+}
+
+fn run_external_grouped_all(
+    conn: &Connection,
+    source_id: Option<&str>,
+    genre: Option<&str>,
+    exclude_json: Option<&str>,
+    order_clause: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<ExternalSearchPage, StoreError> {
+    let from_where = "FROM external_downloads d
+        WHERE (?1 IS NULL OR d.source_id = ?1)
+          AND (?2 IS NULL OR EXISTS (
+              SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?2)
+          ))
+          AND (?3 IS NULL OR d.normalized_title NOT IN (SELECT value FROM json_each(?3)))";
+    let sql = build_external_grouped_sql(from_where, order_clause, "?4", "?5");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            source_id,
+            genre,
+            exclude_json,
+            u64_to_i64(limit as u64),
+            u64_to_i64(offset as u64)
+        ],
+        map_store_group_summary_row,
+    )?;
+    let parsed = collect_rows(rows)?;
+    let total_count = if let Some((_, count)) = parsed.first() {
+        *count
+    } else if offset > 0 {
+        let count_sql = format!("SELECT COUNT(DISTINCT d.normalized_title) {from_where}");
+        let count: i64 =
+            conn.query_row(&count_sql, params![source_id, genre, exclude_json], |row| {
+                row.get(0)
+            })?;
+        usize::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+    let items = parsed.into_iter().map(|(item, _)| item).collect();
+    Ok(ExternalSearchPage { total_count, items })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_external_grouped_fts(
+    conn: &Connection,
+    fts_query: &str,
+    source_id: Option<&str>,
+    genre: Option<&str>,
+    exclude_json: Option<&str>,
+    order_clause: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<ExternalSearchPage, StoreError> {
+    let from_where = "FROM external_downloads_fts f
+        JOIN external_downloads d ON d.download_key = f.download_key
+        WHERE external_downloads_fts MATCH ?1
+          AND (?2 IS NULL OR d.source_id = ?2)
+          AND (?3 IS NULL OR EXISTS (
+              SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?3)
+          ))
+          AND (?4 IS NULL OR d.normalized_title NOT IN (SELECT value FROM json_each(?4)))";
+    let sql = build_external_grouped_sql(from_where, order_clause, "?5", "?6");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            fts_query,
+            source_id,
+            genre,
+            exclude_json,
+            u64_to_i64(limit as u64),
+            u64_to_i64(offset as u64)
+        ],
+        map_store_group_summary_row,
+    )?;
+    let parsed = collect_rows(rows)?;
+    let total_count = if let Some((_, count)) = parsed.first() {
+        *count
+    } else if offset > 0 {
+        let count_sql = format!("SELECT COUNT(DISTINCT d.normalized_title) {from_where}");
+        let count: i64 = conn.query_row(
+            &count_sql,
+            params![fts_query, source_id, genre, exclude_json],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+    let items = parsed.into_iter().map(|(item, _)| item).collect();
+    Ok(ExternalSearchPage { total_count, items })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_external_grouped_like(
+    conn: &Connection,
+    query: &str,
+    source_id: Option<&str>,
+    genre: Option<&str>,
+    exclude_json: Option<&str>,
+    order_clause: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<ExternalSearchPage, StoreError> {
+    let escaped = escape_like_pattern(&query.to_lowercase());
+    let pattern = format!("%{escaped}%");
+    let from_where = "FROM external_downloads d
+        WHERE (
+            LOWER(d.clean_title) LIKE ?1 ESCAPE '\\'
+            OR LOWER(d.raw_title) LIKE ?1 ESCAPE '\\'
+            OR LOWER(d.source_name) LIKE ?1 ESCAPE '\\'
+        )
+          AND (?2 IS NULL OR d.source_id = ?2)
+          AND (?3 IS NULL OR EXISTS (
+              SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?3)
+          ))
+          AND (?4 IS NULL OR d.normalized_title NOT IN (SELECT value FROM json_each(?4)))";
+    let sql = build_external_grouped_sql(from_where, order_clause, "?5", "?6");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            pattern,
+            source_id,
+            genre,
+            exclude_json,
+            u64_to_i64(limit as u64),
+            u64_to_i64(offset as u64)
+        ],
+        map_store_group_summary_row,
+    )?;
+    let parsed = collect_rows(rows)?;
+    let total_count = if let Some((_, count)) = parsed.first() {
+        *count
+    } else if offset > 0 {
+        let count_sql = format!("SELECT COUNT(DISTINCT d.normalized_title) {from_where}");
+        let count: i64 = conn.query_row(
+            &count_sql,
+            params![pattern, source_id, genre, exclude_json],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).unwrap_or(0)
+    } else {
+        0
+    };
+    let items = parsed.into_iter().map(|(item, _)| item).collect();
+    Ok(ExternalSearchPage { total_count, items })
+}
+
+fn map_external_source_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ExternalSourceRecord, StoreError>> {
+    let source_id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let url: String = row.get(2)?;
+    let entry_count: i64 = row.get(3)?;
+    let last_synced_at: String = row.get(4)?;
+
+    Ok((|| {
+        Ok(ExternalSourceRecord {
+            source_id,
+            name,
+            url,
+            entry_count: usize::try_from(entry_count).unwrap_or(0),
+            last_synced_at: parse_timestamp(&last_synced_at)?,
+        })
+    })())
+}
+
+fn map_external_download_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ExternalDownloadRecord, StoreError>> {
+    let download_key: String = row.get(0)?;
+    let source_id: String = row.get(1)?;
+    let source_name: String = row.get(2)?;
+    let raw_title: String = row.get(3)?;
+    let clean_title: String = row.get(4)?;
+    let normalized_title: String = row.get(5)?;
+    let file_size_text: String = row.get(6)?;
+    let file_size_bytes: i64 = row.get(7)?;
+    let uris_json: String = row.get(8)?;
+    let upload_date: Option<String> = row.get(9)?;
+    let steam_app_id: Option<i64> = row.get(10)?;
+    let cover_url: Option<String> = row.get(11)?;
+    let hero_url: Option<String> = row.get(12)?;
+    let summary: Option<String> = row.get(13)?;
+    let genres_json: String = row.get(14)?;
+
+    Ok((|| {
+        let uris: Vec<String> = serde_json::from_str(&uris_json)?;
+        let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        Ok(ExternalDownloadRecord {
+            download_key,
+            source_id,
+            source_name,
+            raw_title,
+            clean_title,
+            normalized_title,
+            file_size_text,
+            file_size_bytes: i64_to_u64(file_size_bytes),
+            uris,
+            upload_date,
+            steam_app_id: steam_app_id.map(i64_to_u64),
+            cover_url,
+            hero_url,
+            summary,
+            genres,
+        })
+    })())
+}
+
+fn map_cached_metadata_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<CachedGameMetadata, StoreError>> {
+    let normalized_title: String = row.get(0)?;
+    let steam_app_id: Option<i64> = row.get(1)?;
+    let resolved_title: String = row.get(2)?;
+    let cover_url: Option<String> = row.get(3)?;
+    let hero_url: Option<String> = row.get(4)?;
+    let summary: Option<String> = row.get(5)?;
+    let genres_json: String = row.get(6)?;
+    let fetched_at: String = row.get(7)?;
+
+    Ok((|| {
+        let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        Ok(CachedGameMetadata {
+            normalized_title,
+            steam_app_id: steam_app_id.map(i64_to_u64),
+            resolved_title,
+            cover_url,
+            hero_url,
+            summary,
+            genres,
+            fetched_at: parse_timestamp(&fetched_at)?,
+        })
+    })())
+}
+
+fn map_store_group_summary_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<(StoreGroupSummary, usize), StoreError>> {
+    let normalized_title: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let cover_url: Option<String> = row.get(2)?;
+    let hero_url: Option<String> = row.get(3)?;
+    let summary: Option<String> = row.get(4)?;
+    let genres_json: String = row.get(5)?;
+    let steam_app_id: Option<i64> = row.get(6)?;
+    let option_count: i64 = row.get(7)?;
+    let best_size_bytes: i64 = row.get(8)?;
+    let latest_upload_date: Option<String> = row.get(9)?;
+    let primary_download_key: String = row.get(10)?;
+    let primary_source_id: String = row.get(11)?;
+    let primary_source_name: String = row.get(12)?;
+    let total_count: i64 = row.get(13)?;
+
+    Ok((|| {
+        let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        Ok((
+            StoreGroupSummary {
+                normalized_title,
+                title,
+                cover_url,
+                hero_url,
+                summary,
+                genres,
+                steam_app_id: steam_app_id.map(i64_to_u64),
+                option_count: usize::try_from(option_count).unwrap_or(0),
+                best_size_bytes: i64_to_u64(best_size_bytes),
+                latest_upload_date,
+                primary_download_key,
+                primary_source_id,
+                primary_source_name,
+            },
+            usize::try_from(total_count).unwrap_or(0),
+        ))
+    })())
 }
 
 #[cfg(test)]
@@ -2506,5 +3905,482 @@ mod tests {
         let remaining_other = store.list_swarm_peers_for_source("src-other").unwrap();
         assert_eq!(remaining_other.len(), 1);
         assert_eq!(remaining_other[0].peer_node_id, "peer-d");
+    }
+
+    #[test]
+    fn clean_and_normalize_release_titles_and_sizes() {
+        assert_eq!(
+            clean_release_title("Hollow Knight [Build 12345] [RePack by FitGirl] [RUS/ENG]"),
+            "Hollow Knight"
+        );
+        assert_eq!(
+            clean_release_title("Cyberpunk 2077 (v2.12 + Phantom Liberty) [GOG]"),
+            "Cyberpunk 2077"
+        );
+        assert_eq!(
+            clean_release_title("The Witcher 3: Wild Hunt [P] [L] (2015) [Portable] [DLC]"),
+            "The Witcher 3: Wild Hunt"
+        );
+        assert_eq!(
+            clean_release_title("Baldur's Gate 3 - v4.1.1.5022 + All DLCs RePack by FitGirl"),
+            "Baldur's Gate 3"
+        );
+        assert_eq!(
+            clean_release_title("Factorio Build 145678 + DLC Steam-Rip"),
+            "Factorio"
+        );
+        assert_eq!(
+            clean_release_title("Hades II (Repack) (GOG) (2024)"),
+            "Hades II"
+        );
+        assert_eq!(
+            clean_release_title("Elden Ring (Steam-Rip) Repack from DODI"),
+            "Elden Ring"
+        );
+        assert_eq!(
+            clean_release_title("Stardew Valley Portable GOG"),
+            "Stardew Valley"
+        );
+        assert_eq!(clean_release_title("Grand Theft Auto V"), "Grand Theft Auto V");
+        assert_eq!(clean_release_title("[GOG]"), "[GOG]");
+
+        assert_eq!(
+            normalize_game_title("Hollow Knight [Build 12345] [RePack by FitGirl] [RUS/ENG]"),
+            "hollow knight"
+        );
+        assert_eq!(
+            normalize_game_title("Mount & Blade II: Bannerlord [v1.2.9]"),
+            "mount and blade ii bannerlord"
+        );
+        assert_eq!(
+            normalize_game_title("Cyberpunk 2077 (v2.12 + Phantom Liberty) [GOG]"),
+            "cyberpunk 2077"
+        );
+        assert_eq!(
+            normalize_game_title("Half-Life 2: Episode Two (2007) [Portable]"),
+            "half life 2 episode two"
+        );
+
+        let six_ninety_eight_dot = parse_human_file_size("6.98 GB");
+        let six_ninety_eight_comma = parse_human_file_size("6,98 GB");
+        assert_eq!(six_ninety_eight_dot, six_ninety_eight_comma);
+        assert_eq!(six_ninety_eight_dot, (6.98 * 1024.0 * 1024.0 * 1024.0_f64).round() as u64);
+
+        let fifteen_four = parse_human_file_size("15,4 GB");
+        assert_eq!(fifteen_four, parse_human_file_size("15.4 GB"));
+        assert_eq!(fifteen_four, (15.4 * 1024.0 * 1024.0 * 1024.0_f64).round() as u64);
+
+        assert_eq!(parse_human_file_size("850 MB"), 850 * 1024 * 1024);
+        assert_eq!(parse_human_file_size("420000 KB"), 420_000 * 1024);
+        assert_eq!(
+            parse_human_file_size("12.5 GiB"),
+            (12.5 * 1024.0 * 1024.0 * 1024.0_f64).round() as u64
+        );
+        assert_eq!(
+            parse_human_file_size("1.2 TB"),
+            (1.2 * 1024.0 * 1024.0 * 1024.0 * 1024.0_f64).round() as u64
+        );
+        assert_eq!(parse_human_file_size("unknown"), 0);
+        assert_eq!(parse_human_file_size(""), 0);
+        assert_eq!(parse_human_file_size("-4.5 GB"), 0);
+    }
+
+    #[test]
+    fn external_sources_crud_grouping_metadata_cache_and_cascade_delete() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let src_a = ExternalSourceRecord {
+            source_id: "fitgirl".to_string(),
+            name: "FitGirl Repacks".to_string(),
+            url: "https://example.invalid/fitgirl.json".to_string(),
+            entry_count: 0,
+            last_synced_at: now,
+        };
+        let src_b = ExternalSourceRecord {
+            source_id: "dodi".to_string(),
+            name: "DODI Repacks".to_string(),
+            url: "https://example.invalid/dodi.json".to_string(),
+            entry_count: 0,
+            last_synced_at: now + Duration::seconds(5),
+        };
+
+        store.upsert_external_source(&src_a).unwrap();
+        store.upsert_external_source(&src_b).unwrap();
+
+        let sources = store.list_external_sources().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_id, "dodi");
+        assert_eq!(sources[1].source_id, "fitgirl");
+
+        let hollow_norm = normalize_game_title("Hollow Knight [Build 12345] [RePack by FitGirl]");
+        let cyber_norm = normalize_game_title("Cyberpunk 2077 (v2.12 + Phantom Liberty) [GOG]");
+        let cpp_norm = normalize_game_title("C++ Engine Sandbox [Portable]");
+
+        let cached_cyber = CachedGameMetadata {
+            normalized_title: cyber_norm.clone(),
+            steam_app_id: Some(1_091_500),
+            resolved_title: "Cyberpunk 2077".to_string(),
+            cover_url: Some("https://cdn.example/cyber-cover.jpg".to_string()),
+            hero_url: Some("https://cdn.example/cyber-hero.jpg".to_string()),
+            summary: Some("Open world sci-fi RPG".to_string()),
+            genres: vec!["RPG".to_string(), "Action".to_string()],
+            fetched_at: now,
+        };
+        store.upsert_cached_metadata(&cached_cyber).unwrap();
+        assert_eq!(
+            store.get_cached_metadata(&cyber_norm).unwrap(),
+            Some(cached_cyber.clone())
+        );
+
+        let inserted_a = store
+            .replace_external_downloads(
+                "fitgirl",
+                &[
+                    ExternalDownloadRecord {
+                        download_key: "fitgirl:hk".to_string(),
+                        source_id: "fitgirl".to_string(),
+                        source_name: "FitGirl Repacks".to_string(),
+                        raw_title: "Hollow Knight [Build 12345] [RePack by FitGirl] [RUS/ENG]"
+                            .to_string(),
+                        clean_title: clean_release_title(
+                            "Hollow Knight [Build 12345] [RePack by FitGirl] [RUS/ENG]",
+                        ),
+                        normalized_title: hollow_norm.clone(),
+                        file_size_text: "6.98 GB".to_string(),
+                        file_size_bytes: parse_human_file_size("6.98 GB"),
+                        uris: vec!["magnet:?xt=urn:btih:1111".to_string()],
+                        upload_date: Some("2025-02-01T10:00:00Z".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                    ExternalDownloadRecord {
+                        download_key: "fitgirl:cp".to_string(),
+                        source_id: "fitgirl".to_string(),
+                        source_name: "FitGirl Repacks".to_string(),
+                        raw_title: "Cyberpunk 2077 (v2.12 + Phantom Liberty) [GOG]".to_string(),
+                        clean_title: clean_release_title(
+                            "Cyberpunk 2077 (v2.12 + Phantom Liberty) [GOG]",
+                        ),
+                        normalized_title: cyber_norm.clone(),
+                        file_size_text: "65.5 GB".to_string(),
+                        file_size_bytes: parse_human_file_size("65.5 GB"),
+                        uris: vec!["magnet:?xt=urn:btih:2222".to_string()],
+                        upload_date: Some("2025-03-10T12:00:00Z".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(inserted_a, 2);
+        assert_eq!(
+            store.get_external_source("fitgirl").unwrap().unwrap().entry_count,
+            2
+        );
+
+        let cyber_dl = store
+            .get_external_download_by_key("fitgirl:cp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cyber_dl.steam_app_id, Some(1_091_500));
+        assert_eq!(
+            cyber_dl.cover_url.as_deref(),
+            Some("https://cdn.example/cyber-cover.jpg")
+        );
+        assert_eq!(cyber_dl.genres, vec!["RPG".to_string(), "Action".to_string()]);
+
+        let inserted_b = store
+            .replace_external_downloads(
+                "dodi",
+                &[
+                    ExternalDownloadRecord {
+                        download_key: "dodi:hk".to_string(),
+                        source_id: "dodi".to_string(),
+                        source_name: "DODI Repacks".to_string(),
+                        raw_title: "Hollow Knight [v1.5.78] [RePack from DODI]".to_string(),
+                        clean_title: clean_release_title(
+                            "Hollow Knight [v1.5.78] [RePack from DODI]",
+                        ),
+                        normalized_title: hollow_norm.clone(),
+                        file_size_text: "7.50 GB".to_string(),
+                        file_size_bytes: parse_human_file_size("7.50 GB"),
+                        uris: vec!["magnet:?xt=urn:btih:3333".to_string()],
+                        upload_date: Some("2025-04-01T15:00:00Z".to_string()),
+                        steam_app_id: None,
+                        cover_url: Some("https://cdn.example/hk-dodi-cover.jpg".to_string()),
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                    ExternalDownloadRecord {
+                        download_key: "dodi:cpp".to_string(),
+                        source_id: "dodi".to_string(),
+                        source_name: "DODI Repacks".to_string(),
+                        raw_title: "C++ Engine Sandbox [Portable]".to_string(),
+                        clean_title: clean_release_title("C++ Engine Sandbox [Portable]"),
+                        normalized_title: cpp_norm.clone(),
+                        file_size_text: "850 MB".to_string(),
+                        file_size_bytes: parse_human_file_size("850 MB"),
+                        uris: vec!["magnet:?xt=urn:btih:4444".to_string()],
+                        upload_date: Some("2025-01-05T08:00:00Z".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec!["Simulation".to_string()],
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(inserted_b, 2);
+
+        let grouped = store
+            .search_external_grouped("", None, None, "recent", 50, 0)
+            .unwrap();
+        assert_eq!(grouped.total_count, 3);
+        assert_eq!(grouped.items.len(), 3);
+        assert_eq!(grouped.items[0].normalized_title, hollow_norm);
+        assert_eq!(grouped.items[0].option_count, 2);
+        assert_eq!(grouped.items[0].best_size_bytes, parse_human_file_size("7.50 GB"));
+        assert_eq!(
+            grouped.items[0].latest_upload_date.as_deref(),
+            Some("2025-04-01T15:00:00Z")
+        );
+        assert_eq!(
+            grouped.items[0].cover_url.as_deref(),
+            Some("https://cdn.example/hk-dodi-cover.jpg")
+        );
+        assert_eq!(grouped.items[0].primary_download_key, "dodi:hk");
+
+        let by_options = store
+            .search_external_grouped("", None, None, "options", 50, 0)
+            .unwrap();
+        assert_eq!(by_options.items[0].normalized_title, hollow_norm);
+        assert_eq!(by_options.items[0].option_count, 2);
+
+        let by_sources = store
+            .search_external_grouped("", None, None, "sources", 50, 0)
+            .unwrap();
+        assert_eq!(by_sources, by_options);
+
+        let excluded_list = vec![hollow_norm.clone()];
+        let excluded_page_1 = store
+            .search_external_grouped_excluding("", None, None, "title", 1, 0, &excluded_list)
+            .unwrap();
+        assert_eq!(excluded_page_1.total_count, 2);
+        assert_eq!(excluded_page_1.items.len(), 1);
+        assert_eq!(excluded_page_1.items[0].normalized_title, cpp_norm);
+
+        let excluded_page_2 = store
+            .search_external_grouped_excluding("", None, None, "title", 1, 1, &excluded_list)
+            .unwrap();
+        assert_eq!(excluded_page_2.total_count, 2);
+        assert_eq!(excluded_page_2.items.len(), 1);
+        assert_eq!(excluded_page_2.items[0].normalized_title, cyber_norm);
+
+        let excluded_past_end = store
+            .search_external_grouped_excluding("", None, None, "title", 1, 5, &excluded_list)
+            .unwrap();
+        assert_eq!(excluded_past_end.total_count, 2);
+        assert!(excluded_past_end.items.is_empty());
+
+        let excluded_fts = store
+            .search_external_grouped_excluding("Hollow", None, None, "recent", 50, 0, &excluded_list)
+            .unwrap();
+        assert_eq!(excluded_fts.total_count, 0);
+        assert!(excluded_fts.items.is_empty());
+
+        let excluded_like = store
+            .search_external_grouped_excluding(
+                "C++",
+                None,
+                None,
+                "recent",
+                50,
+                0,
+                std::slice::from_ref(&cpp_norm),
+            )
+            .unwrap();
+        assert_eq!(excluded_like.total_count, 0);
+        assert!(excluded_like.items.is_empty());
+
+        let by_size = store
+            .search_external_grouped("", None, None, "size", 50, 0)
+            .unwrap();
+        assert_eq!(by_size.items[0].normalized_title, cyber_norm);
+
+        let by_title = store
+            .search_external_grouped("", None, None, "title", 50, 0)
+            .unwrap();
+        assert_eq!(by_title.items[0].normalized_title, cpp_norm);
+        assert_eq!(by_title.items[1].normalized_title, cyber_norm);
+        assert_eq!(by_title.items[2].normalized_title, hollow_norm);
+
+        let by_genre = store
+            .search_external_grouped("", None, Some("rpg"), "recent", 50, 0)
+            .unwrap();
+        assert_eq!(by_genre.total_count, 1);
+        assert_eq!(by_genre.items[0].normalized_title, cyber_norm);
+
+        let special_search = store
+            .search_external_grouped("C++", None, None, "recent", 50, 0)
+            .unwrap();
+        assert_eq!(special_search.total_count, 1);
+        assert_eq!(special_search.items[0].normalized_title, cpp_norm);
+
+        let past_end = store
+            .search_external_grouped("", None, None, "recent", 10, 100)
+            .unwrap();
+        assert_eq!(past_end.total_count, 3);
+        assert!(past_end.items.is_empty());
+
+        let hk_options = store.list_external_options_for_title(&hollow_norm).unwrap();
+        assert_eq!(hk_options.len(), 2);
+        assert_eq!(hk_options[0].download_key, "dodi:hk");
+        assert_eq!(hk_options[1].download_key, "fitgirl:hk");
+
+        let hk_meta = CachedGameMetadata {
+            normalized_title: hollow_norm.clone(),
+            steam_app_id: Some(367_520),
+            resolved_title: "Hollow Knight".to_string(),
+            cover_url: Some("https://cdn.example/hk-steam-cover.jpg".to_string()),
+            hero_url: Some("https://cdn.example/hk-steam-hero.jpg".to_string()),
+            summary: Some("Hand-drawn metroidvania".to_string()),
+            genres: vec!["Metroidvania".to_string(), "Indie".to_string()],
+            fetched_at: now + Duration::seconds(10),
+        };
+        store.upsert_cached_metadata(&hk_meta).unwrap();
+
+        let hk_options_after = store.list_external_options_for_title(&hollow_norm).unwrap();
+        assert!(
+            hk_options_after
+                .iter()
+                .all(|opt| opt.steam_app_id == Some(367_520)
+                    && opt.cover_url.as_deref() == Some("https://cdn.example/hk-steam-cover.jpg")
+                    && opt.hero_url.as_deref() == Some("https://cdn.example/hk-steam-hero.jpg")
+                    && opt.summary.as_deref() == Some("Hand-drawn metroidvania")
+                    && opt.genres == vec!["Metroidvania".to_string(), "Indie".to_string()])
+        );
+
+        let by_new_genre = store
+            .search_external_grouped("Hollow", None, Some("metroidvania"), "recent", 50, 0)
+            .unwrap();
+        assert_eq!(by_new_genre.total_count, 1);
+        assert_eq!(by_new_genre.items[0].steam_app_id, Some(367_520));
+
+        store.remove_external_source("fitgirl").unwrap();
+        assert!(store.get_external_source("fitgirl").unwrap().is_none());
+        assert!(store.get_external_download_by_key("fitgirl:cp").unwrap().is_none());
+        assert!(store.get_external_download_by_key("fitgirl:hk").unwrap().is_none());
+
+        let after_remove = store
+            .search_external_grouped("Cyberpunk", None, None, "recent", 50, 0)
+            .unwrap();
+        assert_eq!(after_remove.total_count, 0);
+        assert!(after_remove.items.is_empty());
+
+        let hk_remaining = store.list_external_options_for_title(&hollow_norm).unwrap();
+        assert_eq!(hk_remaining.len(), 1);
+        assert_eq!(hk_remaining[0].source_id, "dodi");
+    }
+
+    #[test]
+    fn external_downloads_10k_batch_ingest_and_fts_search_speed() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "mega-feed".to_string(),
+                name: "Mega Community Feed".to_string(),
+                url: "https://example.invalid/mega.json".to_string(),
+                entry_count: 0,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        let mut entries = Vec::with_capacity(10_000);
+        for idx in 0..10_000usize {
+            let raw_title = if idx == 7_777 {
+                "Hyperion Quantum Drift [Build 99999] [RePack by FitGirl] [RUS/ENG]".to_string()
+            } else {
+                format!("Chronicle Sector {idx:05} [Build {idx}] [RePack]")
+            };
+            let clean_title = clean_release_title(&raw_title);
+            let normalized_title = normalize_game_title(&raw_title);
+            let day = (idx % 28) + 1;
+            let month = ((idx / 28) % 12) + 1;
+            entries.push(ExternalDownloadRecord {
+                download_key: format!("mega-feed:{idx}"),
+                source_id: "mega-feed".to_string(),
+                source_name: "Mega Community Feed".to_string(),
+                raw_title,
+                clean_title,
+                normalized_title,
+                file_size_text: "4.5 GB".to_string(),
+                file_size_bytes: 4_831_838_208 + (idx as u64),
+                uris: vec![format!("magnet:?xt=urn:btih:{idx:040x}")],
+                upload_date: Some(format!("2025-{month:02}-{day:02}T00:00:00Z")),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec![],
+            });
+        }
+
+        let ingested = store
+            .replace_external_downloads("mega-feed", &entries)
+            .unwrap();
+        assert_eq!(ingested, 10_000);
+        assert_eq!(
+            store
+                .get_external_source("mega-feed")
+                .unwrap()
+                .unwrap()
+                .entry_count,
+            10_000
+        );
+
+        let search_start = std::time::Instant::now();
+        let needle = store
+            .search_external_grouped("Hyperion Quantum", None, None, "recent", 20, 0)
+            .unwrap();
+        let elapsed = search_start.elapsed();
+
+        assert_eq!(needle.total_count, 1);
+        assert_eq!(needle.items.len(), 1);
+        assert_eq!(needle.items[0].title, "Hyperion Quantum Drift");
+        assert_eq!(needle.items[0].primary_download_key, "mega-feed:7777");
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "FTS grouped search took {elapsed:?}"
+        );
+
+        let page_1 = store
+            .search_external_grouped("Chronicle Sector 001", None, None, "title", 25, 0)
+            .unwrap();
+        assert_eq!(page_1.total_count, 100);
+        assert_eq!(page_1.items.len(), 25);
+
+        let page_2 = store
+            .search_external_grouped("Chronicle Sector 001", None, None, "title", 25, 25)
+            .unwrap();
+        assert_eq!(page_2.total_count, 100);
+        assert_eq!(page_2.items.len(), 25);
+        assert_ne!(page_1.items[0].normalized_title, page_2.items[0].normalized_title);
+
+        let page_end = store
+            .search_external_grouped("Chronicle Sector 001", None, None, "title", 25, 200)
+            .unwrap();
+        assert_eq!(page_end.total_count, 100);
+        assert!(page_end.items.is_empty());
     }
 }

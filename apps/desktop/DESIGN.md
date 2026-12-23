@@ -87,6 +87,11 @@
   6. **Notes and Verification**: Pinned game note preview and curator trust / file verification actions.
 
 ## 6. User-Lazy Flows
-- **Consumer Flow (1 paste -> Play):** Open app -> focus starts on `Welcome` (or `Store` if completely empty) -> paste ONE link or `iroh:...` code -> hit Enter -> all games appear right in the PS5 Home rail -> select any game -> click **`Download`** -> click **`Play`**.
+- **Consumer Flow (1 paste -> Play):** Open app -> focus starts on `Welcome` (or `Store` if completely empty) -> paste ONE link, `iroh:...` code, or Hydra JSON URL -> hit Enter -> games index cleanly and appear in the Store and Home rail -> select any game -> click **`Install`** -> click **`Play`**.
+- **High-Scale Virtualized Store & Multi-Source Sheet:**
+  - `StoreView` virtualizes poster grid rows with `@tanstack/react-virtual` and responsive `ResizeObserver` columns (scaling across 960px, 1280px, 1440p, 4K, and ultrawide) backed by paginated `search_store_catalog` queries (150ms search debounce, infinite pagination, quiet total count, calm monochrome source chips with `JSON` label for external catalogs, and monochrome sort/genre selectors).
+  - Visible poster rows lacking artwork automatically batch-hydrate up to 12 titles via `hydrate_store_metadata` (220ms debounce) and patch cover/hero artwork in place without layout shifts.
+  - Selecting any Store title opens `StoreGameSheet`, a monochrome PS5 modal featuring a full-bleed hero backdrop with dark scrim, quiet `Verified Peerdeck` or `External Source` indicator, a 1-click primary white pill (`Install`, `Play`, or `Downloading XX%` / `Paused XX%`), and borderless translucent download option rows (`Verified Swarm`, `Magnet`, `Direct`) with per-row 1-click install and full keyboard/gamepad navigation.
 - **Host Flow (`Host` top tab only):** Clean separated studio screen with Share Code (`iroh:...`) 1-click copy, `+ Add Game`, `Scan Folder`, shared games management (artwork/unshare), and active upload peers.
 - **Settings (`Settings` gear):** Clean PS5-style left-menu + right-panel overlay housing `Storage` (multi-drive manager), `Downloads`, `Updates`, `System` (autostart, tray unload, SteamGridDB key).
+- **Executable Auto-Detection (`Properties -> General`):** Single-click `Auto-Detect Executable` button calls `rescan_installed_game_executable` to rebind the primary game binary after running external installers.

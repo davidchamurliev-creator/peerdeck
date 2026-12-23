@@ -1109,7 +1109,8 @@ export function HomeView({
                     ) : (
                       <>
                         <p className="ps-hero-subtitle">
-                          {catalogCount} {catalogCount === 1 ? "game" : "games"} ready from{" "}
+                          {catalogCount.toLocaleString()}{" "}
+                          {catalogCount === 1 ? "game" : "games"} ready from{" "}
                           {sources.length} {sources.length === 1 ? "source" : "sources"}
                         </p>
                         {quickConnectOpen ? (

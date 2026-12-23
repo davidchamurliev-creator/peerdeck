@@ -21,8 +21,8 @@ use opendepot_spec::{
     validate_safe_relative_path,
 };
 use opendepot_store::{
-    DownloadRecord, InstalledGameRecord, LibraryFolderRecord, SourceSyncState, Store, StoredSource,
-    SwarmPeerRecord,
+    DownloadRecord, ExternalSourceRecord, InstalledGameRecord, LibraryFolderRecord,
+    SourceSyncState, Store, StoredSource, SwarmPeerRecord, normalize_game_title,
 };
 use opendepot_trust::{
     canonical_json_bytes, evaluate_manifest, sha256_bytes, verify_catalog, verify_revocations,
@@ -56,6 +56,8 @@ pub struct TrackedDownload {
     pub peers: usize,
     pub connection_type: Option<String>,
     pub target_folder_id: Option<String>,
+    pub external_download_key: Option<String>,
+    pub finalizing: bool,
 }
 
 impl TrackedDownload {
@@ -146,6 +148,8 @@ impl AppState {
                         peers: 0,
                         connection_type: None,
                         target_folder_id: None,
+                        external_download_key: None,
+                        finalizing: false,
                     },
                 );
             }
@@ -424,6 +428,8 @@ impl AppState {
                                 peers: progress.peers,
                                 connection_type: Some("lan_direct".to_string()),
                                 target_folder_id: None,
+                                external_download_key: None,
+                                finalizing: false,
                             },
                         );
                         resumed += 1;
@@ -1136,12 +1142,60 @@ impl AppState {
         Ok(res)
     }
 
+    pub async fn sync_external_source_record(
+        &self,
+        ext: &ExternalSourceRecord,
+    ) -> Result<SyncResult, String> {
+        let (_, name, records) = crate::external_sources::fetch_hydra_source_json(&ext.url).await?;
+        let source_id = ext.source_id.clone();
+        let store_clone = Arc::clone(&self.store);
+        let url_clone = ext.url.clone();
+        let name_clone = name.clone();
+        let inserted = tokio::task::spawn_blocking(move || {
+            let updated_rec = ExternalSourceRecord {
+                source_id: source_id.clone(),
+                name: name_clone,
+                url: url_clone,
+                entry_count: records.len(),
+                last_synced_at: Utc::now(),
+            };
+            store_clone
+                .upsert_external_source(&updated_rec)
+                .map_err(|e| e.to_string())?;
+            store_clone
+                .replace_external_downloads(&source_id, &records)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("external source store task failed: {e}"))??;
+
+        Ok(SyncResult {
+            source_id: ext.source_id.clone(),
+            source_name: name,
+            seq: 1,
+            transport_used: "External JSON".to_string(),
+            entry_count: inserted,
+            updated: true,
+            message: format!("Synced {} entries via External JSON", inserted),
+        })
+    }
+
     pub async fn sync_all_stored_sources(&self) -> Result<Vec<SyncResult>, String> {
         let sources = self.store.list_sources().map_err(|e| e.to_string())?;
-        let mut results = Vec::with_capacity(sources.len());
+        let ext_sources = self
+            .store
+            .list_external_sources()
+            .map_err(|e| e.to_string())?;
+        let mut results = Vec::with_capacity(sources.len() + ext_sources.len());
         let mut errors = Vec::new();
         for source in &sources {
             match self.sync_stored_source(source).await {
+                Ok(res) => results.push(res),
+                Err(err) => errors.push(err),
+            }
+        }
+        for ext in &ext_sources {
+            match self.sync_external_source_record(ext).await {
                 Ok(res) => results.push(res),
                 Err(err) => errors.push(err),
             }
@@ -1154,13 +1208,20 @@ impl AppState {
 
     pub fn build_source_views(&self) -> Result<Vec<SourceView>, String> {
         let sources = self.store.list_sources().map_err(|e| e.to_string())?;
-        let mut views = Vec::with_capacity(sources.len());
+        let ext_sources = self
+            .store
+            .list_external_sources()
+            .map_err(|e| e.to_string())?;
+        let mut views = Vec::with_capacity(sources.len() + ext_sources.len());
         for source in sources {
             let entries = self
                 .store
                 .search_catalog("", Some(&source.source_id), None)
                 .map_err(|e| e.to_string())?;
             views.push(source_to_view(&source, entries.len()));
+        }
+        for ext in ext_sources {
+            views.push(external_source_to_view(&ext));
         }
         Ok(views)
     }
@@ -1252,30 +1313,47 @@ impl AppState {
                 .unwrap_or_default();
 
             let (trust_status, revocation_reason, manifest_cover, manifest_hero) =
-                match (source, manifest) {
-                    (Some(src), Some(doc)) => {
-                        let report =
-                            evaluate_manifest(&src.document, &doc, revocations.as_ref(), now);
-                        (
-                            report.status,
-                            report.revocation_reason,
-                            doc.payload.metadata.cover_url,
-                            doc.payload.metadata.hero_url,
-                        )
-                    }
-                    _ => {
-                        let rev_reason = find_revocation_reason(
-                            revocations.as_ref(),
-                            &rec.game_id,
-                            &rec.version,
-                            &rec.platform,
-                        );
-                        let status = if rev_reason.is_some() {
-                            TrustStatus::Revoked
-                        } else {
-                            TrustStatus::Verified
-                        };
-                        (status, rev_reason, None, None)
+                if rec.source_id.starts_with("ext-") {
+                    let cached_meta = self
+                        .store
+                        .get_cached_metadata(&normalize_game_title(&rec.title))
+                        .ok()
+                        .flatten();
+                    let cover = manifest
+                        .as_ref()
+                        .and_then(|doc| doc.payload.metadata.cover_url.clone())
+                        .or_else(|| cached_meta.as_ref().and_then(|c| c.cover_url.clone()));
+                    let hero = manifest
+                        .as_ref()
+                        .and_then(|doc| doc.payload.metadata.hero_url.clone())
+                        .or_else(|| cached_meta.as_ref().and_then(|c| c.hero_url.clone()));
+                    ("external".to_string(), None, cover, hero)
+                } else {
+                    match (source, manifest) {
+                        (Some(src), Some(doc)) => {
+                            let report =
+                                evaluate_manifest(&src.document, &doc, revocations.as_ref(), now);
+                            (
+                                trust_status_to_string(report.status),
+                                report.revocation_reason,
+                                doc.payload.metadata.cover_url,
+                                doc.payload.metadata.hero_url,
+                            )
+                        }
+                        _ => {
+                            let rev_reason = find_revocation_reason(
+                                revocations.as_ref(),
+                                &rec.game_id,
+                                &rec.version,
+                                &rec.platform,
+                            );
+                            let status = if rev_reason.is_some() {
+                                TrustStatus::Revoked
+                            } else {
+                                TrustStatus::Verified
+                            };
+                            (trust_status_to_string(status), rev_reason, None, None)
+                        }
                     }
                 };
 
@@ -1384,6 +1462,36 @@ pub fn is_path_under_folder(install_path: &str, folder_path: &str) -> bool {
         && (inst_norm == fold_norm || inst_norm.starts_with(&format!("{fold_norm}/")))
 }
 
+pub fn trust_status_to_string(status: TrustStatus) -> String {
+    match status {
+        TrustStatus::Verified => "verified".to_string(),
+        TrustStatus::InsufficientQuorum => "insufficient_quorum".to_string(),
+        TrustStatus::Revoked => "revoked".to_string(),
+        TrustStatus::Expired => "expired".to_string(),
+        TrustStatus::InvalidSignature => "invalid_signature".to_string(),
+        TrustStatus::RollbackDetected => "rollback_detected".to_string(),
+    }
+}
+
+pub fn external_source_to_view(ext: &ExternalSourceRecord) -> SourceView {
+    SourceView {
+        source_id: ext.source_id.clone(),
+        name: ext.name.clone(),
+        description: format!("External JSON catalog ({} releases)", ext.entry_count),
+        seq: 1,
+        expires_at: String::new(),
+        https_mirrors: vec![ext.url.clone()],
+        dht_public_key: None,
+        iroh_node_id: None,
+        quorum_required: 0,
+        curators_total: 0,
+        last_synced_at: Some(ext.last_synced_at.to_rfc3339()),
+        transport_used: "External JSON".to_string(),
+        entry_count: ext.entry_count,
+        source_kind: "external_json".to_string(),
+    }
+}
+
 pub fn source_to_view(source: &StoredSource, entry_count: usize) -> SourceView {
     let payload = &source.document.payload;
     let transport_used = source
@@ -1420,6 +1528,7 @@ pub fn source_to_view(source: &StoredSource, entry_count: usize) -> SourceView {
         last_synced_at: source.sync_state.last_synced_at.map(|dt| dt.to_rfc3339()),
         transport_used,
         entry_count,
+        source_kind: "peerdeck".to_string(),
     }
 }
 
@@ -1811,6 +1920,7 @@ pub fn spawn_download_poller(app: AppHandle) {
                     .values()
                     .filter(|d| {
                         !d.record.infohash.starts_with("iroh:")
+                            && !d.record.infohash.starts_with("http:")
                             && matches!(
                                 d.record.state.as_str(),
                                 "queued" | "downloading" | "verifying" | "seeding"
@@ -1854,7 +1964,8 @@ pub fn spawn_download_poller(app: AppHandle) {
                         continue;
                     };
 
-                    let was_seeding = tracked.record.state == "seeding";
+                    let already_done_or_finalizing = tracked.finalizing
+                        || matches!(tracked.record.state.as_str(), "seeding" | "completed");
                     tracked.download_speed_bps = status.download_speed_bps;
                     tracked.upload_speed_bps = status.upload_speed_bps;
                     tracked.peers = status.peers;
@@ -1865,11 +1976,12 @@ pub fn spawn_download_poller(app: AppHandle) {
                     }
                     tracked.record.updated_at = Utc::now();
 
-                    if status.finished && !was_seeding {
+                    if status.finished && !already_done_or_finalizing {
+                        tracked.finalizing = true;
                         tracked.record.state = "verifying".to_string();
                         tracked.record.progress_percent = 100.0;
                         completion_candidate = Some(tracked.record.clone());
-                    } else if !status.finished {
+                    } else if !status.finished && !tracked.finalizing {
                         tracked.record.state = normalize_engine_state(&status.state);
                     }
 
@@ -1880,9 +1992,27 @@ pub fn spawn_download_poller(app: AppHandle) {
                 }
 
                 if let Some(record) = completion_candidate {
+                    if record.source_id.starts_with("ext-") {
+                        let app_clone = app.clone();
+                        let dl_id_clone = download_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let st = app_clone.state::<AppState>();
+                            crate::installer::finalize_external_download(
+                                &app_clone,
+                                &st,
+                                &dl_id_clone,
+                                &record,
+                                None,
+                                true,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
                     let verify_outcome = verify_completed_download(&state.store, &record);
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
+                        tracked.finalizing = false;
                         match verify_outcome {
                             Ok(()) => {
                                 let installed_rec = InstalledGameRecord {
@@ -1976,7 +2106,7 @@ fn normalize_engine_state(raw: &str) -> String {
     } else if lower.contains("error") {
         "error".to_string()
     } else if lower.contains("init") || lower.contains("check") {
-        "verifying".to_string()
+        "queued".to_string()
     } else {
         "downloading".to_string()
     }

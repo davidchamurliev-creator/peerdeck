@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,29 +10,42 @@ use opendepot_p2p::{
     P2pError,
 };
 use opendepot_runner::{
-    LaunchOverrides, RunnerError, launch_and_track_with_overrides, uninstall_game_dir,
-    verify_installed_files,
+    LaunchOverrides, RunnerError, launch_and_track_with_overrides, resolve_safe_path,
+    uninstall_game_dir, verify_installed_files,
 };
 use opendepot_saves::{DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup};
 use opendepot_social::PresenceActivity;
-use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, TrustStatus, TrustSummary};
-use opendepot_store::{DownloadRecord, InstalledGameRecord, SwarmPeerRecord};
-use opendepot_trust::evaluate_manifest;
+use opendepot_spec::{
+    CatalogEntry, DistributionInfo, ExternalIds, GameMetadata, LaunchConfig, ManifestDocument,
+    ManifestPayload, RevocationList, SCHEMA_VERSION, TrustStatus, TrustSummary,
+};
+use opendepot_store::{
+    DownloadRecord, ExternalSourceRecord, InstalledGameRecord, SwarmPeerRecord,
+    normalize_game_title,
+};
+use opendepot_trust::{evaluate_manifest, sha256_bytes};
 use tauri::{AppHandle, Manager, State};
 use tracing::{error, info, warn};
 
 use crate::autostart;
 use crate::commands_social_saves::resolve_save_dir_for_game;
 use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
+use crate::external_sources::{fetch_hydra_source_json, hydrate_batch_metadata};
+use crate::installer::{
+    detect_best_game_executable, is_installer_executable, spawn_http_external_download,
+    working_dir_for_executable,
+};
 use crate::local_host::probe_lan_peers;
+use crate::metadata::validate_artwork_url;
 use crate::models::{
-    AppSettings, AttestationView, CatalogEntryView, DaemonStatus, DownloadView, GameDetailView,
-    GameSwarmStatusView, InstalledGameView, LaunchResult, SourceView, SyncResult, VerifyResult,
+    AppSettings, AttestationView, CatalogEntryView, DaemonStatus, DownloadOptionView, DownloadView,
+    GameDetailView, GameSwarmStatusView, HydratedMetadataView, InstalledGameView, LaunchResult,
+    SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult, VerifyResult,
 };
 use crate::state::{
-    AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, emit_if_window_exists,
-    is_iroh_transport_label, map_connection_type, normalize_dht_public_key, source_to_view,
-    validate_safe_id_segment,
+    AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, current_os_name,
+    emit_if_window_exists, external_source_to_view, is_iroh_transport_label, map_connection_type,
+    normalize_dht_public_key, source_to_view, trust_status_to_string, validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 
@@ -144,6 +157,68 @@ pub async fn add_source_iroh(
     Ok(source_to_view(&stored, sync.entry_count))
 }
 
+fn looks_like_external_json_url(raw: &str) -> bool {
+    let path_lower = reqwest::Url::parse(raw)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| {
+            raw.split('?')
+                .next()
+                .unwrap_or(raw)
+                .split('#')
+                .next()
+                .unwrap_or(raw)
+                .to_ascii_lowercase()
+        });
+    path_lower.ends_with(".json")
+        && !path_lower.ends_with("/source.json")
+        && path_lower != "source.json"
+}
+
+async fn add_external_json_source(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+) -> Result<SourceView, String> {
+    let (source_id, name, records) = fetch_hydra_source_json(url).await?;
+    let now = Utc::now();
+    let store_clone = Arc::clone(&state.store);
+    let sid_clone = source_id.clone();
+    let name_clone = name.clone();
+    let url_clone = url.to_string();
+
+    let inserted = tokio::task::spawn_blocking(move || {
+        let rec = ExternalSourceRecord {
+            source_id: sid_clone.clone(),
+            name: name_clone,
+            url: url_clone,
+            entry_count: records.len(),
+            last_synced_at: now,
+        };
+        store_clone
+            .upsert_external_source(&rec)
+            .map_err(|e| e.to_string())?;
+        store_clone
+            .replace_external_downloads(&sid_clone, &records)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("external source persistence failed: {e}"))??;
+
+    let stored_ext = ExternalSourceRecord {
+        source_id,
+        name,
+        url: url.to_string(),
+        entry_count: inserted,
+        last_synced_at: now,
+    };
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(app, "sources-updated", views);
+    }
+
+    Ok(external_source_to_view(&stored_ext))
+}
+
 #[tauri::command]
 pub async fn add_source_https(
     app: AppHandle,
@@ -155,22 +230,55 @@ pub async fn add_source_https(
         return Err("source URL must start with https:// or http://".to_string());
     }
 
-    let bundle = HttpsCatalogTransport::fetch_bundle(&trimmed)
-        .await
-        .map_err(|e| format!("failed to fetch HTTPS source: {e}"))?;
-
-    let sync = state.verify_and_ingest_bundle(bundle, None)?;
-    let stored = state
-        .store
-        .get_source(&sync.source_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "source was not persisted after verification".to_string())?;
-
-    if let Ok(views) = state.build_source_views() {
-        emit_if_window_exists(&app, "sources-updated", views);
+    if looks_like_external_json_url(&trimmed) {
+        match add_external_json_source(&app, &state, &trimmed).await {
+            Ok(view) => return Ok(view),
+            Err(ext_err) => match HttpsCatalogTransport::fetch_bundle(&trimmed).await {
+                Ok(bundle) => {
+                    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+                    let stored = state
+                        .store
+                        .get_source(&sync.source_id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            "source was not persisted after verification".to_string()
+                        })?;
+                    if let Ok(views) = state.build_source_views() {
+                        emit_if_window_exists(&app, "sources-updated", views);
+                    }
+                    return Ok(source_to_view(&stored, sync.entry_count));
+                }
+                Err(pd_err) => {
+                    return Err(format!(
+                        "failed to add source as external JSON ({ext_err}) or Peerdeck catalog ({pd_err})"
+                    ));
+                }
+            },
+        }
     }
 
-    Ok(source_to_view(&stored, sync.entry_count))
+    match HttpsCatalogTransport::fetch_bundle(&trimmed).await {
+        Ok(bundle) => {
+            let sync = state.verify_and_ingest_bundle(bundle, None)?;
+            let stored = state
+                .store
+                .get_source(&sync.source_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "source was not persisted after verification".to_string())?;
+
+            if let Ok(views) = state.build_source_views() {
+                emit_if_window_exists(&app, "sources-updated", views);
+            }
+
+            Ok(source_to_view(&stored, sync.entry_count))
+        }
+        Err(pd_err) => match add_external_json_source(&app, &state, &trimmed).await {
+            Ok(view) => Ok(view),
+            Err(ext_err) => Err(format!(
+                "failed to fetch HTTPS source ({pd_err}) or external JSON feed ({ext_err})"
+            )),
+        },
+    }
 }
 
 #[tauri::command]
@@ -218,10 +326,16 @@ pub async fn remove_source(
     state: State<'_, AppState>,
     source_id: String,
 ) -> Result<(), String> {
-    state
+    let removed = state
         .store
         .remove_source(&source_id)
         .map_err(|e| e.to_string())?;
+    if !removed {
+        state
+            .store
+            .remove_external_source(&source_id)
+            .map_err(|e| e.to_string())?;
+    }
     if let Ok(views) = state.build_source_views() {
         emit_if_window_exists(&app, "sources-updated", views);
     }
@@ -234,13 +348,22 @@ pub async fn sync_source(
     state: State<'_, AppState>,
     source_id: String,
 ) -> Result<SyncResult, String> {
-    let stored = state
+    let result = if let Some(stored) = state
         .store
         .get_source(&source_id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("source not found: {source_id}"))?;
+    {
+        state.sync_stored_source(&stored).await?
+    } else if let Some(ext) = state
+        .store
+        .get_external_source(&source_id)
+        .map_err(|e| e.to_string())?
+    {
+        state.sync_external_source_record(&ext).await?
+    } else {
+        return Err(format!("source not found: {source_id}"));
+    };
 
-    let result = state.sync_stored_source(&stored).await?;
     if let Ok(views) = state.build_source_views() {
         emit_if_window_exists(&app, "sources-updated", views);
     }
@@ -673,6 +796,8 @@ pub async fn install_game(
             peers: candidate_peers.len().max(1),
             connection_type: initial_conn,
             target_folder_id: target_folder_id.clone(),
+            external_download_key: None,
+            finalizing: false,
         };
         let view = tracked.to_view();
 
@@ -757,6 +882,8 @@ pub async fn install_game(
         peers: progress.peers,
         connection_type,
         target_folder_id,
+        external_download_key: None,
+        finalizing: false,
     };
     let view = tracked.to_view();
 
@@ -807,6 +934,7 @@ pub async fn uninstall_game(
                 flag.store(true, Ordering::SeqCst);
             }
             if !infohash.starts_with("iroh:")
+                && !infohash.starts_with("http:")
                 && let Some(ref engine) = maybe_engine
             {
                 let _ = engine.remove(&infohash, false).await;
@@ -903,64 +1031,8 @@ pub async fn launch_game(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("game is not installed: {game_id}"))?;
 
-    let manifest = state
-        .store
-        .get_manifest(
-            &installed.source_id,
-            &installed.game_id,
-            &installed.version,
-            &installed.platform,
-        )
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("manifest not found for installed game {game_id}"))?;
-
-    let revocations = state
-        .store
-        .get_revocations(&source_id)
-        .map_err(|e| e.to_string())?;
-
+    let is_external = source_id.starts_with("ext-");
     let install_path = Path::new(&installed.install_path).to_path_buf();
-    let verification = match verify_installed_files(&install_path, &manifest, revocations.as_ref())
-    {
-        Ok(res) => res,
-        Err(RunnerError::Revoked(reason)) => {
-            return Ok(LaunchResult {
-                game_id,
-                launched: false,
-                pid: None,
-                message: format!("Launch blocked because release is revoked: {reason}"),
-            });
-        }
-        Err(err) => {
-            return Ok(LaunchResult {
-                game_id,
-                launched: false,
-                pid: None,
-                message: format!("Launch verification failed: {err}"),
-            });
-        }
-    };
-
-    if let Some(reason) = verification.revocation_reason {
-        return Ok(LaunchResult {
-            game_id,
-            launched: false,
-            pid: None,
-            message: format!("Launch blocked because release is revoked: {reason}"),
-        });
-    }
-
-    if !verification.ok {
-        return Ok(LaunchResult {
-            game_id,
-            launched: false,
-            pid: None,
-            message: format!(
-                "Launch blocked due to modified or missing files: {}",
-                verification.failed_files.join(", ")
-            ),
-        });
-    }
 
     let props = state
         .store
@@ -974,6 +1046,180 @@ pub async fn launch_game(
             proton_version: p.proton_version,
         },
         None => LaunchOverrides::default(),
+    };
+
+    let (mut manifest, revocations, launched_was_installer) = if is_external {
+        let mut doc = match state
+            .store
+            .get_manifest(
+                &installed.source_id,
+                &installed.game_id,
+                &installed.version,
+                &installed.platform,
+            )
+            .map_err(|e| e.to_string())?
+        {
+            Some(existing) => existing,
+            None => ManifestDocument {
+                payload: ManifestPayload {
+                    schema_version: SCHEMA_VERSION,
+                    source_id: installed.source_id.clone(),
+                    game_id: installed.game_id.clone(),
+                    title: installed.title.clone(),
+                    version: installed.version.clone(),
+                    platform: installed.platform.clone(),
+                    release_date: installed.installed_at,
+                    metadata: GameMetadata {
+                        summary: String::new(),
+                        genres: Vec::new(),
+                        license: "External".to_string(),
+                        external_ids: ExternalIds::default(),
+                        cover_url: None,
+                        hero_url: None,
+                        logo_url: None,
+                    },
+                    distribution: DistributionInfo {
+                        protocol: "external".to_string(),
+                        infohash_v1: Some(installed.game_id.clone()),
+                        infohash_v2: None,
+                        torrent_url: None,
+                        magnet_uri: None,
+                        iroh_node_id: None,
+                        web_seeds: Vec::new(),
+                        total_size_bytes: installed.size_bytes,
+                        critical_files: Vec::new(),
+                        files_manifest: Vec::new(),
+                    },
+                    launch: LaunchConfig {
+                        executable: "game.exe".to_string(),
+                        args: Vec::new(),
+                        working_dir: ".".to_string(),
+                        env: BTreeMap::new(),
+                        prerequisites: Vec::new(),
+                        linux_compat: None,
+                        save_paths: Vec::new(),
+                    },
+                    mods: Vec::new(),
+                },
+                attestations: Vec::new(),
+            },
+        };
+
+        let custom_exec = overrides
+            .custom_executable
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut effective_exec = custom_exec
+            .clone()
+            .unwrap_or_else(|| doc.payload.launch.executable.clone());
+
+        let needs_rescan = custom_exec.is_none()
+            && resolve_safe_path(&install_path, &effective_exec)
+                .map(|p| !p.is_file())
+                .unwrap_or(true);
+
+        if needs_rescan {
+            let scan_dir = install_path.clone();
+            let scan_title = installed.title.clone();
+            if let Ok(detected) = tokio::task::spawn_blocking(move || {
+                detect_best_game_executable(&scan_dir, &scan_title)
+            })
+            .await
+                && let Some(found) = detected.relative_path
+            {
+                effective_exec = found.clone();
+                doc.payload.launch.executable = found.clone();
+                doc.payload.launch.working_dir = working_dir_for_executable(&found);
+                let _ = state.store.save_manifest(&doc);
+            }
+        }
+
+        match resolve_safe_path(&install_path, &effective_exec) {
+            Ok(path) if path.is_file() => {}
+            Ok(_) => {
+                return Ok(LaunchResult {
+                    game_id,
+                    launched: false,
+                    pid: None,
+                    message: format!("Executable is not a regular file: {effective_exec}"),
+                });
+            }
+            Err(err) => {
+                return Ok(LaunchResult {
+                    game_id,
+                    launched: false,
+                    pid: None,
+                    message: format!("Launch blocked: executable path validation failed ({err})"),
+                });
+            }
+        }
+
+        doc.payload.launch.executable = effective_exec.clone();
+        doc.payload.launch.working_dir = working_dir_for_executable(&effective_exec);
+        let was_installer = is_installer_executable(&effective_exec);
+        (doc, None, was_installer)
+    } else {
+        let doc = state
+            .store
+            .get_manifest(
+                &installed.source_id,
+                &installed.game_id,
+                &installed.version,
+                &installed.platform,
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("manifest not found for installed game {game_id}"))?;
+
+        let rev = state
+            .store
+            .get_revocations(&source_id)
+            .map_err(|e| e.to_string())?;
+
+        let verification = match verify_installed_files(&install_path, &doc, rev.as_ref()) {
+            Ok(res) => res,
+            Err(RunnerError::Revoked(reason)) => {
+                return Ok(LaunchResult {
+                    game_id,
+                    launched: false,
+                    pid: None,
+                    message: format!("Launch blocked because release is revoked: {reason}"),
+                });
+            }
+            Err(err) => {
+                return Ok(LaunchResult {
+                    game_id,
+                    launched: false,
+                    pid: None,
+                    message: format!("Launch verification failed: {err}"),
+                });
+            }
+        };
+
+        if let Some(reason) = verification.revocation_reason {
+            return Ok(LaunchResult {
+                game_id,
+                launched: false,
+                pid: None,
+                message: format!("Launch blocked because release is revoked: {reason}"),
+            });
+        }
+
+        if !verification.ok {
+            return Ok(LaunchResult {
+                game_id,
+                launched: false,
+                pid: None,
+                message: format!(
+                    "Launch blocked due to modified or missing files: {}",
+                    verification.failed_files.join(", ")
+                ),
+            });
+        }
+
+        (doc, rev, false)
     };
 
     let pause_during_play = state.settings.read().await.pause_downloads_while_playing;
@@ -1001,6 +1247,7 @@ pub async fn launch_game(
     let game_for_task = game_id.clone();
     let title_for_msg = installed.title.clone();
     let version_for_msg = installed.version.clone();
+    let title_for_rescan = installed.title.clone();
 
     tauri::async_runtime::spawn(async move {
         let outcome = launch_and_track_with_overrides(
@@ -1019,6 +1266,24 @@ pub async fn launch_game(
                         .add_playtime(&src_for_task, &game_for_task, elapsed_secs, Utc::now())
                 {
                     error!(error = %err, "failed to record playtime");
+                }
+                if is_external && launched_was_installer {
+                    let rescan_dir = install_path.clone();
+                    let rescan_title = title_for_rescan.clone();
+                    if let Ok(detected) = tokio::task::spawn_blocking(move || {
+                        detect_best_game_executable(&rescan_dir, &rescan_title)
+                    })
+                    .await
+                        && !detected.is_installer
+                        && let Some(new_exec) = detected.relative_path
+                        && resolve_safe_path(&install_path, &new_exec)
+                            .map(|p| p.is_file())
+                            .unwrap_or(false)
+                    {
+                        manifest.payload.launch.executable = new_exec.clone();
+                        manifest.payload.launch.working_dir = working_dir_for_executable(&new_exec);
+                        let _ = st.store.save_manifest(&manifest);
+                    }
                 }
                 if let Ok(views) = st.build_installed_views() {
                     emit_if_window_exists(&app_handle, "library-updated", views);
@@ -1153,7 +1418,7 @@ pub async fn pause_download(
             .ok_or_else(|| format!("download not found: {download_id}"))?
     };
 
-    if infohash.starts_with("iroh:") {
+    if infohash.starts_with("iroh:") || infohash.starts_with("http:") {
         let mut cancels = state.iroh_cancels.write().await;
         if let Some(flag) = cancels.remove(&download_id) {
             flag.store(true, Ordering::SeqCst);
@@ -1167,6 +1432,7 @@ pub async fn pause_download(
         let tracked = guard
             .get_mut(&download_id)
             .ok_or_else(|| format!("download not found: {download_id}"))?;
+        tracked.finalizing = false;
         tracked.record.state = "paused".to_string();
         tracked.download_speed_bps = 0;
         tracked.upload_speed_bps = 0;
@@ -1187,13 +1453,37 @@ pub async fn resume_download(
     state: State<'_, AppState>,
     download_id: String,
 ) -> Result<DownloadView, String> {
-    let record = {
+    let (record, ext_download_key) = {
         let guard = state.downloads.read().await;
         guard
             .get(&download_id)
-            .map(|d| d.record.clone())
+            .map(|d| (d.record.clone(), d.external_download_key.clone()))
             .ok_or_else(|| format!("download not found: {download_id}"))?
     };
+
+    if let Some(url) = record.infohash.strip_prefix("http:").map(str::to_string) {
+        let ext_meta = ext_download_key
+            .as_deref()
+            .and_then(|k| state.store.get_external_download_by_key(k).ok().flatten());
+        let (updated_record, view) = {
+            let mut guard = state.downloads.write().await;
+            let tracked = guard
+                .get_mut(&download_id)
+                .ok_or_else(|| format!("download not found: {download_id}"))?;
+            tracked.finalizing = false;
+            tracked.record.state = "downloading".to_string();
+            tracked.record.error_message = None;
+            tracked.peers = 1;
+            tracked.connection_type = Some("http_seed".to_string());
+            tracked.record.updated_at = Utc::now();
+            let _ = state.store.upsert_download(&tracked.record);
+            (tracked.record.clone(), tracked.to_view())
+        };
+        spawn_http_external_download(app.clone(), url, updated_record, ext_meta).await;
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(&app, "downloads-updated", all_views);
+        return Ok(view);
+    }
 
     if let Some(node_id) = record.infohash.strip_prefix("iroh:").map(str::to_string) {
         let manifest = state
@@ -1297,7 +1587,9 @@ pub async fn cancel_download(
 
     if let Some(tracked) = removed {
         let delete_files = tracked.record.state != "seeding" && tracked.record.state != "completed";
-        if tracked.record.infohash.starts_with("iroh:") {
+        if tracked.record.infohash.starts_with("iroh:")
+            || tracked.record.infohash.starts_with("http:")
+        {
             let mut cancels = state.iroh_cancels.write().await;
             if let Some(flag) = cancels.remove(&download_id) {
                 flag.store(true, Ordering::SeqCst);
@@ -1368,7 +1660,7 @@ async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) 
     let maybe_engine = state.engine.lock().await.clone();
     let mut paused_ids = Vec::new();
     for (dl_id, infohash) in active_ids {
-        if infohash.starts_with("iroh:") {
+        if infohash.starts_with("iroh:") || infohash.starts_with("http:") {
             let mut cancels = state.iroh_cancels.write().await;
             if let Some(flag) = cancels.remove(&dl_id) {
                 flag.store(true, Ordering::SeqCst);
@@ -1379,7 +1671,8 @@ async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) 
         {
             let mut guard = state.downloads.write().await;
             if let Some(tracked) = guard.get_mut(&dl_id) {
-                tracked.record.state = "paused".to_string();
+                tracked.finalizing = false;
+        tracked.record.state = "paused".to_string();
                 tracked.download_speed_bps = 0;
                 tracked.peers = 0;
                 tracked.record.updated_at = Utc::now();
@@ -1412,13 +1705,30 @@ async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
             guard
                 .get(&dl_id)
                 .filter(|d| d.record.state == "paused")
-                .map(|d| d.record.clone())
+                .map(|d| (d.record.clone(), d.external_download_key.clone()))
         };
-        let Some(record) = maybe_record else {
+        let Some((record, ext_key)) = maybe_record else {
             continue;
         };
 
-        if let Some(node_id) = record.infohash.strip_prefix("iroh:").map(str::to_string) {
+        if let Some(url) = record.infohash.strip_prefix("http:").map(str::to_string) {
+            let ext_meta = ext_key
+                .as_deref()
+                .and_then(|k| state.store.get_external_download_by_key(k).ok().flatten());
+            let updated_rec = {
+                let mut guard = state.downloads.write().await;
+                if let Some(tracked) = guard.get_mut(&dl_id) {
+                    tracked.record.state = "downloading".to_string();
+                    tracked.peers = 1;
+                    tracked.record.updated_at = Utc::now();
+                    let _ = state.store.upsert_download(&tracked.record);
+                    tracked.record.clone()
+                } else {
+                    continue;
+                }
+            };
+            spawn_http_external_download(app.clone(), url, updated_rec, ext_meta).await;
+        } else if let Some(node_id) = record.infohash.strip_prefix("iroh:").map(str::to_string) {
             let Ok(Some(manifest)) = state.store.get_manifest(
                 &record.source_id,
                 &record.game_id,
@@ -1856,7 +2166,8 @@ async fn spawn_iroh_download(
                 {
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
-                        tracked.record.state = "paused".to_string();
+                        tracked.finalizing = false;
+        tracked.record.state = "paused".to_string();
                         tracked.download_speed_bps = 0;
                         tracked.peers = 0;
                         tracked.record.updated_at = Utc::now();
@@ -2007,4 +2318,841 @@ async fn start_manifest_download(
     }
 
     Err("manifest has no supported torrent_url, magnet_uri, or infohash_v1".to_string())
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let val = bytes as f64;
+    if val >= GB {
+        format!("{:.2} GB", val / GB)
+    } else if val >= MB {
+        format!("{:.1} MB", val / MB)
+    } else if val >= KB {
+        format!("{:.0} KB", val / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn sanitize_external_game_id(normalized_title: &str, download_key: &str) -> Result<String, String> {
+    let mut slug = String::with_capacity(64);
+    for ch in normalized_title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let suffix = &sha256_bytes(download_key.as_bytes())[..8];
+    let candidate = if trimmed.is_empty() {
+        format!("ext-game-{suffix}")
+    } else {
+        format!("{trimmed}-{suffix}")
+    };
+    validate_safe_id_segment(&candidate)?;
+    Ok(candidate)
+}
+
+fn sort_store_game_groups(list: &mut [StoreGameGroupView], sort_key: &str) {
+    match sort_key {
+        "title" => list.sort_by_key(|a| a.title.to_lowercase()),
+        "size" => list.sort_by(|a, b| {
+            b.best_size_bytes
+                .cmp(&a.best_size_bytes)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
+        "sources" | "options" => list.sort_by(|a, b| {
+            b.option_count
+                .cmp(&a.option_count)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
+        _ => list.sort_by(|a, b| {
+            b.latest_upload_date
+                .cmp(&a.latest_upload_date)
+                .then_with(|| {
+                    let a_verified = a.best_trust_status == "verified";
+                    let b_verified = b.best_trust_status == "verified";
+                    b_verified.cmp(&a_verified)
+                })
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        }),
+    }
+}
+
+fn build_peerdeck_store_groups(
+    state: &AppState,
+    query: &str,
+    source_id: Option<&str>,
+    genre: Option<&str>,
+    sort_key: &str,
+    installed_keys: &HashSet<(String, String)>,
+    installed_norm_titles: &HashSet<String>,
+) -> Result<Vec<StoreGameGroupView>, String> {
+    let entries = state
+        .store
+        .search_catalog(query, source_id, genre)
+        .map_err(|e| e.to_string())?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let sources = state.store.list_sources().map_err(|e| e.to_string())?;
+    let source_map: HashMap<String, _> = sources
+        .into_iter()
+        .map(|s| (s.source_id.clone(), s))
+        .collect();
+
+    let mut rev_cache = HashMap::new();
+    let mut grouped: HashMap<String, StoreGameGroupView> = HashMap::new();
+
+    for stored_entry in entries {
+        let Some(stored_source) = source_map.get(&stored_entry.source_id) else {
+            continue;
+        };
+        if !rev_cache.contains_key(&stored_entry.source_id) {
+            let rev = state
+                .store
+                .get_revocations(&stored_entry.source_id)
+                .map_err(|e| e.to_string())?;
+            rev_cache.insert(stored_entry.source_id.clone(), rev);
+        }
+        let revocations = rev_cache
+            .get(&stored_entry.source_id)
+            .and_then(|opt| opt.as_ref());
+        let manifest = state
+            .store
+            .get_manifest(
+                &stored_entry.source_id,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            )
+            .map_err(|e| e.to_string())?;
+        let view = catalog_entry_to_view(
+            state,
+            &stored_source.document,
+            &stored_entry.entry,
+            manifest.as_ref(),
+            revocations,
+            installed_keys,
+        );
+        let norm = normalize_game_title(&view.title);
+        if norm.is_empty() {
+            continue;
+        }
+        let trust_str = trust_status_to_string(view.trust_status.clone());
+        let upload_date = manifest
+            .as_ref()
+            .map(|m| m.payload.release_date.to_rfc3339());
+        let steam_app_id = manifest
+            .as_ref()
+            .and_then(|m| m.payload.metadata.external_ids.steam);
+        let is_installed = view.installed || installed_norm_titles.contains(&norm);
+
+        match grouped.get_mut(&norm) {
+            Some(existing) => {
+                existing.option_count += 1;
+                existing.installed = existing.installed || is_installed;
+                if existing.cover_url.is_none() && view.cover_url.is_some() {
+                    existing.cover_url = view.cover_url;
+                }
+                if existing.hero_url.is_none() && view.hero_url.is_some() {
+                    existing.hero_url = view.hero_url;
+                }
+                if upload_date > existing.latest_upload_date {
+                    existing.latest_upload_date = upload_date;
+                }
+                if existing.best_trust_status != "verified" && trust_str == "verified" {
+                    existing.best_trust_status = trust_str;
+                    existing.primary_source_id = view.source_id;
+                    existing.primary_game_id = Some(view.game_id);
+                    existing.primary_source_name = view.source_name;
+                    existing.best_size_bytes = view.total_size_bytes;
+                }
+            }
+            None => {
+                let summary = if view.summary.trim().is_empty() {
+                    None
+                } else {
+                    Some(view.summary)
+                };
+                grouped.insert(
+                    norm.clone(),
+                    StoreGameGroupView {
+                        normalized_title: norm,
+                        title: view.title,
+                        cover_url: view.cover_url,
+                        hero_url: view.hero_url,
+                        summary,
+                        genres: view.genres,
+                        steam_app_id,
+                        installed: is_installed,
+                        best_trust_status: trust_str,
+                        option_count: 1,
+                        best_size_bytes: view.total_size_bytes,
+                        latest_upload_date: upload_date,
+                        primary_source_id: view.source_id,
+                        primary_game_id: Some(view.game_id),
+                        primary_download_key: None,
+                        primary_source_name: view.source_name,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut list: Vec<StoreGameGroupView> = grouped.into_values().collect();
+    sort_store_game_groups(&mut list, sort_key);
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn search_store_catalog(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    source_id: Option<String>,
+    genre: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<StoreSearchPageView, String> {
+    let q = query.as_deref().unwrap_or("").trim();
+    let src_filter = source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let genre_filter = genre.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let sort_key = sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recent");
+    let page_limit = limit.unwrap_or(48).clamp(1, 200);
+    let page_offset = offset.unwrap_or(0);
+
+    let installed = state
+        .store
+        .list_installed_games()
+        .map_err(|e| e.to_string())?;
+    let installed_keys: HashSet<(String, String)> = installed
+        .iter()
+        .map(|g| (g.source_id.clone(), g.game_id.clone()))
+        .collect();
+    let installed_norm_titles: HashSet<String> = installed
+        .iter()
+        .map(|g| normalize_game_title(&g.title))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if let Some(sid) = src_filter {
+        if sid.starts_with("ext-") {
+            let page = state
+                .store
+                .search_external_grouped(
+                    q,
+                    Some(sid),
+                    genre_filter,
+                    sort_key,
+                    page_limit,
+                    page_offset,
+                )
+                .map_err(|e| e.to_string())?;
+            let items = page
+                .items
+                .into_iter()
+                .map(|g| external_group_to_view(g, &installed_norm_titles))
+                .collect();
+            return Ok(StoreSearchPageView {
+                total_count: page.total_count,
+                items,
+            });
+        }
+
+        let peerdeck_groups = build_peerdeck_store_groups(
+            &state,
+            q,
+            Some(sid),
+            genre_filter,
+            sort_key,
+            &installed_keys,
+            &installed_norm_titles,
+        )?;
+        let total_count = peerdeck_groups.len();
+        let items = peerdeck_groups
+            .into_iter()
+            .skip(page_offset)
+            .take(page_limit)
+            .collect();
+        return Ok(StoreSearchPageView { total_count, items });
+    }
+
+    let mut peerdeck_groups = build_peerdeck_store_groups(
+        &state,
+        q,
+        None,
+        genre_filter,
+        sort_key,
+        &installed_keys,
+        &installed_norm_titles,
+    )?;
+
+    if peerdeck_groups.is_empty() {
+        let page = state
+            .store
+            .search_external_grouped(q, None, genre_filter, sort_key, page_limit, page_offset)
+            .map_err(|e| e.to_string())?;
+        let items = page
+            .items
+            .into_iter()
+            .map(|g| external_group_to_view(g, &installed_norm_titles))
+            .collect();
+        return Ok(StoreSearchPageView {
+            total_count: page.total_count,
+            items,
+        });
+    }
+
+    let mut peerdeck_titles = HashSet::with_capacity(peerdeck_groups.len());
+    let mut overlap_count = 0usize;
+    for group in &mut peerdeck_groups {
+        peerdeck_titles.insert(group.normalized_title.clone());
+        if let Ok(ext_opts) = state
+            .store
+            .list_external_options_for_title(&group.normalized_title)
+        {
+            let matching_opts: Vec<_> = ext_opts
+                .into_iter()
+                .filter(|opt| match genre_filter {
+                    Some(target_genre) => opt
+                        .genres
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(target_genre)),
+                    None => true,
+                })
+                .collect();
+            if !matching_opts.is_empty() {
+                overlap_count += 1;
+                group.option_count += matching_opts.len();
+                if group.primary_download_key.is_none() {
+                    group.primary_download_key = Some(matching_opts[0].download_key.clone());
+                }
+            }
+        }
+    }
+    sort_store_game_groups(&mut peerdeck_groups, sort_key);
+
+    let pd_len = peerdeck_groups.len();
+    let mut items = Vec::with_capacity(page_limit);
+    if page_offset < pd_len {
+        let take_pd = page_limit.min(pd_len - page_offset);
+        items.extend(
+            peerdeck_groups
+                .into_iter()
+                .skip(page_offset)
+                .take(take_pd),
+        );
+    }
+
+    let remaining = page_limit.saturating_sub(items.len());
+    let ext_skip_target = page_offset.saturating_sub(pd_len);
+
+    let ext_total = if remaining == 0 {
+        state
+            .store
+            .search_external_grouped(q, None, genre_filter, sort_key, 1, 0)
+            .map_err(|e| e.to_string())?
+            .total_count
+    } else if overlap_count == 0 {
+        let ext_page = state
+            .store
+            .search_external_grouped(q, None, genre_filter, sort_key, remaining, ext_skip_target)
+            .map_err(|e| e.to_string())?;
+        for ext_group in ext_page.items {
+            items.push(external_group_to_view(ext_group, &installed_norm_titles));
+        }
+        ext_page.total_count
+    } else {
+        let mut raw_cursor = 0usize;
+        let mut non_overlap_skipped = 0usize;
+        let chunk_size = 200usize;
+        loop {
+            let ext_page = state
+                .store
+                .search_external_grouped(q, None, genre_filter, sort_key, chunk_size, raw_cursor)
+                .map_err(|e| e.to_string())?;
+            let known_total = ext_page.total_count;
+            let fetched_len = ext_page.items.len();
+            if fetched_len == 0 {
+                break known_total;
+            }
+            for ext_group in ext_page.items {
+                if peerdeck_titles.contains(&ext_group.normalized_title) {
+                    continue;
+                }
+                if non_overlap_skipped < ext_skip_target {
+                    non_overlap_skipped += 1;
+                    continue;
+                }
+                items.push(external_group_to_view(ext_group, &installed_norm_titles));
+                if items.len() >= page_limit {
+                    break;
+                }
+            }
+            raw_cursor = raw_cursor.saturating_add(fetched_len);
+            if items.len() >= page_limit || raw_cursor >= known_total {
+                break known_total;
+            }
+        }
+    };
+
+    let effective_overlap = overlap_count.min(ext_total);
+    let total_count = pd_len.saturating_add(ext_total.saturating_sub(effective_overlap));
+    Ok(StoreSearchPageView { total_count, items })
+}
+
+fn external_group_to_view(
+    group: opendepot_store::StoreGroupSummary,
+    installed_norm_titles: &HashSet<String>,
+) -> StoreGameGroupView {
+    let installed = installed_norm_titles.contains(&group.normalized_title);
+    StoreGameGroupView {
+        normalized_title: group.normalized_title,
+        title: group.title,
+        cover_url: group.cover_url,
+        hero_url: group.hero_url,
+        summary: group.summary,
+        genres: group.genres,
+        steam_app_id: group.steam_app_id,
+        installed,
+        best_trust_status: "external".to_string(),
+        option_count: group.option_count,
+        best_size_bytes: group.best_size_bytes,
+        latest_upload_date: group.latest_upload_date,
+        primary_source_id: group.primary_source_id,
+        primary_game_id: None,
+        primary_download_key: Some(group.primary_download_key),
+        primary_source_name: group.primary_source_name,
+    }
+}
+
+#[tauri::command]
+pub async fn get_store_game_options(
+    state: State<'_, AppState>,
+    normalized_title: String,
+) -> Result<Vec<DownloadOptionView>, String> {
+    let target_norm = normalize_game_title(&normalized_title);
+    if target_norm.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut options = Vec::new();
+
+    let sources = state.store.list_sources().map_err(|e| e.to_string())?;
+    let source_map: HashMap<String, _> = sources
+        .into_iter()
+        .map(|s| (s.source_id.clone(), s))
+        .collect();
+    let installed = state
+        .store
+        .list_installed_games()
+        .map_err(|e| e.to_string())?;
+    let installed_keys: HashSet<(String, String)> = installed
+        .into_iter()
+        .map(|g| (g.source_id, g.game_id))
+        .collect();
+
+    let catalog_entries = state
+        .store
+        .search_catalog("", None, None)
+        .map_err(|e| e.to_string())?;
+    let mut rev_cache = HashMap::new();
+
+    for stored_entry in catalog_entries {
+        if normalize_game_title(&stored_entry.entry.title) != target_norm {
+            continue;
+        }
+        let Some(stored_source) = source_map.get(&stored_entry.source_id) else {
+            continue;
+        };
+        if !rev_cache.contains_key(&stored_entry.source_id) {
+            let rev = state
+                .store
+                .get_revocations(&stored_entry.source_id)
+                .map_err(|e| e.to_string())?;
+            rev_cache.insert(stored_entry.source_id.clone(), rev);
+        }
+        let revocations = rev_cache
+            .get(&stored_entry.source_id)
+            .and_then(|opt| opt.as_ref());
+        let manifest = state
+            .store
+            .get_manifest(
+                &stored_entry.source_id,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            )
+            .map_err(|e| e.to_string())?;
+        let view = catalog_entry_to_view(
+            &state,
+            &stored_source.document,
+            &stored_entry.entry,
+            manifest.as_ref(),
+            revocations,
+            &installed_keys,
+        );
+        options.push(DownloadOptionView {
+            option_id: format!("pd:{}:{}:{}", view.source_id, view.game_id, view.version),
+            source_id: view.source_id,
+            source_name: view.source_name,
+            game_id: Some(view.game_id),
+            download_key: None,
+            uri_index: 0,
+            raw_title: format!("{} ({})", view.title, view.version),
+            trust_status: trust_status_to_string(view.trust_status),
+            protocol: "peerdeck_swarm".to_string(),
+            uri: None,
+            file_size_text: format_human_bytes(view.total_size_bytes),
+            file_size_bytes: view.total_size_bytes,
+            upload_date: manifest
+                .as_ref()
+                .map(|m| m.payload.release_date.to_rfc3339()),
+        });
+    }
+
+    let ext_records = state
+        .store
+        .list_external_options_for_title(&target_norm)
+        .map_err(|e| e.to_string())?;
+    for ext in ext_records {
+        for (idx, uri) in ext.uris.iter().enumerate() {
+            let protocol = if uri.starts_with("magnet:?") {
+                "magnet"
+            } else if uri.starts_with("https://") || uri.starts_with("http://") {
+                "http"
+            } else {
+                continue;
+            };
+            options.push(DownloadOptionView {
+                option_id: format!("ext:{}:{idx}", ext.download_key),
+                source_id: ext.source_id.clone(),
+                source_name: ext.source_name.clone(),
+                game_id: None,
+                download_key: Some(ext.download_key.clone()),
+                uri_index: idx,
+                raw_title: ext.raw_title.clone(),
+                trust_status: "external".to_string(),
+                protocol: protocol.to_string(),
+                uri: Some(uri.clone()),
+                file_size_text: if ext.file_size_text.is_empty() && ext.file_size_bytes > 0 {
+                    format_human_bytes(ext.file_size_bytes)
+                } else {
+                    ext.file_size_text.clone()
+                },
+                file_size_bytes: ext.file_size_bytes,
+                upload_date: ext.upload_date.clone(),
+            });
+        }
+    }
+
+    Ok(options)
+}
+
+#[tauri::command]
+pub async fn hydrate_store_metadata(
+    state: State<'_, AppState>,
+    titles: Vec<String>,
+) -> Result<Vec<HydratedMetadataView>, String> {
+    let sgdb_key = state.settings.read().await.steamgriddb_api_key.clone();
+    Ok(hydrate_batch_metadata(&state.store, &titles, sgdb_key.as_deref()).await)
+}
+
+#[tauri::command]
+pub async fn install_external_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_key: String,
+    uri_index: Option<usize>,
+    target_folder_id: Option<String>,
+) -> Result<DownloadView, String> {
+    let ext = state
+        .store
+        .get_external_download_by_key(&download_key)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("external release not found: {download_key}"))?;
+
+    if ext.uris.is_empty() {
+        return Err("external release has no download URIs".to_string());
+    }
+    let idx = uri_index.unwrap_or(0);
+    let uri = ext
+        .uris
+        .get(idx)
+        .or_else(|| ext.uris.first())
+        .cloned()
+        .ok_or_else(|| "external release has no selectable URI".to_string())?;
+
+    let game_id = sanitize_external_game_id(&ext.normalized_title, &ext.download_key)?;
+
+    let existing_download = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .find(|d| {
+                d.record.source_id == ext.source_id
+                    && d.record.game_id == game_id
+                    && d.record.state != "error"
+                    && d.record.state != "completed"
+            })
+            .map(|d| d.to_view())
+    };
+    if let Some(existing) = existing_download {
+        return Ok(existing);
+    }
+
+    let default_install_dir = {
+        let cfg = state.settings.read().await;
+        cfg.install_dir.clone()
+    };
+    let install_root = resolve_target_install_root(
+        &state,
+        &default_install_dir,
+        target_folder_id.as_deref(),
+    );
+    let install_dir = install_root.join(&game_id);
+    tokio::fs::create_dir_all(&install_dir)
+        .await
+        .map_err(|e| format!("failed to create install directory: {e}"))?;
+
+    let download_id = format!("dl-ext-{}-{}", game_id, Utc::now().timestamp_millis());
+    let platform = current_os_name().to_string();
+
+    if uri.starts_with("magnet:?") {
+        let engine = state.ensure_engine().await?;
+        let progress = engine
+            .add_magnet(&uri, install_dir.clone(), Vec::new())
+            .await
+            .map_err(|e| format!("failed to start external magnet download: {e}"))?;
+
+        let total_bytes = if progress.total_bytes > 0 {
+            progress.total_bytes
+        } else {
+            ext.file_size_bytes
+        };
+
+        let record = DownloadRecord {
+            download_id: download_id.clone(),
+            source_id: ext.source_id.clone(),
+            game_id,
+            title: ext.clean_title.clone(),
+            version: "external".to_string(),
+            platform,
+            infohash: progress.infohash,
+            state: "downloading".to_string(),
+            progress_percent: progress.progress_percent,
+            downloaded_bytes: progress.downloaded_bytes,
+            total_bytes,
+            install_path: install_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+
+        let tracked = TrackedDownload {
+            record,
+            download_speed_bps: progress.download_speed_bps,
+            upload_speed_bps: progress.upload_speed_bps,
+            peers: progress.peers,
+            connection_type: Some("internet_direct".to_string()),
+            target_folder_id,
+            external_download_key: Some(ext.download_key),
+            finalizing: false,
+        };
+        let view = tracked.to_view();
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(download_id, tracked);
+        }
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(&app, "downloads-updated", all_views);
+        return Ok(view);
+    }
+
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        validate_artwork_url(&uri)?;
+
+        let record = DownloadRecord {
+            download_id: download_id.clone(),
+            source_id: ext.source_id.clone(),
+            game_id,
+            title: ext.clean_title.clone(),
+            version: "external".to_string(),
+            platform,
+            infohash: format!("http:{uri}"),
+            state: "downloading".to_string(),
+            progress_percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: ext.file_size_bytes,
+            install_path: install_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+
+        let tracked = TrackedDownload {
+            record: record.clone(),
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            peers: 1,
+            connection_type: Some("http_seed".to_string()),
+            target_folder_id,
+            external_download_key: Some(ext.download_key.clone()),
+            finalizing: false,
+        };
+        let view = tracked.to_view();
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(download_id, tracked);
+        }
+
+        spawn_http_external_download(app.clone(), uri, record, Some(ext)).await;
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(&app, "downloads-updated", all_views);
+        return Ok(view);
+    }
+
+    Err("unsupported download URI scheme: expected magnet:? or https:// or http://".to_string())
+}
+
+#[tauri::command]
+pub async fn rescan_installed_game_executable(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<String, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let install_path = PathBuf::from(&installed.install_path);
+    let scan_dir = install_path.clone();
+    let title_hint = installed.title.clone();
+
+    let detected = tokio::task::spawn_blocking(move || {
+        detect_best_game_executable(&scan_dir, &title_hint)
+    })
+    .await
+    .map_err(|e| format!("executable scan task failed: {e}"))?;
+
+    let rel_exec = detected
+        .relative_path
+        .ok_or_else(|| "no game executable found in install folder".to_string())?;
+
+    let resolved = resolve_safe_path(&install_path, &rel_exec)
+        .map_err(|e| format!("detected executable failed path safety check: {e}"))?;
+    if !resolved.is_file() {
+        return Err(format!("detected executable is not a regular file: {rel_exec}"));
+    }
+
+    let mut manifest = match state
+        .store
+        .get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        )
+        .map_err(|e| e.to_string())?
+    {
+        Some(existing) => existing,
+        None => ManifestDocument {
+            payload: ManifestPayload {
+                schema_version: SCHEMA_VERSION,
+                source_id: installed.source_id.clone(),
+                game_id: installed.game_id.clone(),
+                title: installed.title.clone(),
+                version: installed.version.clone(),
+                platform: installed.platform.clone(),
+                release_date: installed.installed_at,
+                metadata: GameMetadata {
+                    summary: String::new(),
+                    genres: Vec::new(),
+                    license: "External".to_string(),
+                    external_ids: ExternalIds::default(),
+                    cover_url: None,
+                    hero_url: None,
+                    logo_url: None,
+                },
+                distribution: DistributionInfo {
+                    protocol: "external".to_string(),
+                    infohash_v1: Some(installed.game_id.clone()),
+                    infohash_v2: None,
+                    torrent_url: None,
+                    magnet_uri: None,
+                    iroh_node_id: None,
+                    web_seeds: Vec::new(),
+                    total_size_bytes: installed.size_bytes,
+                    critical_files: Vec::new(),
+                    files_manifest: Vec::new(),
+                },
+                launch: LaunchConfig {
+                    executable: rel_exec.clone(),
+                    args: Vec::new(),
+                    working_dir: working_dir_for_executable(&rel_exec),
+                    env: BTreeMap::new(),
+                    prerequisites: Vec::new(),
+                    linux_compat: None,
+                    save_paths: Vec::new(),
+                },
+                mods: Vec::new(),
+            },
+            attestations: Vec::new(),
+        },
+    };
+
+    manifest.payload.launch.executable = rel_exec.clone();
+    manifest.payload.launch.working_dir = working_dir_for_executable(&rel_exec);
+
+    state
+        .store
+        .save_manifest(&manifest)
+        .map_err(|e| e.to_string())?;
+
+    if let Some(mut props) = state
+        .store
+        .get_game_properties(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        && props.custom_executable.is_some()
+    {
+        props.custom_executable = None;
+        state
+            .store
+            .upsert_game_properties(&props)
+            .map_err(|e| e.to_string())?;
+    }
+
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+
+    Ok(rel_exec)
 }

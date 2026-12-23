@@ -1,6 +1,10 @@
 use opendepot_spec::TrustStatus;
 use serde::{Deserialize, Serialize};
 
+fn default_peerdeck_kind() -> String {
+    "peerdeck".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceView {
     pub source_id: String,
@@ -16,6 +20,8 @@ pub struct SourceView {
     pub last_synced_at: Option<String>,
     pub transport_used: String,
     pub entry_count: usize,
+    #[serde(default = "default_peerdeck_kind")]
+    pub source_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +79,7 @@ pub struct InstalledGameView {
     pub size_bytes: u64,
     pub playtime_seconds: u64,
     pub last_played_at: Option<String>,
-    pub trust_status: TrustStatus,
+    pub trust_status: String,
     pub revocation_reason: Option<String>,
     pub cover_url: Option<String>,
     pub hero_url: Option<String>,
@@ -416,4 +422,58 @@ pub struct SocialStateView {
     pub friend_code: String,
     pub friends: Vec<FriendView>,
     pub circle: Option<PeerdeckCircleView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreGameGroupView {
+    pub normalized_title: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub summary: Option<String>,
+    pub genres: Vec<String>,
+    pub steam_app_id: Option<u64>,
+    pub installed: bool,
+    pub best_trust_status: String,
+    pub option_count: usize,
+    pub best_size_bytes: u64,
+    pub latest_upload_date: Option<String>,
+    pub primary_source_id: String,
+    pub primary_game_id: Option<String>,
+    pub primary_download_key: Option<String>,
+    pub primary_source_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreSearchPageView {
+    pub total_count: usize,
+    pub items: Vec<StoreGameGroupView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadOptionView {
+    pub option_id: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub game_id: Option<String>,
+    pub download_key: Option<String>,
+    pub uri_index: usize,
+    pub raw_title: String,
+    pub trust_status: String,
+    pub protocol: String,
+    pub uri: Option<String>,
+    pub file_size_text: String,
+    pub file_size_bytes: u64,
+    pub upload_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HydratedMetadataView {
+    pub normalized_title: String,
+    pub steam_app_id: Option<u64>,
+    pub resolved_title: String,
+    pub cover_url: Option<String>,
+    pub hero_url: Option<String>,
+    pub summary: Option<String>,
+    pub genres: Vec<String>,
 }

@@ -447,6 +447,8 @@ pub async fn add_local_game(
                 peers: progress.peers,
                 connection_type: Some("lan_direct".to_string()),
                 target_folder_id: None,
+                external_download_key: None,
+                finalizing: false,
             },
         );
     }
