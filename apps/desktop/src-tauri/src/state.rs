@@ -1130,6 +1130,17 @@ impl AppState {
         &self,
         ext: &ExternalSourceRecord,
     ) -> Result<SyncResult, String> {
+        if ext.url.starts_with("local://") {
+            return Ok(SyncResult {
+                source_id: ext.source_id.clone(),
+                source_name: ext.name.clone(),
+                seq: 1,
+                transport_used: "Local JSON".to_string(),
+                entry_count: ext.entry_count,
+                updated: false,
+                message: format!("Local JSON catalog ({} entries)", ext.entry_count),
+            });
+        }
         let (_, name, records) = crate::external_sources::fetch_hydra_source_json(&ext.url).await?;
         let source_id = ext.source_id.clone();
         let store_clone = Arc::clone(&self.store);
@@ -2201,14 +2212,6 @@ fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettin
     }
     Ok(AppSettings {
         install_dir: default_install_dir,
-        seed_after_download: true,
-        upload_limit_kbps: 4096,
-        download_limit_kbps: 0,
-        pause_downloads_while_playing: true,
-        steamgriddb_api_key: None,
-        autostart_minimized: false,
-        unload_webview_on_close: true,
-        prefer_dht_fallback: true,
-        auto_capture_souvenirs: true,
+        ..AppSettings::default()
     })
 }

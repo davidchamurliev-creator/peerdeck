@@ -5,6 +5,7 @@ mod error;
 mod iroh_transport;
 mod sync;
 mod torrent;
+mod tracker_scrape;
 mod types;
 
 pub use catalog::{compress_catalog, decompress_catalog};
@@ -17,5 +18,8 @@ pub use iroh_transport::{
     decode_catalog_bundle_zstd, encode_catalog_bundle_dir_zstd,
 };
 pub use sync::{HttpsCatalogTransport, HybridCatalogSync};
-pub use torrent::create_torrent_from_path;
-pub use types::{CreatedTorrent, DownloadProgress, FetchedSourceBundle};
+pub use torrent::{classify_repack_file, create_torrent_from_path, select_smart_repack_indices};
+pub use tracker_scrape::{
+    MagnetHealth, parse_magnet_infohash_and_trackers, scrape_magnet_health,
+};
+pub use types::{CreatedTorrent, DownloadProgress, FetchedSourceBundle, TorrentFileEntry};

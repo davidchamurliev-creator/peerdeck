@@ -346,12 +346,12 @@ export function AllGamesView({
             <span>Games</span>
           </button>
           <h1 className="ps-section-title">Game Library</h1>
-        </div>
-
-        <div className="ps-store-header-right">
           <span className="ps-store-meta-count">
             {filtered.length} {filtered.length === 1 ? "game" : "games"}
           </span>
+        </div>
+
+        <div className="ps-store-header-right">
           <input
             className="ps-inline-input ps-store-search-input"
             value={query}

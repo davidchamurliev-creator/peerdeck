@@ -31,3 +31,13 @@ pub struct FetchedSourceBundle {
     pub manifests: Vec<(String, ManifestDocument)>,
     pub transport_used: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TorrentFileEntry {
+    pub index: usize,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_optional_repack: bool,
+    pub detected_language: Option<String>,
+    pub recommended_selected: bool,
+}

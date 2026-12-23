@@ -161,7 +161,7 @@ export function HostView({
               </span>
               <button
                 type="button"
-                className="ps-btn ps-btn-ghost ps-btn-sm"
+                className="ps-btn ps-btn-sm"
                 onClick={() => copyText("lan", shareInfo.share_url)}
               >
                 {copiedKey === "lan" ? <Check size={13} /> : <Copy size={13} />}

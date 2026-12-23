@@ -7,11 +7,11 @@ use std::time::Duration;
 use chrono::Utc;
 use opendepot_p2p::{
     ContentEngine, HttpsCatalogTransport, HybridCatalogSync, IrohDownloadProgress, IrohNode,
-    P2pError,
+    P2pError, TorrentFileEntry, scrape_magnet_health, select_smart_repack_indices,
 };
 use opendepot_runner::{
-    LaunchOverrides, RunnerError, launch_and_track_with_overrides, resolve_safe_path,
-    uninstall_game_dir, verify_installed_files,
+    CompatRunnerInfo, LaunchOverrides, RunnerError, detect_installed_compat_runners,
+    launch_and_track_with_overrides, resolve_safe_path, uninstall_game_dir, verify_installed_files,
 };
 use opendepot_saves::{
     DEFAULT_MAX_BACKUPS, TrophyUnlockedEvent, create_save_snapshot, store_rolling_backup,
@@ -29,13 +29,16 @@ use opendepot_store::{
 use opendepot_trust::{evaluate_manifest, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::autostart;
 use crate::commands_social_saves::resolve_save_dir_for_game;
 use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
 use crate::external_sources::{
-    fetch_hydra_source_json, hydrate_batch_metadata, hydrate_rich_game_details,
+    MAX_LOCAL_JSON_BYTES, fetch_hydra_source_json, hydrate_batch_metadata,
+    hydrate_rich_game_details, parse_hydra_source_json_bytes,
 };
 use crate::installer::{
     compute_working_dir_for_executable, detect_best_game_executable, is_installer_executable,
@@ -44,10 +47,11 @@ use crate::installer::{
 use crate::local_host::probe_lan_peers;
 use crate::metadata::validate_artwork_url;
 use crate::models::{
-    AppSettings, AttestationView, BackupImportSummaryView, CatalogEntryView, DaemonStatus,
-    DailyPlaytimePointView, DownloadOptionView, DownloadView, GameDetailView, GameSwarmStatusView,
-    HydratedMetadataView, InstalledGameView, LaunchResult, PlaySessionView, PlaytimeAnalyticsView,
-    SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult, VerifyResult,
+    AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
+    CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DownloadOptionView, DownloadView,
+    GameDetailView, GameSwarmStatusView, HydratedMetadataView, InstalledGameView, LaunchResult,
+    MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceView, StoreGameGroupView,
+    StoreSearchPageView, SyncResult, VerifyResult,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -63,6 +67,9 @@ use crate::trophies_sync::{
 const MAX_BACKUP_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BACKUP_SOURCES: usize = 100;
 const SOUVENIR_COOLDOWN_SECS: i64 = 10;
+const MAX_PROBE_MAGNET_URIS: usize = 8;
+const MAX_PROBE_MAGNET_CONCURRENCY: usize = 4;
+const MAX_BULK_SOURCE_IMPORT_URLS: usize = 25;
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -189,8 +196,7 @@ fn looks_like_external_json_url(raw: &str) -> bool {
         && path_lower != "source.json"
 }
 
-async fn add_external_json_source(
-    app: &AppHandle,
+async fn add_external_json_source_quiet(
     state: &AppState,
     url: &str,
 ) -> Result<SourceView, String> {
@@ -227,11 +233,19 @@ async fn add_external_json_source(
         last_synced_at: now,
     };
 
+    Ok(external_source_to_view(&stored_ext))
+}
+
+async fn add_external_json_source(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+) -> Result<SourceView, String> {
+    let view = add_external_json_source_quiet(state, url).await?;
     if let Ok(views) = state.build_source_views() {
         emit_if_window_exists(app, "sources-updated", views);
     }
-
-    Ok(external_source_to_view(&stored_ext))
+    Ok(view)
 }
 
 #[tauri::command]
@@ -3368,12 +3382,260 @@ async fn maybe_spawn_souvenir_capture(
 }
 
 #[tauri::command]
+pub async fn probe_magnet_health(uris: Vec<String>) -> Result<Vec<MagnetHealthView>, String> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for raw in uris {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with("magnet:?") {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            targets.push(trimmed.to_string());
+            if targets.len() >= MAX_PROBE_MAGNET_URIS {
+                break;
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let semaphore = Arc::new(Semaphore::new(MAX_PROBE_MAGNET_CONCURRENCY));
+    let mut join_set = JoinSet::new();
+    for uri in targets {
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let health = scrape_magnet_health(&uri).await?;
+            Some(MagnetHealthView {
+                uri,
+                infohash: health.infohash,
+                seeders: health.seeders,
+                leechers: health.leechers,
+                completed: health.completed,
+                trackers_responded: health.trackers_responded,
+            })
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(Some(view)) = joined {
+            results.push(view);
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn inspect_external_torrent_files(
+    state: State<'_, AppState>,
+    download_key: String,
+    uri_index: Option<usize>,
+    keep_languages: Option<Vec<String>>,
+) -> Result<Vec<TorrentFileEntry>, String> {
+    let ext = state
+        .store
+        .get_external_download_by_key(&download_key)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("external release not found: {download_key}"))?;
+
+    if ext.uris.is_empty() {
+        return Err("external release has no download URIs".to_string());
+    }
+    let idx = uri_index.unwrap_or(0);
+    let uri = ext
+        .uris
+        .get(idx)
+        .or_else(|| ext.uris.first())
+        .cloned()
+        .ok_or_else(|| "external release has no selectable URI".to_string())?;
+
+    if !uri.starts_with("magnet:?") {
+        return Err("selected URI is not a magnet link".to_string());
+    }
+
+    let engine = state.ensure_engine().await?;
+    let languages = resolve_repack_languages(&state, keep_languages).await;
+    let lang_refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+    engine
+        .inspect_magnet_files(&uri, &lang_refs, Duration::from_secs(12))
+        .await
+        .map_err(|e| format!("failed to inspect magnet files: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_compat_runners() -> Result<Vec<CompatRunnerInfo>, String> {
+    tokio::task::spawn_blocking(detect_installed_compat_runners)
+        .await
+        .map_err(|e| format!("compatibility runner detection task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn add_external_sources_bulk(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+) -> Result<BulkSourceImportResult, String> {
+    let mut existing_urls: HashSet<String> = state
+        .store
+        .list_external_sources()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|s| s.url.trim().to_string())
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut unique_urls = Vec::new();
+    let mut skipped = 0usize;
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !seen.insert(trimmed.to_string()) {
+            skipped += 1;
+            continue;
+        }
+        unique_urls.push(trimmed.to_string());
+        if unique_urls.len() >= MAX_BULK_SOURCE_IMPORT_URLS {
+            break;
+        }
+    }
+
+    let mut added = 0usize;
+    let mut failed = Vec::new();
+    for url in unique_urls {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            failed.push(format!("{url}: URL must start with https:// or http://"));
+            continue;
+        }
+        if existing_urls.contains(&url) {
+            skipped += 1;
+            continue;
+        }
+        match add_external_json_source_quiet(&state, &url).await {
+            Ok(_) => {
+                added += 1;
+                existing_urls.insert(url);
+            }
+            Err(err) => {
+                failed.push(format!("{url}: {err}"));
+            }
+        }
+    }
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+
+    Ok(BulkSourceImportResult {
+        added,
+        skipped,
+        failed,
+    })
+}
+
+#[tauri::command]
+pub async fn import_local_json_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: Option<String>,
+    json_content: String,
+) -> Result<SourceView, String> {
+    if json_content.len() > MAX_LOCAL_JSON_BYTES {
+        return Err(format!(
+            "local JSON source payload exceeds maximum size of {} bytes",
+            MAX_LOCAL_JSON_BYTES
+        ));
+    }
+
+    let name_hint = name.clone();
+    let raw_bytes = json_content.into_bytes();
+    let (source_id, resolved_name, records) = tokio::task::spawn_blocking(move || {
+        parse_hydra_source_json_bytes(name_hint.as_deref(), &raw_bytes, "local-import")
+    })
+    .await
+    .map_err(|e| format!("local JSON source parse task failed: {e}"))??;
+
+    let now = Utc::now();
+    let local_url = format!("local://{source_id}");
+    let store_clone = Arc::clone(&state.store);
+    let sid_clone = source_id.clone();
+    let name_clone = resolved_name.clone();
+    let url_clone = local_url.clone();
+
+    let inserted = tokio::task::spawn_blocking(move || {
+        let rec = ExternalSourceRecord {
+            source_id: sid_clone.clone(),
+            name: name_clone,
+            url: url_clone,
+            entry_count: records.len(),
+            last_synced_at: now,
+        };
+        store_clone
+            .upsert_external_source(&rec)
+            .map_err(|e| e.to_string())?;
+        store_clone
+            .replace_external_downloads(&sid_clone, &records)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("local JSON source persistence failed: {e}"))??;
+
+    let stored_ext = ExternalSourceRecord {
+        source_id,
+        name: resolved_name,
+        url: local_url,
+        entry_count: inserted,
+        last_synced_at: now,
+    };
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+
+    Ok(external_source_to_view(&stored_ext))
+}
+
+async fn resolve_repack_languages(
+    state: &AppState,
+    override_langs: Option<Vec<String>>,
+) -> Vec<String> {
+    let cleaned_override: Vec<String> = override_langs
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !cleaned_override.is_empty() {
+        return cleaned_override;
+    }
+    let from_settings: Vec<String> = state
+        .settings
+        .read()
+        .await
+        .preferred_repack_languages
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !from_settings.is_empty() {
+        return from_settings;
+    }
+    vec!["english".to_string(), "russian".to_string()]
+}
+
+#[tauri::command]
 pub async fn install_external_game(
     app: AppHandle,
     state: State<'_, AppState>,
     download_key: String,
     uri_index: Option<usize>,
     target_folder_id: Option<String>,
+    only_files: Option<Vec<usize>>,
 ) -> Result<DownloadView, String> {
     let ext = state
         .store
@@ -3429,8 +3691,34 @@ pub async fn install_external_game(
 
     if uri.starts_with("magnet:?") {
         let engine = state.ensure_engine().await?;
+        let selected_files = if let Some(indices) = only_files.filter(|v| !v.is_empty()) {
+            Some(indices)
+        } else {
+            let smart_filter = state.settings.read().await.smart_repack_filter;
+            if smart_filter {
+                let languages = resolve_repack_languages(&state, None).await;
+                let lang_refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+                match engine
+                    .inspect_magnet_files(&uri, &lang_refs, Duration::from_secs(5))
+                    .await
+                {
+                    Ok(files) if files.iter().any(|f| f.is_optional_repack) => {
+                        let chosen = select_smart_repack_indices(&files, &lang_refs);
+                        if chosen.is_empty() {
+                            None
+                        } else {
+                            Some(chosen)
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+
         let progress = engine
-            .add_magnet(&uri, install_dir.clone(), Vec::new())
+            .add_magnet_with_files(&uri, install_dir.clone(), Vec::new(), selected_files)
             .await
             .map_err(|e| format!("failed to start external magnet download: {e}"))?;
 

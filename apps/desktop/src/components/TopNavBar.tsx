@@ -9,6 +9,7 @@ import {
   X
 } from "lucide-react";
 import type { NavSection } from "../types/opendepot";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 
 interface TopNavBarProps {
   activeSection: NavSection;
@@ -31,6 +32,7 @@ interface TopNavBarProps {
   onToggleControlCenter: () => void;
   focused: boolean;
   focusIndex: number;
+  lang?: ResolvedUiLanguage;
 }
 
 function formatClock(date: Date): string {
@@ -61,8 +63,10 @@ export function TopNavBar({
   controlCenterOpen,
   onToggleControlCenter,
   focused,
-  focusIndex
+  focusIndex,
+  lang = "en"
 }: TopNavBarProps) {
+  const t = createTranslator(lang);
   const [clockText, setClockText] = useState(() => formatClock(new Date()));
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
@@ -113,14 +117,14 @@ export function TopNavBar({
             className={`ps-topbar-tab ${activeSection === "games" ? "active" : ""} ${focused && focusIndex === 0 ? "focused" : ""}`}
             onClick={() => onSelectSection("games")}
           >
-            Games
+            {t("nav.games")}
           </button>
           <button
             type="button"
             className={`ps-topbar-tab ${activeSection === "host" ? "active" : ""} ${focused && focusIndex === 1 ? "focused" : ""}`}
             onClick={() => onSelectSection("host")}
           >
-            Host
+            {t("nav.host")}
           </button>
         </nav>
 
@@ -152,8 +156,8 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${searchOpen || trimmedQuery ? "active" : ""} ${focused && focusIndex === 2 ? "focused" : ""}`}
             onClick={onToggleSearch}
-            aria-label="Search games"
-            title="Search"
+            aria-label={t("nav.search")}
+            title={t("nav.search")}
           >
             <Search size={19} strokeWidth={1.75} />
           </button>
@@ -162,8 +166,8 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${downloadsOpen ? "active" : ""} ${focused && focusIndex === 3 ? "focused" : ""}`}
             onClick={onToggleDownloads}
-            aria-label="Downloads"
-            title="Downloads"
+            aria-label={t("nav.downloads")}
+            title={t("nav.downloads")}
           >
             <ArrowDownToLine size={19} strokeWidth={1.75} />
             {hasDownloadsIndicator && <span className="ps-topbar-dot" aria-hidden="true" />}
@@ -173,8 +177,8 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${friendsOpen ? "active" : ""} ${focused && focusIndex === 4 ? "focused" : ""}`}
             onClick={onOpenFriends}
-            aria-label="Friends"
-            title="Friends"
+            aria-label={t("nav.friends")}
+            title={t("nav.friends")}
           >
             <Users size={19} strokeWidth={1.75} />
           </button>
@@ -183,8 +187,8 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${trophiesOpen ? "active" : ""} ${focused && focusIndex === 5 ? "focused" : ""}`}
             onClick={onOpenTrophies}
-            aria-label="Trophies"
-            title="Trophies"
+            aria-label={t("nav.trophies")}
+            title={t("nav.trophies")}
           >
             <Award size={19} strokeWidth={1.75} />
           </button>
@@ -193,8 +197,8 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${settingsOpen ? "active" : ""} ${focused && focusIndex === 6 ? "focused" : ""}`}
             onClick={onOpenSettings}
-            aria-label="Settings"
-            title="Settings"
+            aria-label={t("nav.settings")}
+            title={t("nav.settings")}
           >
             <Settings size={19} strokeWidth={1.75} />
           </button>
@@ -203,9 +207,9 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${controlCenterOpen ? "active" : ""} ${focused && focusIndex === 7 ? "focused" : ""}`}
             onClick={onToggleControlCenter}
-            aria-label="Control Center"
+            aria-label={t("nav.controlCenter")}
             aria-expanded={controlCenterOpen}
-            title="Control Center (Tab)"
+            title={`${t("nav.controlCenter")} (Tab)`}
           >
             <SlidersHorizontal size={18} strokeWidth={1.75} />
           </button>
@@ -236,8 +240,8 @@ export function TopNavBar({
                   onCloseSearch();
                 }
               }}
-              placeholder="Search games..."
-              aria-label="Search games"
+              placeholder={t("nav.searchPlaceholder")}
+              aria-label={t("nav.search")}
             />
             {searchQuery && (
               <button

@@ -190,6 +190,20 @@ pub struct CachedGameMetadata {
     pub developer: Option<String>,
     #[serde(default)]
     pub metacritic_score: Option<u32>,
+    #[serde(default)]
+    pub review_score_percent: Option<u32>,
+    #[serde(default)]
+    pub review_summary: Option<String>,
+    #[serde(default)]
+    pub review_count: Option<u32>,
+    #[serde(default)]
+    pub controller_support: Option<String>,
+    #[serde(default)]
+    pub trailer_url: Option<String>,
+    #[serde(default)]
+    pub min_requirements: Option<String>,
+    #[serde(default)]
+    pub rec_requirements: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -454,7 +468,14 @@ impl Store {
                 screenshots_json TEXT NOT NULL DEFAULT '[]',
                 release_date TEXT,
                 developer TEXT,
-                metacritic_score INTEGER
+                metacritic_score INTEGER,
+                review_score_percent INTEGER,
+                review_summary TEXT,
+                review_count INTEGER,
+                controller_support TEXT,
+                trailer_url TEXT,
+                min_requirements TEXT,
+                rec_requirements TEXT
             );
 
             CREATE TABLE IF NOT EXISTS play_sessions (
@@ -478,6 +499,13 @@ impl Store {
         ensure_column_exists(&conn, "metadata_cache", "release_date", "TEXT")?;
         ensure_column_exists(&conn, "metadata_cache", "developer", "TEXT")?;
         ensure_column_exists(&conn, "metadata_cache", "metacritic_score", "INTEGER")?;
+        ensure_column_exists(&conn, "metadata_cache", "review_score_percent", "INTEGER")?;
+        ensure_column_exists(&conn, "metadata_cache", "review_summary", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "review_count", "INTEGER")?;
+        ensure_column_exists(&conn, "metadata_cache", "controller_support", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "trailer_url", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "min_requirements", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "rec_requirements", "TEXT")?;
         Ok(())
     }
 
@@ -1697,7 +1725,9 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT normalized_title, steam_app_id, resolved_title,
                     cover_url, hero_url, summary, genres_json, fetched_at,
-                    screenshots_json, release_date, developer, metacritic_score
+                    screenshots_json, release_date, developer, metacritic_score,
+                    review_score_percent, review_summary, review_count,
+                    controller_support, trailer_url, min_requirements, rec_requirements
              FROM metadata_cache
              WHERE normalized_title = ?1",
         )?;
@@ -1708,6 +1738,21 @@ impl Store {
             Some(parsed) => Ok(Some(parsed?)),
             None => Ok(None),
         }
+    }
+
+    pub fn list_cached_metadata(&self) -> Result<Vec<CachedGameMetadata>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT normalized_title, steam_app_id, resolved_title,
+                    cover_url, hero_url, summary, genres_json, fetched_at,
+                    screenshots_json, release_date, developer, metacritic_score,
+                    review_score_percent, review_summary, review_count,
+                    controller_support, trailer_url, min_requirements, rec_requirements
+             FROM metadata_cache
+             ORDER BY fetched_at DESC, normalized_title ASC",
+        )?;
+        let rows = stmt.query_map([], map_cached_metadata_row)?;
+        collect_rows(rows)
     }
 
     pub fn upsert_cached_metadata(&self, meta: &CachedGameMetadata) -> Result<(), StoreError> {
@@ -1725,14 +1770,18 @@ impl Store {
         let fetched_at = format_sortable_timestamp(meta.fetched_at);
         let steam_app_id = meta.steam_app_id.map(u64_to_i64);
         let metacritic_score = meta.metacritic_score.map(i64::from);
+        let review_score_percent = meta.review_score_percent.map(i64::from);
+        let review_count = meta.review_count.map(i64::from);
 
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO metadata_cache (
                 normalized_title, steam_app_id, resolved_title,
                 cover_url, hero_url, summary, genres_json, fetched_at,
-                screenshots_json, release_date, developer, metacritic_score
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                screenshots_json, release_date, developer, metacritic_score,
+                review_score_percent, review_summary, review_count,
+                controller_support, trailer_url, min_requirements, rec_requirements
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(normalized_title) DO UPDATE SET
                 steam_app_id = excluded.steam_app_id,
                 resolved_title = excluded.resolved_title,
@@ -1744,7 +1793,14 @@ impl Store {
                 screenshots_json = excluded.screenshots_json,
                 release_date = excluded.release_date,
                 developer = excluded.developer,
-                metacritic_score = excluded.metacritic_score",
+                metacritic_score = excluded.metacritic_score,
+                review_score_percent = excluded.review_score_percent,
+                review_summary = excluded.review_summary,
+                review_count = excluded.review_count,
+                controller_support = excluded.controller_support,
+                trailer_url = excluded.trailer_url,
+                min_requirements = excluded.min_requirements,
+                rec_requirements = excluded.rec_requirements",
             params![
                 meta.normalized_title,
                 steam_app_id,
@@ -1757,7 +1813,14 @@ impl Store {
                 screenshots_json,
                 meta.release_date,
                 meta.developer,
-                metacritic_score
+                metacritic_score,
+                review_score_percent,
+                meta.review_summary,
+                review_count,
+                meta.controller_support,
+                meta.trailer_url,
+                meta.min_requirements,
+                meta.rec_requirements
             ],
         )?;
         tx.execute(
@@ -3138,6 +3201,13 @@ fn map_cached_metadata_row(
     let release_date: Option<String> = row.get(9)?;
     let developer: Option<String> = row.get(10)?;
     let metacritic_score: Option<i64> = row.get(11)?;
+    let review_score_percent: Option<i64> = row.get(12)?;
+    let review_summary: Option<String> = row.get(13)?;
+    let review_count: Option<i64> = row.get(14)?;
+    let controller_support: Option<String> = row.get(15)?;
+    let trailer_url: Option<String> = row.get(16)?;
+    let min_requirements: Option<String> = row.get(17)?;
+    let rec_requirements: Option<String> = row.get(18)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
@@ -3155,6 +3225,13 @@ fn map_cached_metadata_row(
             release_date,
             developer,
             metacritic_score: metacritic_score.and_then(|v| u32::try_from(v).ok()),
+            review_score_percent: review_score_percent.and_then(|v| u32::try_from(v).ok()),
+            review_summary,
+            review_count: review_count.and_then(|v| u32::try_from(v).ok()),
+            controller_support,
+            trailer_url,
+            min_requirements,
+            rec_requirements,
         })
     })())
 }
@@ -4215,10 +4292,7 @@ mod tests {
             summary: Some("Open world sci-fi RPG".to_string()),
             genres: vec!["RPG".to_string(), "Action".to_string()],
             fetched_at: now,
-            screenshots: vec![],
-            release_date: None,
-            developer: None,
-            metacritic_score: None,
+            ..CachedGameMetadata::default()
         };
         store.upsert_cached_metadata(&cached_cyber).unwrap();
         assert_eq!(
@@ -4448,10 +4522,7 @@ mod tests {
             summary: Some("Hand-drawn metroidvania".to_string()),
             genres: vec!["Metroidvania".to_string(), "Indie".to_string()],
             fetched_at: now + Duration::seconds(10),
-            screenshots: vec![],
-            release_date: None,
-            developer: None,
-            metacritic_score: None,
+            ..CachedGameMetadata::default()
         };
         store.upsert_cached_metadata(&hk_meta).unwrap();
 
@@ -4736,6 +4807,13 @@ mod tests {
         assert_eq!(migrated_legacy.release_date, None);
         assert_eq!(migrated_legacy.developer, None);
         assert_eq!(migrated_legacy.metacritic_score, None);
+        assert_eq!(migrated_legacy.review_score_percent, None);
+        assert_eq!(migrated_legacy.review_summary, None);
+        assert_eq!(migrated_legacy.review_count, None);
+        assert_eq!(migrated_legacy.controller_support, None);
+        assert_eq!(migrated_legacy.trailer_url, None);
+        assert_eq!(migrated_legacy.min_requirements, None);
+        assert_eq!(migrated_legacy.rec_requirements, None);
 
         let now = Utc::now();
         let rich = CachedGameMetadata {
@@ -4754,6 +4832,13 @@ mod tests {
             release_date: Some("3 Aug, 2023".to_string()),
             developer: Some("Larian Studios".to_string()),
             metacritic_score: Some(96),
+            review_score_percent: Some(96),
+            review_summary: Some("Overwhelmingly Positive".to_string()),
+            review_count: Some(612_450),
+            controller_support: Some("full".to_string()),
+            trailer_url: Some("https://cdn.example/bg3-trailer.mp4".to_string()),
+            min_requirements: Some("Intel I5 4690 / 8 GB RAM / GTX 970".to_string()),
+            rec_requirements: Some("Intel i7 8700K / 16 GB RAM / RTX 2060 Super".to_string()),
         };
         store.upsert_cached_metadata(&rich).unwrap();
         assert_eq!(
@@ -4761,9 +4846,20 @@ mod tests {
             Some(rich.clone())
         );
 
+        let listed = store.list_cached_metadata().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0], rich);
+        assert_eq!(listed[1].normalized_title, "hades");
+
         let updated = CachedGameMetadata {
             screenshots: vec!["https://cdn.example/bg3-s3.jpg".to_string()],
             metacritic_score: Some(97),
+            review_score_percent: Some(97),
+            review_count: Some(625_000),
+            controller_support: Some("full-xbox-ps".to_string()),
+            trailer_url: Some("https://cdn.example/bg3-launch-trailer.mp4".to_string()),
+            min_requirements: Some("Intel I5 4690 / 8 GB RAM / GTX 970 / 150 GB SSD".to_string()),
+            rec_requirements: Some("Intel i7 8700K / 16 GB RAM / RTX 2060 Super / 150 GB SSD".to_string()),
             ..rich.clone()
         };
         store.upsert_cached_metadata(&updated).unwrap();
@@ -4776,11 +4872,21 @@ mod tests {
         let reopened = Store::open(&db_path).unwrap();
         assert_eq!(
             reopened.get_cached_metadata("baldurs gate 3").unwrap(),
-            Some(updated)
+            Some(updated.clone())
         );
+        let reopened_listed = reopened.list_cached_metadata().unwrap();
+        assert_eq!(reopened_listed.len(), 2);
+        assert_eq!(reopened_listed[0], updated);
         let legacy_after_reopen = reopened.get_cached_metadata("hades").unwrap().unwrap();
         assert!(legacy_after_reopen.screenshots.is_empty());
         assert_eq!(legacy_after_reopen.developer, None);
+        assert_eq!(legacy_after_reopen.review_score_percent, None);
+        assert_eq!(legacy_after_reopen.review_summary, None);
+        assert_eq!(legacy_after_reopen.review_count, None);
+        assert_eq!(legacy_after_reopen.controller_support, None);
+        assert_eq!(legacy_after_reopen.trailer_url, None);
+        assert_eq!(legacy_after_reopen.min_requirements, None);
+        assert_eq!(legacy_after_reopen.rec_requirements, None);
 
         let legacy_json = serde_json::json!({
             "normalized_title": "celeste",
@@ -4798,5 +4904,93 @@ mod tests {
         assert_eq!(deserialized.release_date, None);
         assert_eq!(deserialized.developer, None);
         assert_eq!(deserialized.metacritic_score, None);
+        assert_eq!(deserialized.review_score_percent, None);
+        assert_eq!(deserialized.review_summary, None);
+        assert_eq!(deserialized.review_count, None);
+        assert_eq!(deserialized.controller_support, None);
+        assert_eq!(deserialized.trailer_url, None);
+        assert_eq!(deserialized.min_requirements, None);
+        assert_eq!(deserialized.rec_requirements, None);
+    }
+
+    #[test]
+    fn metadata_cache_migrates_from_twelve_column_table_idempotently() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pre-intelligence.db");
+        let fetched_at = Utc::now() - Duration::minutes(30);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE metadata_cache (
+                    normalized_title TEXT PRIMARY KEY,
+                    steam_app_id INTEGER,
+                    resolved_title TEXT NOT NULL,
+                    cover_url TEXT,
+                    hero_url TEXT,
+                    summary TEXT,
+                    genres_json TEXT NOT NULL DEFAULT '[]',
+                    fetched_at TEXT NOT NULL,
+                    screenshots_json TEXT NOT NULL DEFAULT '[]',
+                    release_date TEXT,
+                    developer TEXT,
+                    metacritic_score INTEGER
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO metadata_cache (
+                    normalized_title, steam_app_id, resolved_title,
+                    cover_url, hero_url, summary, genres_json, fetched_at,
+                    screenshots_json, release_date, developer, metacritic_score
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    "hollow knight",
+                    367_520i64,
+                    "Hollow Knight",
+                    Some("https://cdn.example/hk-cover.jpg"),
+                    Some("https://cdn.example/hk-hero.jpg"),
+                    Some("Action adventure through Hallownest"),
+                    "[\"Metroidvania\",\"Indie\"]",
+                    format_sortable_timestamp(fetched_at),
+                    "[\"https://cdn.example/hk-1.jpg\"]",
+                    Some("24 Feb, 2017"),
+                    Some("Team Cherry"),
+                    Some(87i64)
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let row = store.get_cached_metadata("hollow knight").unwrap().unwrap();
+        assert_eq!(row.developer.as_deref(), Some("Team Cherry"));
+        assert_eq!(row.metacritic_score, Some(87));
+        assert_eq!(row.review_score_percent, None);
+        assert_eq!(row.review_summary, None);
+        assert_eq!(row.review_count, None);
+        assert_eq!(row.controller_support, None);
+        assert_eq!(row.trailer_url, None);
+        assert_eq!(row.min_requirements, None);
+        assert_eq!(row.rec_requirements, None);
+
+        let enriched = CachedGameMetadata {
+            review_score_percent: Some(97),
+            review_summary: Some("Overwhelmingly Positive".to_string()),
+            review_count: Some(340_000),
+            controller_support: Some("full".to_string()),
+            trailer_url: Some("https://cdn.example/hk-trailer.mp4".to_string()),
+            min_requirements: Some("Intel Core 2 Duo E5200 / 4 GB RAM".to_string()),
+            rec_requirements: Some("Intel Core i5 / 8 GB RAM".to_string()),
+            ..row
+        };
+        store.upsert_cached_metadata(&enriched).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_cached_metadata("hollow knight").unwrap(),
+            Some(enriched.clone())
+        );
+        assert_eq!(reopened.list_cached_metadata().unwrap(), vec![enriched]);
     }
 }

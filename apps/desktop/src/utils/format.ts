@@ -201,6 +201,37 @@ export function formatTrophyRarity(rarityPercent: number, percentFirst = false):
   return percentFirst ? `${pctText} ${tier}` : `${tier} ${pctText}`;
 }
 
+export function formatReviewCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) {
+    return "0";
+  }
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (count >= 1_000) {
+    return `${Math.round(count / 1_000)}k`;
+  }
+  return count.toLocaleString();
+}
+
+export function formatEtaSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return "0s";
+  }
+  const rounded = Math.ceil(seconds);
+  if (rounded < 60) {
+    return `${rounded}s`;
+  }
+  const minutes = Math.floor(rounded / 60);
+  const remSec = rounded % 60;
+  if (minutes < 60) {
+    return remSec > 0 ? `${minutes}m ${remSec}s` : `${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMin = minutes % 60;
+  return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
+}
+
 export function buildDemoArtworkSvg(
   title: string,
   subtitle: string,
@@ -211,28 +242,46 @@ export function buildDemoArtworkSvg(
 ): string {
   const width = wide ? 1280 : 600;
   const height = wide ? 720 : 840;
-  const escapedTitle = title
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  const escapedSub = subtitle
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  let seed = 0;
+  const key = `${title}:${subtitle}`;
+  for (let i = 0; i < key.length; i += 1) {
+    seed = (seed * 33 + key.charCodeAt(i)) >>> 0;
+  }
+  const cxRatio = 0.58 + ((seed % 26) / 100);
+  const cyRatio = 0.24 + (((seed >> 4) % 24) / 100);
+  const cx = Math.round(width * cxRatio);
+  const cy = Math.round(height * cyRatio);
+  const rInner = Math.round(height * 0.22);
+  const rOuter = Math.round(height * 0.38);
+  const waveMidX = Math.round(width * (0.35 + ((seed >> 8) % 30) / 100));
+  const waveY1 = Math.round(height * 0.72);
+  const waveY2 = Math.round(height * 0.56);
+  const waveY3 = Math.round(height * 0.78);
+  const bandX = Math.round(width * (0.14 + ((seed >> 12) % 22) / 100));
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <defs>
       <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
         <stop offset="0%" stop-color="${primary}" />
-        <stop offset="60%" stop-color="${secondary}" />
+        <stop offset="58%" stop-color="${secondary}" />
         <stop offset="100%" stop-color="#0a0b0e" />
+      </linearGradient>
+      <radialGradient id="glow" cx="${Math.round(cxRatio * 100)}%" cy="${Math.round(cyRatio * 100)}%" r="54%">
+        <stop offset="0%" stop-color="${accent}" stop-opacity="0.22" />
+        <stop offset="55%" stop-color="${accent}" stop-opacity="0.06" />
+        <stop offset="100%" stop-color="#0a0b0e" stop-opacity="0" />
+      </radialGradient>
+      <linearGradient id="sheen" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09" />
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
       </linearGradient>
     </defs>
     <rect width="${width}" height="${height}" fill="url(#bg)" />
-    <circle cx="${Math.round(width * 0.74)}" cy="${Math.round(height * 0.32)}" r="${Math.round(height * 0.26)}" fill="none" stroke="${accent}" stroke-opacity="0.18" stroke-width="2" />
-    <circle cx="${Math.round(width * 0.74)}" cy="${Math.round(height * 0.32)}" r="${Math.round(height * 0.4)}" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1.5" />
-    <path d="M0 ${Math.round(height * 0.75)} Q ${Math.round(width * 0.45)} ${Math.round(height * 0.62)} ${width} ${Math.round(height * 0.78)} L ${width} ${height} L 0 ${height} Z" fill="#0a0b0e" fill-opacity="0.62" />
-    <text x="${Math.round(width * 0.08)}" y="${Math.round(height * (wide ? 0.84 : 0.82))}" fill="#ffffff" fill-opacity="0.92" font-family="system-ui, -apple-system, sans-serif" font-size="${wide ? 54 : 44}" font-weight="300" letter-spacing="-1">${escapedTitle}</text>
-    <text x="${Math.round(width * 0.08)}" y="${Math.round(height * (wide ? 0.91 : 0.88))}" fill="${accent}" fill-opacity="0.72" font-family="system-ui, -apple-system, sans-serif" font-size="${wide ? 20 : 16}" font-weight="400" letter-spacing="3">${escapedSub.toUpperCase()}</text>
+    <rect width="${width}" height="${height}" fill="url(#glow)" />
+    <polygon points="${bandX},0 ${bandX + Math.round(width * 0.32)},0 ${bandX + Math.round(width * 0.08)},${height} ${Math.max(0, bandX - Math.round(width * 0.16))},${height}" fill="url(#sheen)" />
+    <circle cx="${cx}" cy="${cy}" r="${rInner}" fill="none" stroke="${accent}" stroke-opacity="0.2" stroke-width="1.8" />
+    <circle cx="${cx}" cy="${cy}" r="${rOuter}" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.2" />
+    <line x1="0" y1="${Math.round(height * 0.68)}" x2="${width}" y2="${Math.round(height * 0.42)}" stroke="#ffffff" stroke-opacity="0.06" stroke-width="1" />
+    <path d="M0 ${waveY1} Q ${waveMidX} ${waveY2} ${width} ${waveY3} L ${width} ${height} L 0 ${height} Z" fill="#0a0b0e" fill-opacity="0.62" />
   </svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }

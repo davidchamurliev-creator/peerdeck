@@ -123,6 +123,25 @@
   - `Auto-Capture Trophy Souvenirs` persists `auto_capture_souvenirs` in `AppSettings` to automatically capture screenshot moments when trophies unlock.
   - `Portable Backup` exports Peerdeck settings, sources (Peerdeck and external JSON), and game profiles (launch options, favorites, collections, and notes) via `export_peerdeck_backup` as a downloadable `peerdeck-backup-YYYY-MM-DD.json` file (or clipboard JSON) and restores via `import_peerdeck_backup` with full state refresh.
 - **Adaptive Bottom-Right Controller Prompt Bar (`PSPromptBar.tsx`):**
-  - Borderless, pointer-events-none floating hint strip at bottom-right adapting glyphs automatically to connected input hardware (`X`/`O`/`Options` for PlayStation controllers, `A`/`B`/`Menu` for Xbox controllers, and `Enter`/`Esc`/`Tab` for keyboard) with context-aware navigation hints.
+  - Frosted dark obsidian floating pill (`rgba(10, 11, 14, 0.78)`, `backdrop-filter: blur(14px)`, `border: 1px solid rgba(255,255,255,0.08)`, `pointer-events: none`) at bottom-right adapting glyphs automatically to connected input hardware (`X`/`O`/`Options` for PlayStation controllers, `A`/`B`/`Menu` for Xbox controllers, and `Enter`/`Esc`/`Tab` for keyboard) with context-aware navigation hints. Automatically hides while `DownloadsDrawer` is open and keeps 64px safe bottom clearance across scrollable overlays and the peeking Game Hub strip.
 - **Vite & React.lazy Code-Splitting (`vite.config.ts`, `App.tsx`):**
   - Splits `react`/`react-dom` (`vendor-react`), `lucide-react` (`vendor-icons`), and `@tanstack/react-virtual` (`vendor-virtual`) while lazy-loading secondary views and modals via `React.lazy` and `Suspense` so every production chunk stays well under 500 kB with zero chunk-size warnings.
+
+## 9. Wave 11-13 Intelligence, Transfer Telemetry, Repack Filtering, and Big Picture Polish
+- **Live Magnet Seeders & Smart Repack File Picker (`StoreGameSheet.tsx`):**
+  - Queries `probe_magnet_health` in the background when download options load, displays quiet monochrome seeder counts next to magnet entries, and automatically ranks live seeded magnets above dead ones while keeping Verified Peerdeck Swarm first.
+  - Each magnet option provides a subtle `Files` pill calling `inspect_external_torrent_files` to expand an inline monochrome file checklist with per-file checkboxes, optional language pack indicators, a `Smart Filter (Skip extra voices)` toggle, live selected vs skipped byte totals, and an `Install Selected` action passing `onlyFiles` to `install_external_game`.
+- **Rich Steam Intelligence (`StoreGameSheet.tsx`):**
+  - Displays Steam review score percentages, summaries, and review counts alongside Controller Support, Developer, Release Date, and Metacritic score.
+  - Shows a quiet `Watch Trailer` pill opening an inline monochrome video overlay when `trailer_url` is available, plus a collapsible side-by-side `System Requirements` section (Minimum and Recommended).
+- **Live Monochrome Network Speed Graph (`DownloadsDrawer.tsx`):**
+  - Samples aggregate download and upload speeds every second across a rolling 60-sample window and renders a pure-monochrome SVG sparkline area chart (crisp white download line with soft fill, silver upload line) showing current speeds, peak download throughput, and total remaining ETA.
+- **Pre-Flight Disk Space Verification (`InstallDialog.tsx`):**
+  - Queries `check_install_disk_space` whenever the destination drive changes, displaying remaining free space after installation and clear monochrome warnings when free space or extraction headroom is tight.
+- **Bulk URL & Local JSON Catalog Import (`StoreView.tsx`):**
+  - Detects multi-line URL pastes in the Store connect bar to batch-import via `add_external_sources_bulk` and provides an `Import .json File` button calling `import_local_json_source`.
+- **Cross-Platform Compatibility Runner Selector (`GamePropertiesModal.tsx`):**
+  - Loads detected macOS and Linux runners via `list_compat_runners` (CrossOver, Whisky, Wine, Steam Proton, GE-Proton) alongside `Native` and `Auto (Best Available Runner)`.
+- **Fullscreen Big Picture Mode & EN/RU Localization (`App.tsx`, `ControlCenter.tsx`, `SettingsModal.tsx`, `utils/i18n.ts`):**
+  - Press `F11` or trigger the `Fullscreen` dock button in `ControlCenter` to toggle native Tauri or browser fullscreen mode.
+  - Supports `auto`, `en`, and `ru` interface languages in `Settings -> System` and persists the `smart_repack_filter` repack preference in `Settings -> Downloads`.

@@ -130,7 +130,7 @@ export function FriendsModal({
           </button>
         </div>
 
-        <div className="ps-modal-body" style={{ display: "flex", flexDirection: "column", gap: 28 }}>
+        <div className="ps-modal-body ps-friends-body" style={{ display: "flex", flexDirection: "column", gap: 28 }}>
           {!social ? (
             <div style={{ padding: 36, textAlign: "center", color: "var(--ps-text-secondary)" }}>
               Loading profile...
@@ -224,7 +224,7 @@ export function FriendsModal({
                       </button>
                       <button
                         type="button"
-                        className="ps-btn ps-btn-ghost ps-btn-sm"
+                        className="ps-btn ps-btn-sm"
                         onClick={async () => {
                           const next = await onRegenerateCircleInvite(circle.circle_id);
                           if (next) {

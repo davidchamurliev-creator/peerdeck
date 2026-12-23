@@ -91,6 +91,53 @@ export interface HydratedMetadataView {
   release_date?: string | null;
   developer?: string | null;
   metacritic_score?: number | null;
+  review_score_percent?: number | null;
+  review_summary?: string | null;
+  review_count?: number | null;
+  controller_support?: string | null;
+  trailer_url?: string | null;
+  min_requirements?: string | null;
+  rec_requirements?: string | null;
+}
+
+export interface MagnetHealthView {
+  uri: string;
+  infohash: string;
+  seeders: number;
+  leechers: number;
+  completed: number;
+  trackers_responded: number;
+}
+
+export interface TorrentFileEntry {
+  index: number;
+  path: string;
+  size_bytes: number;
+  is_optional_repack: boolean;
+  detected_language: string | null;
+  recommended_selected: boolean;
+}
+
+export interface CompatRunnerInfo {
+  id: string;
+  name: string;
+  kind: string;
+  executable_path: string;
+  platform: string;
+}
+
+export interface BulkSourceImportResult {
+  added: number;
+  skipped: number;
+  failed: string[];
+}
+
+export interface DiskSpaceCheckView {
+  free_bytes: number;
+  required_bytes: number;
+  recommended_bytes: number;
+  has_enough_space: boolean;
+  warning_message: string | null;
 }
 
 export interface CatalogEntryView {
@@ -184,6 +231,9 @@ export interface AppSettings {
   unload_webview_on_close: boolean;
   prefer_dht_fallback: boolean;
   auto_capture_souvenirs?: boolean;
+  smart_repack_filter?: boolean;
+  preferred_repack_languages?: string[];
+  ui_language?: string;
 }
 
 export interface SyncResult {

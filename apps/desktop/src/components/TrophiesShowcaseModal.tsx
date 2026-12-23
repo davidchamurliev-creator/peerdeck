@@ -12,21 +12,17 @@ import {
   formatTrophyRarity,
   getCoverGradient
 } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playConfirmChime, playFocusTick } from "../utils/sound";
 import type { NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 type ShowcaseTab = "games" | "platinum" | "recent";
 
-const TABS: ReadonlyArray<{ id: ShowcaseTab; label: string }> = [
-  { id: "games", label: "Games" },
-  { id: "platinum", label: "Platinum Hall" },
-  { id: "recent", label: "Recent Unlocks" }
-];
-
 interface TrophiesShowcaseModalProps {
   open: boolean;
   navActive: boolean;
+  lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onClose: () => void;
   onOpenGameTrophies: (sourceId: string, gameId: string) => void;
@@ -48,10 +44,20 @@ function tierClassName(tier: TrophyTier | string): string {
 export function TrophiesShowcaseModal({
   open,
   navActive,
+  lang = "en",
   onRegisterModalNav,
   onClose,
   onOpenGameTrophies
 }: TrophiesShowcaseModalProps) {
+  const t = createTranslator(lang);
+  const tabs: ReadonlyArray<{ id: ShowcaseTab; label: string }> = useMemo(
+    () => [
+      { id: "games", label: t("trophies.games") },
+      { id: "platinum", label: t("trophies.platinumHall") },
+      { id: "recent", label: t("trophies.recentUnlocks") }
+    ],
+    [lang]
+  );
   const [tab, setTab] = useState<ShowcaseTab>("games");
   const [showcase, setShowcase] = useState<TrophyShowcaseView | null>(null);
   const [loading, setLoading] = useState(false);
@@ -132,15 +138,15 @@ export function TrophiesShowcaseModal({
 
   const selectTabByOffset = useCallback((delta: number) => {
     setTab((prev) => {
-      const idx = TABS.findIndex((t) => t.id === prev);
-      const nextIdx = Math.max(0, Math.min(TABS.length - 1, idx + delta));
+      const idx = tabs.findIndex((item) => item.id === prev);
+      const nextIdx = Math.max(0, Math.min(tabs.length - 1, idx + delta));
       if (nextIdx !== idx) {
         playFocusTick();
         setFocusIdx(0);
       }
-      return TABS[nextIdx].id;
+      return tabs[nextIdx].id;
     });
-  }, []);
+  }, [tabs]);
 
   const activateFocused = useCallback(() => {
     const item = activeItems[focusIdx];
@@ -242,7 +248,7 @@ export function TrophiesShowcaseModal({
         aria-label="Trophies Showcase"
       >
         <div className="ps-modal-header">
-          <h2 className="ps-modal-title">Trophies</h2>
+          <h2 className="ps-modal-title">{t("trophies.title")}</h2>
           <button
             type="button"
             className="ps-icon-btn"
@@ -263,7 +269,7 @@ export function TrophiesShowcaseModal({
               <div className="ps-trophy-level-banner">
                 <div className="ps-trophy-level-main">
                   <div className="ps-trophy-level-row">
-                    <span className="ps-trophy-level-kicker">TROPHY LEVEL</span>
+                    <span className="ps-trophy-level-kicker">{t("trophies.level")}</span>
                     <span className="ps-trophy-level-num">{showcase.level}</span>
                   </div>
                   <div className="ps-progress-track ps-trophy-level-track">
@@ -323,7 +329,7 @@ export function TrophiesShowcaseModal({
               </div>
 
               <div className="ps-trophy-tabs" role="tablist" aria-label="Trophy views">
-                {TABS.map((item) => {
+                {tabs.map((item) => {
                   const count =
                     item.id === "games"
                       ? showcase.games.length

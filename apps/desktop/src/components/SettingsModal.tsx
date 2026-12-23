@@ -24,6 +24,7 @@ import type {
   SettingsSection
 } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import {
   getSoundPrefs,
   playConfirmChime,
@@ -42,6 +43,7 @@ interface SettingsModalProps {
   folders: LibraryFolderView[];
   installedGames: InstalledGameView[];
   updater: UpdaterController;
+  lang?: ResolvedUiLanguage;
   onClose: () => void;
   onSaveSettings: (next: AppSettings, autostart: boolean) => Promise<void>;
   onPickFolder: () => Promise<string | null>;
@@ -76,6 +78,7 @@ export function SettingsModal({
   folders,
   installedGames,
   updater,
+  lang = "en",
   onClose,
   onSaveSettings,
   onPickFolder,
@@ -89,6 +92,7 @@ export function SettingsModal({
   onExportBackup,
   onImportBackup
 }: SettingsModalProps) {
+  const t = createTranslator(lang);
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [autoDraft, setAutoDraft] = useState(autostartEnabled);
@@ -171,10 +175,10 @@ export function SettingsModal({
     label: string;
     icon: typeof HardDrive;
   }> = [
-    { id: "storage", label: "Storage", icon: HardDrive },
-    { id: "downloads", label: "Downloads", icon: ArrowDownToLine },
-    { id: "updates", label: "Updates", icon: RefreshCw },
-    { id: "system", label: "System", icon: Cpu }
+    { id: "storage", label: t("settings.storage"), icon: HardDrive },
+    { id: "downloads", label: t("settings.downloads"), icon: ArrowDownToLine },
+    { id: "updates", label: t("settings.updates"), icon: RefreshCw },
+    { id: "system", label: t("settings.system"), icon: Cpu }
   ];
 
   return (
@@ -184,11 +188,11 @@ export function SettingsModal({
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label="Settings"
+        aria-label={t("settings.title")}
       >
         <div className="ps-modal-header">
           <div>
-            <h2 className="ps-modal-title">Settings</h2>
+            <h2 className="ps-modal-title">{t("settings.title")}</h2>
           </div>
           <button
             type="button"
@@ -255,7 +259,7 @@ export function SettingsModal({
                         className="ps-input ps-mono"
                         value={newFolderPath}
                         onChange={(event) => setNewFolderPath(event.target.value)}
-                        placeholder="E:/Games/Peerdeck"
+                        placeholder="E:\Games\Peerdeck"
                       />
                       <button
                         type="button"
@@ -398,7 +402,7 @@ export function SettingsModal({
                               {otherFolders.length > 0 && (
                                 <select
                                   className="ps-select"
-                                  style={{ width: "auto", height: 34, padding: "0 10px", fontSize: 12.5 }}
+                                  style={{ width: "auto", minHeight: 34, padding: "6px 30px 6px 12px", fontSize: 12.5 }}
                                   value=""
                                   disabled={busyKey === `move-${key}`}
                                   onChange={async (event) => {
@@ -468,8 +472,8 @@ export function SettingsModal({
                 </div>
 
                 <div className="ps-field">
-                  <label className="ps-label">Download Limit</label>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                  <label className="ps-label">{t("settings.downloadLimit")}</label>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
                     {SPEED_PRESETS.map((preset) => {
                       const active = (draft.download_limit_kbps ?? 0) === preset.kbps;
                       return (
@@ -486,7 +490,11 @@ export function SettingsModal({
                       );
                     })}
                   </div>
+                  <label className="ps-label" htmlFor="ps-download-limit-kbps">
+                    {t("settings.downloadLimitInput")}
+                  </label>
                   <input
+                    id="ps-download-limit-kbps"
                     type="number"
                     min={0}
                     className="ps-input"
@@ -503,7 +511,7 @@ export function SettingsModal({
                 </div>
 
                 <div className="ps-field">
-                  <label className="ps-label">Upload Limit (KB/s, 0 for unlimited)</label>
+                  <label className="ps-label">{t("settings.uploadLimitInput")}</label>
                   <input
                     type="number"
                     min={0}
@@ -520,6 +528,28 @@ export function SettingsModal({
                 </div>
 
                 <div>
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("settings.smartRepackTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.smartRepackDesc")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${(draft.smart_repack_filter ?? true) ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          smart_repack_filter: !(draft.smart_repack_filter ?? true)
+                        })
+                      }
+                      aria-label="Toggle auto-skip optional foreign voice packs in repacks"
+                    />
+                  </div>
+
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
@@ -595,7 +625,7 @@ export function SettingsModal({
                     onClick={handleSave}
                   >
                     <Save size={15} />
-                    <span>{saving ? "Saving..." : "Save Changes"}</span>
+                    <span>{saving ? t("settings.saving") : t("settings.saveChanges")}</span>
                   </button>
                 </div>
               </>
@@ -687,6 +717,30 @@ export function SettingsModal({
                 </div>
 
                 <div>
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("settings.languageTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.languageDesc")}
+                      </div>
+                    </div>
+                    <select
+                      className="ps-select"
+                      style={{ width: 176 }}
+                      value={draft.ui_language ?? "auto"}
+                      onChange={(event) =>
+                        setDraft({ ...draft, ui_language: event.target.value })
+                      }
+                      aria-label={t("settings.languageTitle")}
+                    >
+                      <option value="auto">{t("settings.languageAuto")}</option>
+                      <option value="en">English</option>
+                      <option value="ru">Русский</option>
+                    </select>
+                  </div>
+
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
@@ -866,7 +920,7 @@ export function SettingsModal({
 
                     <button
                       type="button"
-                      className="ps-btn ps-btn-ghost ps-btn-sm"
+                      className="ps-btn ps-btn-sm"
                       disabled={busyKey === "copy-backup"}
                       onClick={async () => {
                         setBusyKey("copy-backup");
@@ -933,7 +987,7 @@ export function SettingsModal({
                     onClick={handleSave}
                   >
                     <Save size={15} />
-                    <span>{saving ? "Saving..." : "Save Changes"}</span>
+                    <span>{saving ? t("settings.saving") : t("settings.saveChanges")}</span>
                   </button>
                 </div>
               </>

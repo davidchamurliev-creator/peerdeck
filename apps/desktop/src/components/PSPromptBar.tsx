@@ -19,6 +19,7 @@ interface PSPromptBarProps {
   anyOverlayOpen: boolean;
   controlCenterOpen: boolean;
   searchOpen: boolean;
+  hidden?: boolean;
 }
 
 const PLAYSTATION_PATTERN = /dualsense|dualshock|054c|sony|playstation/i;
@@ -71,8 +72,12 @@ export function PSPromptBar({
   hubExpanded,
   anyOverlayOpen,
   controlCenterOpen,
-  searchOpen
+  searchOpen,
+  hidden = false
 }: PSPromptBarProps) {
+  if (hidden) {
+    return null;
+  }
   const device = detectPromptDevice(gamepadStatus);
   const glyphs = getGlyphs(device);
 

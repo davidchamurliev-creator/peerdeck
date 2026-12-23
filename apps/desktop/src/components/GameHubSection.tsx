@@ -790,11 +790,6 @@ export function GameHubSection({
   );
 
   const trophySummary = useMemo(() => {
-    const unlocked =
-      trophies?.unlocked_count ?? game.installedRecord?.trophies_unlocked ?? 0;
-    const total =
-      trophies?.total_count ?? game.installedRecord?.trophies_total ?? 0;
-    const percent = total > 0 ? Math.round((unlocked / total) * 100) : 0;
     const tiers: Record<TrophyTier, number> = {
       platinum: 0,
       gold: 0,
@@ -806,6 +801,19 @@ export function GameHubSection({
         tiers[item.tier] += 1;
       }
     }
+    const counted = tiers.platinum + tiers.gold + tiers.silver + tiers.bronze;
+    const unlocked = Math.max(
+      counted,
+      trophies?.unlocked_count ?? game.installedRecord?.trophies_unlocked ?? 0
+    );
+    const total = Math.max(
+      trophies?.trophies.length ?? 0,
+      trophies?.total_count ?? game.installedRecord?.trophies_total ?? 0
+    );
+    if (unlocked > counted) {
+      tiers.bronze += unlocked - counted;
+    }
+    const percent = total > 0 ? Math.round((unlocked / total) * 100) : 0;
     return { unlocked, total, percent, tiers };
   }, [trophies, game.installedRecord]);
 
@@ -1043,7 +1051,6 @@ export function GameHubSection({
       onScroll={handleScroll}
       onWheel={handleWheel}
       onClick={!expanded ? onExpand : undefined}
-      role={!expanded ? "button" : undefined}
       aria-label={expanded ? `${game.title} Game Hub` : `Expand ${game.title} Game Hub`}
     >
       {expanded && (
@@ -1345,7 +1352,6 @@ export function GameHubSection({
             <div
               ref={(el) => setCardRef(0, 4, el)}
               className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 4) ? "focused" : ""}`}
-              role={game.installedRecord ? "button" : undefined}
               tabIndex={game.installedRecord ? 0 : undefined}
               onMouseEnter={() => {
                 if (expanded && isFocused) {

@@ -3,14 +3,16 @@ use std::path::Path;
 
 use chrono::Utc;
 use opendepot_runner::{
-    RunnerError, move_game_installation, open_in_file_manager, verify_all_files,
+    RunnerError, inspect_drive_space, move_game_installation, open_in_file_manager,
+    verify_all_files,
 };
 use opendepot_store::{GamePropertiesRecord, LibraryFolderRecord};
 use tauri::{AppHandle, State};
 
 use crate::autostart;
 use crate::models::{
-    AppSettings, GameProperties, InstalledGameView, LibraryFolderView, UploadPeerView, VerifyResult,
+    AppSettings, DiskSpaceCheckView, GameProperties, InstalledGameView, LibraryFolderView,
+    UploadPeerView, VerifyResult,
 };
 use crate::state::{
     AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
@@ -612,6 +614,75 @@ pub fn parse_launch_args(raw: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+#[tauri::command]
+pub async fn check_install_disk_space(
+    state: State<'_, AppState>,
+    target_folder_id: Option<String>,
+    required_bytes: u64,
+) -> Result<DiskSpaceCheckView, String> {
+    let default_install_dir = {
+        let cfg = state.settings.read().await;
+        cfg.install_dir.clone()
+    };
+    let install_root = resolve_target_install_root(
+        &state,
+        &default_install_dir,
+        target_folder_id.as_deref(),
+    );
+    let (total_bytes, free_bytes) =
+        tokio::task::spawn_blocking(move || inspect_drive_space(&install_root))
+            .await
+            .map_err(|e| format!("disk space check task failed: {e}"))?;
+
+    let recommended_bytes = required_bytes.saturating_add(required_bytes / 3);
+    if total_bytes == 0 {
+        return Ok(DiskSpaceCheckView {
+            free_bytes: 0,
+            required_bytes,
+            recommended_bytes,
+            has_enough_space: true,
+            warning_message: None,
+        });
+    }
+    let has_enough_space = free_bytes >= required_bytes;
+    let warning_message = if !has_enough_space {
+        Some(format!(
+            "Not enough free disk space: {} available, {} required ({} recommended for extraction).",
+            format_storage_bytes(free_bytes),
+            format_storage_bytes(required_bytes),
+            format_storage_bytes(recommended_bytes),
+        ))
+    } else if free_bytes < recommended_bytes {
+        Some(format!(
+            "Low disk space headroom: {} available, {} recommended for archive extraction and temporary files.",
+            format_storage_bytes(free_bytes),
+            format_storage_bytes(recommended_bytes),
+        ))
+    } else {
+        None
+    };
+
+    Ok(DiskSpaceCheckView {
+        free_bytes,
+        required_bytes,
+        recommended_bytes,
+        has_enough_space,
+        warning_message,
+    })
+}
+
+fn format_storage_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{} B", bytes)
+    }
 }
 
 pub fn resolve_target_install_root(

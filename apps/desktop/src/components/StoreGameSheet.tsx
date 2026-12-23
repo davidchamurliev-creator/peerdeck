@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Download,
+  Film,
+  FolderTree,
+  Gamepad2,
   Globe,
   Pause,
   Play,
   ShieldCheck,
+  SlidersHorizontal,
   X
 } from "lucide-react";
 import * as api from "../api/client";
@@ -15,9 +22,16 @@ import type {
   DownloadView,
   HydratedMetadataView,
   InstalledGameView,
-  StoreGameGroupView
+  MagnetHealthView,
+  StoreGameGroupView,
+  TorrentFileEntry
 } from "../types/opendepot";
-import { formatBytes, formatDateOnly, getCoverGradient } from "../utils/format";
+import {
+  formatBytes,
+  formatDateOnly,
+  formatReviewCount,
+  getCoverGradient
+} from "../utils/format";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
@@ -26,6 +40,8 @@ interface StoreGameSheetProps {
   navActive: boolean;
   downloads: DownloadView[];
   installedGames: InstalledGameView[];
+  smartRepackFilter?: boolean;
+  preferredRepackLanguages?: string[];
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
@@ -39,7 +55,8 @@ interface StoreGameSheetProps {
     downloadKey: string,
     uriIndex: number,
     option: DownloadOptionView | null,
-    group: StoreGameGroupView
+    group: StoreGameGroupView,
+    onlyFiles?: number[] | null
   ) => Promise<void> | void;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
@@ -63,6 +80,8 @@ export function StoreGameSheet({
   navActive,
   downloads,
   installedGames,
+  smartRepackFilter = true,
+  preferredRepackLanguages,
   onRegisterModalNav,
   onRegisterLocalOverlay,
   onClose,
@@ -89,15 +108,58 @@ export function StoreGameSheet({
   } | null>(null);
   const [richDetails, setRichDetails] = useState<HydratedMetadataView | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [trailerOpen, setTrailerOpen] = useState(false);
+  const [reqsExpanded, setReqsExpanded] = useState(false);
+  const [healthByUri, setHealthByUri] = useState<Record<string, MagnetHealthView>>({});
+  const [expandedFilesOptionId, setExpandedFilesOptionId] = useState<string | null>(null);
+  const [filesByOptionId, setFilesByOptionId] = useState<
+    Record<string, TorrentFileEntry[]>
+  >({});
+  const [loadingFilesOptionId, setLoadingFilesOptionId] = useState<string | null>(null);
+  const [filesErrorByOptionId, setFilesErrorByOptionId] = useState<
+    Record<string, string>
+  >({});
+  const [selectedFileIndicesByOption, setSelectedFileIndicesByOption] = useState<
+    Record<string, number[]>
+  >({});
+  const [smartFilterByOption, setSmartFilterByOption] = useState<
+    Record<string, boolean>
+  >({});
 
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const requestIdRef = useRef(0);
   const installingRef = useRef(false);
 
+  const blurActiveElement = useCallback(() => {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && typeof active.blur === "function") {
+      active.blur();
+    }
+  }, []);
+
+  const closeLightbox = useCallback(() => {
+    setLightboxIdx(null);
+    blurActiveElement();
+  }, [blurActiveElement]);
+
+  const closeTrailer = useCallback(() => {
+    setTrailerOpen(false);
+    blurActiveElement();
+  }, [blurActiveElement]);
+
   useEffect(() => {
     installingRef.current = false;
     setInstallingOptionId(null);
     setLightboxIdx(null);
+    setTrailerOpen(false);
+    setReqsExpanded(false);
+    setHealthByUri({});
+    setExpandedFilesOptionId(null);
+    setFilesByOptionId({});
+    setLoadingFilesOptionId(null);
+    setFilesErrorByOptionId({});
+    setSelectedFileIndicesByOption({});
+    setSmartFilterByOption({});
     if (!group) {
       setOptions([]);
       setLoadingOptions(false);
@@ -123,6 +185,24 @@ export function StoreGameSheet({
           return;
         }
         setOptions(loaded);
+        const magnetUris = loaded
+          .filter((opt) => opt.protocol === "magnet" && Boolean(opt.uri))
+          .map((opt) => opt.uri as string);
+        if (magnetUris.length > 0) {
+          api
+            .probeMagnetHealth(magnetUris)
+            .then((results) => {
+              if (requestIdRef.current !== reqId) {
+                return;
+              }
+              const nextMap: Record<string, MagnetHealthView> = {};
+              for (const item of results) {
+                nextMap[item.uri] = item;
+              }
+              setHealthByUri(nextMap);
+            })
+            .catch(() => {});
+        }
       })
       .catch((error) => {
         if (requestIdRef.current !== reqId) {
@@ -283,18 +363,67 @@ export function StoreGameSheet({
     );
   }, [effectiveGroup, downloads, options]);
 
-  const primaryOption = options[0] ?? null;
+  const rankedOptions = useMemo(() => {
+    if (options.length <= 1) {
+      return options;
+    }
+    const rankScore = (opt: DownloadOptionView): number => {
+      if (opt.protocol === "peerdeck_swarm" || opt.trust_status === "verified") {
+        return 300;
+      }
+      if (opt.protocol === "magnet") {
+        const health = opt.uri ? healthByUri[opt.uri] : undefined;
+        if (!health) {
+          return 180;
+        }
+        return health.seeders > 0 ? 200 : 50;
+      }
+      return 140;
+    };
+    return [...options].sort((a, b) => {
+      const rankDiff = rankScore(b) - rankScore(a);
+      if (rankDiff !== 0) {
+        return rankDiff;
+      }
+      if (a.protocol === "magnet" && b.protocol === "magnet") {
+        const aSeeds = (a.uri ? healthByUri[a.uri]?.seeders : -1) ?? -1;
+        const bSeeds = (b.uri ? healthByUri[b.uri]?.seeders : -1) ?? -1;
+        if (bSeeds !== aSeeds) {
+          return bSeeds - aSeeds;
+        }
+      }
+      return 0;
+    });
+  }, [options, healthByUri]);
+
+  const primaryOption = rankedOptions[0] ?? null;
 
   const verifiedOption = useMemo(
     () =>
-      options.find(
+      rankedOptions.find(
         (opt) => opt.trust_status === "verified" && opt.game_id !== null
       ) ?? null,
-    [options]
+    [rankedOptions]
   );
 
+  const matchingDownloadOptionId = useMemo(() => {
+    if (!activeDownload) {
+      return null;
+    }
+    const direct = rankedOptions.find(
+      (opt) =>
+        opt.source_id === activeDownload.source_id &&
+        ((opt.game_id && activeDownload.game_id === opt.game_id) ||
+          activeDownload.game_id === opt.option_id)
+    );
+    if (direct) {
+      return direct.option_id;
+    }
+    return rankedOptions[0]?.option_id ?? null;
+  }, [activeDownload, rankedOptions]);
+
   const triggerOptionInstall = useCallback(
-    async (option: DownloadOptionView) => {
+    async (option: DownloadOptionView, onlyFiles?: number[] | null) => {
       if (!effectiveGroup || installingRef.current) {
         return;
       }
@@ -310,7 +439,8 @@ export function StoreGameSheet({
             option.download_key,
             option.uri_index,
             option,
-            effectiveGroup
+            effectiveGroup,
+            onlyFiles ?? null
           );
         }
       } finally {
@@ -320,6 +450,88 @@ export function StoreGameSheet({
     },
     [effectiveGroup, onInstallPeerdeck, onInstallExternal]
   );
+
+  const handleToggleInspectFiles = useCallback(
+    async (option: DownloadOptionView) => {
+      if (!option.download_key) {
+        return;
+      }
+      if (expandedFilesOptionId === option.option_id) {
+        setExpandedFilesOptionId(null);
+        return;
+      }
+      setExpandedFilesOptionId(option.option_id);
+      if (filesByOptionId[option.option_id]) {
+        return;
+      }
+      setLoadingFilesOptionId(option.option_id);
+      setFilesErrorByOptionId((prev) => {
+        const next = { ...prev };
+        delete next[option.option_id];
+        return next;
+      });
+      try {
+        const entries = await api.inspectExternalTorrentFiles(
+          option.download_key,
+          option.uri_index,
+          preferredRepackLanguages
+        );
+        setFilesByOptionId((prev) => ({ ...prev, [option.option_id]: entries }));
+        const useSmart = smartRepackFilter;
+        setSmartFilterByOption((prev) => ({ ...prev, [option.option_id]: useSmart }));
+        const initialSelected = entries
+          .filter((entry) => (useSmart ? entry.recommended_selected : true))
+          .map((entry) => entry.index);
+        setSelectedFileIndicesByOption((prev) => ({
+          ...prev,
+          [option.option_id]: initialSelected
+        }));
+      } catch (error) {
+        setFilesErrorByOptionId((prev) => ({
+          ...prev,
+          [option.option_id]:
+            error instanceof Error
+              ? error.message
+              : "Unable to inspect torrent file list."
+        }));
+      } finally {
+        setLoadingFilesOptionId((prev) => (prev === option.option_id ? null : prev));
+      }
+    },
+    [
+      expandedFilesOptionId,
+      filesByOptionId,
+      preferredRepackLanguages,
+      smartRepackFilter
+    ]
+  );
+
+  const handleToggleSmartFilter = useCallback(
+    (optionId: string) => {
+      const entries = filesByOptionId[optionId] ?? [];
+      const nextSmart = !(smartFilterByOption[optionId] ?? smartRepackFilter);
+      setSmartFilterByOption((prev) => ({ ...prev, [optionId]: nextSmart }));
+      const nextIndices = entries
+        .filter((entry) => (nextSmart ? entry.recommended_selected : true))
+        .map((entry) => entry.index);
+      setSelectedFileIndicesByOption((prev) => ({
+        ...prev,
+        [optionId]: nextIndices
+      }));
+    },
+    [filesByOptionId, smartFilterByOption, smartRepackFilter]
+  );
+
+  const handleToggleFileIndex = useCallback((optionId: string, fileIndex: number) => {
+    setSelectedFileIndicesByOption((prev) => {
+      const current = prev[optionId] ?? [];
+      const exists = current.includes(fileIndex);
+      const next = exists
+        ? current.filter((idx) => idx !== fileIndex)
+        : [...current, fileIndex];
+      return { ...prev, [optionId]: next };
+    });
+  }, []);
 
   const handlePrimaryCta = useCallback(async () => {
     if (!effectiveGroup) {
@@ -407,10 +619,10 @@ export function StoreGameSheet({
   ]);
 
   useEffect(() => {
-    if (focusedRow >= options.length) {
-      setFocusedRow(options.length > 0 ? options.length - 1 : -1);
+    if (focusedRow >= rankedOptions.length) {
+      setFocusedRow(rankedOptions.length > 0 ? rankedOptions.length - 1 : -1);
     }
-  }, [focusedRow, options.length]);
+  }, [focusedRow, rankedOptions.length]);
 
   useEffect(() => {
     if (!navActive || focusedRow < 0) {
@@ -442,36 +654,46 @@ export function StoreGameSheet({
       }
     },
     onUp: () => {
-      if (lightboxIdx !== null) {
+      if (lightboxIdx !== null || trailerOpen) {
         return;
       }
       setFocusedRow((prev) => Math.max(-1, prev - 1));
     },
     onDown: () => {
-      if (lightboxIdx !== null) {
+      if (lightboxIdx !== null || trailerOpen) {
         return;
       }
       setFocusedRow((prev) =>
-        Math.min(Math.max(-1, options.length - 1), prev + 1)
+        Math.min(Math.max(-1, rankedOptions.length - 1), prev + 1)
       );
     },
     onConfirm: () => {
+      if (trailerOpen) {
+        closeTrailer();
+        return;
+      }
       if (lightboxIdx !== null) {
-        setLightboxIdx(null);
+        closeLightbox();
         return;
       }
       if (focusedRow === -1) {
         handlePrimaryCta().catch(() => {});
       } else {
-        const target = options[focusedRow];
+        const target = rankedOptions[focusedRow];
         if (target) {
-          triggerOptionInstall(target).catch(() => {});
+          if (activeDownload && matchingDownloadOptionId === target.option_id) {
+            handlePrimaryCta().catch(() => {});
+          } else if (!activeDownload) {
+            triggerOptionInstall(target).catch(() => {});
+          }
         }
       }
     },
     onBack: () => {
-      if (lightboxIdx !== null) {
-        setLightboxIdx(null);
+      if (trailerOpen) {
+        closeTrailer();
+      } else if (lightboxIdx !== null) {
+        closeLightbox();
       } else {
         onClose();
       }
@@ -496,19 +718,39 @@ export function StoreGameSheet({
   }, [navActive, effectiveGroup, onRegisterModalNav]);
 
   useEffect(() => {
-    if (!navActive || !effectiveGroup || lightboxIdx === null) {
+    if (!navActive || !effectiveGroup || (lightboxIdx === null && !trailerOpen)) {
       return;
     }
     onRegisterLocalOverlay?.({
-      dismiss: () => setLightboxIdx(null),
+      dismiss: () => {
+        if (trailerOpen) {
+          closeTrailer();
+        } else {
+          closeLightbox();
+        }
+      },
       onPrev: () => navActionsRef.current.onLeft?.(),
       onNext: () => navActionsRef.current.onRight?.(),
-      onConfirm: () => setLightboxIdx(null)
+      onConfirm: () => {
+        if (trailerOpen) {
+          closeTrailer();
+        } else {
+          closeLightbox();
+        }
+      }
     });
     return () => {
       onRegisterLocalOverlay?.(null);
     };
-  }, [navActive, effectiveGroup, lightboxIdx, onRegisterLocalOverlay]);
+  }, [
+    navActive,
+    effectiveGroup,
+    lightboxIdx,
+    trailerOpen,
+    onRegisterLocalOverlay,
+    closeLightbox,
+    closeTrailer
+  ]);
 
   useEffect(() => {
     if (!navActive || !effectiveGroup) {
@@ -518,11 +760,19 @@ export function StoreGameSheet({
       if (event.defaultPrevented) {
         return;
       }
+      if (trailerOpen) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeTrailer();
+        }
+        return;
+      }
       if (lightboxIdx !== null) {
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          setLightboxIdx(null);
+          closeLightbox();
         } else if (event.key === "ArrowLeft") {
           event.preventDefault();
           event.stopPropagation();
@@ -537,7 +787,7 @@ export function StoreGameSheet({
         } else if (event.key === "Enter") {
           event.preventDefault();
           event.stopPropagation();
-          setLightboxIdx(null);
+          closeLightbox();
         }
         return;
       }
@@ -558,7 +808,7 @@ export function StoreGameSheet({
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [navActive, effectiveGroup, lightboxIdx]);
+  }, [navActive, effectiveGroup, lightboxIdx, trailerOpen, closeLightbox, closeTrailer]);
 
   if (!effectiveGroup) {
     return null;
@@ -621,11 +871,33 @@ export function StoreGameSheet({
               )}
             </div>
 
-            {(richDetails?.developer ||
+            {(richDetails?.review_score_percent ||
+              richDetails?.review_summary ||
+              richDetails?.controller_support ||
+              richDetails?.developer ||
               richDetails?.release_date ||
               (richDetails?.metacritic_score !== null &&
                 richDetails?.metacritic_score !== undefined)) && (
               <div className="ps-store-sheet-rich-meta">
+                {(typeof richDetails.review_score_percent === "number" ||
+                  richDetails.review_summary) && (
+                  <span className="ps-store-sheet-review">
+                    {typeof richDetails.review_score_percent === "number"
+                      ? `${richDetails.review_score_percent}% `
+                      : ""}
+                    {richDetails.review_summary ?? "Positive"}
+                    {typeof richDetails.review_count === "number" &&
+                    richDetails.review_count > 0
+                      ? `, ${formatReviewCount(richDetails.review_count)} reviews`
+                      : ""}
+                  </span>
+                )}
+                {richDetails.controller_support && (
+                  <span className="ps-store-sheet-controller">
+                    <Gamepad2 size={13} strokeWidth={1.7} />
+                    <span>{richDetails.controller_support}</span>
+                  </span>
+                )}
                 {richDetails.developer && <span>{richDetails.developer}</span>}
                 {richDetails.release_date && (
                   <span>{formatDateOnly(richDetails.release_date)}</span>
@@ -710,6 +982,17 @@ export function StoreGameSheet({
                 </button>
               )}
 
+              {richDetails?.trailer_url && (
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-ghost"
+                  onClick={() => setTrailerOpen(true)}
+                >
+                  <Film size={15} />
+                  <span>Watch Trailer</span>
+                </button>
+              )}
+
               {verifiedOption && verifiedOption.game_id && onOpenTrustDetail && (
                 <button
                   type="button"
@@ -765,7 +1048,7 @@ export function StoreGameSheet({
             <span className="ps-store-options-count">
               {loadingOptions
                 ? "Loading..."
-                : `${options.length} ${options.length === 1 ? "source" : "sources"}`}
+                : `${rankedOptions.length} ${rankedOptions.length === 1 ? "source" : "sources"}`}
             </span>
           </div>
 
@@ -773,13 +1056,13 @@ export function StoreGameSheet({
             <div className="ps-store-options-empty">Loading download options...</div>
           ) : optionsError ? (
             <div className="ps-alert-danger">{optionsError}</div>
-          ) : options.length === 0 ? (
+          ) : rankedOptions.length === 0 ? (
             <div className="ps-store-options-empty">
               No download options available for this title.
             </div>
           ) : (
             <div className="ps-store-options-list" role="list">
-              {options.map((opt, idx) => {
+              {rankedOptions.map((opt, idx) => {
                 const isRowFocused = navActive && focusedRow === idx;
                 const sizeDisplay =
                   opt.file_size_text.trim() ||
@@ -790,6 +1073,34 @@ export function StoreGameSheet({
                 const canInstallRow =
                   (opt.trust_status === "verified" && Boolean(opt.game_id)) ||
                   Boolean(opt.download_key);
+                const health =
+                  opt.protocol === "magnet" && opt.uri
+                    ? healthByUri[opt.uri]
+                    : undefined;
+                const isMatchingDownload =
+                  activeDownload !== undefined &&
+                  matchingDownloadOptionId === opt.option_id;
+                const isOtherActiveDownload =
+                  activeDownload !== undefined && !isMatchingDownload;
+                const canInspectFiles =
+                  opt.protocol === "magnet" &&
+                  Boolean(opt.download_key) &&
+                  !activeDownload;
+                const filesExpanded = expandedFilesOptionId === opt.option_id;
+                const fileEntries = filesByOptionId[opt.option_id] ?? [];
+                const loadingFiles = loadingFilesOptionId === opt.option_id;
+                const filesError = filesErrorByOptionId[opt.option_id] ?? null;
+                const selectedIndices = selectedFileIndicesByOption[opt.option_id] ?? [];
+                const selectedSet = new Set(selectedIndices);
+                const smartOn = smartFilterByOption[opt.option_id] ?? smartRepackFilter;
+                const selectedBytes = fileEntries.reduce(
+                  (sum, entry) => sum + (selectedSet.has(entry.index) ? entry.size_bytes : 0),
+                  0
+                );
+                const skippedBytes = fileEntries.reduce(
+                  (sum, entry) => sum + (!selectedSet.has(entry.index) ? entry.size_bytes : 0),
+                  0
+                );
 
                 return (
                   <div
@@ -798,43 +1109,274 @@ export function StoreGameSheet({
                       rowRefs.current[idx] = el;
                     }}
                     role="listitem"
-                    className={`ps-store-option-row ${isRowFocused ? "focused" : ""}`}
+                    className={`ps-store-option-wrap ${isRowFocused ? "focused" : ""}`}
                     onMouseEnter={() => setFocusedRow(idx)}
                   >
-                    <div className="ps-store-option-main">
-                      <div className="ps-store-option-title">{opt.raw_title}</div>
-                      <div className="ps-store-option-meta">
-                        <span>{opt.source_name}</span>
-                        {sizeDisplay && <span>{sizeDisplay}</span>}
-                        {dateDisplay && <span>{dateDisplay}</span>}
-                        <span className="ps-store-protocol-tag">
-                          {protocolLabel(opt.protocol)}
-                        </span>
+                    <div className="ps-store-option-row">
+                      <div className="ps-store-option-main">
+                        <div className="ps-store-option-title">{opt.raw_title}</div>
+                        <div className="ps-store-option-meta">
+                          <span>{opt.source_name}</span>
+                          {sizeDisplay && <span>{sizeDisplay}</span>}
+                          {dateDisplay && <span>{dateDisplay}</span>}
+                          <span className="ps-store-protocol-tag">
+                            {protocolLabel(opt.protocol)}
+                          </span>
+                          {health && (
+                            <span
+                              className={`ps-store-seeds ${health.seeders > 0 ? "live" : "dead"}`}
+                            >
+                              {health.seeders}{" "}
+                              {health.seeders === 1 ? "seed" : "seeds"}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="ps-store-option-actions">
+                        {canInspectFiles && (
+                          <button
+                            type="button"
+                            className={`ps-btn ps-btn-sm ${filesExpanded ? "ps-btn-primary" : ""}`}
+                            onClick={() => {
+                              handleToggleInspectFiles(opt).catch(() => {});
+                            }}
+                            title="Select files to download"
+                          >
+                            <FolderTree size={13} />
+                            <span>Files</span>
+                          </button>
+                        )}
+
+                        {isMatchingDownload && activeDownload ? (
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-primary ps-btn-sm"
+                            onClick={() => {
+                              if (activeDownload.state === "paused") {
+                                onResumeDownload(activeDownload.download_id).catch(
+                                  () => {}
+                                );
+                              } else {
+                                onPauseDownload(activeDownload.download_id).catch(
+                                  () => {}
+                                );
+                              }
+                            }}
+                          >
+                            {activeDownload.state === "paused" ? (
+                              <Play size={13} />
+                            ) : (
+                              <Pause size={13} />
+                            )}
+                            <span>
+                              {activeDownload.state === "paused"
+                                ? `Paused ${Math.round(activeDownload.progress_percent)}%`
+                                : `Downloading ${Math.round(activeDownload.progress_percent)}%`}
+                            </span>
+                          </button>
+                        ) : isOtherActiveDownload ? (
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-sm"
+                            disabled
+                          >
+                            <span>Active</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`ps-btn ps-btn-sm ${isRowFocused && !filesExpanded ? "ps-btn-primary" : ""}`}
+                            disabled={!canInstallRow || isInstalling}
+                            onClick={() => {
+                              triggerOptionInstall(opt).catch(() => {});
+                            }}
+                          >
+                            <Download size={13} />
+                            <span>
+                              {installingOptionId === opt.option_id
+                                ? "Installing..."
+                                : "Install"}
+                            </span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      className={`ps-btn ps-btn-sm ${isRowFocused ? "ps-btn-primary" : ""}`}
-                      disabled={!canInstallRow || isInstalling}
-                      onClick={() => {
-                        triggerOptionInstall(opt).catch(() => {});
-                      }}
-                    >
-                      <Download size={13} />
-                      <span>
-                        {installingOptionId === opt.option_id
-                          ? "Installing..."
-                          : "Install"}
-                      </span>
-                    </button>
+                    {filesExpanded && (
+                      <div className="ps-repack-picker">
+                        <div className="ps-repack-picker-head">
+                          <span className="ps-repack-picker-title">
+                            Select files to download
+                          </span>
+                          <button
+                            type="button"
+                            className={`ps-btn ps-btn-sm ${smartOn ? "ps-btn-primary" : ""}`}
+                            disabled={loadingFiles || fileEntries.length === 0}
+                            onClick={() => handleToggleSmartFilter(opt.option_id)}
+                          >
+                            <SlidersHorizontal size={13} />
+                            <span>Smart Filter (Skip extra voices)</span>
+                          </button>
+                        </div>
+
+                        {loadingFiles ? (
+                          <div className="ps-repack-picker-empty">
+                            Inspecting torrent file list...
+                          </div>
+                        ) : filesError ? (
+                          <div className="ps-alert-danger">{filesError}</div>
+                        ) : fileEntries.length === 0 ? (
+                          <div className="ps-repack-picker-empty">
+                            No individual files reported for this magnet.
+                          </div>
+                        ) : (
+                          <>
+                            <div className="ps-repack-file-list">
+                              {fileEntries.map((file) => {
+                                const checked = selectedSet.has(file.index);
+                                return (
+                                  <button
+                                    key={file.index}
+                                    type="button"
+                                    className={`ps-repack-file-row ${checked ? "selected" : ""}`}
+                                    onClick={() =>
+                                      handleToggleFileIndex(opt.option_id, file.index)
+                                    }
+                                    aria-pressed={checked}
+                                  >
+                                    <span
+                                      className={`ps-repack-check ${checked ? "checked" : ""}`}
+                                      aria-hidden="true"
+                                    >
+                                      {checked && <Check size={11} strokeWidth={2.4} />}
+                                    </span>
+                                    <span className="ps-repack-file-path" title={file.path}>
+                                      {file.path}
+                                    </span>
+                                    {file.is_optional_repack && (
+                                      <span className="ps-repack-opt-tag">
+                                        {file.detected_language
+                                          ? `Optional, ${file.detected_language}`
+                                          : "Optional"}
+                                      </span>
+                                    )}
+                                    <span className="ps-repack-file-size">
+                                      {formatBytes(file.size_bytes)}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="ps-repack-picker-foot">
+                              <span className="ps-repack-summary">
+                                {formatBytes(selectedBytes)} selected
+                                {skippedBytes > 0
+                                  ? `, ${formatBytes(skippedBytes)} skipped`
+                                  : ""}
+                              </span>
+                              <button
+                                type="button"
+                                className="ps-btn ps-btn-primary ps-btn-sm"
+                                disabled={
+                                  selectedIndices.length === 0 || isInstalling
+                                }
+                                onClick={() => {
+                                  triggerOptionInstall(opt, selectedIndices).catch(
+                                    () => {}
+                                  );
+                                }}
+                              >
+                                <Download size={13} />
+                                <span>Install Selected</span>
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           )}
+
+          {(richDetails?.min_requirements || richDetails?.rec_requirements) && (
+            <div className="ps-store-reqs-section">
+              <button
+                type="button"
+                className="ps-store-reqs-toggle"
+                onClick={() => setReqsExpanded((prev) => !prev)}
+                aria-expanded={reqsExpanded}
+              >
+                <span>System Requirements</span>
+                {reqsExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              </button>
+              {reqsExpanded && (
+                <div className="ps-store-reqs-grid">
+                  {richDetails.min_requirements && (
+                    <div className="ps-store-req-card">
+                      <div className="ps-store-req-label">Minimum</div>
+                      <pre className="ps-store-req-body">
+                        {richDetails.min_requirements}
+                      </pre>
+                    </div>
+                  )}
+                  {richDetails.rec_requirements && (
+                    <div className="ps-store-req-card">
+                      <div className="ps-store-req-label">Recommended</div>
+                      <pre className="ps-store-req-body">
+                        {richDetails.rec_requirements}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
+
+      {trailerOpen && richDetails?.trailer_url && (
+        <div
+          className="ps-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${effectiveGroup.title} trailer`}
+          onClick={(event) => {
+            event.stopPropagation();
+            closeTrailer();
+          }}
+        >
+          <video
+            className="ps-lightbox-video"
+            src={richDetails.trailer_url}
+            controls
+            autoPlay
+            muted
+            playsInline
+            onClick={(event) => event.stopPropagation()}
+          />
+          <div
+            className="ps-lightbox-bar"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="ps-lightbox-meta">
+              <strong>{effectiveGroup.title}</strong>
+              <span>Official Trailer</span>
+            </div>
+            <button
+              type="button"
+              className="ps-icon-btn"
+              onClick={closeTrailer}
+              aria-label="Close trailer"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {lightboxIdx !== null && screenshots[lightboxIdx] && (
         <div
@@ -844,7 +1386,7 @@ export function StoreGameSheet({
           aria-label="Official screenshot preview"
           onClick={(event) => {
             event.stopPropagation();
-            setLightboxIdx(null);
+            closeLightbox();
           }}
         >
           <img
@@ -898,7 +1440,7 @@ export function StoreGameSheet({
               <button
                 type="button"
                 className="ps-icon-btn"
-                onClick={() => setLightboxIdx(null)}
+                onClick={closeLightbox}
                 aria-label="Close preview"
               >
                 <X size={16} />

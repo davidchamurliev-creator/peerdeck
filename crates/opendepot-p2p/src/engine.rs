@@ -3,17 +3,20 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::Id20;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent,
-    Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    ValidatedTorrentMetaV1Info,
 };
 
 use crate::error::P2pError;
-use crate::types::DownloadProgress;
+use crate::torrent::classify_repack_file;
+use crate::types::{DownloadProgress, TorrentFileEntry};
 
 #[async_trait]
 pub trait ContentEngine: Send + Sync {
@@ -31,6 +34,21 @@ pub trait ContentEngine: Send + Sync {
         output_folder: PathBuf,
         initial_peers: Vec<SocketAddr>,
     ) -> Result<DownloadProgress, P2pError>;
+
+    async fn add_magnet_with_files(
+        &self,
+        magnet_uri: &str,
+        output_folder: PathBuf,
+        initial_peers: Vec<SocketAddr>,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<DownloadProgress, P2pError>;
+
+    async fn inspect_magnet_files(
+        &self,
+        magnet_uri: &str,
+        keep_languages: &[&str],
+        timeout: Duration,
+    ) -> Result<Vec<TorrentFileEntry>, P2pError>;
 
     async fn pause(&self, infohash: &str) -> Result<(), P2pError>;
 
@@ -53,6 +71,28 @@ pub struct RqbitEngine {
 fn parse_infohash(infohash: &str) -> Result<Id20, P2pError> {
     let normalized = infohash.trim().to_ascii_lowercase();
     Id20::from_str(&normalized).map_err(|_| P2pError::InvalidInfohash(infohash.to_string()))
+}
+
+fn entries_from_meta(
+    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    keep_languages: &[&str],
+) -> Vec<TorrentFileEntry> {
+    info.iter_file_details()
+        .enumerate()
+        .map(|(index, fd)| {
+            let path = fd.filename.to_vec().join("/");
+            let (is_optional_repack, detected_language, recommended_selected) =
+                classify_repack_file(&path, keep_languages);
+            TorrentFileEntry {
+                index,
+                path,
+                size_bytes: fd.len,
+                is_optional_repack,
+                detected_language,
+                recommended_selected,
+            }
+        })
+        .collect()
 }
 
 fn progress_from_handle(handle: &ManagedTorrent) -> DownloadProgress {
@@ -221,6 +261,17 @@ impl ContentEngine for RqbitEngine {
         output_folder: PathBuf,
         initial_peers: Vec<SocketAddr>,
     ) -> Result<DownloadProgress, P2pError> {
+        self.add_magnet_with_files(magnet_uri, output_folder, initial_peers, None)
+            .await
+    }
+
+    async fn add_magnet_with_files(
+        &self,
+        magnet_uri: &str,
+        output_folder: PathBuf,
+        initial_peers: Vec<SocketAddr>,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<DownloadProgress, P2pError> {
         tokio::fs::create_dir_all(&output_folder).await?;
         let output_folder_str = output_folder
             .to_str()
@@ -235,6 +286,7 @@ impl ContentEngine for RqbitEngine {
             } else {
                 Some(initial_peers)
             },
+            only_files: only_files.filter(|files| !files.is_empty()),
             ..Default::default()
         };
 
@@ -249,6 +301,42 @@ impl ContentEngine for RqbitEngine {
             .ok_or_else(|| P2pError::Engine("magnet added without handle".to_string()))?;
 
         Ok(progress_from_handle(&handle))
+    }
+
+    async fn inspect_magnet_files(
+        &self,
+        magnet_uri: &str,
+        keep_languages: &[&str],
+        timeout: Duration,
+    ) -> Result<Vec<TorrentFileEntry>, P2pError> {
+        let opts = AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+
+        let response = tokio::time::timeout(
+            timeout,
+            self.session
+                .add_torrent(AddTorrent::from_url(magnet_uri), Some(opts)),
+        )
+        .await
+        .map_err(|_| {
+            P2pError::Engine(format!(
+                "magnet metadata inspection timed out after {}ms",
+                timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| P2pError::Engine(e.to_string()))?;
+
+        match response {
+            AddTorrentResponse::ListOnly(list_only) => {
+                Ok(entries_from_meta(&list_only.info, keep_languages))
+            }
+            AddTorrentResponse::AlreadyManaged(_, handle)
+            | AddTorrentResponse::Added(_, handle) => handle
+                .with_metadata(|meta| entries_from_meta(&meta.info, keep_languages))
+                .map_err(|e| P2pError::Engine(e.to_string())),
+        }
     }
 
     async fn pause(&self, infohash: &str) -> Result<(), P2pError> {

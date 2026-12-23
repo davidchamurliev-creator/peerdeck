@@ -30,9 +30,11 @@ import type {
   PropertiesTab,
   SocialStateView,
   SourceView,
+  StoreGameGroupView,
   UploadPeerView
 } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import { connectSmartSource } from "../utils/sources";
 import { GameHubSection } from "./GameHubSection";
@@ -219,6 +221,7 @@ interface HomeViewProps {
   sources: SourceView[];
   catalog: CatalogEntryView[];
   catalogCount: number;
+  featuredStoreGames?: StoreGameGroupView[];
   installedGames: InstalledGameView[];
   libraryFolders: LibraryFolderView[];
   downloads: DownloadView[];
@@ -229,9 +232,11 @@ interface HomeViewProps {
   pinnedNotesGameId: string | null;
   keyboardEnabled: boolean;
   customWelcomeWallpaper: string | null;
+  lang?: ResolvedUiLanguage;
   onWelcomeBackdropChange: (mode: WelcomeBackdropMode) => void;
   onCustomWelcomeWallpaperChange: (dataUrl: string | null) => void;
   onOpenStore: () => void;
+  onSelectStoreGroup?: (group: StoreGameGroupView) => void;
   onOpenAllGames: () => void;
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
@@ -268,6 +273,7 @@ export function HomeView({
   sources,
   catalog,
   catalogCount,
+  featuredStoreGames = [],
   installedGames,
   libraryFolders,
   downloads,
@@ -278,9 +284,11 @@ export function HomeView({
   pinnedNotesGameId,
   keyboardEnabled,
   customWelcomeWallpaper,
+  lang = "en",
   onWelcomeBackdropChange,
   onCustomWelcomeWallpaperChange,
   onOpenStore,
+  onSelectStoreGroup,
   onOpenAllGames,
   onOpenDownloads,
   onOpenFriends,
@@ -300,6 +308,7 @@ export function HomeView({
   onAddDht,
   onNotify
 }: HomeViewProps) {
+  const t = createTranslator(lang);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuFocusIdx, setMenuFocusIdx] = useState(0);
   const [actionFocusIdx, setActionFocusIdx] = useState(0);
@@ -987,7 +996,7 @@ export function HomeView({
                         <ShoppingBag size={isSelected ? 40 : 32} strokeWidth={1.6} />
                       </div>
                     </button>
-                    {isSelected && <span className="ps-tile-caption">Store</span>}
+                    {isSelected && <span className="ps-tile-caption">{t("home.store")}</span>}
                   </div>
                 );
               }
@@ -1015,7 +1024,7 @@ export function HomeView({
                         <Compass size={isSelected ? 40 : 32} strokeWidth={1.6} />
                       </div>
                     </button>
-                    {isSelected && <span className="ps-tile-caption">Welcome</span>}
+                    {isSelected && <span className="ps-tile-caption">{t("home.welcome")}</span>}
                   </div>
                 );
               }
@@ -1046,7 +1055,7 @@ export function HomeView({
                         <LayoutGrid size={isSelected ? 38 : 30} strokeWidth={1.6} />
                       </div>
                     </button>
-                    {isSelected && <span className="ps-tile-caption">Game Library</span>}
+                    {isSelected && <span className="ps-tile-caption">{t("home.library")}</span>}
                   </div>
                 );
               }
@@ -1127,6 +1136,7 @@ export function HomeView({
             catalog={catalog}
             catalogCount={catalogCount}
             customWallpaper={customWelcomeWallpaper}
+            lang={lang}
             onBackdropChange={onWelcomeBackdropChange}
             onCustomWallpaperChange={onCustomWelcomeWallpaperChange}
             onRegisterLocalOverlay={onRegisterLocalOverlay}
@@ -1149,7 +1159,7 @@ export function HomeView({
               <div className="ps-hero-anchor">
                 {activeTile?.kind === "store" && (
                   <>
-                    <h1 className="ps-hero-title">Store</h1>
+                    <h1 className="ps-hero-title">{t("home.store")}</h1>
                     {sources.length === 0 ? (
                       <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
                         <input
@@ -1165,7 +1175,7 @@ export function HomeView({
                           className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
                           disabled={connecting || !connectInput.trim()}
                         >
-                          {connecting ? "Connecting..." : "Connect"}
+                          {connecting ? t("home.connecting") : t("home.connect")}
                         </button>
                       </form>
                     ) : (
@@ -1197,7 +1207,7 @@ export function HomeView({
                               className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
                               disabled={connecting || !connectInput.trim()}
                             >
-                              {connecting ? "Connecting..." : "Connect"}
+                              {connecting ? t("home.connecting") : t("home.connect")}
                             </button>
                             <button
                               type="button"
@@ -1220,7 +1230,7 @@ export function HomeView({
                               }}
                               onClick={onOpenStore}
                             >
-                              Open Store
+                              {t("home.openStore")}
                             </button>
                             <button
                               type="button"
@@ -1245,14 +1255,14 @@ export function HomeView({
 
                 {activeTile?.kind === "library" && (
                   <>
-                    <h1 className="ps-hero-title">Game Library</h1>
+                    <h1 className="ps-hero-title">{t("home.library")}</h1>
                     <div className="ps-hero-actions">
                       <button
                         type="button"
                         className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
                         onClick={onOpenAllGames}
                       >
-                        Open Library
+                        {t("home.openLibrary")}
                       </button>
                     </div>
                   </>
@@ -1268,7 +1278,7 @@ export function HomeView({
                           className={`ps-cta-unavailable ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
                           disabled
                         >
-                          Unavailable
+                          {t("home.unavailable")}
                         </button>
                       ) : activeGameDownload ? (
                         <button
@@ -1301,8 +1311,8 @@ export function HomeView({
                             )}
                             <span>
                               {activeGameDownload.state === "paused"
-                                ? `Paused ${Math.round(activeGameDownload.progress_percent)}%`
-                                : `Downloading ${Math.round(activeGameDownload.progress_percent)}%`}
+                                ? `${t("home.paused")} ${Math.round(activeGameDownload.progress_percent)}%`
+                                : `${t("home.downloading")} ${Math.round(activeGameDownload.progress_percent)}%`}
                             </span>
                           </span>
                         </button>
@@ -1317,7 +1327,7 @@ export function HomeView({
                           }}
                           onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
                         >
-                          Play
+                          {t("home.play")}
                         </button>
                       ) : (
                         <button
@@ -1330,7 +1340,7 @@ export function HomeView({
                           }}
                           onClick={() => onDownloadGame(activeGame)}
                         >
-                          Download
+                          {t("home.download")}
                         </button>
                       )}
 
@@ -1382,17 +1392,63 @@ export function HomeView({
                 )}
               </div>
 
+              {activeTile?.kind === "store" && featuredStoreGames.length > 0 && (
+                <div className="ps-store-hero-showcase" aria-label={t("home.featuredCatalog")}>
+                  <span className="ps-store-hero-kicker">{t("home.featuredCatalog")}</span>
+                  <div className="ps-store-hero-strip">
+                    {featuredStoreGames.slice(0, 4).map((item) => {
+                      const gradient = getCoverGradient(item.title);
+                      return (
+                        <button
+                          key={item.normalized_title}
+                          type="button"
+                          className="ps-store-hero-card"
+                          onClick={() => {
+                            playConfirmChime();
+                            if (onSelectStoreGroup) {
+                              onSelectStoreGroup(item);
+                            } else {
+                              onOpenStore();
+                            }
+                          }}
+                        >
+                          <div className="ps-store-hero-thumb">
+                            <SafeImage
+                              src={item.cover_url}
+                              alt={item.title}
+                              className="ps-tile-art"
+                              fallback={
+                                <div
+                                  className="ps-tile-monogram"
+                                  style={{
+                                    background: gradient.background,
+                                    fontSize: 18
+                                  }}
+                                >
+                                  {gradient.monogram}
+                                </div>
+                              }
+                            />
+                          </div>
+                          <span className="ps-store-hero-card-title">{item.title}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {activeGame && activeGame.installed && (
                 <div className="ps-hero-stats-hud" aria-label="Game stats">
                   <div className="ps-hero-stat-block">
-                    <span className="ps-hero-stat-label">PLAYED</span>
+                    <span className="ps-hero-stat-label">{t("home.played")}</span>
                     <span className="ps-hero-stat-value">
                       {formatHubPlaytime(activeGame.playtimeSeconds)}
                     </span>
                   </div>
                   {heroTrophiesTotal > 0 && (
                     <div className="ps-hero-stat-block">
-                      <span className="ps-hero-stat-label">TROPHIES</span>
+                      <span className="ps-hero-stat-label">{t("home.trophies")}</span>
                       <div className="ps-hero-stat-trophy-row">
                         <span className="ps-hero-stat-value">
                           {heroTrophiesPercent}%

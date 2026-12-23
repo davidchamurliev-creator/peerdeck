@@ -9,6 +9,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_repack_languages() -> Vec<String> {
+    vec!["english".to_string(), "russian".to_string()]
+}
+
+fn default_ui_language() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceView {
     pub source_id: String,
@@ -132,6 +140,12 @@ pub struct AppSettings {
     pub prefer_dht_fallback: bool,
     #[serde(default = "default_true")]
     pub auto_capture_souvenirs: bool,
+    #[serde(default = "default_true")]
+    pub smart_repack_filter: bool,
+    #[serde(default = "default_repack_languages")]
+    pub preferred_repack_languages: Vec<String>,
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
 }
 
 impl Default for AppSettings {
@@ -147,6 +161,9 @@ impl Default for AppSettings {
             unload_webview_on_close: true,
             prefer_dht_fallback: true,
             auto_capture_souvenirs: true,
+            smart_repack_filter: true,
+            preferred_repack_languages: default_repack_languages(),
+            ui_language: default_ui_language(),
         }
     }
 }
@@ -511,6 +528,20 @@ pub struct HydratedMetadataView {
     pub developer: Option<String>,
     #[serde(default)]
     pub metacritic_score: Option<u32>,
+    #[serde(default)]
+    pub review_score_percent: Option<u32>,
+    #[serde(default)]
+    pub review_summary: Option<String>,
+    #[serde(default)]
+    pub review_count: Option<u32>,
+    #[serde(default)]
+    pub controller_support: Option<String>,
+    #[serde(default)]
+    pub trailer_url: Option<String>,
+    #[serde(default)]
+    pub min_requirements: Option<String>,
+    #[serde(default)]
+    pub rec_requirements: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,4 +635,30 @@ pub struct BackupImportSummaryView {
     pub external_sources_restored: usize,
     pub properties_restored: usize,
     pub settings_restored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MagnetHealthView {
+    pub uri: String,
+    pub infohash: String,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub completed: u32,
+    pub trackers_responded: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkSourceImportResult {
+    pub added: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskSpaceCheckView {
+    pub free_bytes: u64,
+    pub required_bytes: u64,
+    pub recommended_bytes: u64,
+    pub has_enough_space: bool,
+    pub warning_message: Option<String>,
 }

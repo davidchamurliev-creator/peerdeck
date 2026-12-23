@@ -6,6 +6,8 @@ import {
   Home,
   Keyboard,
   Layers,
+  Maximize2,
+  Minimize2,
   Play,
   Settings,
   Users,
@@ -15,6 +17,7 @@ import {
 import type { GamepadStatus } from "../hooks/useGamepad";
 import type { InstalledGameView } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import {
   getSoundPrefs,
   playBackTick,
@@ -35,6 +38,7 @@ type DockItemId =
   | "trophies"
   | "sound"
   | "controller"
+  | "fullscreen"
   | "settings";
 
 interface ControlCenterProps {
@@ -44,6 +48,8 @@ interface ControlCenterProps {
   activeDownloadsCount: number;
   onlineFriendsCount: number;
   gamepadStatus: GamepadStatus;
+  isFullscreen?: boolean;
+  lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
   onJumpHome: () => void;
@@ -51,6 +57,7 @@ interface ControlCenterProps {
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
   onOpenTrophiesShowcase: () => void;
+  onToggleFullscreen?: () => Promise<void> | void;
   onOpenSettings: () => void;
 }
 
@@ -62,6 +69,7 @@ const DOCK_ORDER: readonly DockItemId[] = [
   "trophies",
   "sound",
   "controller",
+  "fullscreen",
   "settings"
 ];
 
@@ -80,6 +88,8 @@ export function ControlCenter({
   activeDownloadsCount,
   onlineFriendsCount,
   gamepadStatus,
+  isFullscreen = false,
+  lang = "en",
   onRegisterLocalOverlay,
   onClose,
   onJumpHome,
@@ -87,8 +97,10 @@ export function ControlCenter({
   onOpenDownloads,
   onOpenFriends,
   onOpenTrophiesShowcase,
+  onToggleFullscreen,
   onOpenSettings
 }: ControlCenterProps) {
+  const t = createTranslator(lang);
   const [focusedIdx, setFocusedIdx] = useState(0);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switcherFocusIdx, setSwitcherFocusIdx] = useState(0);
@@ -210,6 +222,11 @@ export function ControlCenter({
         setControllerInfoOpen((prev) => !prev);
         return;
       }
+      if (itemId === "fullscreen") {
+        playConfirmChime();
+        onToggleFullscreen?.();
+        return;
+      }
       if (itemId === "settings") {
         playConfirmChime();
         onClose();
@@ -224,6 +241,7 @@ export function ControlCenter({
       onOpenFriends,
       onOpenTrophiesShowcase,
       soundPrefs.enabled,
+      onToggleFullscreen,
       onOpenSettings
     ]
   );
@@ -382,25 +400,27 @@ export function ControlCenter({
   const captionTitle = (() => {
     switch (focusedItemId) {
       case "home":
-        return "Home";
+        return t("cc.home");
       case "switcher":
-        return "Switcher";
+        return t("cc.switcher");
       case "downloads":
         return activeDownloadsCount > 0
-          ? `Downloads (${activeDownloadsCount} active)`
-          : "Downloads";
+          ? `${t("cc.downloads")} (${activeDownloadsCount})`
+          : t("cc.downloads");
       case "friends":
         return onlineFriendsCount > 0
-          ? `Friends (${onlineFriendsCount} online)`
-          : "Friends";
+          ? `${t("cc.friends")} (${onlineFriendsCount})`
+          : t("cc.friends");
       case "trophies":
-        return "Trophies";
+        return t("cc.trophies");
       case "sound":
-        return soundPrefs.enabled ? "UI Sound On" : "UI Sound Muted";
+        return soundPrefs.enabled ? t("cc.soundOn") : t("cc.soundMuted");
       case "controller":
         return controllerLabel;
+      case "fullscreen":
+        return isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen");
       case "settings":
-        return "Settings";
+        return t("cc.settings");
     }
   })();
 
@@ -595,9 +615,9 @@ export function ControlCenter({
               setFocusedIdx(5);
             }}
             onClick={() => activateDockItem("sound")}
-            aria-label={soundPrefs.enabled ? "Mute UI sound" : "Unmute UI sound"}
+            aria-label={soundPrefs.enabled ? t("cc.soundOn") : t("cc.soundMuted")}
             aria-pressed={soundPrefs.enabled}
-            title={soundPrefs.enabled ? "UI Sound On" : "UI Sound Muted"}
+            title={soundPrefs.enabled ? t("cc.soundOn") : t("cc.soundMuted")}
           >
             {soundPrefs.enabled ? (
               <Volume2 size={20} strokeWidth={1.75} />
@@ -627,14 +647,33 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!inSwitcher && focusedIdx === 7 ? "focused" : ""}`}
+            className={`ps-dock-item ${isFullscreen ? "active" : ""} ${!inSwitcher && focusedIdx === 7 ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
               setFocusedIdx(7);
             }}
+            onClick={() => activateDockItem("fullscreen")}
+            aria-label={isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen")}
+            aria-pressed={isFullscreen}
+            title={`${isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen")} (F11)`}
+          >
+            {isFullscreen ? (
+              <Minimize2 size={19} strokeWidth={1.75} />
+            ) : (
+              <Maximize2 size={19} strokeWidth={1.75} />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 8 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(8);
+            }}
             onClick={() => activateDockItem("settings")}
-            aria-label="Settings"
-            title="Settings"
+            aria-label={t("cc.settings")}
+            title={t("cc.settings")}
           >
             <Settings size={20} strokeWidth={1.75} />
           </button>

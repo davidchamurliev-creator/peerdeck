@@ -879,6 +879,13 @@ pub async fn resolve_steam_app_id(
                 release_date: None,
                 developer: None,
                 metacritic_score: None,
+                review_score_percent: None,
+                review_summary: None,
+                review_count: None,
+                controller_support: None,
+                trailer_url: None,
+                min_requirements: None,
+                rec_requirements: None,
             });
         meta.steam_app_id = Some(app_id);
         let _ = store.upsert_cached_metadata(&meta);

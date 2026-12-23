@@ -32,6 +32,7 @@ import type {
   UploadPeerView
 } from "../types/opendepot";
 import { formatBytes, formatDateTime, formatSpeed } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
@@ -252,6 +253,7 @@ interface WelcomeHubPanelProps {
   catalog: CatalogEntryView[];
   catalogCount: number;
   customWallpaper: string | null;
+  lang?: ResolvedUiLanguage;
   onBackdropChange: (mode: WelcomeBackdropMode) => void;
   onCustomWallpaperChange: (dataUrl: string | null) => void;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
@@ -290,6 +292,7 @@ export function WelcomeHubPanel({
   catalog,
   catalogCount,
   customWallpaper,
+  lang = "en",
   onBackdropChange,
   onCustomWallpaperChange,
   onRegisterLocalOverlay,
@@ -304,6 +307,7 @@ export function WelcomeHubPanel({
   onAddDht,
   onNotify
 }: WelcomeHubPanelProps) {
+  const t = createTranslator(lang);
   const [config, setConfig] = useState<WelcomeHubConfig>(() =>
     loadWelcomeHubConfig(sources.length)
   );
@@ -315,6 +319,10 @@ export function WelcomeHubPanel({
     silver: 0,
     bronze: 0
   });
+  const [showcaseTotals, setShowcaseTotals] = useState<{
+    unlocked: number;
+    total: number;
+  } | null>(null);
   const [recentShots, setRecentShots] = useState<GalleryShot[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [battery, setBattery] = useState<{ percent: number; charging: boolean } | null>(
@@ -358,35 +366,81 @@ export function WelcomeHubPanel({
 
   useEffect(() => {
     let active = true;
-    const targets = sortedInstalled.filter((game) => (game.trophies_unlocked ?? 0) > 0);
-    if (targets.length === 0) {
-      setTierCounts({ platinum: 0, gold: 0, silver: 0, bronze: 0 });
-      return;
-    }
-    Promise.allSettled(
-      targets.map((game) => api.getGameTrophies(game.source_id, game.game_id))
-    ).then((results) => {
-      if (!active) {
-        return;
-      }
-      const next: Record<TrophyTier, number> = {
-        platinum: 0,
-        gold: 0,
-        silver: 0,
-        bronze: 0
-      };
-      for (const result of results) {
-        if (result.status !== "fulfilled") {
-          continue;
+    api
+      .getTrophyShowcase()
+      .then((showcase) => {
+        if (!active) {
+          return;
         }
-        for (const trophy of result.value.trophies) {
-          if (trophy.unlocked) {
-            next[trophy.tier] += 1;
+        const sumTiers =
+          showcase.platinum_count +
+          showcase.gold_count +
+          showcase.silver_count +
+          showcase.bronze_count;
+        const extraBronze = Math.max(0, showcase.total_unlocked - sumTiers);
+        setTierCounts({
+          platinum: showcase.platinum_count,
+          gold: showcase.gold_count,
+          silver: showcase.silver_count,
+          bronze: showcase.bronze_count + extraBronze
+        });
+        setShowcaseTotals({
+          unlocked: showcase.total_unlocked,
+          total: showcase.total_available
+        });
+      })
+      .catch(() => {
+        const targets = sortedInstalled.filter((game) => (game.trophies_unlocked ?? 0) > 0);
+        if (targets.length === 0) {
+          if (active) {
+            setTierCounts({ platinum: 0, gold: 0, silver: 0, bronze: 0 });
+            setShowcaseTotals(null);
           }
+          return;
         }
-      }
-      setTierCounts(next);
-    });
+        Promise.allSettled(
+          targets.map((game) => api.getGameTrophies(game.source_id, game.game_id))
+        ).then((results) => {
+          if (!active) {
+            return;
+          }
+          const next: Record<TrophyTier, number> = {
+            platinum: 0,
+            gold: 0,
+            silver: 0,
+            bronze: 0
+          };
+          results.forEach((result, idx) => {
+            const game = targets[idx];
+            let gPlat = 0;
+            let gGold = 0;
+            let gSilver = 0;
+            let gBronze = 0;
+            if (result.status === "fulfilled") {
+              for (const trophy of result.value.trophies) {
+                if (!trophy.unlocked) {
+                  continue;
+                }
+                if (trophy.tier === "platinum") gPlat += 1;
+                else if (trophy.tier === "gold") gGold += 1;
+                else if (trophy.tier === "silver") gSilver += 1;
+                else gBronze += 1;
+              }
+            }
+            const declared =
+              result.status === "fulfilled"
+                ? Math.max(result.value.unlocked_count, gPlat + gGold + gSilver + gBronze)
+                : (game?.trophies_unlocked ?? 0);
+            const missing = Math.max(0, declared - (gPlat + gGold + gSilver + gBronze));
+            next.platinum += gPlat;
+            next.gold += gGold;
+            next.silver += gSilver;
+            next.bronze += gBronze + missing;
+          });
+          setTierCounts(next);
+          setShowcaseTotals(null);
+        });
+      });
     return () => {
       active = false;
     };
@@ -532,6 +586,17 @@ export function WelcomeHubPanel({
   }, [social]);
 
   const trophyTotals = useMemo(() => {
+    if (showcaseTotals) {
+      const percent =
+        showcaseTotals.total > 0
+          ? Math.round((showcaseTotals.unlocked / showcaseTotals.total) * 100)
+          : 0;
+      return {
+        unlocked: showcaseTotals.unlocked,
+        total: showcaseTotals.total,
+        percent
+      };
+    }
     let unlocked = 0;
     let total = 0;
     for (const game of installedGames) {
@@ -540,7 +605,7 @@ export function WelcomeHubPanel({
     }
     const percent = total > 0 ? Math.round((unlocked / total) * 100) : 0;
     return { unlocked, total, percent };
-  }, [installedGames]);
+  }, [installedGames, showcaseTotals]);
 
   const activeDownloads = useMemo(
     () =>
@@ -793,7 +858,7 @@ export function WelcomeHubPanel({
         >
           <div className="ps-welcome-card-head">
             <HardDrive size={16} strokeWidth={1.7} />
-            <span>Storage</span>
+            <span>{t("welcome.widget.storage")}</span>
           </div>
           <div className="ps-welcome-metric">
             {libraryFolders.length > 0 ? `${formatBytes(storageSummary.totalFree)} free` : "No drives"}
@@ -850,7 +915,7 @@ export function WelcomeHubPanel({
         >
           <div className="ps-welcome-card-head">
             <Users size={16} strokeWidth={1.7} />
-            <span>Friends Online</span>
+            <span>{t("welcome.widget.friends")}</span>
           </div>
           <div className="ps-welcome-metric">
             {onlineFriends.length} {onlineFriends.length === 1 ? "friend" : "friends"} online
@@ -907,7 +972,7 @@ export function WelcomeHubPanel({
         >
           <div className="ps-welcome-card-head">
             <Award size={16} strokeWidth={1.7} />
-            <span>Trophies</span>
+            <span>{t("welcome.widget.trophies")}</span>
           </div>
           <div className="ps-welcome-metric">
             {trophyTotals.unlocked} / {trophyTotals.total}
@@ -961,7 +1026,7 @@ export function WelcomeHubPanel({
         >
           <div className="ps-welcome-card-head">
             <ArrowDownToLine size={16} strokeWidth={1.7} />
-            <span>Downloads and Network</span>
+            <span>{t("welcome.widget.downloads")}</span>
           </div>
           {lead ? (
             <>
@@ -1032,7 +1097,7 @@ export function WelcomeHubPanel({
         >
           <div className="ps-welcome-card-head">
             <Camera size={16} strokeWidth={1.7} />
-            <span>Media Gallery</span>
+            <span>{t("welcome.widget.media")}</span>
           </div>
           {recentShots.length === 0 ? (
             <div className="ps-welcome-sub">No captures yet</div>
@@ -1078,7 +1143,7 @@ export function WelcomeHubPanel({
         >
           <div className="ps-welcome-card-head">
             <Gamepad2 size={16} strokeWidth={1.7} />
-            <span>Controller and System</span>
+            <span>{t("welcome.widget.controller")}</span>
           </div>
           <div className="ps-welcome-metric-sm">
             {gamepadStatus.connected
@@ -1132,7 +1197,7 @@ export function WelcomeHubPanel({
       >
         <div className="ps-welcome-card-head">
           <ShoppingBag size={16} strokeWidth={1.7} />
-          <span>Quick Store and Sources</span>
+          <span>{t("welcome.widget.store")}</span>
         </div>
         <div className="ps-welcome-sub">
           {catalogCount} {catalogCount === 1 ? "game" : "games"}, {sources.length}{" "}
@@ -1173,7 +1238,9 @@ export function WelcomeHubPanel({
       <div className="ps-welcome-header">
         <div>
           <h1 className="ps-welcome-title">
-            {social?.display_name ? `Welcome, ${social.display_name}` : "Welcome"}
+            {social?.display_name
+              ? `${t("welcome.welcomeUser")}, ${social.display_name}`
+              : t("welcome.welcomeUser")}
           </h1>
         </div>
         <button
@@ -1183,14 +1250,14 @@ export function WelcomeHubPanel({
           onClick={() => setEditing((prev) => !prev)}
         >
           <SlidersHorizontal size={15} strokeWidth={1.7} />
-          <span>{editing ? "Done" : "Edit Widgets"}</span>
+          <span>{editing ? t("welcome.done") : t("welcome.editWidgets")}</span>
         </button>
       </div>
 
       {editing && (
         <div className="ps-welcome-editor">
           <div className="ps-welcome-editor-row">
-            <span className="ps-welcome-editor-label">Backdrop</span>
+            <span className="ps-welcome-editor-label">{t("welcome.backdrop")}</span>
             <div className="ps-welcome-pill-group">
               {BACKDROP_OPTIONS.map((option) => (
                 <button

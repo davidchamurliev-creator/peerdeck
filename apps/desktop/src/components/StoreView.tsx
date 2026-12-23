@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDownToLine, Check, ChevronLeft, RefreshCw, Share2, X } from "lucide-react";
+import {
+  ArrowDownToLine,
+  Check,
+  ChevronLeft,
+  FileJson,
+  RefreshCw,
+  Share2,
+  X
+} from "lucide-react";
 import * as api from "../api/client";
 import type { SourceView, StoreGameGroupView } from "../types/opendepot";
 import { getCoverGradient } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
@@ -22,6 +31,7 @@ interface StoreViewProps {
   catalogVersion: number;
   syncingAll: boolean;
   hydratedGroup?: StoreGameGroupView | null;
+  lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onClose: () => void;
   onSyncAll: () => Promise<void>;
@@ -29,6 +39,7 @@ interface StoreViewProps {
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
+  onSourcesImported?: () => Promise<void>;
   onRemoveSource: (sourceId: string) => Promise<void>;
   onSelectGame: (group: StoreGameGroupView) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
@@ -50,6 +61,7 @@ export function StoreView({
   catalogVersion,
   syncingAll,
   hydratedGroup,
+  lang = "en",
   onRegisterModalNav,
   onClose,
   onSyncAll,
@@ -57,12 +69,16 @@ export function StoreView({
   onAddIroh,
   onAddHttps,
   onAddDht,
+  onSourcesImported,
   onRemoveSource,
   onSelectGame,
   onNotify
 }: StoreViewProps) {
+  const t = createTranslator(lang);
   const [sourceInput, setSourceInput] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [importingJson, setImportingJson] = useState(false);
+  const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeGenre, setActiveGenre] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<StoreSortMode>("recent");
@@ -607,19 +623,49 @@ export function StoreView({
     }
   };
 
+  const parsedInputLines = useMemo(
+    () =>
+      sourceInput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    [sourceInput]
+  );
+
+  const isBulkMode = parsedInputLines.length > 1;
+
   const handleConnect = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!sourceInput.trim()) {
+    if (parsedInputLines.length === 0) {
       return;
     }
     setConnecting(true);
     try {
-      await connectSmartSource(sourceInput, {
-        onAddIroh,
-        onAddHttps,
-        onAddDht
-      });
-      setSourceInput("");
+      if (parsedInputLines.length > 1) {
+        const result = await api.addExternalSourcesBulk(parsedInputLines);
+        await onSourcesImported?.();
+        setSourceInput("");
+        const summaryParts: string[] = [
+          `${result.added} added`
+        ];
+        if (result.skipped > 0) {
+          summaryParts.push(`${result.skipped} skipped`);
+        }
+        if (result.failed.length > 0) {
+          summaryParts.push(`${result.failed.length} failed`);
+        }
+        onNotify(
+          result.failed.length > 0 && result.added === 0 ? "error" : "success",
+          `Bulk import finished: ${summaryParts.join(", ")}.`
+        );
+      } else {
+        await connectSmartSource(parsedInputLines[0], {
+          onAddIroh,
+          onAddHttps,
+          onAddDht
+        });
+        setSourceInput("");
+      }
     } catch (error) {
       onNotify(
         "error",
@@ -627,6 +673,35 @@ export function StoreView({
       );
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handleImportLocalJson = async (
+    event: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      onNotify("error", "JSON catalog file exceeds the 25 MB limit.");
+      return;
+    }
+    setImportingJson(true);
+    try {
+      const content = await file.text();
+      const baseName = file.name.replace(/\.json$/i, "").trim() || null;
+      const created = await api.importLocalJsonSource(baseName, content);
+      await onSourcesImported?.();
+      onNotify("success", `Imported ${created.name} (${created.entry_count} entries).`);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Failed to import JSON catalog."
+      );
+    } finally {
+      setImportingJson(false);
     }
   };
 
@@ -645,9 +720,9 @@ export function StoreView({
         <div className="ps-store-header-left">
           <button type="button" className="ps-back-btn" onClick={onClose}>
             <ChevronLeft size={20} strokeWidth={1.8} />
-            <span>Games</span>
+            <span>{t("nav.games")}</span>
           </button>
-          <h1 className="ps-section-title">Store</h1>
+          <h1 className="ps-section-title">{t("store.title")}</h1>
           {totalCount > 0 && (
             <span className="ps-store-meta-count">
               {totalCount.toLocaleString()} {totalCount === 1 ? "game" : "games"}
@@ -660,8 +735,8 @@ export function StoreView({
             className="ps-inline-input ps-store-search-input"
             value={searchFilter}
             onChange={(event) => setSearchFilter(event.target.value)}
-            placeholder="Search catalog..."
-            aria-label="Search catalog"
+            placeholder={t("store.searchPlaceholder")}
+            aria-label={t("store.searchPlaceholder")}
           />
           {sources.length > 0 && (
             <button
@@ -671,7 +746,7 @@ export function StoreView({
               disabled={syncingAll}
             >
               <RefreshCw size={14} />
-              <span>{syncingAll ? "Refreshing..." : "Refresh All"}</span>
+              <span>{syncingAll ? t("store.refreshing") : t("store.refreshAll")}</span>
             </button>
           )}
         </div>
@@ -679,19 +754,49 @@ export function StoreView({
 
       <div className="ps-store-controls-stage">
         <form className="ps-store-connect-bar" onSubmit={handleConnect}>
-          <input
-            className="ps-inline-input"
+          <textarea
+            className={`ps-inline-input ps-store-connect-textarea ${isBulkMode ? "multiline" : ""}`}
+            rows={isBulkMode ? Math.min(4, parsedInputLines.length) : 1}
             value={sourceInput}
             onChange={(event) => setSourceInput(event.target.value)}
-            placeholder="Paste Peerdeck swarm link, iroh code, or Hydra JSON URL"
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                if (parsedInputLines.length > 0 && !connecting) {
+                  handleConnect(event as unknown as React.FormEvent).catch(() => {});
+                }
+              }
+            }}
+            placeholder="Paste Peerdeck swarm link, iroh code, or one or more Hydra JSON URLs"
             aria-label="Source link or share code"
           />
           <button
             type="submit"
             className="ps-cta-primary"
-            disabled={connecting || !sourceInput.trim()}
+            disabled={connecting || parsedInputLines.length === 0}
           >
-            {connecting ? "Connecting..." : "Connect"}
+            {connecting
+              ? t("home.connecting")
+              : isBulkMode
+              ? `${t("store.connectUrls")} (${parsedInputLines.length})`
+              : t("home.connect")}
+          </button>
+          <input
+            ref={jsonFileInputRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            onChange={handleImportLocalJson}
+          />
+          <button
+            type="button"
+            className="ps-btn ps-store-json-btn"
+            disabled={importingJson}
+            onClick={() => jsonFileInputRef.current?.click()}
+            title="Import a local Hydra JSON catalog file"
+          >
+            <FileJson size={15} />
+            <span>{importingJson ? "Importing..." : t("store.importJson")}</span>
           </button>
         </form>
 

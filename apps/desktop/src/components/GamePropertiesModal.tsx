@@ -24,6 +24,7 @@ import {
 import * as api from "../api/client";
 import type {
   ArtworkCandidate,
+  CompatRunnerInfo,
   GameModView,
   GameProperties,
   GameTrophiesView,
@@ -56,11 +57,9 @@ interface GamePropertiesModalProps {
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
-const PROTON_OPTIONS = [
-  "Native",
-  "Proton Experimental",
-  "Proton 9.0",
-  "GE-Proton 9-20"
+const DEFAULT_RUNNER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "Native", label: "Native" },
+  { value: "Auto", label: "Auto (Best Available Runner)" }
 ];
 
 function renderInlineMarkdown(text: string): ReactNode[] {
@@ -198,6 +197,7 @@ export function GamePropertiesModal({
   const [screenshots, setScreenshots] = useState<ScreenshotView[]>([]);
   const [lightboxShot, setLightboxShot] = useState<ScreenshotView | null>(null);
   const [mods, setMods] = useState<GameModView[]>([]);
+  const [compatRunners, setCompatRunners] = useState<CompatRunnerInfo[]>([]);
   const [notesPreview, setNotesPreview] = useState(false);
   const loadRequestId = useRef(0);
 
@@ -232,14 +232,21 @@ export function GamePropertiesModal({
       loadRequestId.current = reqId;
       setLoading(true);
       try {
-        const [loadedProps, loadedBackups, loadedTrophies, loadedShots, loadedMods] =
-          await Promise.all([
-            api.getGameProperties(target.source_id, target.game_id),
-            api.listSaveBackups(target.game_id).catch(() => []),
-            api.getGameTrophies(target.source_id, target.game_id).catch(() => null),
-            api.listScreenshots(target.game_id).catch(() => []),
-            api.listGameMods(target.source_id, target.game_id).catch(() => [])
-          ]);
+        const [
+          loadedProps,
+          loadedBackups,
+          loadedTrophies,
+          loadedShots,
+          loadedMods,
+          loadedRunners
+        ] = await Promise.all([
+          api.getGameProperties(target.source_id, target.game_id),
+          api.listSaveBackups(target.game_id).catch(() => []),
+          api.getGameTrophies(target.source_id, target.game_id).catch(() => null),
+          api.listScreenshots(target.game_id).catch(() => []),
+          api.listGameMods(target.source_id, target.game_id).catch(() => []),
+          api.listCompatRunners().catch(() => [])
+        ]);
         if (loadRequestId.current !== reqId) {
           return;
         }
@@ -250,6 +257,7 @@ export function GamePropertiesModal({
         setTrophies(loadedTrophies);
         setScreenshots(loadedShots);
         setMods(loadedMods);
+        setCompatRunners(loadedRunners);
       } catch (error) {
         if (loadRequestId.current !== reqId) {
           return;
@@ -800,7 +808,7 @@ export function GamePropertiesModal({
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignItems: "end" }}>
                     <div className="ps-field">
-                      <label className="ps-label">Compatibility / Proton</label>
+                      <label className="ps-label">Compatibility Runner</label>
                       <select
                         className="ps-select"
                         value={props.proton_version ?? "Native"}
@@ -808,11 +816,27 @@ export function GamePropertiesModal({
                           setProps({ ...props, proton_version: event.target.value })
                         }
                       >
-                        {PROTON_OPTIONS.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
+                        {DEFAULT_RUNNER_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
                           </option>
                         ))}
+                        {compatRunners.map((runner) => (
+                          <option key={runner.id} value={runner.id}>
+                            {runner.name}
+                          </option>
+                        ))}
+                        {props.proton_version &&
+                          !DEFAULT_RUNNER_OPTIONS.some(
+                            (opt) => opt.value === props.proton_version
+                          ) &&
+                          !compatRunners.some(
+                            (runner) => runner.id === props.proton_version
+                          ) && (
+                            <option value={props.proton_version}>
+                              {props.proton_version}
+                            </option>
+                          )}
                       </select>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 42, padding: "0 4px" }}>

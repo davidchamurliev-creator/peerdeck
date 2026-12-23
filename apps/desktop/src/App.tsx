@@ -92,7 +92,9 @@ import type {
   TrophyView,
   UploadPeerView
 } from "./types/opendepot";
+import type { SpeedSample } from "./components/DownloadsDrawer";
 import { getCoverGradient } from "./utils/format";
+import { resolveUiLanguage } from "./utils/i18n";
 import {
   playBackTick,
   playConfirmChime,
@@ -123,7 +125,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   autostart_minimized: false,
   unload_webview_on_close: true,
   prefer_dht_fallback: true,
-  auto_capture_souvenirs: true
+  auto_capture_souvenirs: true,
+  smart_repack_filter: true,
+  preferred_repack_languages: ["english", "russian"],
+  ui_language: "auto"
 };
 
 const DEFAULT_DAEMON: DaemonStatus = {
@@ -197,8 +202,12 @@ export function App() {
 
   const [sources, setSources] = useState<SourceView[]>([]);
   const [catalog, setCatalog] = useState<CatalogEntryView[]>([]);
+  const [storeTotalCount, setStoreTotalCount] = useState<number | null>(null);
+  const [featuredStoreGames, setFeaturedStoreGames] = useState<StoreGameGroupView[]>([]);
   const [installedGames, setInstalledGames] = useState<InstalledGameView[]>([]);
   const [downloads, setDownloads] = useState<DownloadView[]>([]);
+  const [speedHistory, setSpeedHistory] = useState<SpeedSample[]>([]);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [uploadPeers, setUploadPeers] = useState<UploadPeerView[]>([]);
   const [libraryFolders, setLibraryFolders] = useState<LibraryFolderView[]>([]);
   const [social, setSocial] = useState<SocialStateView | null>(null);
@@ -261,6 +270,20 @@ export function App() {
     }, 5200);
   }, []);
 
+  const refreshStoreSummary = useCallback(async () => {
+    try {
+      const page = await api.searchStoreCatalog({
+        sort: "recent",
+        limit: 4,
+        offset: 0
+      });
+      setStoreTotalCount(page.total_count);
+      setFeaturedStoreGames(page.items);
+    } catch {
+      return;
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const [
       nextSources,
@@ -273,7 +296,8 @@ export function App() {
       nextFolders,
       nextPeers,
       nextSocial,
-      nextAutostart
+      nextAutostart,
+      nextStorePage
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -285,7 +309,10 @@ export function App() {
       api.listLibraryFolders().catch(() => []),
       api.listActiveUploadPeers().catch(() => []),
       api.getSocialState().catch(() => null),
-      api.getAutostartEnabled().catch(() => false)
+      api.getAutostartEnabled().catch(() => false),
+      api
+        .searchStoreCatalog({ sort: "recent", limit: 4, offset: 0 })
+        .catch(() => null)
     ]);
 
     setSources(nextSources);
@@ -299,6 +326,10 @@ export function App() {
     setUploadPeers(nextPeers);
     setSocial(nextSocial);
     setAutostartEnabled(nextAutostart);
+    if (nextStorePage) {
+      setStoreTotalCount(nextStorePage.total_count);
+      setFeaturedStoreGames(nextStorePage.items);
+    }
     setHubRefreshVersion((v) => v + 1);
   }, []);
 
@@ -356,6 +387,7 @@ export function App() {
                 }
               })
               .catch(() => {});
+            refreshStoreSummary().catch(() => {});
           }
         })
       );
@@ -380,6 +412,7 @@ export function App() {
                 }
               })
               .catch(() => {});
+            refreshStoreSummary().catch(() => {});
           }
         })
       );
@@ -400,7 +433,7 @@ export function App() {
         unlisten();
       }
     };
-  }, [showTrophyToast]);
+  }, [showTrophyToast, refreshStoreSummary]);
 
   useEffect(() => {
     if (section !== "host") {
@@ -496,7 +529,8 @@ export function App() {
           await api.installExternalGame(
             target.downloadKey,
             target.uriIndex ?? 0,
-            folderId
+            folderId,
+            target.onlyFiles ?? null
           );
           setDownloads(await api.listDownloads());
           pushToast("success", `Installing ${target.title}...`);
@@ -551,7 +585,8 @@ export function App() {
       downloadKey: string,
       uriIndex: number,
       option: DownloadOptionView | null,
-      group: StoreGameGroupView
+      group: StoreGameGroupView,
+      onlyFiles?: number[] | null
     ) => {
       await handleRequestDownload({
         kind: "external",
@@ -559,6 +594,7 @@ export function App() {
         gameId: option?.option_id ?? group.primary_game_id ?? downloadKey,
         downloadKey,
         uriIndex,
+        onlyFiles: onlyFiles ?? null,
         title: group.title,
         version: "external",
         sizeBytes: option?.file_size_bytes ?? group.best_size_bytes
@@ -1390,6 +1426,88 @@ export function App() {
     }
   });
 
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (api.isTauriRuntime()) {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const current = await win.isFullscreen();
+        await win.setFullscreen(!current);
+        setIsFullscreen(!current);
+        return;
+      }
+    } catch {
+      void 0;
+    }
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+      } else if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+        setIsFullscreen(true);
+      }
+    } catch {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlistenResize: (() => void) | null = null;
+    const syncNativeFullscreen = async () => {
+      if (!api.isTauriRuntime()) {
+        return;
+      }
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const fs = await win.isFullscreen();
+        if (active) {
+          setIsFullscreen(fs);
+        }
+        const unlisten = await win.onResized(async () => {
+          try {
+            const nextFs = await win.isFullscreen();
+            if (active) {
+              setIsFullscreen(nextFs);
+            }
+          } catch {
+            void 0;
+          }
+        });
+        if (active) {
+          unlistenResize = unlisten;
+        } else {
+          unlisten();
+        }
+      } catch {
+        void 0;
+      }
+    };
+    syncNativeFullscreen().catch(() => {});
+
+    const syncFullscreen = () => {
+      if (!api.isTauriRuntime()) {
+        setIsFullscreen(Boolean(document.fullscreenElement));
+      }
+    };
+    const handleF11 = (event: KeyboardEvent) => {
+      if (event.key === "F11") {
+        event.preventDefault();
+        toggleFullscreen().catch(() => {});
+      }
+    };
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    window.addEventListener("keydown", handleF11);
+    return () => {
+      active = false;
+      unlistenResize?.();
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+      window.removeEventListener("keydown", handleF11);
+    };
+  }, [toggleFullscreen]);
+
   const activeDownloadsCount = useMemo(
     () =>
       downloads.filter(
@@ -1402,6 +1520,34 @@ export function App() {
   );
 
   const hasActiveDownloads = activeDownloadsCount > 0;
+  const downloadsRef = useRef<DownloadView[]>(downloads);
+  downloadsRef.current = downloads;
+
+  useEffect(() => {
+    if (!downloadsOpen && !hasActiveDownloads && downloads.length === 0) {
+      return;
+    }
+    const sampleNow = () => {
+      let downBps = 0;
+      let upBps = 0;
+      for (const item of downloadsRef.current) {
+        if (
+          item.state === "downloading" ||
+          item.state === "queued" ||
+          item.state === "verifying"
+        ) {
+          downBps += Math.max(0, item.download_speed_bps);
+        }
+        if (item.state === "downloading" || item.state === "seeding") {
+          upBps += Math.max(0, item.upload_speed_bps);
+        }
+      }
+      setSpeedHistory((prev) => [...prev.slice(-59), { downBps, upBps }]);
+    };
+    sampleNow();
+    const timer = window.setInterval(sampleNow, 1000);
+    return () => window.clearInterval(timer);
+  }, [downloadsOpen, hasActiveDownloads, downloads.length]);
 
   const hasDownloadsIndicator =
     hasActiveDownloads || updater.status === "available";
@@ -1436,11 +1582,22 @@ export function App() {
   }, [detailGame, downloads]);
 
   const totalStoreGamesCount = useMemo(() => {
-    const sourceSum = sources.reduce((sum, s) => sum + (s.entry_count || 0), 0);
-    return Math.max(catalog.length, sourceSum);
-  }, [catalog.length, sources]);
+    if (storeTotalCount !== null) {
+      return storeTotalCount;
+    }
+    const uniqueTitles = new Set(
+      catalog.map((item) => item.title.trim().toLowerCase())
+    );
+    return uniqueTitles.size;
+  }, [storeTotalCount, catalog]);
+
+  const uiLang = useMemo(
+    () => resolveUiLanguage(settings.ui_language),
+    [settings.ui_language]
+  );
 
   const isWelcomeTile = section === "games" && activeTile?.kind === "welcome";
+  const isStoreTile = section === "games" && activeTile?.kind === "store";
   const latestPlayedGame = allUnifiedGames[0] ?? null;
   const showGameBackdrop = section === "games" && activeHeroGame !== null;
   const showWelcomeCustom =
@@ -1482,6 +1639,7 @@ export function App() {
         <SafeImage src={heroArtUrl} alt="" className="ps-backdrop-image" />
         {showWelcomeMidnight && <div className="ps-backdrop-midnight" />}
         {showWelcomeMist && <div className="ps-backdrop-mist" />}
+        {isStoreTile && <div className="ps-backdrop-mist" />}
         <div className="ps-backdrop-scrim-side" />
         <div className="ps-backdrop-scrim-bottom" />
       </div>
@@ -1559,6 +1717,7 @@ export function App() {
           focusZone === "topbar"
         }
         focusIndex={topBarFocusIdx}
+        lang={uiLang}
       />
 
       <main className="ps-main">
@@ -1582,6 +1741,7 @@ export function App() {
             sources={sources}
             catalog={catalog}
             catalogCount={totalStoreGamesCount}
+            featuredStoreGames={featuredStoreGames}
             installedGames={installedGames}
             libraryFolders={libraryFolders}
             downloads={downloads}
@@ -1592,9 +1752,11 @@ export function App() {
             pinnedNotesGameId={pinnedNotes?.gameId ?? null}
             keyboardEnabled={!anyOverlayOpen && !searchOpen && !controlCenterOpen}
             customWelcomeWallpaper={customWelcomeWallpaper}
+            lang={uiLang}
             onWelcomeBackdropChange={setWelcomeBackdrop}
             onCustomWelcomeWallpaperChange={setCustomWelcomeWallpaper}
             onOpenStore={() => setStoreOpen(true)}
+            onSelectStoreGroup={(group) => setStoreSheetGame(group)}
             onOpenAllGames={() => setAllGamesOpen(true)}
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
@@ -1678,6 +1840,7 @@ export function App() {
             catalogVersion={hubRefreshVersion}
             syncingAll={syncingAll}
             hydratedGroup={lastHydratedStoreGroup}
+            lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onClose={() => {
               setStoreSheetGame(null);
@@ -1688,6 +1851,7 @@ export function App() {
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}
+            onSourcesImported={refreshAll}
             onRemoveSource={handleRemoveSource}
             onSelectGame={(group) => setStoreSheetGame(group)}
             onNotify={pushToast}
@@ -1711,6 +1875,8 @@ export function App() {
             }
             downloads={downloads}
             installedGames={installedGames}
+            smartRepackFilter={settings.smart_repack_filter ?? true}
+            preferredRepackLanguages={settings.preferred_repack_languages}
             onRegisterModalNav={registerModalNav}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setStoreSheetGame(null)}
@@ -1779,8 +1945,10 @@ export function App() {
           <DownloadsDrawer
             open={downloadsOpen}
             downloads={downloads}
+            speedHistory={speedHistory}
             settings={settings}
             updater={updater}
+            lang={uiLang}
             onClose={() => setDownloadsOpen(false)}
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
@@ -1904,6 +2072,7 @@ export function App() {
               !addGameOpen &&
               !settingsOpen
             }
+            lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onClose={() => setTrophiesOpen(false)}
             onOpenGameTrophies={handleOpenGameTrophies}
@@ -1920,6 +2089,7 @@ export function App() {
             folders={libraryFolders}
             installedGames={installedGames}
             updater={updater}
+            lang={uiLang}
             onClose={() => setSettingsOpen(false)}
             onSaveSettings={handleSaveSettings}
             onPickFolder={api.pickFolder}
@@ -2041,6 +2211,8 @@ export function App() {
             activeDownloadsCount={activeDownloadsCount}
             onlineFriendsCount={onlineFriendsCount}
             gamepadStatus={gamepadStatus}
+            isFullscreen={isFullscreen}
+            lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setControlCenterOpen(false)}
             onJumpHome={() => {
@@ -2061,6 +2233,7 @@ export function App() {
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
             onOpenTrophiesShowcase={() => setTrophiesOpen(true)}
+            onToggleFullscreen={toggleFullscreen}
             onOpenSettings={() => {
               setSettingsInitialSection("storage");
               setSettingsOpen(true);
@@ -2094,6 +2267,7 @@ export function App() {
         anyOverlayOpen={anyOverlayOpen}
         controlCenterOpen={controlCenterOpen && !anyOverlayOpen}
         searchOpen={searchOpen}
+        hidden={downloadsOpen}
       />
 
       <TrophyToast

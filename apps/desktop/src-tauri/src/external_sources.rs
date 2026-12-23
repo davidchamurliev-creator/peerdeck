@@ -20,15 +20,19 @@ use crate::metadata::{
 use crate::models::HydratedMetadataView;
 
 pub const MAX_EXTERNAL_JSON_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_LOCAL_JSON_BYTES: usize = 25 * 1024 * 1024;
 const MAX_EXTERNAL_ENTRIES: usize = 50_000;
 const MAX_HYDRATE_BATCH: usize = 12;
 const MAX_HYDRATE_CONCURRENCY: usize = 4;
 const MAX_STEAM_APPDETAILS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STEAM_APPREVIEWS_BYTES: usize = 512 * 1024;
 const MAX_STEAM_SCREENSHOTS: usize = 8;
+const MAX_REQUIREMENTS_CHARS: usize = 600;
 const USER_AGENT: &str = "PeerDeck/0.1";
 
 #[derive(Debug, Deserialize)]
 pub struct HydraSourceJson {
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub downloads: Vec<HydraDownloadJson>,
@@ -77,6 +81,38 @@ struct SteamAppDetailsData {
     developers: Vec<String>,
     #[serde(default)]
     metacritic: Option<SteamMetacritic>,
+    #[serde(default)]
+    controller_support: Option<String>,
+    #[serde(default)]
+    movies: Vec<SteamMovieItem>,
+    #[serde(default)]
+    pc_requirements: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamMovieItem {
+    #[serde(default)]
+    mp4: Option<serde_json::Value>,
+    #[serde(default)]
+    webm: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamAppReviewsEnvelope {
+    #[serde(default)]
+    success: u8,
+    #[serde(default)]
+    query_summary: Option<SteamReviewQuerySummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamReviewQuerySummary {
+    #[serde(default)]
+    review_score_desc: Option<String>,
+    #[serde(default)]
+    total_positive: u64,
+    #[serde(default)]
+    total_reviews: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,10 +157,39 @@ pub fn parse_hydra_source_bytes(
     source_id: &str,
     bytes: &[u8],
 ) -> Result<(String, Vec<ExternalDownloadRecord>), String> {
-    if bytes.len() > MAX_EXTERNAL_JSON_BYTES {
+    parse_hydra_source_inner(source_id, bytes, MAX_EXTERNAL_JSON_BYTES, None)
+}
+
+pub fn parse_hydra_source_json_bytes(
+    name_hint: Option<&str>,
+    bytes: &[u8],
+    origin_label: &str,
+) -> Result<(String, String, Vec<ExternalDownloadRecord>), String> {
+    if bytes.len() > MAX_LOCAL_JSON_BYTES {
+        return Err(format!(
+            "local JSON source payload exceeds maximum size of {} bytes",
+            MAX_LOCAL_JSON_BYTES
+        ));
+    }
+    let content_hash = sha256_bytes(bytes);
+    let label = origin_label.trim();
+    let id_seed = format!("local:{}:{}", label, &content_hash[..16]);
+    let source_id = compute_external_source_id(&id_seed);
+    let (name, records) =
+        parse_hydra_source_inner(&source_id, bytes, MAX_LOCAL_JSON_BYTES, name_hint)?;
+    Ok((source_id, name, records))
+}
+
+fn parse_hydra_source_inner(
+    source_id: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+    name_fallback: Option<&str>,
+) -> Result<(String, Vec<ExternalDownloadRecord>), String> {
+    if bytes.len() > max_bytes {
         return Err(format!(
             "external source payload exceeds maximum size of {} bytes",
-            MAX_EXTERNAL_JSON_BYTES
+            max_bytes
         ));
     }
 
@@ -135,7 +200,18 @@ pub fn parse_hydra_source_bytes(
         return Err("document is a Peerdeck source manifest, not an external JSON feed".to_string());
     }
 
-    let source_name = parsed.name.trim().to_string();
+    let source_name = {
+        let from_doc = parsed.name.trim();
+        if !from_doc.is_empty() {
+            from_doc.to_string()
+        } else {
+            name_fallback
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string()
+        }
+    };
     if source_name.is_empty() {
         return Err("external source JSON is missing a non-empty name".to_string());
     }
@@ -370,14 +446,56 @@ pub async fn hydrate_rich_game_details(
     }
 
     if let Ok(Some(mut cached)) = store.get_cached_metadata(&norm) {
-        if cached.screenshots.is_empty()
-            && let Some(app_id) = cached.steam_app_id
-            && let Ok(http) = build_safe_http_client(8)
-            && let Some(details) = fetch_steam_app_details(&http, app_id).await
-        {
-            apply_steam_details_to_cached(&mut cached, app_id, details);
-            cached.fetched_at = Utc::now();
-            let _ = store.upsert_cached_metadata(&cached);
+        if let Some(app_id) = cached.steam_app_id {
+            let needs_details = cached.screenshots.is_empty()
+                || (cached.controller_support.is_none()
+                    && cached.trailer_url.is_none()
+                    && cached.min_requirements.is_none()
+                    && cached.rec_requirements.is_none());
+            let needs_reviews = cached.review_score_percent.is_none()
+                && cached.review_summary.is_none()
+                && cached.review_count.is_none();
+
+            if needs_details || needs_reviews {
+                let details_client = build_safe_http_client(8).ok();
+                let reviews_client = build_safe_http_client(4).ok();
+
+                let details_fut = async {
+                    if needs_details {
+                        match details_client.as_ref() {
+                            Some(http) => fetch_steam_app_details(http, app_id).await,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let reviews_fut = async {
+                    if needs_reviews {
+                        match reviews_client.as_ref() {
+                            Some(http) => fetch_steam_review_summary(http, app_id).await,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let (details_opt, reviews_opt) = tokio::join!(details_fut, reviews_fut);
+                let mut updated = false;
+                if let Some(details) = details_opt {
+                    apply_steam_details_to_cached(&mut cached, app_id, details);
+                    updated = true;
+                }
+                if let Some(reviews) = reviews_opt {
+                    apply_steam_reviews_to_cached(&mut cached, reviews);
+                    updated = true;
+                }
+                if updated {
+                    cached.fetched_at = Utc::now();
+                    let _ = store.upsert_cached_metadata(&cached);
+                }
+            }
         }
         return Ok(cached_to_view(cached));
     }
@@ -397,7 +515,7 @@ pub async fn hydrate_rich_game_details(
         });
 
     let http_client = build_safe_http_client(8).ok();
-    let meta = fetch_and_cache_single_metadata(
+    let mut meta = fetch_and_cache_single_metadata(
         store,
         http_client.as_ref(),
         &norm,
@@ -405,6 +523,16 @@ pub async fn hydrate_rich_game_details(
         sgdb_key,
     )
     .await;
+
+    if let Some(app_id) = meta.steam_app_id
+        && let Ok(review_http) = build_safe_http_client(4)
+        && let Some(reviews) = fetch_steam_review_summary(&review_http, app_id).await
+    {
+        apply_steam_reviews_to_cached(&mut meta, reviews);
+        meta.fetched_at = Utc::now();
+        let _ = store.upsert_cached_metadata(&meta);
+    }
+
     Ok(cached_to_view(meta))
 }
 
@@ -434,6 +562,18 @@ fn apply_steam_details_to_cached(
     if let Some(score) = details.metacritic_score {
         cached.metacritic_score = Some(score);
     }
+    if let Some(ctrl) = details.controller_support {
+        cached.controller_support = Some(ctrl);
+    }
+    if let Some(trailer) = details.trailer_url {
+        cached.trailer_url = Some(trailer);
+    }
+    if let Some(min_req) = details.min_requirements {
+        cached.min_requirements = Some(min_req);
+    }
+    if let Some(rec_req) = details.rec_requirements {
+        cached.rec_requirements = Some(rec_req);
+    }
     if cached.cover_url.is_none() {
         cached.cover_url = Some(format!(
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900_2x.jpg"
@@ -444,6 +584,18 @@ fn apply_steam_details_to_cached(
         cached.hero_url = Some(format!(
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_hero.jpg"
         ));
+    }
+}
+
+fn apply_steam_reviews_to_cached(cached: &mut CachedGameMetadata, reviews: ParsedSteamReviews) {
+    if let Some(pct) = reviews.review_score_percent {
+        cached.review_score_percent = Some(pct);
+    }
+    if let Some(summary) = reviews.review_summary {
+        cached.review_summary = Some(summary);
+    }
+    if let Some(count) = reviews.review_count {
+        cached.review_count = Some(count);
     }
 }
 
@@ -479,6 +631,13 @@ async fn fetch_and_cache_single_metadata(
         release_date: None,
         developer: None,
         metacritic_score: None,
+        review_score_percent: None,
+        review_summary: None,
+        review_count: None,
+        controller_support: None,
+        trailer_url: None,
+        min_requirements: None,
+        rec_requirements: None,
     };
 
     if let Some(app_id) = steam_app_id
@@ -507,6 +666,17 @@ struct ParsedSteamDetails {
     release_date: Option<String>,
     developer: Option<String>,
     metacritic_score: Option<u32>,
+    controller_support: Option<String>,
+    trailer_url: Option<String>,
+    min_requirements: Option<String>,
+    rec_requirements: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSteamReviews {
+    review_score_percent: Option<u32>,
+    review_summary: Option<String>,
+    review_count: Option<u32>,
 }
 
 fn validate_https_media_url(raw: &str) -> Option<String> {
@@ -519,6 +689,193 @@ fn validate_https_media_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(parsed.to_string())
+}
+
+fn normalize_controller_support(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("full") {
+        Some("Full Controller Support".to_string())
+    } else if trimmed.eq_ignore_ascii_case("partial") {
+        Some("Partial Controller Support".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn extract_trailer_url(movies: &[SteamMovieItem]) -> Option<String> {
+    for movie in movies {
+        let candidates = [
+            movie
+                .mp4
+                .as_ref()
+                .and_then(|v| v.get("480"))
+                .and_then(|v| v.as_str()),
+            movie
+                .mp4
+                .as_ref()
+                .and_then(|v| v.get("max"))
+                .and_then(|v| v.as_str()),
+            movie
+                .webm
+                .as_ref()
+                .and_then(|v| v.get("480"))
+                .and_then(|v| v.as_str()),
+        ];
+        for raw in candidates.into_iter().flatten() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut valid) = validate_artwork_url(trimmed) {
+                if valid.scheme() == "http" {
+                    let _ = valid.set_scheme("https");
+                }
+                if valid.scheme() == "https" && validate_artwork_url(valid.as_str()).is_ok() {
+                    return Some(valid.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_html_requirements(raw: &str) -> Option<String> {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for inner in chars.by_ref() {
+                if inner == '>' {
+                    break;
+                }
+                tag.push(inner);
+            }
+            let lower = tag.trim().to_ascii_lowercase();
+            let name = lower
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .find(|part| !part.is_empty())
+                .unwrap_or("");
+            if matches!(name, "br" | "li" | "p" | "div" | "tr")
+                || lower.starts_with("/li")
+                || lower.starts_with("/p")
+                || lower.starts_with("/div")
+            {
+                stripped.push('\n');
+            }
+        } else {
+            stripped.push(ch);
+        }
+    }
+
+    let decoded = stripped
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&reg;", "\u{00AE}")
+        .replace("&trade;", "\u{2122}")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+
+    let mut lines = Vec::new();
+    for line in decoded.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    }
+    let joined = lines.join("\n");
+    if joined.is_empty() {
+        return None;
+    }
+
+    let truncated = if joined.chars().count() > MAX_REQUIREMENTS_CHARS {
+        joined
+            .chars()
+            .take(MAX_REQUIREMENTS_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    } else {
+        joined
+    };
+
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
+}
+
+fn parse_steam_review_summary_bytes(bytes: &[u8]) -> Option<ParsedSteamReviews> {
+    let parsed: SteamAppReviewsEnvelope = serde_json::from_slice(bytes).ok()?;
+    if parsed.success != 1 {
+        return None;
+    }
+    let summary = parsed.query_summary?;
+    let total_reviews = summary.total_reviews;
+    let review_score_percent = summary
+        .total_positive
+        .saturating_mul(100)
+        .checked_div(total_reviews)
+        .map(|pct| pct.min(100) as u32);
+    let review_count = if total_reviews > 0 {
+        Some(total_reviews.min(u32::MAX as u64) as u32)
+    } else {
+        None
+    };
+    let review_summary = summary
+        .review_score_desc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if review_score_percent.is_none() && review_summary.is_none() && review_count.is_none() {
+        return None;
+    }
+
+    Some(ParsedSteamReviews {
+        review_score_percent,
+        review_summary,
+        review_count,
+    })
+}
+
+async fn fetch_steam_review_summary(
+    client: &reqwest::Client,
+    app_id: u64,
+) -> Option<ParsedSteamReviews> {
+    let url = format!(
+        "https://store.steampowered.com/appreviews/{app_id}?json=1&language=all&purchase_type=all&num_per_page=0"
+    );
+    let mut resp = client.get(&url).send().await.ok()?;
+    if let Some(remote) = resp.remote_addr()
+        && is_disallowed_ip(remote.ip())
+    {
+        return None;
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_STEAM_APPREVIEWS_BYTES as u64
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_STEAM_APPREVIEWS_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    parse_steam_review_summary_bytes(&buf)
 }
 
 async fn fetch_steam_app_details(
@@ -604,6 +961,20 @@ async fn fetch_steam_app_details(
         .as_ref()
         .and_then(|m| m.score)
         .filter(|&s| s <= 100);
+    let controller_support = normalize_controller_support(data.controller_support.as_deref());
+    let trailer_url = extract_trailer_url(&data.movies);
+    let min_requirements = data
+        .pc_requirements
+        .as_ref()
+        .and_then(|v| v.get("minimum"))
+        .and_then(|v| v.as_str())
+        .and_then(strip_html_requirements);
+    let rec_requirements = data
+        .pc_requirements
+        .as_ref()
+        .and_then(|v| v.get("recommended"))
+        .and_then(|v| v.as_str())
+        .and_then(strip_html_requirements);
     Some(ParsedSteamDetails {
         name: data.name.clone(),
         short_description: data.short_description.clone(),
@@ -613,6 +984,10 @@ async fn fetch_steam_app_details(
         release_date,
         developer,
         metacritic_score,
+        controller_support,
+        trailer_url,
+        min_requirements,
+        rec_requirements,
     })
 }
 
@@ -666,6 +1041,13 @@ fn cached_to_view(meta: CachedGameMetadata) -> HydratedMetadataView {
         release_date: meta.release_date,
         developer: meta.developer,
         metacritic_score: meta.metacritic_score,
+        review_score_percent: meta.review_score_percent,
+        review_summary: meta.review_summary,
+        review_count: meta.review_count,
+        controller_support: meta.controller_support,
+        trailer_url: meta.trailer_url,
+        min_requirements: meta.min_requirements,
+        rec_requirements: meta.rec_requirements,
     }
 }
 
@@ -746,5 +1128,79 @@ mod tests {
         let bad = br#"{"name": "   ", "downloads": []}"#;
         let err = parse_hydra_source_bytes("ext-test003", bad).unwrap_err();
         assert!(err.contains("name"));
+    }
+
+    #[test]
+    fn strip_html_requirements_cleans_tags_entities_and_truncates() {
+        let html = "<strong>Minimum:</strong><br><ul class=\"bb_ul\"><li><strong>OS:</strong> Windows&reg; 10&nbsp;&nbsp;64-bit<br/></li><li><strong>CPU:</strong> Intel&reg; Core&trade; i5 &amp; &quot;Ryzen&quot; 5</li></ul>";
+        let cleaned = strip_html_requirements(html).expect("non-empty requirements");
+        assert!(!cleaned.contains('<'));
+        assert!(!cleaned.contains('>'));
+        assert!(cleaned.contains("Minimum:"));
+        assert!(cleaned.contains("Windows\u{00AE} 10 64-bit"));
+        assert!(cleaned.contains("Intel\u{00AE} Core\u{2122} i5 & \"Ryzen\" 5"));
+        assert!(!cleaned.contains("  "));
+
+        let long_html = format!("<p>{}</p>", "A".repeat(900));
+        let truncated = strip_html_requirements(&long_html).expect("truncated text");
+        assert_eq!(truncated.chars().count(), MAX_REQUIREMENTS_CHARS);
+        assert!(strip_html_requirements("<div>   <br/>  </div>").is_none());
+    }
+
+    #[test]
+    fn parse_steam_review_summary_computes_percentage_and_handles_zero() {
+        let payload = br#"{
+            "success": 1,
+            "query_summary": {
+                "review_score_desc": "Overwhelmingly Positive",
+                "total_positive": 9650,
+                "total_reviews": 10000
+            }
+        }"#;
+        let parsed = parse_steam_review_summary_bytes(payload).expect("valid review summary");
+        assert_eq!(parsed.review_score_percent, Some(96));
+        assert_eq!(
+            parsed.review_summary.as_deref(),
+            Some("Overwhelmingly Positive")
+        );
+        assert_eq!(parsed.review_count, Some(10000));
+
+        let zero_payload = br#"{
+            "success": 1,
+            "query_summary": {
+                "review_score_desc": "No user reviews",
+                "total_positive": 0,
+                "total_reviews": 0
+            }
+        }"#;
+        let zero_parsed =
+            parse_steam_review_summary_bytes(zero_payload).expect("zero summary still parses");
+        assert_eq!(zero_parsed.review_score_percent, None);
+        assert_eq!(zero_parsed.review_count, None);
+        assert_eq!(
+            zero_parsed.review_summary.as_deref(),
+            Some("No user reviews")
+        );
+
+        let failed = br#"{"success": 0}"#;
+        assert!(parse_steam_review_summary_bytes(failed).is_none());
+    }
+
+    #[test]
+    fn parse_hydra_source_json_bytes_supports_name_hint_and_size_limit() {
+        let payload = br#"{
+            "downloads": [
+                {
+                    "title": "Hades II [v1.0]",
+                    "fileSize": "4.5 GB",
+                    "uris": ["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"]
+                }
+            ]
+        }"#;
+        let (sid, name, records) =
+            parse_hydra_source_json_bytes(Some("Local Repacks"), payload, "local-import").unwrap();
+        assert!(sid.starts_with("ext-"));
+        assert_eq!(name, "Local Repacks");
+        assert_eq!(records.len(), 1);
     }
 }

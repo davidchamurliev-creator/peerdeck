@@ -6,9 +6,12 @@ import type {
   ArtworkCandidate,
   BackupImportSummaryView,
   BulkScanResult,
+  BulkSourceImportResult,
   CatalogEntryView,
+  CompatRunnerInfo,
   DaemonStatus,
   DailyPlaytimePointView,
+  DiskSpaceCheckView,
   DownloadOptionView,
   DownloadView,
   FolderScanResult,
@@ -23,6 +26,7 @@ import type {
   InstalledGameView,
   LaunchResult,
   LibraryFolderView,
+  MagnetHealthView,
   PeerdeckCircleView,
   PlaySessionView,
   PlaytimeAnalyticsView,
@@ -36,6 +40,7 @@ import type {
   StoreGameGroupView,
   StoreSearchPageView,
   SyncResult,
+  TorrentFileEntry,
   TrophyShowcaseView,
   TrophyTier,
   TrophyView,
@@ -669,7 +674,7 @@ function createInitialDemoStore(): DemoStore {
     {
       folder_id: "folder-c-main",
       label: "C:\\ NVMe System",
-      path: "C:/Games/Peerdeck",
+      path: "C:\\Games\\Peerdeck",
       is_default: true,
       total_bytes: 1_000_000_000_000,
       free_bytes: 312_000_000_000,
@@ -680,7 +685,7 @@ function createInitialDemoStore(): DemoStore {
     {
       folder_id: "folder-e-games",
       label: "E:\\ Game Vault SSD",
-      path: "E:/Games/Peerdeck",
+      path: "E:\\Games\\Peerdeck",
       is_default: false,
       total_bytes: 2_000_000_000_000,
       free_bytes: 1_340_000_000_000,
@@ -696,7 +701,7 @@ function createInitialDemoStore(): DemoStore {
       game_id: "starlight-foundry",
       title: "Starlight Foundry",
       version: "1.4.2",
-      install_path: "C:/Games/Peerdeck/starlight-foundry",
+      install_path: "C:\\Games\\Peerdeck\\starlight-foundry",
       size_bytes: 1_940_000_000,
       playtime_seconds: 51_480,
       last_played_at: "2026-12-16T22:14:00Z",
@@ -717,7 +722,7 @@ function createInitialDemoStore(): DemoStore {
       game_id: "vector-drift-zero",
       title: "Vector Drift Zero",
       version: "0.9.8",
-      install_path: "C:/Games/Peerdeck/vector-drift-zero",
+      install_path: "C:\\Games\\Peerdeck\\vector-drift-zero",
       size_bytes: 860_000_000,
       playtime_seconds: 16_920,
       last_played_at: "2026-12-15T19:45:00Z",
@@ -738,7 +743,7 @@ function createInitialDemoStore(): DemoStore {
       game_id: "obsidian-protocol",
       title: "Obsidian Protocol",
       version: "3.0.1",
-      install_path: "E:/Games/Peerdeck/obsidian-protocol",
+      install_path: "E:\\Games\\Peerdeck\\obsidian-protocol",
       size_bytes: 2_650_000_000,
       playtime_seconds: 9_300,
       last_played_at: "2026-12-01T14:10:00Z",
@@ -807,8 +812,8 @@ function createInitialDemoStore(): DemoStore {
     {
       peer_id: "iroh:d98b12f3a1",
       display_name: "Mina",
-      game_id: "hollow-signal",
-      game_title: "Hollow Signal",
+      game_id: "starlight-foundry",
+      game_title: "Starlight Foundry",
       connection_type: "internet_direct",
       upload_speed_bps: 2_150_000,
       uploaded_bytes: 420_000_000
@@ -967,6 +972,17 @@ function createInitialDemoStore(): DemoStore {
           rarity_percent: 24.1
         },
         {
+          trophy_id: "sf-silver-3",
+          title: "Tritium Pipeline",
+          description: "Establish automated freight convoys between three sectors.",
+          tier: "silver",
+          unlocked: true,
+          unlocked_at: "2026-12-13T18:45:00Z",
+          progress_current: 3,
+          progress_target: 3,
+          rarity_percent: 31.2
+        },
+        {
           trophy_id: "sf-bronze-1",
           title: "First Smelt",
           description: "Process your first asteroid iron vein in Sector 1.",
@@ -978,6 +994,39 @@ function createInitialDemoStore(): DemoStore {
           rarity_percent: 91.5
         },
         {
+          trophy_id: "sf-bronze-2",
+          title: "Docking Clearance",
+          description: "Construct your first orbital cargo terminal.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-12-10T11:20:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 84.0
+        },
+        {
+          trophy_id: "sf-bronze-3",
+          title: "Cryo Coolant",
+          description: "Stabilize reactor thermal load during an asteroid storm.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-12-11T15:40:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 62.3
+        },
+        {
+          trophy_id: "sf-bronze-4",
+          title: "Drone Swarm",
+          description: "Deploy 25 autonomous logistics drones simultaneously.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-12-12T20:15:00Z",
+          progress_current: 25,
+          progress_target: 25,
+          rarity_percent: 54.8
+        },
+        {
           trophy_id: "sf-silver-2",
           title: "Co-op Logistics",
           description: "Complete a multi-station rail transfer with a Circle friend.",
@@ -987,6 +1036,39 @@ function createInitialDemoStore(): DemoStore {
           progress_current: 3,
           progress_target: 5,
           rarity_percent: 18.9
+        },
+        {
+          trophy_id: "sf-gold-2",
+          title: "Dyson Prototype",
+          description: "Generate 1 GW of continuous orbital solar output.",
+          tier: "gold",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 640,
+          progress_target: 1000,
+          rarity_percent: 5.4
+        },
+        {
+          trophy_id: "sf-bronze-5",
+          title: "Deep Core Drill",
+          description: "Reach an outer-rim platinum deposit.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 38.7
+        },
+        {
+          trophy_id: "sf-bronze-6",
+          title: "Zero Waste",
+          description: "Recycle 10,000 tons of slag without halting production.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 4200,
+          progress_target: 10000,
+          rarity_percent: 29.5
         }
       ]
     },
@@ -995,6 +1077,17 @@ function createInitialDemoStore(): DemoStore {
       unlocked_count: 4,
       total_count: 10,
       trophies: [
+        {
+          trophy_id: "vd-plat",
+          title: "Zero-G Legend",
+          description: "Earn every Vector Drift Zero trophy across all leagues.",
+          tier: "platinum",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 4,
+          progress_target: 9,
+          rarity_percent: 1.8
+        },
         {
           trophy_id: "vd-gold-1",
           title: "Mach Ghost",
@@ -1007,6 +1100,17 @@ function createInitialDemoStore(): DemoStore {
           rarity_percent: 6.2
         },
         {
+          trophy_id: "vd-silver-1",
+          title: "Apex Precision",
+          description: "Chain 15 consecutive clean boost pads in one lap.",
+          tier: "silver",
+          unlocked: true,
+          unlocked_at: "2026-12-14T20:10:00Z",
+          progress_current: 15,
+          progress_target: 15,
+          rarity_percent: 27.4
+        },
+        {
           trophy_id: "vd-bronze-1",
           title: "Slipstream Rookie",
           description: "Finish your first Grand Prix cup in the top 3.",
@@ -1016,6 +1120,167 @@ function createInitialDemoStore(): DemoStore {
           progress_current: 1,
           progress_target: 1,
           rarity_percent: 78.0
+        },
+        {
+          trophy_id: "vd-bronze-2",
+          title: "Track Architect",
+          description: "Build and validate a custom circuit in the Track Editor.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-12-13T14:22:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 49.6
+        },
+        {
+          trophy_id: "vd-silver-2",
+          title: "Hyperlink Cup",
+          description: "Win all four tracks in the Hyperlink Championship.",
+          tier: "silver",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 2,
+          progress_target: 4,
+          rarity_percent: 19.2
+        },
+        {
+          trophy_id: "vd-gold-2",
+          title: "Sub-Minute Run",
+          description: "Set a lap time under 58 seconds on Orbital Spire.",
+          tier: "gold",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 4.9
+        },
+        {
+          trophy_id: "vd-bronze-3",
+          title: "Clean Overdrive",
+          description: "Finish a race using overdrive on every straight.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 41.0
+        },
+        {
+          trophy_id: "vd-bronze-4",
+          title: "Photo Finish",
+          description: "Win a race by less than 0.05 seconds.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 22.8
+        },
+        {
+          trophy_id: "vd-bronze-5",
+          title: "Night Circuit",
+          description: "Complete 10 races on midnight rain stages.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 6,
+          progress_target: 10,
+          rarity_percent: 36.1
+        }
+      ]
+    },
+    "obsidian-protocol": {
+      game_id: "obsidian-protocol",
+      unlocked_count: 2,
+      total_count: 8,
+      trophies: [
+        {
+          trophy_id: "op-plat",
+          title: "Ghost Operator",
+          description: "Unlock all Obsidian Protocol trophies.",
+          tier: "platinum",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 2,
+          progress_target: 7,
+          rarity_percent: 3.1
+        },
+        {
+          trophy_id: "op-silver-1",
+          title: "Silent Grid",
+          description: "Bypass a level-3 security core without triggering alarms.",
+          tier: "silver",
+          unlocked: true,
+          unlocked_at: "2026-12-01T13:52:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 28.4
+        },
+        {
+          trophy_id: "op-bronze-1",
+          title: "First Breach",
+          description: "Complete the introductory infiltration contract.",
+          tier: "bronze",
+          unlocked: true,
+          unlocked_at: "2026-11-30T21:18:00Z",
+          progress_current: 1,
+          progress_target: 1,
+          rarity_percent: 86.2
+        },
+        {
+          trophy_id: "op-gold-1",
+          title: "Zero Trace",
+          description: "Finish an entire campaign without a single detection.",
+          tier: "gold",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 1,
+          progress_target: 6,
+          rarity_percent: 5.8
+        },
+        {
+          trophy_id: "op-silver-2",
+          title: "Co-op Extraction",
+          description: "Extract cleanly with a partner on Hard difficulty.",
+          tier: "silver",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 16.5
+        },
+        {
+          trophy_id: "op-bronze-2",
+          title: "Relay Tap",
+          description: "Intercept 10 encrypted patrol comms.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 4,
+          progress_target: 10,
+          rarity_percent: 52.0
+        },
+        {
+          trophy_id: "op-bronze-3",
+          title: "Blackout",
+          description: "Cut substation power across an entire facility.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 44.3
+        },
+        {
+          trophy_id: "op-bronze-4",
+          title: "Custom Script",
+          description: "Run a custom mission macro in sandbox mode.",
+          tier: "bronze",
+          unlocked: false,
+          unlocked_at: null,
+          progress_current: 0,
+          progress_target: 1,
+          rarity_percent: 33.9
         }
       ]
     }
@@ -1026,7 +1291,7 @@ function createInitialDemoStore(): DemoStore {
       {
         screenshot_id: "ss-sf-1",
         game_id: "starlight-foundry",
-        file_path: "C:/Games/Peerdeck/screenshots/starlight-1.png",
+        file_path: "C:\\Games\\Peerdeck\\screenshots\\starlight-1.png",
         preview_url: buildDemoArtworkSvg(
           "Sector 4 Refinery",
           "Captured 2560x1440",
@@ -1044,7 +1309,7 @@ function createInitialDemoStore(): DemoStore {
       {
         screenshot_id: "ss-sf-2",
         game_id: "starlight-foundry",
-        file_path: "C:/Games/Peerdeck/screenshots/starlight-2.png",
+        file_path: "C:\\Games\\Peerdeck\\screenshots\\starlight-2.png",
         preview_url: buildDemoArtworkSvg(
           "Eclipse Over Dock B",
           "Captured 2560x1440",
@@ -1064,7 +1329,7 @@ function createInitialDemoStore(): DemoStore {
       {
         screenshot_id: "ss-vd-1",
         game_id: "vector-drift-zero",
-        file_path: "C:/Games/Peerdeck/screenshots/vector-1.png",
+        file_path: "C:\\Games\\Peerdeck\\screenshots\\vector-1.png",
         preview_url: buildDemoArtworkSvg(
           "Apex Ring Final Lap",
           "Captured 3840x2160",
@@ -1223,7 +1488,7 @@ function createInitialDemoStore(): DemoStore {
   };
 
   const settings: AppSettings = {
-    install_dir: "C:/Games/Peerdeck",
+    install_dir: "C:\\Games\\Peerdeck",
     seed_after_download: true,
     upload_limit_kbps: 0,
     download_limit_kbps: 0,
@@ -1232,7 +1497,10 @@ function createInitialDemoStore(): DemoStore {
     autostart_minimized: true,
     unload_webview_on_close: true,
     prefer_dht_fallback: true,
-    auto_capture_souvenirs: true
+    auto_capture_souvenirs: true,
+    smart_repack_filter: true,
+    preferred_repack_languages: ["english", "russian"],
+    ui_language: "auto"
   };
 
   const shareInfo: ShareInfo = {
@@ -1909,14 +2177,14 @@ export async function pickFolder(): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>("pick_folder");
   }
-  return "E:/Games/CyberDrifter";
+  return "E:\\Games\\CyberDrifter";
 }
 
 export async function pickImageFile(): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>("pick_image_file");
   }
-  return "C:/Users/David/Pictures/custom-cover.png";
+  return "C:\\Users\\David\\Pictures\\custom-cover.png";
 }
 
 export async function scanGameFolder(folderPath: string): Promise<FolderScanResult> {
@@ -2315,7 +2583,9 @@ export async function moveInstalledGame(
     targetFolder.game_count += 1;
   }
   game.folder_id = targetFolder.folder_id;
-  game.install_path = `${targetFolder.path.replace(/\/+$/, "")}/${game.game_id}`;
+  const usesBackslash = targetFolder.path.includes("\\");
+  const sep = usesBackslash ? "\\" : "/";
+  game.install_path = `${targetFolder.path.replace(/[\\/]+$/, "")}${sep}${game.game_id}`;
   return { ...game };
 }
 
@@ -3357,13 +3627,15 @@ export async function hydrateStoreMetadata(
 export async function installExternalGame(
   downloadKey: string,
   uriIndex?: number | null,
-  targetFolderId?: string | null
+  targetFolderId?: string | null,
+  onlyFiles?: number[] | null
 ): Promise<DownloadView> {
   if (isTauriRuntime()) {
     return invoke<DownloadView>("install_external_game", {
       downloadKey,
       uriIndex: uriIndex ?? null,
-      targetFolderId: targetFolderId ?? null
+      targetFolderId: targetFolderId ?? null,
+      onlyFiles: onlyFiles ?? null
     });
   }
   const store = getDemoStore();
@@ -3383,7 +3655,17 @@ export async function installExternalGame(
     store.libraryFolders.find((f) => f.folder_id === targetFolderId) ??
     store.libraryFolders.find((f) => f.is_default) ??
     store.libraryFolders[0];
-  const totalBytes = option?.file_size_bytes ?? 12_000_000_000;
+  let totalBytes = option?.file_size_bytes ?? 12_000_000_000;
+  if (onlyFiles && onlyFiles.length > 0) {
+    const entries = buildDemoTorrentFiles(downloadKey, option?.file_size_bytes ?? totalBytes, store.settings.preferred_repack_languages ?? ["english", "russian"]);
+    const selectedSet = new Set(onlyFiles);
+    const selectedSum = entries
+      .filter((entry) => selectedSet.has(entry.index))
+      .reduce((acc, entry) => acc + entry.size_bytes, 0);
+    if (selectedSum > 0) {
+      totalBytes = selectedSum;
+    }
+  }
   const download: DownloadView = {
     download_id: `dl-ext-${Date.now()}`,
     source_id: sourceId,
@@ -3535,6 +3817,25 @@ export async function getStoreGameRichDetails(
     game?.hero_url ??
     screenshots[0];
 
+  const reviewScorePercent = 86 + (seed % 11);
+  const reviewSummary =
+    reviewScorePercent >= 95
+      ? "Overwhelmingly Positive"
+      : reviewScorePercent >= 85
+      ? "Very Positive"
+      : "Mostly Positive";
+  const reviewCount = 12_400 + (seed % 145_000);
+  const controllerOptions = [
+    "Full Controller Support",
+    "Partial Controller Support",
+    "Full Controller Support"
+  ];
+  const controllerSupport = controllerOptions[seed % controllerOptions.length];
+  const minRequirements =
+    "OS: Windows 10 64-bit / Linux / macOS 13+\nProcessor: Quad-Core 3.0 GHz (Intel i5-9400 / Ryzen 5 2600)\nMemory: 8 GB RAM\nGraphics: GTX 1060 6GB / RX 580 8GB\nStorage: 20 GB available space";
+  const recRequirements =
+    "OS: Windows 11 64-bit / Linux / macOS 14+\nProcessor: 6-Core 3.6 GHz (Intel i5-12400 / Ryzen 5 5600X)\nMemory: 16 GB RAM\nGraphics: RTX 3060 Ti / RX 6700 XT\nStorage: 20 GB SSD space";
+
   const rich: HydratedMetadataView = {
     normalized_title: norm,
     steam_app_id: existing?.steam_app_id ?? ext?.steam_app_id ?? null,
@@ -3553,7 +3854,14 @@ export async function getStoreGameRichDetails(
     screenshots,
     release_date: releaseDate,
     developer,
-    metacritic_score: metacriticScore
+    metacritic_score: metacriticScore,
+    review_score_percent: reviewScorePercent,
+    review_summary: reviewSummary,
+    review_count: reviewCount,
+    controller_support: controllerSupport,
+    trailer_url: null,
+    min_requirements: minRequirements,
+    rec_requirements: recRequirements
   };
 
   store.hydratedMeta[norm] = rich;
@@ -4050,5 +4358,351 @@ export async function importPeerdeckBackup(
     external_sources_restored: externalSourcesRestored,
     properties_restored: propertiesRestored,
     settings_restored: settingsRestored
+  };
+}
+
+function extractDemoInfohash(uri: string): string {
+  const match = uri.match(/xt=urn:btih:([a-zA-Z0-9]+)/i);
+  return match ? match[1].toLowerCase() : hashSeed(uri).toString(16).padStart(40, "0");
+}
+
+function buildDemoTorrentFiles(
+  downloadKey: string,
+  totalBytes: number,
+  keepLanguages: string[]
+): TorrentFileEntry[] {
+  const keepSet = new Set(keepLanguages.map((lang) => lang.trim().toLowerCase()));
+  const baseTotal = Math.max(2_000_000_000, totalBytes);
+  const coreMain = Math.round(baseTotal * 0.44);
+  const coreAssets = Math.round(baseTotal * 0.24);
+  const voiceUnit = Math.round(baseTotal * 0.055);
+  const videoUnit = Math.round(baseTotal * 0.08);
+  const slug = downloadKey.split(":").pop() || "release";
+
+  const entries: Array<{
+    path: string;
+    size_bytes: number;
+    is_optional_repack: boolean;
+    detected_language: string | null;
+  }> = [
+    {
+      path: `${slug}/setup.exe`,
+      size_bytes: 18_400_000,
+      is_optional_repack: false,
+      detected_language: null
+    },
+    {
+      path: `${slug}/fg-01-core.bin`,
+      size_bytes: coreMain,
+      is_optional_repack: false,
+      detected_language: null
+    },
+    {
+      path: `${slug}/fg-02-assets.bin`,
+      size_bytes: coreAssets,
+      is_optional_repack: false,
+      detected_language: null
+    },
+    {
+      path: `${slug}/fg-selective-english.bin`,
+      size_bytes: voiceUnit,
+      is_optional_repack: true,
+      detected_language: "english"
+    },
+    {
+      path: `${slug}/fg-selective-russian.bin`,
+      size_bytes: Math.round(voiceUnit * 0.94),
+      is_optional_repack: true,
+      detected_language: "russian"
+    },
+    {
+      path: `${slug}/fg-selective-french.bin`,
+      size_bytes: Math.round(voiceUnit * 0.92),
+      is_optional_repack: true,
+      detected_language: "french"
+    },
+    {
+      path: `${slug}/fg-selective-german.bin`,
+      size_bytes: Math.round(voiceUnit * 0.9),
+      is_optional_repack: true,
+      detected_language: "german"
+    },
+    {
+      path: `${slug}/fg-selective-japanese.bin`,
+      size_bytes: Math.round(voiceUnit * 1.05),
+      is_optional_repack: true,
+      detected_language: "japanese"
+    },
+    {
+      path: `${slug}/fg-optional-4k-videos.bin`,
+      size_bytes: videoUnit,
+      is_optional_repack: true,
+      detected_language: null
+    }
+  ];
+
+  return entries.map((item, index) => {
+    const recommended =
+      !item.is_optional_repack ||
+      (item.detected_language !== null &&
+        (keepSet.size === 0 || keepSet.has(item.detected_language)));
+    return {
+      index,
+      path: item.path,
+      size_bytes: item.size_bytes,
+      is_optional_repack: item.is_optional_repack,
+      detected_language: item.detected_language,
+      recommended_selected: recommended
+    };
+  });
+}
+
+export async function probeMagnetHealth(
+  uris: string[]
+): Promise<MagnetHealthView[]> {
+  if (uris.length === 0) {
+    return [];
+  }
+  if (isTauriRuntime()) {
+    return invoke<MagnetHealthView[]>("probe_magnet_health", { uris });
+  }
+  return uris.map((uri) => {
+    const infohash = extractDemoInfohash(uri);
+    const seed = hashSeed(infohash);
+    const seeders = 18 + (seed % 260);
+    const leechers = 4 + (seed % 52);
+    const completed = seeders * 6 + (seed % 900);
+    return {
+      uri,
+      infohash,
+      seeders,
+      leechers,
+      completed,
+      trackers_responded: 3 + (seed % 4)
+    };
+  });
+}
+
+export async function inspectExternalTorrentFiles(
+  downloadKey: string,
+  uriIndex?: number,
+  keepLanguages?: string[]
+): Promise<TorrentFileEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<TorrentFileEntry[]>("inspect_external_torrent_files", {
+      downloadKey,
+      uriIndex: uriIndex ?? null,
+      keepLanguages: keepLanguages ?? null
+    });
+  }
+  const store = getDemoStore();
+  const option = store.externalOptions.find(
+    (item) => item.download_key === downloadKey
+  );
+  const langs =
+    keepLanguages ??
+    store.settings.preferred_repack_languages ??
+    ["english", "russian"];
+  return buildDemoTorrentFiles(
+    downloadKey,
+    option?.file_size_bytes ?? 24_000_000_000,
+    langs
+  );
+}
+
+export async function listCompatRunners(): Promise<CompatRunnerInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<CompatRunnerInfo[]>("list_compat_runners");
+  }
+  return [
+    {
+      id: "crossover",
+      name: "CrossOver 24",
+      kind: "crossover",
+      executable_path: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine",
+      platform: "macos"
+    },
+    {
+      id: "whisky",
+      name: "Whisky (GPTK)",
+      kind: "whisky",
+      executable_path: "/Applications/Whisky.app/Contents/MacOS/WhiskyCmd",
+      platform: "macos"
+    },
+    {
+      id: "wine-stable",
+      name: "Wine 9.0",
+      kind: "wine",
+      executable_path: "/usr/local/bin/wine64",
+      platform: "macos"
+    },
+    {
+      id: "proton-experimental",
+      name: "Steam Proton Experimental",
+      kind: "proton",
+      executable_path: "~/.steam/root/steamapps/common/Proton - Experimental/proton",
+      platform: "linux"
+    },
+    {
+      id: "ge-proton-9-20",
+      name: "GE-Proton 9-20",
+      kind: "ge-proton",
+      executable_path: "~/.steam/root/compatibilitytools.d/GE-Proton9-20/proton",
+      platform: "linux"
+    }
+  ];
+}
+
+export async function addExternalSourcesBulk(
+  urls: string[]
+): Promise<BulkSourceImportResult> {
+  if (isTauriRuntime()) {
+    return invoke<BulkSourceImportResult>("add_external_sources_bulk", { urls });
+  }
+  const store = getDemoStore();
+  const existingUrls = new Set(
+    store.sources.flatMap((src) => src.https_mirrors.map((m) => m.trim().toLowerCase()))
+  );
+  let added = 0;
+  let skipped = 0;
+  const failed: string[] = [];
+
+  for (const raw of urls) {
+    const clean = raw.trim();
+    if (!clean) {
+      continue;
+    }
+    if (!/^https?:\/\//i.test(clean)) {
+      failed.push(clean);
+      continue;
+    }
+    if (existingUrls.has(clean.toLowerCase())) {
+      skipped += 1;
+      continue;
+    }
+    existingUrls.add(clean.toLowerCase());
+    await addSourceHttps(clean);
+    added += 1;
+  }
+
+  return { added, skipped, failed };
+}
+
+export async function importLocalJsonSource(
+  name: string | null,
+  jsonContent: string
+): Promise<SourceView> {
+  if (isTauriRuntime()) {
+    return invoke<SourceView>("import_local_json_source", {
+      name,
+      jsonContent
+    });
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(jsonContent);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("JSON source must be an object with a downloads array.");
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(
+      error instanceof Error ? error.message : "Invalid JSON catalog file."
+    );
+  }
+  const downloadsArr = Array.isArray(parsed.downloads)
+    ? (parsed.downloads as Array<Record<string, unknown>>)
+    : [];
+  const sourceName =
+    (name && name.trim()) ||
+    (typeof parsed.name === "string" && parsed.name.trim()) ||
+    "Local JSON Catalog";
+  const sourceId = `src-local-json-${Date.now()}`;
+  const store = getDemoStore();
+  let addedCount = 0;
+
+  for (let i = 0; i < downloadsArr.length; i += 1) {
+    const item = downloadsArr[i];
+    const title = typeof item?.title === "string" ? item.title.trim() : "";
+    const uris = Array.isArray(item?.uris)
+      ? item.uris.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+      : [];
+    if (!title || uris.length === 0) {
+      continue;
+    }
+    const uri = uris[0];
+    const protocol: "magnet" | "http" = uri.startsWith("magnet:") ? "magnet" : "http";
+    const fileSizeText = typeof item?.fileSize === "string" ? item.fileSize : "";
+    const uploadDate = typeof item?.uploadDate === "string" ? item.uploadDate : null;
+    store.externalOptions.push({
+      option_id: `ext-${sourceId}-${i}`,
+      normalized_title: normalizeDemoTitle(title),
+      title,
+      source_id: sourceId,
+      source_name: sourceName,
+      download_key: `ext:${sourceId}:${i}`,
+      raw_title: title,
+      protocol,
+      uri,
+      file_size_text: fileSizeText || "14.2 GB",
+      file_size_bytes: 15_247_000_000,
+      upload_date: uploadDate,
+      genres: ["Community"],
+      summary: `Imported from local JSON catalog ${sourceName}.`,
+      steam_app_id: null
+    });
+    addedCount += 1;
+  }
+
+  const created: SourceView = {
+    source_id: sourceId,
+    name: sourceName,
+    description: `Local JSON catalog imported with ${addedCount} ${addedCount === 1 ? "entry" : "entries"}.`,
+    seq: 1,
+    expires_at: "2027-12-31T00:00:00Z",
+    https_mirrors: [],
+    dht_public_key: null,
+    iroh_node_id: null,
+    quorum_required: 0,
+    curators_total: 0,
+    last_synced_at: new Date().toISOString(),
+    transport_used: "Local JSON",
+    entry_count: addedCount,
+    source_kind: "external_json"
+  };
+  store.sources = [created, ...store.sources];
+  return created;
+}
+
+export async function checkInstallDiskSpace(
+  targetFolderId: string | null,
+  requiredBytes: number
+): Promise<DiskSpaceCheckView> {
+  if (isTauriRuntime()) {
+    return invoke<DiskSpaceCheckView>("check_install_disk_space", {
+      targetFolderId,
+      requiredBytes
+    });
+  }
+  const store = getDemoStore();
+  const folder =
+    store.libraryFolders.find((f) => f.folder_id === targetFolderId) ??
+    store.libraryFolders.find((f) => f.is_default) ??
+    store.libraryFolders[0];
+  const freeBytes = folder?.free_bytes ?? 500_000_000_000;
+  const recommendedBytes = Math.round(requiredBytes * 1.15);
+  const hasEnough = requiredBytes <= 0 || freeBytes >= requiredBytes;
+  let warningMessage: string | null = null;
+  if (!hasEnough) {
+    warningMessage = `Not enough free space on ${folder?.label ?? "this drive"}. Free at least ${formatBytes(requiredBytes - freeBytes)} more before installing.`;
+  } else if (requiredBytes > 0 && freeBytes < recommendedBytes) {
+    warningMessage = `Low headroom on ${folder?.label ?? "this drive"}. Recommended free space is ${formatBytes(recommendedBytes)} to allow temporary extraction files.`;
+  }
+  return {
+    free_bytes: freeBytes,
+    required_bytes: requiredBytes,
+    recommended_bytes: recommendedBytes,
+    has_enough_space: hasEnough,
+    warning_message: warningMessage
   };
 }

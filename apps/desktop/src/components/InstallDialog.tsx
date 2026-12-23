@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Check, Download, HardDrive, X } from "lucide-react";
-import type { LibraryFolderView } from "../types/opendepot";
+import * as api from "../api/client";
+import type { DiskSpaceCheckView, LibraryFolderView } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
 
 export interface InstallDialogTarget {
@@ -9,6 +10,7 @@ export interface InstallDialogTarget {
   gameId: string;
   downloadKey?: string;
   uriIndex?: number;
+  onlyFiles?: number[] | null;
   title: string;
   version: string;
   sizeBytes: number;
@@ -32,14 +34,38 @@ export function InstallDialog({
 }: InstallDialogProps) {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [diskCheck, setDiskCheck] = useState<DiskSpaceCheckView | null>(null);
 
   useEffect(() => {
     if (!target) {
+      setDiskCheck(null);
       return;
     }
     const defaultFolder = folders.find((f) => f.is_default) ?? folders[0] ?? null;
     setSelectedFolderId(defaultFolder ? defaultFolder.folder_id : null);
   }, [target, folders]);
+
+  useEffect(() => {
+    if (!target) {
+      return;
+    }
+    let active = true;
+    api
+      .checkInstallDiskSpace(selectedFolderId, target.sizeBytes)
+      .then((res) => {
+        if (active) {
+          setDiskCheck(res);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setDiskCheck(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [target, selectedFolderId]);
 
   if (!target) {
     return null;
@@ -47,8 +73,15 @@ export function InstallDialog({
 
   const chosenFolder = folders.find((f) => f.folder_id === selectedFolderId) ?? null;
   const knownSize = target.sizeBytes > 0;
+  const effectiveFreeBytes = diskCheck?.free_bytes ?? chosenFolder?.free_bytes ?? 0;
   const insufficientSpace =
-    knownSize && chosenFolder !== null && chosenFolder.free_bytes < target.sizeBytes;
+    diskCheck !== null
+      ? !diskCheck.has_enough_space
+      : knownSize && chosenFolder !== null && chosenFolder.free_bytes < target.sizeBytes;
+  const remainingAfterInstall =
+    knownSize && effectiveFreeBytes >= target.sizeBytes
+      ? effectiveFreeBytes - target.sizeBytes
+      : null;
 
   const handleInstall = async () => {
     setSubmitting(true);
@@ -164,15 +197,27 @@ export function InstallDialog({
             );
           })}
 
-          {insufficientSpace && (
+          {remainingAfterInstall !== null && (
+            <div className="ps-disk-check-summary">
+              <span>Free space after install</span>
+              <span>{formatBytes(remainingAfterInstall)}</span>
+            </div>
+          )}
+
+          {diskCheck?.warning_message ? (
+            <div className={diskCheck.has_enough_space ? "ps-alert-warn" : "ps-alert-danger"}>
+              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span>{diskCheck.warning_message}</span>
+            </div>
+          ) : insufficientSpace ? (
             <div className="ps-alert-danger">
               <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
               <span>
                 Not enough free space on this drive. Choose another drive or free up{" "}
-                {formatBytes(target.sizeBytes - (chosenFolder?.free_bytes ?? 0))}.
+                {formatBytes(target.sizeBytes - effectiveFreeBytes)}.
               </span>
             </div>
-          )}
+          ) : null}
         </div>
 
         <div className="ps-modal-footer">

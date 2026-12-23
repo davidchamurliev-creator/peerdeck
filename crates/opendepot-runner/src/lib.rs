@@ -1,3 +1,7 @@
+pub mod compat;
+
+pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
+
 use chrono::{DateTime, Utc};
 use opendepot_spec::{ManifestDocument, RevocationList, SpecError, validate_safe_relative_path};
 use serde::{Deserialize, Serialize};
@@ -650,13 +654,13 @@ fn resolve_override_executable(install_dir: &Path, custom: &str) -> Result<PathB
 
 #[cfg(any(target_os = "linux", test))]
 fn wants_proton(manifest: &ManifestDocument, overrides: &LaunchOverrides) -> bool {
-    if overrides
+    if let Some(version) = overrides
         .proton_version
         .as_deref()
         .map(str::trim)
-        .is_some_and(|v| !v.is_empty())
+        .filter(|v| !v.is_empty())
     {
-        return true;
+        return !version.eq_ignore_ascii_case("native");
     }
     manifest
         .payload
@@ -699,15 +703,59 @@ fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn build_tokio_launch_command(
+#[cfg(not(target_os = "windows"))]
+fn effective_compat_runner_id(
+    manifest: &ManifestDocument,
+    overrides: &LaunchOverrides,
+) -> Option<String> {
+    if let Some(version) = overrides
+        .proton_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some(version.to_string());
+    }
+    #[cfg(target_os = "linux")]
+    if wants_proton(manifest, overrides) {
+        return resolved_proton_path(manifest, overrides).or_else(|| Some("auto".to_string()));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = manifest;
+    Some("auto".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_tokio_launch_command_with_runners(
     executable: &Path,
     working_dir: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
     manifest: &ManifestDocument,
     overrides: &LaunchOverrides,
+    available_runners: &[CompatRunnerInfo],
 ) -> TokioCommand {
+    let requested_runner = effective_compat_runner_id(manifest, overrides);
+    let (program, resolved_args, compat_env) = resolve_compat_command(
+        executable,
+        args,
+        requested_runner.as_deref(),
+        available_runners,
+    );
+
+    if program != executable {
+        let mut cmd = TokioCommand::new(&program);
+        cmd.current_dir(working_dir).args(&resolved_args);
+        for (key, value) in compat_env {
+            if !env.contains_key(&key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.envs(env);
+        return cmd;
+    }
+
+    #[cfg(target_os = "linux")]
     if wants_proton(manifest, overrides)
         && let Some(umu_bin) = find_executable_in_path("umu-run")
     {
@@ -721,12 +769,59 @@ fn build_tokio_launch_command(
         }
         return cmd;
     }
+
+    if requested_runner
+        .as_deref()
+        .is_some_and(|r| !r.eq_ignore_ascii_case("native") && !r.eq_ignore_ascii_case("auto"))
+        && overrides
+            .proton_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        let (fallback_program, fallback_args, fallback_env) =
+            resolve_compat_command(executable, args, Some("auto"), available_runners);
+        if fallback_program != executable {
+            let mut cmd = TokioCommand::new(&fallback_program);
+            cmd.current_dir(working_dir).args(&fallback_args);
+            for (key, value) in fallback_env {
+                if !env.contains_key(&key) {
+                    cmd.env(key, value);
+                }
+            }
+            cmd.envs(env);
+            return cmd;
+        }
+    }
+
     let mut cmd = TokioCommand::new(executable);
     cmd.current_dir(working_dir).args(args).envs(env);
     cmd
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(target_os = "windows"))]
+fn build_tokio_launch_command(
+    executable: &Path,
+    working_dir: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    manifest: &ManifestDocument,
+    overrides: &LaunchOverrides,
+) -> TokioCommand {
+    let available_runners = detect_installed_compat_runners();
+    build_tokio_launch_command_with_runners(
+        executable,
+        working_dir,
+        args,
+        env,
+        manifest,
+        overrides,
+        &available_runners,
+    )
+}
+
+#[cfg(target_os = "windows")]
 fn build_tokio_launch_command(
     executable: &Path,
     working_dir: &Path,
@@ -1819,5 +1914,94 @@ mod tests {
             ));
             assert!(real_dir.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_tokio_launch_command_wraps_windows_exe_with_mock_compat_runner() {
+        let dir = tempdir().unwrap();
+        let fake_exe = dir.path().join("game.exe");
+        fs::write(&fake_exe, b"MZ").unwrap();
+
+        let fake_wine = dir.path().join("mock-wine.sh");
+        let wine_out = dir.path().join("wine_out.txt");
+        fs::write(&fake_wine, b"#!/bin/sh\necho \"$1|$2|$USER_FLAG\" > wine_out.txt\nexit 0\n")
+            .unwrap();
+        make_executable(&fake_wine);
+
+        let fake_proton = dir.path().join("mock-proton.sh");
+        let proton_out = dir.path().join("proton_out.txt");
+        fs::write(
+            &fake_proton,
+            b"#!/bin/sh\necho \"$1|$2|$3|$STEAM_COMPAT_DATA_PATH\" > proton_out.txt\nexit 0\n",
+        )
+        .unwrap();
+        make_executable(&fake_proton);
+
+        let runners = vec![
+            CompatRunnerInfo {
+                id: "crossover".to_string(),
+                name: "CrossOver".to_string(),
+                kind: "crossover".to_string(),
+                executable_path: fake_wine.to_string_lossy().into_owned(),
+                platform: "macos".to_string(),
+            },
+            CompatRunnerInfo {
+                id: "ge-proton9-20".to_string(),
+                name: "GE-Proton9-20".to_string(),
+                kind: "ge-proton".to_string(),
+                executable_path: fake_proton.to_string_lossy().into_owned(),
+                platform: "linux".to_string(),
+            },
+        ];
+
+        let manifest = build_manifest("game.exe", ".", vec![], vec![], BTreeMap::new());
+        let mut env = BTreeMap::new();
+        env.insert("USER_FLAG".to_string(), "hi".to_string());
+
+        let cx_overrides = LaunchOverrides {
+            proton_version: Some("CrossOver".to_string()),
+            ..LaunchOverrides::default()
+        };
+        let mut cx_cmd = build_tokio_launch_command_with_runners(
+            &fake_exe,
+            dir.path(),
+            &["--safe".to_string()],
+            &env,
+            &manifest,
+            &cx_overrides,
+            &runners,
+        );
+        let status = cx_cmd.status().await.unwrap();
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(&wine_out).unwrap().trim(),
+            format!("{}|--safe|hi", fake_exe.display())
+        );
+
+        let mut proton_env = BTreeMap::new();
+        proton_env.insert(
+            "STEAM_COMPAT_DATA_PATH".to_string(),
+            "/custom/compat/prefix".to_string(),
+        );
+        let proton_overrides = LaunchOverrides {
+            proton_version: Some("ge-proton9-20".to_string()),
+            ..LaunchOverrides::default()
+        };
+        let mut proton_cmd = build_tokio_launch_command_with_runners(
+            &fake_exe,
+            dir.path(),
+            &["--dx12".to_string()],
+            &proton_env,
+            &manifest,
+            &proton_overrides,
+            &runners,
+        );
+        let proton_status = proton_cmd.status().await.unwrap();
+        assert!(proton_status.success());
+        assert_eq!(
+            fs::read_to_string(&proton_out).unwrap().trim(),
+            format!("run|{}|--dx12|/custom/compat/prefix", fake_exe.display())
+        );
     }
 }
