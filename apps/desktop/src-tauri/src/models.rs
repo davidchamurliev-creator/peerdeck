@@ -724,3 +724,36 @@ pub struct UnreadChatCountsView {
     pub total: u32,
     pub by_peer: HashMap<String, u32>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopPlayedGameSummaryView {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub seconds: u64,
+    pub sessions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GamingActivitySummaryView {
+    pub total_seconds_30d: u64,
+    pub sessions_count_30d: u32,
+    pub current_streak_days: u32,
+    pub longest_streak_days: u32,
+    pub top_games: Vec<TopPlayedGameSummaryView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageDiagnosticsView {
+    pub cache_bytes: u64,
+    pub saves_bytes: u64,
+    pub screenshots_bytes: u64,
+    pub temp_bytes: u64,
+    pub total_overhead_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheCleanupResultView {
+    pub freed_bytes: u64,
+    pub removed_files: usize,
+}

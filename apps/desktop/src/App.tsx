@@ -97,7 +97,7 @@ import type {
 import type { SpeedSample } from "./components/DownloadsDrawer";
 import type { AddGameModalTab } from "./components/AddGameModal";
 import { getCoverGradient } from "./utils/format";
-import { resolveUiLanguage, setUiLanguage, translate } from "./utils/i18n";
+import { getUiLanguage, resolveUiLanguage, setUiLanguage, translate } from "./utils/i18n";
 import {
   loadQueueCompleteSoundPref,
   playBackTick,
@@ -686,12 +686,22 @@ export function App() {
     async (game: InstalledGameView) => {
       try {
         const existing = await api.getGameProperties(game.source_id, game.game_id);
+        const nextFavorite = !existing.favorite;
         await api.updateGameProperties({
           ...existing,
-          favorite: !game.favorite
+          favorite: nextFavorite
         });
-        setInstalledGames(await api.listInstalledGames());
-        setHubRefreshVersion((v) => v + 1);
+        await refreshAll();
+        const lang = getUiLanguage();
+        pushToast(
+          "success",
+          `${game.title}: ${translate(
+            lang,
+            nextFavorite
+              ? "library.addedToFavorites"
+              : "library.removedFromFavorites"
+          )}`
+        );
       } catch (error) {
         pushToast(
           "error",
@@ -699,7 +709,7 @@ export function App() {
         );
       }
     },
-    [pushToast]
+    [refreshAll, pushToast]
   );
 
   const handlePauseDownload = useCallback(
@@ -1887,6 +1897,7 @@ export function App() {
             onVerifyGame={handleVerifyAll}
             onOpenTrustDetail={openGameDetail}
             onUninstallGame={handleUninstallGame}
+            onToggleFavoriteGame={handleToggleFavorite}
             onTogglePinNotes={handleTogglePinNotes}
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
@@ -2287,6 +2298,7 @@ export function App() {
             onUninstallGame={handleUninstallGame}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
+            onNotify={pushToast}
           />
         )}
 

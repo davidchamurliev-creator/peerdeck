@@ -17,6 +17,7 @@ import {
   Settings2,
   ShieldCheck,
   ShoppingBag,
+  Star,
   Trash2,
   X
 } from "lucide-react";
@@ -250,6 +251,7 @@ interface HomeViewProps {
   onVerifyGame: (game: InstalledGameView) => Promise<void>;
   onOpenTrustDetail: (sourceId: string, gameId: string) => Promise<void>;
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
+  onToggleFavoriteGame?: (game: InstalledGameView) => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
@@ -302,6 +304,7 @@ export function HomeView({
   onVerifyGame,
   onOpenTrustDetail,
   onUninstallGame,
+  onToggleFavoriteGame,
   onTogglePinNotes,
   onAddIroh,
   onAddHttps,
@@ -400,7 +403,20 @@ export function HomeView({
     }
     if (activeGame.installedRecord) {
       const record = activeGame.installedRecord;
-      return [
+      const items: HomeContextMenuItem[] = [];
+      if (onToggleFavoriteGame) {
+        items.push({
+          id: "favorite",
+          label: record.favorite
+            ? t("library.removeFavorite")
+            : t("library.addFavorite"),
+          icon: Star,
+          onSelect: () => {
+            onToggleFavoriteGame(record).catch(() => {});
+          }
+        });
+      }
+      items.push(
         {
           id: "properties",
           label: t("menu.properties"),
@@ -470,7 +486,8 @@ export function HomeView({
             onUninstallGame(activeGame.sourceId, activeGame.gameId).catch(() => {});
           }
         }
-      ];
+      );
+      return items;
     }
 
     const items: HomeContextMenuItem[] = [
@@ -519,6 +536,7 @@ export function HomeView({
     onVerifyGame,
     onOpenTrustDetail,
     onUninstallGame,
+    onToggleFavoriteGame,
     onResumeDownload,
     onPauseDownload,
     onDownloadGame

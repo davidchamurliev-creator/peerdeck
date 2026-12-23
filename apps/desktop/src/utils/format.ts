@@ -232,6 +232,57 @@ export function formatEtaSeconds(seconds: number): string {
   return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
 }
 
+export function extractReleaseTags(rawTitle: string): string[] {
+  const input = rawTitle.trim();
+  if (!input) {
+    return [];
+  }
+  const tags: string[] = [];
+  const pushTag = (tag: string) => {
+    if (tags.length < 3 && !tags.includes(tag)) {
+      tags.push(tag);
+    }
+  };
+
+  const semverMatch = input.match(/\bv(\d+(?:\.\d+){1,3}[a-z]?)\b/i);
+  if (semverMatch) {
+    pushTag(`v${semverMatch[1]}`);
+  } else {
+    const buildMatch = input.match(/\bbuild[\s._#-]*(\d{4,10})\b/i);
+    if (buildMatch) {
+      pushTag(`Build ${buildMatch[1]}`);
+    } else {
+      const shortVerMatch = input.match(/\bv(\d{2,4}[a-z]?)\b/i);
+      if (shortVerMatch) {
+        pushTag(`v${shortVerMatch[1]}`);
+      }
+    }
+  }
+
+  const featureRules: ReadonlyArray<readonly [RegExp, string]> = [
+    [/\bonline[\s._-]*fix\b/i, "Online-Fix"],
+    [/\bgog\b/i, "GOG"],
+    [/\bportable\b/i, "Portable"],
+    [/\brepack\b/i, "Repack"],
+    [
+      /\b(?:all[\s._-]*dlcs?|complete[\s._-]*edition|goty|definitive[\s._-]*edition)\b|\+\s*(?:all\s+)?dlcs?\b/i,
+      "All DLC"
+    ],
+    [/\bmulti(?:lang(?:uage)?|\d+)?\b/i, "Multi"]
+  ];
+
+  for (const [pattern, label] of featureRules) {
+    if (tags.length >= 3) {
+      break;
+    }
+    if (pattern.test(input)) {
+      pushTag(label);
+    }
+  }
+
+  return tags;
+}
+
 export function buildDemoArtworkSvg(
   title: string,
   subtitle: string,

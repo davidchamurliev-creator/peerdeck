@@ -94,6 +94,7 @@ pub struct PendingSaveConflict {
 
 pub struct AppState {
     pub store: Arc<Store>,
+    pub db_path: PathBuf,
     pub catalog_cache_dir: PathBuf,
     pub saves_backup_dir: PathBuf,
     pub trophies_dir: PathBuf,
@@ -140,22 +141,8 @@ impl AppState {
         ensure_default_library_folder_in_store(&store, &settings.install_dir)?;
 
         let mut downloads_map = HashMap::new();
-        if let Ok(saved) = store.list_downloads() {
-            for record in saved {
-                downloads_map.insert(
-                    record.download_id.clone(),
-                    TrackedDownload {
-                        record,
-                        download_speed_bps: 0,
-                        upload_speed_bps: 0,
-                        peers: 0,
-                        connection_type: None,
-                        target_folder_id: None,
-                        external_download_key: None,
-                        finalizing: false,
-                    },
-                );
-            }
+        if let Err(err) = normalize_interrupted_downloads(&store, &mut downloads_map) {
+            warn!(error = %err, "failed to restore interrupted downloads on startup");
         }
 
         let dht_client = match DhtBep44Client::new_public() {
@@ -178,6 +165,7 @@ impl AppState {
 
         Ok(Self {
             store,
+            db_path,
             catalog_cache_dir: cache_dir.join("catalogs"),
             saves_backup_dir,
             trophies_dir,
@@ -2231,4 +2219,131 @@ fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettin
         install_dir: default_install_dir,
         ..AppSettings::default()
     })
+}
+
+pub fn normalize_interrupted_downloads(
+    store: &Store,
+    downloads: &mut HashMap<String, TrackedDownload>,
+) -> Result<usize, String> {
+    let saved = store.list_downloads().map_err(|e| e.to_string())?;
+    let mut transitioned = 0usize;
+    for mut record in saved {
+        let is_active = matches!(
+            record.state.as_str(),
+            "downloading" | "queued" | "verifying"
+        );
+        if is_active {
+            record.state = "paused".to_string();
+            record.updated_at = Utc::now();
+            store.upsert_download(&record).map_err(|e| e.to_string())?;
+            transitioned += 1;
+        }
+        let is_resumable = is_active || record.state == "paused";
+        let connection_type = if record.infohash.starts_with("http:") {
+            Some("http_seed".to_string())
+        } else {
+            None
+        };
+        if is_resumable || !downloads.contains_key(&record.download_id) {
+            downloads.insert(
+                record.download_id.clone(),
+                TrackedDownload {
+                    record,
+                    download_speed_bps: 0,
+                    upload_speed_bps: 0,
+                    peers: 0,
+                    connection_type,
+                    target_folder_id: None,
+                    external_download_key: None,
+                    finalizing: false,
+                },
+            );
+        }
+    }
+    Ok(transitioned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_download(id: &str, infohash: &str, state: &str, progress: f64) -> DownloadRecord {
+        DownloadRecord {
+            download_id: id.to_string(),
+            source_id: "ext-src".to_string(),
+            game_id: format!("game-{id}"),
+            title: format!("Title {id}"),
+            version: "external".to_string(),
+            platform: "windows".to_string(),
+            infohash: infohash.to_string(),
+            state: state.to_string(),
+            progress_percent: progress,
+            downloaded_bytes: 512_000,
+            total_bytes: 1_024_000,
+            install_path: format!("/tmp/peerdeck/{id}"),
+            error_message: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn restore_interrupted_downloads_transitions_active_to_paused_and_preserves_completed() {
+        let store = Store::open_in_memory().unwrap();
+        let active_http = sample_download(
+            "dl-http",
+            "http:https://cdn.example.com/game.zip",
+            "downloading",
+            45.0,
+        );
+        let queued_bt = sample_download("dl-queued", &"a".repeat(40), "queued", 0.0);
+        let verifying_iroh = sample_download("dl-verify", "iroh:node123", "verifying", 99.0);
+        let already_paused = sample_download("dl-paused", &"b".repeat(40), "paused", 30.0);
+        let completed = sample_download("dl-done", &"c".repeat(40), "completed", 100.0);
+        let mut errored = sample_download("dl-err", &"d".repeat(40), "error", 10.0);
+        errored.error_message = Some("disk full".to_string());
+
+        for rec in [
+            &active_http,
+            &queued_bt,
+            &verifying_iroh,
+            &already_paused,
+            &completed,
+            &errored,
+        ] {
+            store.upsert_download(rec).unwrap();
+        }
+
+        let mut downloads = HashMap::new();
+        let transitioned = normalize_interrupted_downloads(&store, &mut downloads).unwrap();
+        assert_eq!(transitioned, 3);
+
+        for id in ["dl-http", "dl-queued", "dl-verify", "dl-paused"] {
+            let mem = downloads.get(id).unwrap();
+            assert_eq!(mem.record.state, "paused");
+            assert_eq!(mem.download_speed_bps, 0);
+            assert_eq!(mem.upload_speed_bps, 0);
+            assert_eq!(mem.peers, 0);
+            assert!(!mem.finalizing);
+            let stored = store.get_download(id).unwrap().unwrap();
+            assert_eq!(stored.state, "paused");
+        }
+
+        assert_eq!(
+            downloads.get("dl-http").unwrap().connection_type.as_deref(),
+            Some("http_seed")
+        );
+        assert_eq!(downloads.get("dl-done").unwrap().record.state, "completed");
+        assert_eq!(
+            store.get_download("dl-done").unwrap().unwrap().state,
+            "completed"
+        );
+        assert_eq!(downloads.get("dl-err").unwrap().record.state, "error");
+        assert_eq!(
+            store.get_download("dl-err").unwrap().unwrap().state,
+            "error"
+        );
+
+        let second_pass = normalize_interrupted_downloads(&store, &mut downloads).unwrap();
+        assert_eq!(second_pass, 0);
+    }
 }

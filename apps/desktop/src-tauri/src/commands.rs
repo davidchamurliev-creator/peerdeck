@@ -49,9 +49,10 @@ use crate::metadata::validate_artwork_url;
 use crate::models::{
     AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
     CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DownloadOptionView, DownloadView,
-    GameDetailView, GameSwarmStatusView, HydratedMetadataView, InstalledGameView, LaunchResult,
-    MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceView, StoreGameGroupView,
-    StoreSearchPageView, SyncResult, VerifyResult,
+    GameDetailView, GameSwarmStatusView, GamingActivitySummaryView, HydratedMetadataView,
+    InstalledGameView, LaunchResult, MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView,
+    SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView,
+    VerifyResult,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -1600,6 +1601,7 @@ pub async fn resume_download(
     };
 
     if let Some(url) = record.infohash.strip_prefix("http:").map(str::to_string) {
+        validate_artwork_url(&url)?;
         let ext_meta = ext_download_key
             .as_deref()
             .and_then(|k| state.store.get_external_download_by_key(k).ok().flatten());
@@ -1686,16 +1688,88 @@ pub async fn resume_download(
     }
 
     let engine = state.ensure_engine().await?;
-    engine
-        .resume(&record.infohash)
+    let in_engine = engine
+        .status(&record.infohash)
         .await
-        .map_err(|e| format!("failed to resume download: {e}"))?;
+        .ok()
+        .flatten()
+        .is_some();
+
+    let mut refreshed_infohash: Option<String> = None;
+    if in_engine {
+        engine
+            .resume(&record.infohash)
+            .await
+            .map_err(|e| format!("failed to resume download: {e}"))?;
+    } else {
+        let install_dir = PathBuf::from(&record.install_path);
+        let maybe_manifest = state
+            .store
+            .get_manifest(
+                &record.source_id,
+                &record.game_id,
+                &record.version,
+                &record.platform,
+            )
+            .ok()
+            .flatten();
+
+        let readd_result = if let Some(manifest) = maybe_manifest {
+            let mirrors = state
+                .store
+                .get_source(&record.source_id)
+                .ok()
+                .flatten()
+                .map(|s| s.document.payload.transports.https_mirrors)
+                .unwrap_or_default();
+            start_manifest_download(&engine, &manifest, &mirrors, install_dir, Vec::new()).await
+        } else if let Some(magnet_uri) =
+            recover_magnet_uri_for_download(&state.store, &record, ext_download_key.as_deref())
+        {
+            engine
+                .add_magnet(&magnet_uri, install_dir, Vec::new())
+                .await
+                .map_err(|e| format!("failed to re-add torrent download: {e}"))
+        } else {
+            Err("Unable to resume torrent after restart: magnet metadata is missing. Please restart the download from the store.".to_string())
+        };
+
+        match readd_result {
+            Ok(progress) => {
+                if !progress.infohash.trim().is_empty() {
+                    refreshed_infohash = Some(progress.infohash);
+                }
+            }
+            Err(err_msg) => {
+                {
+                    let mut guard = state.downloads.write().await;
+                    if let Some(tracked) = guard.get_mut(&download_id) {
+                        tracked.finalizing = false;
+                        tracked.record.state = "paused".to_string();
+                        tracked.record.error_message = Some(err_msg.clone());
+                        tracked.download_speed_bps = 0;
+                        tracked.upload_speed_bps = 0;
+                        tracked.peers = 0;
+                        tracked.record.updated_at = Utc::now();
+                        let _ = state.store.upsert_download(&tracked.record);
+                    }
+                }
+                let all_views = state.build_download_views().await;
+                emit_if_window_exists(&app, "downloads-updated", all_views);
+                return Err(err_msg);
+            }
+        }
+    }
 
     let view = {
         let mut guard = state.downloads.write().await;
         let tracked = guard
             .get_mut(&download_id)
             .ok_or_else(|| format!("download not found: {download_id}"))?;
+        if let Some(new_hash) = refreshed_infohash {
+            tracked.record.infohash = new_hash;
+        }
+        tracked.finalizing = false;
         tracked.record.state = if record.progress_percent >= 100.0 {
             "seeding".to_string()
         } else {
@@ -1710,6 +1784,76 @@ pub async fn resume_download(
     let all_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", all_views);
     Ok(view)
+}
+
+fn is_valid_btih_infohash(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (trimmed.len() == 32
+            && trimmed
+                .bytes()
+                .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7')))
+}
+
+fn pick_matching_magnet_uri(uris: &[String], infohash: &str) -> Option<String> {
+    let target = infohash.trim().to_ascii_lowercase();
+    if !target.is_empty()
+        && let Some(exact) = uris.iter().find(|uri| {
+            uri.starts_with("magnet:?") && uri.to_ascii_lowercase().contains(&target)
+        })
+    {
+        return Some(exact.clone());
+    }
+    uris.iter().find(|uri| uri.starts_with("magnet:?")).cloned()
+}
+
+fn recover_magnet_uri_for_download(
+    store: &Store,
+    record: &DownloadRecord,
+    ext_download_key: Option<&str>,
+) -> Option<String> {
+    if record.infohash.starts_with("magnet:?") {
+        return Some(record.infohash.clone());
+    }
+    if let Some(key) = ext_download_key
+        && let Ok(Some(ext)) = store.get_external_download_by_key(key)
+        && let Some(uri) = pick_matching_magnet_uri(&ext.uris, &record.infohash)
+    {
+        return Some(uri);
+    }
+
+    let normalized = normalize_game_title(&record.title);
+    if !normalized.is_empty()
+        && let Ok(options) = store.list_external_options_for_title(&normalized)
+    {
+        let target = record.infohash.trim().to_ascii_lowercase();
+        if !target.is_empty() {
+            for opt in options.iter().filter(|o| o.source_id == record.source_id) {
+                if let Some(uri) = opt
+                    .uris
+                    .iter()
+                    .find(|u| u.starts_with("magnet:?") && u.to_ascii_lowercase().contains(&target))
+                {
+                    return Some(uri.clone());
+                }
+            }
+            for opt in &options {
+                if let Some(uri) = opt
+                    .uris
+                    .iter()
+                    .find(|u| u.starts_with("magnet:?") && u.to_ascii_lowercase().contains(&target))
+                {
+                    return Some(uri.clone());
+                }
+            }
+        }
+    }
+
+    if is_valid_btih_infohash(&record.infohash) {
+        return Some(format!("magnet:?xt=urn:btih:{}", record.infohash.trim()));
+    }
+
+    None
 }
 
 #[tauri::command]
@@ -1885,6 +2029,9 @@ async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
         };
 
         if let Some(url) = record.infohash.strip_prefix("http:").map(str::to_string) {
+            if validate_artwork_url(&url).is_err() {
+                continue;
+            }
             let ext_meta = ext_key
                 .as_deref()
                 .and_then(|k| state.store.get_external_download_by_key(k).ok().flatten());
@@ -3272,6 +3419,35 @@ pub async fn get_playtime_analytics(
         session_count: sessions.len(),
         sessions,
         daily,
+    })
+}
+
+#[tauri::command]
+pub async fn get_gaming_activity_summary(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+) -> Result<GamingActivitySummaryView, String> {
+    let window_days = days.unwrap_or(30).clamp(1, 365);
+    let summary = state
+        .store
+        .get_gaming_activity_summary(window_days)
+        .map_err(|e| e.to_string())?;
+    Ok(GamingActivitySummaryView {
+        total_seconds_30d: summary.total_seconds_30d,
+        sessions_count_30d: summary.sessions_count_30d,
+        current_streak_days: summary.current_streak_days,
+        longest_streak_days: summary.longest_streak_days,
+        top_games: summary
+            .top_games
+            .into_iter()
+            .map(|g| TopPlayedGameSummaryView {
+                source_id: g.source_id,
+                game_id: g.game_id,
+                title: g.title,
+                seconds: g.seconds,
+                sessions: g.sessions,
+            })
+            .collect(),
     })
 }
 

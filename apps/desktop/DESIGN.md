@@ -173,3 +173,15 @@
   - `StoreGameSheet` displays a quiet monochrome `ProtonDB <tier>` indicator alongside Controller Support and Steam Reviews when `protondb_tier` is hydrated.
   - `StoreView` extends `.ps-store-filters` with monochrome Trust scope (`All Sources`, `Verified Swarm`, `External`), Size range (`Any Size`, `Under 5 GB`, `5-25 GB`, `25-60 GB`, `60+ GB`), and a toggleable `Controller` pill wired directly into `search_store_catalog`.
   - `AddGameModal` displays a quiet monochrome `Steam AppID` tag on VDF-discovered Steam games and forwards `steam_app_id` to `add_local_game`.
+
+## 12. Wave 19 Release Tag Intelligence, 30-Day Activity Wrap-Up, Quick Favorites, and Storage Diagnostics
+- **Smart Release Tag Parser & Protocol Filter (`StoreGameSheet.tsx`, `utils/format.ts`):**
+  - `extractReleaseTags(rawTitle)` extracts up to 3 clean monochrome tags from raw Hydra/Repack/Peerdeck release titles (`vX.Y.Z`, `Build NNNN`, `Repack`, `Portable`, `GOG`, `Online-Fix`, `All DLC`, `Multi`) and renders them inline on each download option row alongside source, size, upload date, protocol, and live seeder count.
+  - When a title has at least 3 download options spanning more than one protocol (`peerdeck_swarm`, `magnet`, `http`), renders a compact monochrome protocol filter strip (`All`, `Swarm`, `Magnet`, `Direct` with counts) directly above the download options list while preserving keyboard and gamepad navigation across filtered rows.
+- **30-Day Gaming Activity & Streak Summary (`WelcomeHubPanel.tsx`, `TrophiesShowcaseModal.tsx`):**
+  - `WelcomeHubPanel` queries `get_gaming_activity_summary(30)` and displays a borderless monochrome activity strip (`X day streak` and 30-day playtime hours) directly under the Welcome heading with zero card bloat; clicking it opens the Trophy and Activity Showcase.
+  - `TrophiesShowcaseModal` adds a 4th keyboard and gamepad navigable tab (`Activity` / `Активность`) displaying a PS5 Wrap-Up style 30-day summary: Current Streak, Longest Streak, 30-Day Playtime, Sessions Count, and a clickable Top Played Games bar breakdown that opens each title's trophies and properties view.
+- **1-Click Favorite Toggle on Home Screen (`HomeView.tsx`, `App.tsx`):**
+  - The Home Screen game action `...` context menu for installed games adds a 1-click `Add to Favorites` / `Remove from Favorites` entry (`onToggleFavoriteGame`) wired through `get_game_properties`, `update_game_properties`, full state refresh, and localized toast confirmation.
+- **Peerdeck Storage Diagnostics & Safe Cache Cleanup (`SettingsModal.tsx -> Storage`):**
+  - Adds a quiet monochrome `Peerdeck Storage and Cache` section calling `get_storage_diagnostics` to show Saves, Screenshots, Cache and DB, Temp Files, and total Peerdeck data overhead, paired with a 1-click `Clear Temp and Stale Cache` pill calling `clear_peerdeck_temp_cache`, refreshing diagnostics, and notifying the player of freed space.

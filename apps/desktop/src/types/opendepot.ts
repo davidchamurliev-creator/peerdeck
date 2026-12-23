@@ -650,6 +650,35 @@ export interface BackupImportSummaryView {
   settings_restored: boolean;
 }
 
+export interface TopPlayedGameSummaryView {
+  source_id: string;
+  game_id: string;
+  title: string;
+  seconds: number;
+  sessions: number;
+}
+
+export interface GamingActivitySummaryView {
+  total_seconds_30d: number;
+  sessions_count_30d: number;
+  current_streak_days: number;
+  longest_streak_days: number;
+  top_games: TopPlayedGameSummaryView[];
+}
+
+export interface StorageDiagnosticsView {
+  cache_bytes: number;
+  saves_bytes: number;
+  screenshots_bytes: number;
+  temp_bytes: number;
+  total_overhead_bytes: number;
+}
+
+export interface CacheCleanupResultView {
+  freed_bytes: number;
+  removed_files: number;
+}
+
 export type NavSection = "games" | "host";
 
 export type SettingsSection = "storage" | "downloads" | "updates" | "system";

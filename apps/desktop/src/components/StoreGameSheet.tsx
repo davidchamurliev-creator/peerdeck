@@ -30,6 +30,7 @@ import type {
   TorrentFileEntry
 } from "../types/opendepot";
 import {
+  extractReleaseTags,
   formatBytes,
   formatDateOnly,
   formatReviewCount,
@@ -124,6 +125,9 @@ export function StoreGameSheet({
   const [smartFilterByOption, setSmartFilterByOption] = useState<
     Record<string, boolean>
   >({});
+  const [protocolFilter, setProtocolFilter] = useState<
+    "all" | DownloadOptionView["protocol"]
+  >("all");
 
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const requestIdRef = useRef(0);
@@ -159,6 +163,7 @@ export function StoreGameSheet({
     setFilesErrorByOptionId({});
     setSelectedFileIndicesByOption({});
     setSmartFilterByOption({});
+    setProtocolFilter("all");
     if (!group) {
       setOptions([]);
       setLoadingOptions(false);
@@ -397,6 +402,33 @@ export function StoreGameSheet({
 
   const primaryOption = rankedOptions[0] ?? null;
 
+  const protocolCounts = useMemo(() => {
+    let swarm = 0;
+    let magnet = 0;
+    let http = 0;
+    for (const opt of rankedOptions) {
+      if (opt.protocol === "peerdeck_swarm") {
+        swarm += 1;
+      } else if (opt.protocol === "magnet") {
+        magnet += 1;
+      } else if (opt.protocol === "http") {
+        http += 1;
+      }
+    }
+    const distinctCount = [swarm, magnet, http].filter((count) => count > 0).length;
+    return { swarm, magnet, http, distinctCount };
+  }, [rankedOptions]);
+
+  const showProtocolFilter =
+    rankedOptions.length >= 3 && protocolCounts.distinctCount > 1;
+
+  const visibleOptions = useMemo(() => {
+    if (!showProtocolFilter || protocolFilter === "all") {
+      return rankedOptions;
+    }
+    return rankedOptions.filter((opt) => opt.protocol === protocolFilter);
+  }, [rankedOptions, protocolFilter, showProtocolFilter]);
+
   const verifiedOption = useMemo(
     () =>
       rankedOptions.find(
@@ -618,10 +650,10 @@ export function StoreGameSheet({
   ]);
 
   useEffect(() => {
-    if (focusedRow >= rankedOptions.length) {
-      setFocusedRow(rankedOptions.length > 0 ? rankedOptions.length - 1 : -1);
+    if (focusedRow >= visibleOptions.length) {
+      setFocusedRow(visibleOptions.length > 0 ? visibleOptions.length - 1 : -1);
     }
-  }, [focusedRow, rankedOptions.length]);
+  }, [focusedRow, visibleOptions.length]);
 
   useEffect(() => {
     if (!navActive || focusedRow < 0) {
@@ -663,7 +695,7 @@ export function StoreGameSheet({
         return;
       }
       setFocusedRow((prev) =>
-        Math.min(Math.max(-1, rankedOptions.length - 1), prev + 1)
+        Math.min(Math.max(-1, visibleOptions.length - 1), prev + 1)
       );
     },
     onConfirm: () => {
@@ -678,7 +710,7 @@ export function StoreGameSheet({
       if (focusedRow === -1) {
         handlePrimaryCta().catch(() => {});
       } else {
-        const target = rankedOptions[focusedRow];
+        const target = visibleOptions[focusedRow];
         if (target) {
           if (activeDownload && matchingDownloadOptionId === target.option_id) {
             handlePrimaryCta().catch(() => {});
@@ -1120,78 +1152,148 @@ export function StoreGameSheet({
           ) : rankedOptions.length === 0 ? (
             <div className="ps-store-options-empty">{t("sheet.noOptions")}</div>
           ) : (
-            <div className="ps-store-options-list" role="list">
-              {rankedOptions.map((opt, idx) => {
-                const isRowFocused = navActive && focusedRow === idx;
-                const sizeDisplay =
-                  opt.file_size_text.trim() ||
-                  (opt.file_size_bytes > 0 ? formatBytes(opt.file_size_bytes) : "");
-                const dateDisplay = opt.upload_date
-                  ? formatDateOnly(opt.upload_date)
-                  : "";
-                const canInstallRow =
-                  (opt.trust_status === "verified" && Boolean(opt.game_id)) ||
-                  Boolean(opt.download_key);
-                const health =
-                  opt.protocol === "magnet" && opt.uri
-                    ? healthByUri[opt.uri]
-                    : undefined;
-                const isMatchingDownload =
-                  activeDownload !== undefined &&
-                  matchingDownloadOptionId === opt.option_id;
-                const isOtherActiveDownload =
-                  activeDownload !== undefined && !isMatchingDownload;
-                const canInspectFiles =
-                  opt.protocol === "magnet" &&
-                  Boolean(opt.download_key) &&
-                  !activeDownload;
-                const canCopyMagnet = opt.protocol === "magnet" && Boolean(opt.uri);
-                const filesExpanded = expandedFilesOptionId === opt.option_id;
-                const fileEntries = filesByOptionId[opt.option_id] ?? [];
-                const loadingFiles = loadingFilesOptionId === opt.option_id;
-                const filesError = filesErrorByOptionId[opt.option_id] ?? null;
-                const selectedIndices = selectedFileIndicesByOption[opt.option_id] ?? [];
-                const selectedSet = new Set(selectedIndices);
-                const smartOn = smartFilterByOption[opt.option_id] ?? smartRepackFilter;
-                const selectedBytes = fileEntries.reduce(
-                  (sum, entry) => sum + (selectedSet.has(entry.index) ? entry.size_bytes : 0),
-                  0
-                );
-                const skippedBytes = fileEntries.reduce(
-                  (sum, entry) => sum + (!selectedSet.has(entry.index) ? entry.size_bytes : 0),
-                  0
-                );
-
-                return (
-                  <div
-                    key={opt.option_id}
-                    ref={(el) => {
-                      rowRefs.current[idx] = el;
+            <>
+              {showProtocolFilter && (
+                <div
+                  className="ps-store-protocol-filter"
+                  role="tablist"
+                  aria-label={t("sheet.downloadOptions")}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={protocolFilter === "all"}
+                    className={`ps-store-filter-pill ${protocolFilter === "all" ? "active" : ""}`}
+                    onClick={() => {
+                      setProtocolFilter("all");
+                      setFocusedRow(-1);
                     }}
-                    role="listitem"
-                    className={`ps-store-option-wrap ${isRowFocused ? "focused" : ""}`}
-                    onMouseEnter={() => setFocusedRow(idx)}
                   >
-                    <div className="ps-store-option-row">
-                      <div className="ps-store-option-main">
-                        <div className="ps-store-option-title">{opt.raw_title}</div>
-                        <div className="ps-store-option-meta">
-                          <span>{opt.source_name}</span>
-                          {sizeDisplay && <span>{sizeDisplay}</span>}
-                          {dateDisplay && <span>{dateDisplay}</span>}
-                          <span className="ps-store-protocol-tag">
-                            {protocolLabel(opt.protocol)}
-                          </span>
-                          {health && (
-                            <span
-                              className={`ps-store-seeds ${health.seeders > 0 ? "live" : "dead"}`}
-                            >
-                              {health.seeders}{" "}
-                              {health.seeders === 1 ? t("sheet.seed") : t("sheet.seeds")}
+                    {t("sheet.filterAll")} ({rankedOptions.length})
+                  </button>
+                  {protocolCounts.swarm > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={protocolFilter === "peerdeck_swarm"}
+                      className={`ps-store-filter-pill ${protocolFilter === "peerdeck_swarm" ? "active" : ""}`}
+                      onClick={() => {
+                        setProtocolFilter("peerdeck_swarm");
+                        setFocusedRow(-1);
+                      }}
+                    >
+                      {t("sheet.filterSwarm")} ({protocolCounts.swarm})
+                    </button>
+                  )}
+                  {protocolCounts.magnet > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={protocolFilter === "magnet"}
+                      className={`ps-store-filter-pill ${protocolFilter === "magnet" ? "active" : ""}`}
+                      onClick={() => {
+                        setProtocolFilter("magnet");
+                        setFocusedRow(-1);
+                      }}
+                    >
+                      {t("sheet.filterMagnet")} ({protocolCounts.magnet})
+                    </button>
+                  )}
+                  {protocolCounts.http > 0 && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={protocolFilter === "http"}
+                      className={`ps-store-filter-pill ${protocolFilter === "http" ? "active" : ""}`}
+                      onClick={() => {
+                        setProtocolFilter("http");
+                        setFocusedRow(-1);
+                      }}
+                    >
+                      {t("sheet.filterDirect")} ({protocolCounts.http})
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="ps-store-options-list" role="list">
+                {visibleOptions.map((opt, idx) => {
+                  const isRowFocused = navActive && focusedRow === idx;
+                  const releaseTags = extractReleaseTags(opt.raw_title);
+                  const sizeDisplay =
+                    opt.file_size_text.trim() ||
+                    (opt.file_size_bytes > 0 ? formatBytes(opt.file_size_bytes) : "");
+                  const dateDisplay = opt.upload_date
+                    ? formatDateOnly(opt.upload_date)
+                    : "";
+                  const canInstallRow =
+                    (opt.trust_status === "verified" && Boolean(opt.game_id)) ||
+                    Boolean(opt.download_key);
+                  const health =
+                    opt.protocol === "magnet" && opt.uri
+                      ? healthByUri[opt.uri]
+                      : undefined;
+                  const isMatchingDownload =
+                    activeDownload !== undefined &&
+                    matchingDownloadOptionId === opt.option_id;
+                  const isOtherActiveDownload =
+                    activeDownload !== undefined && !isMatchingDownload;
+                  const canInspectFiles =
+                    opt.protocol === "magnet" &&
+                    Boolean(opt.download_key) &&
+                    !activeDownload;
+                  const canCopyMagnet = opt.protocol === "magnet" && Boolean(opt.uri);
+                  const filesExpanded = expandedFilesOptionId === opt.option_id;
+                  const fileEntries = filesByOptionId[opt.option_id] ?? [];
+                  const loadingFiles = loadingFilesOptionId === opt.option_id;
+                  const filesError = filesErrorByOptionId[opt.option_id] ?? null;
+                  const selectedIndices = selectedFileIndicesByOption[opt.option_id] ?? [];
+                  const selectedSet = new Set(selectedIndices);
+                  const smartOn = smartFilterByOption[opt.option_id] ?? smartRepackFilter;
+                  const selectedBytes = fileEntries.reduce(
+                    (sum, entry) => sum + (selectedSet.has(entry.index) ? entry.size_bytes : 0),
+                    0
+                  );
+                  const skippedBytes = fileEntries.reduce(
+                    (sum, entry) => sum + (!selectedSet.has(entry.index) ? entry.size_bytes : 0),
+                    0
+                  );
+
+                  return (
+                    <div
+                      key={opt.option_id}
+                      ref={(el) => {
+                        rowRefs.current[idx] = el;
+                      }}
+                      role="listitem"
+                      className={`ps-store-option-wrap ${isRowFocused ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusedRow(idx)}
+                    >
+                      <div className="ps-store-option-row">
+                        <div className="ps-store-option-main">
+                          <div className="ps-store-option-title">{opt.raw_title}</div>
+                          <div className="ps-store-option-meta">
+                            <span>{opt.source_name}</span>
+                            {sizeDisplay && <span>{sizeDisplay}</span>}
+                            {dateDisplay && <span>{dateDisplay}</span>}
+                            <span className="ps-store-protocol-tag">
+                              {protocolLabel(opt.protocol)}
                             </span>
-                          )}
+                            {releaseTags.map((tag) => (
+                              <span key={tag} className="ps-store-release-tag">
+                                {tag}
+                              </span>
+                            ))}
+                            {health && (
+                              <span
+                                className={`ps-store-seeds ${health.seeders > 0 ? "live" : "dead"}`}
+                              >
+                                {health.seeders}{" "}
+                                {health.seeders === 1 ? t("sheet.seed") : t("sheet.seeds")}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      </div>
 
                       <div className="ps-store-option-actions">
                         {canInspectFiles && (
@@ -1381,7 +1483,8 @@ export function StoreGameSheet({
                   </div>
                 );
               })}
-            </div>
+              </div>
+            </>
           )}
 
           {(richDetails?.min_requirements || richDetails?.rec_requirements) && (

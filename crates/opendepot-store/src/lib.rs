@@ -1,4 +1,4 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, SourceDocument, TrustSummary};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
@@ -170,6 +170,24 @@ pub struct PlaySessionRecord {
 pub struct DailyPlaytimePoint {
     pub date: String,
     pub seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopPlayedGameSummary {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub seconds: u64,
+    pub sessions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GamingActivitySummary {
+    pub total_seconds_30d: u64,
+    pub sessions_count_30d: u32,
+    pub current_streak_days: u32,
+    pub longest_streak_days: u32,
+    pub top_games: Vec<TopPlayedGameSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1949,6 +1967,17 @@ impl Store {
         Ok(())
     }
 
+    pub fn prune_stale_metadata_cache(&self, older_than_days: i64) -> Result<usize, StoreError> {
+        let conn = self.lock_conn()?;
+        let clamped_days = older_than_days.max(0);
+        let cutoff = format_sortable_timestamp(Utc::now() - chrono::Duration::days(clamped_days));
+        let deleted = conn.execute(
+            "DELETE FROM metadata_cache WHERE fetched_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn record_play_session(
         &self,
         source_id: &str,
@@ -2042,6 +2071,136 @@ impl Store {
         }
         Ok(points)
     }
+
+    pub fn get_gaming_activity_summary(
+        &self,
+        days: u32,
+    ) -> Result<GamingActivitySummary, StoreError> {
+        let conn = self.lock_conn()?;
+        let clamped_days = days.clamp(1, 365);
+        let today = Utc::now().date_naive();
+        let start_date = today - chrono::Duration::days((clamped_days - 1) as i64);
+        let end_exclusive_date = today + chrono::Duration::days(1);
+        let start_bound = format!("{}T00:00:00", start_date.format("%Y-%m-%d"));
+        let end_bound = format!("{}T00:00:00", end_exclusive_date.format("%Y-%m-%d"));
+
+        let (total_seconds_i64, sessions_count_i64): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(duration_seconds), 0), COUNT(*)
+             FROM play_sessions
+             WHERE started_at >= ?1 AND started_at < ?2",
+            params![start_bound, end_bound],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let mut top_stmt = conn.prepare(
+            "SELECT ps.source_id,
+                    ps.game_id,
+                    COALESCE(NULLIF(TRIM(ig.title), ''), ps.game_id) AS title,
+                    COALESCE(SUM(ps.duration_seconds), 0) AS total_sec,
+                    COUNT(*) AS session_count
+             FROM play_sessions ps
+             LEFT JOIN installed_games ig
+               ON ig.source_id = ps.source_id AND ig.game_id = ps.game_id
+             WHERE ps.started_at >= ?1 AND ps.started_at < ?2
+             GROUP BY ps.source_id, ps.game_id
+             ORDER BY total_sec DESC, session_count DESC, ps.source_id ASC, ps.game_id ASC
+             LIMIT 5",
+        )?;
+        let top_rows = top_stmt.query_map(params![start_bound, end_bound], |row| {
+            let source_id: String = row.get(0)?;
+            let game_id: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let seconds: i64 = row.get(3)?;
+            let sessions: i64 = row.get(4)?;
+            Ok(TopPlayedGameSummary {
+                source_id,
+                game_id,
+                title,
+                seconds: i64_to_u64(seconds),
+                sessions: u32::try_from(sessions).unwrap_or(0),
+            })
+        })?;
+        let mut top_games = Vec::new();
+        for row in top_rows {
+            top_games.push(row?);
+        }
+
+        let mut days_stmt = conn.prepare(
+            "SELECT DISTINCT SUBSTR(started_at, 1, 10) AS day
+             FROM play_sessions
+             ORDER BY day DESC",
+        )?;
+        let day_rows = days_stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut distinct_dates: Vec<NaiveDate> = Vec::new();
+        for row in day_rows {
+            let raw = row?;
+            if let Ok(parsed) = NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+                && distinct_dates.last() != Some(&parsed)
+            {
+                distinct_dates.push(parsed);
+            }
+        }
+
+        let (current_streak_days, longest_streak_days) =
+            compute_play_streaks(&distinct_dates, today);
+
+        Ok(GamingActivitySummary {
+            total_seconds_30d: i64_to_u64(total_seconds_i64),
+            sessions_count_30d: u32::try_from(sessions_count_i64).unwrap_or(0),
+            current_streak_days,
+            longest_streak_days,
+            top_games,
+        })
+    }
+}
+
+fn compute_play_streaks(descending_dates: &[NaiveDate], today: NaiveDate) -> (u32, u32) {
+    if descending_dates.is_empty() {
+        return (0, 0);
+    }
+
+    let mut longest: u32 = 0;
+    let mut run: u32 = 0;
+    let mut prev: Option<NaiveDate> = None;
+    for &date in descending_dates {
+        if let Some(p) = prev {
+            let diff = p.signed_duration_since(date).num_days();
+            if diff == 1 {
+                run = run.saturating_add(1);
+            } else if diff > 1 {
+                run = 1;
+            }
+        } else {
+            run = 1;
+        }
+        if run > longest {
+            longest = run;
+        }
+        prev = Some(date);
+    }
+
+    let yesterday = today - chrono::Duration::days(1);
+    let mut past_or_today = descending_dates.iter().copied().filter(|&d| d <= today);
+    let Some(first) = past_or_today.next() else {
+        return (0, longest);
+    };
+    if first != today && first != yesterday {
+        return (0, longest);
+    }
+
+    let mut current: u32 = 1;
+    let mut prev_cur = first;
+    for date in past_or_today {
+        let diff = prev_cur.signed_duration_since(date).num_days();
+        if diff == 1 {
+            current = current.saturating_add(1);
+            prev_cur = date;
+        } else if diff > 1 {
+            break;
+        }
+    }
+
+    (current, longest)
 }
 
 fn ensure_column_exists(
@@ -5566,5 +5725,150 @@ mod tests {
         );
         assert_eq!(browse_total, 6);
         assert_eq!(browse_items, fts_items);
+    }
+
+    #[test]
+    fn gaming_activity_summary_tracks_streaks_gaps_and_top_games() {
+        let store = Store::open_in_memory().unwrap();
+        let empty = store.get_gaming_activity_summary(30).unwrap();
+        assert_eq!(empty.total_seconds_30d, 0);
+        assert_eq!(empty.sessions_count_30d, 0);
+        assert_eq!(empty.current_streak_days, 0);
+        assert_eq!(empty.longest_streak_days, 0);
+        assert!(empty.top_games.is_empty());
+
+        let now = Utc::now();
+        let today = now.date_naive();
+        let day_dt = |days_ago: i64, hour: u32| -> DateTime<Utc> {
+            (today - chrono::Duration::days(days_ago))
+                .and_hms_opt(hour, 0, 0)
+                .unwrap()
+                .and_utc()
+        };
+
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "src-1".to_string(),
+                game_id: "hollow-knight".to_string(),
+                version: "1.5".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight".to_string(),
+                install_path: "/games/hollow-knight".to_string(),
+                size_bytes: 1000,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "src-1".to_string(),
+                game_id: "hades".to_string(),
+                version: "1.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Hades".to_string(),
+                install_path: "/games/hades".to_string(),
+                size_bytes: 1000,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+
+        store
+            .record_play_session("src-1", "hollow-knight", day_dt(0, 10), day_dt(0, 11), 3600)
+            .unwrap();
+        store
+            .record_play_session("src-1", "hollow-knight", day_dt(0, 14), day_dt(0, 15), 2400)
+            .unwrap();
+        store
+            .record_play_session("src-1", "hades", day_dt(1, 12), day_dt(1, 13), 2400)
+            .unwrap();
+        store
+            .record_play_session("src-1", "uninstalled-rpg", day_dt(2, 12), day_dt(2, 13), 900)
+            .unwrap();
+
+        for offset in 10..=14 {
+            store
+                .record_play_session(
+                    "src-1",
+                    "hades",
+                    day_dt(offset, 12),
+                    day_dt(offset, 13),
+                    600,
+                )
+                .unwrap();
+        }
+
+        store
+            .record_play_session("src-1", "ancient-game", day_dt(45, 12), day_dt(45, 13), 9999)
+            .unwrap();
+
+        let summary = store.get_gaming_activity_summary(30).unwrap();
+        assert_eq!(summary.current_streak_days, 3);
+        assert_eq!(summary.longest_streak_days, 5);
+        assert_eq!(summary.sessions_count_30d, 9);
+        assert_eq!(summary.total_seconds_30d, 3600 + 2400 + 2400 + 900 + 5 * 600);
+        assert_eq!(summary.top_games.len(), 3);
+        assert_eq!(summary.top_games[0].game_id, "hollow-knight");
+        assert_eq!(summary.top_games[0].title, "Hollow Knight");
+        assert_eq!(summary.top_games[0].seconds, 6000);
+        assert_eq!(summary.top_games[0].sessions, 2);
+        assert_eq!(summary.top_games[1].game_id, "hades");
+        assert_eq!(summary.top_games[1].title, "Hades");
+        assert_eq!(summary.top_games[1].seconds, 5400);
+        assert_eq!(summary.top_games[1].sessions, 6);
+        assert_eq!(summary.top_games[2].game_id, "uninstalled-rpg");
+        assert_eq!(summary.top_games[2].title, "uninstalled-rpg");
+        assert_eq!(summary.top_games[2].seconds, 900);
+
+        let yesterday_streak = compute_play_streaks(
+            &[
+                today - chrono::Duration::days(1),
+                today - chrono::Duration::days(2),
+                today - chrono::Duration::days(3),
+            ],
+            today,
+        );
+        assert_eq!(yesterday_streak, (3, 3));
+
+        let broken_streak = compute_play_streaks(
+            &[
+                today - chrono::Duration::days(2),
+                today - chrono::Duration::days(3),
+                today - chrono::Duration::days(4),
+                today - chrono::Duration::days(5),
+            ],
+            today,
+        );
+        assert_eq!(broken_streak, (0, 4));
+    }
+
+    #[test]
+    fn prune_stale_metadata_cache_removes_only_expired_rows() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: "fresh game".to_string(),
+                resolved_title: "Fresh Game".to_string(),
+                fetched_at: now - chrono::Duration::days(2),
+                ..CachedGameMetadata::default()
+            })
+            .unwrap();
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: "stale game".to_string(),
+                resolved_title: "Stale Game".to_string(),
+                fetched_at: now - chrono::Duration::days(20),
+                ..CachedGameMetadata::default()
+            })
+            .unwrap();
+
+        let deleted = store.prune_stale_metadata_cache(14).unwrap();
+        assert_eq!(deleted, 1);
+        assert!(store.get_cached_metadata("fresh game").unwrap().is_some());
+        assert!(store.get_cached_metadata("stale game").unwrap().is_none());
     }
 }

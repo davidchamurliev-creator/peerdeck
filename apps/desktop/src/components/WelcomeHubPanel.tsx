@@ -7,6 +7,8 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  Flame,
   Gamepad2,
   HardDrive,
   ImagePlus,
@@ -22,6 +24,7 @@ import type { UpdaterController } from "../hooks/useUpdater";
 import type {
   CatalogEntryView,
   DownloadView,
+  GamingActivitySummaryView,
   InstalledGameView,
   LibraryFolderView,
   PropertiesTab,
@@ -320,6 +323,8 @@ export function WelcomeHubPanel({
   );
   const [quickLink, setQuickLink] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [activitySummary, setActivitySummary] =
+    useState<GamingActivitySummaryView | null>(null);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const widgetRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -431,6 +436,21 @@ export function WelcomeHubPanel({
           setShowcaseTotals(null);
         });
       });
+    return () => {
+      active = false;
+    };
+  }, [sortedInstalled]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getGamingActivitySummary(30)
+      .then((summary) => {
+        if (active) {
+          setActivitySummary(summary);
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -1267,15 +1287,54 @@ export function WelcomeHubPanel({
     }
   };
 
+  const formatted30dPlaytime = useMemo(() => {
+    const secs = activitySummary?.total_seconds_30d ?? 0;
+    if (secs <= 0) {
+      return null;
+    }
+    if (secs < 3600) {
+      const mins = Math.max(1, Math.round(secs / 60));
+      return `${mins} ${t("activity.minIn30d")}`;
+    }
+    const hrs = (secs / 3600).toFixed(1).replace(/\.0$/, "");
+    return `${hrs} ${t("activity.hoursIn30d")}`;
+  }, [activitySummary?.total_seconds_30d, lang]);
+
+  const showActivityStrip =
+    activitySummary !== null &&
+    (activitySummary.current_streak_days > 0 || formatted30dPlaytime !== null);
+
   return (
     <div className="ps-welcome-hub">
       <div className="ps-welcome-header">
-        <div>
+        <div className="ps-welcome-header-main">
           <h1 className="ps-welcome-title">
             {social?.display_name
               ? `${t("welcome.welcomeUser")}, ${social.display_name}`
               : t("welcome.welcomeUser")}
           </h1>
+          {showActivityStrip && activitySummary && (
+            <button
+              type="button"
+              className="ps-welcome-activity-strip"
+              onClick={onOpenTrophiesShowcase}
+            >
+              {activitySummary.current_streak_days > 0 && (
+                <span className="ps-welcome-activity-item">
+                  <Flame size={13} strokeWidth={1.8} />
+                  <span>
+                    {activitySummary.current_streak_days} {t("activity.dayStreak")}
+                  </span>
+                </span>
+              )}
+              {formatted30dPlaytime && (
+                <span className="ps-welcome-activity-item">
+                  <Clock size={13} strokeWidth={1.8} />
+                  <span>{formatted30dPlaytime}</span>
+                </span>
+              )}
+            </button>
+          )}
         </div>
         <button
           ref={editBtnRef}

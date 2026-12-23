@@ -17,8 +17,9 @@ use walkdir::WalkDir;
 use crate::autostart;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
-    AppSettings, DiscoveredPcGameView, DiskSpaceCheckView, GameProperties, InstalledGameView,
-    InstalledModView, LibraryFolderView, UploadPeerView, VerifyResult,
+    AppSettings, CacheCleanupResultView, DiscoveredPcGameView, DiskSpaceCheckView, GameProperties,
+    InstalledGameView, InstalledModView, LibraryFolderView, StorageDiagnosticsView, UploadPeerView,
+    VerifyResult,
 };
 use crate::state::{
     AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
@@ -29,6 +30,10 @@ use crate::trophies_sync::resolve_local_steam_app_id;
 const MAX_DISCOVERED_PC_GAMES: usize = 150;
 const MAX_DISCOVERY_SIZE_FILES: usize = 5_000;
 const MAX_MOD_ID_PREFIX_LEN: usize = 48;
+const MAX_STORAGE_DIAG_ENTRIES: usize = 25_000;
+const MAX_STORAGE_DIAG_DEPTH: usize = 6;
+const EXTRACT_STAGING_DIR_NAME: &str = ".peerdeck-extract";
+const METADATA_CACHE_RETENTION_DAYS: i64 = 14;
 
 static LOCAL_MOD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1467,6 +1472,301 @@ pub async fn pick_mod_file_or_folder(pick_folder: Option<bool>) -> Result<Option
     }
 }
 
+fn dir_size_and_file_count_bounded(root: &Path) -> (u64, usize) {
+    let is_real_dir = std::fs::symlink_metadata(root)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_real_dir {
+        return (0, 0);
+    }
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut visited = 0usize;
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .max_depth(MAX_STORAGE_DIAG_DEPTH)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        visited += 1;
+        if visited > MAX_STORAGE_DIAG_ENTRIES {
+            break;
+        }
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        if entry.file_type().is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            file_count = file_count.saturating_add(1);
+        }
+    }
+    (total_bytes, file_count)
+}
+
+fn sqlite_db_files_bytes(db_path: &Path) -> u64 {
+    let base = db_path.as_os_str();
+    let mut wal = base.to_os_string();
+    wal.push("-wal");
+    let mut shm = base.to_os_string();
+    shm.push("-shm");
+    let candidates = [db_path.to_path_buf(), PathBuf::from(wal), PathBuf::from(shm)];
+    let mut total = 0u64;
+    for candidate in candidates {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_under_any_protected_dir(path: &Path, protected_dirs: &[PathBuf]) -> bool {
+    if protected_dirs.is_empty() {
+        return false;
+    }
+    let candidate = canonical_or_raw(path);
+    protected_dirs
+        .iter()
+        .any(|dir| candidate == *dir || candidate.starts_with(dir))
+}
+
+fn is_part_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+}
+
+struct TempArtifactsScan {
+    stale_extract_dirs: Vec<(PathBuf, u64, usize)>,
+    orphaned_part_files: Vec<(PathBuf, u64)>,
+    total_bytes: u64,
+}
+
+fn scan_library_temp_artifacts(
+    library_roots: &[PathBuf],
+    active_download_dirs: &[PathBuf],
+) -> TempArtifactsScan {
+    let mut seen_roots = HashSet::new();
+    let mut unique_roots = Vec::new();
+    for root in library_roots {
+        let is_real_dir = std::fs::symlink_metadata(root)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_real_dir {
+            continue;
+        }
+        let canon = canonical_or_raw(root);
+        if seen_roots.insert(canon) {
+            unique_roots.push(root.clone());
+        }
+    }
+
+    let protected_dirs: Vec<PathBuf> = active_download_dirs
+        .iter()
+        .map(|p| canonical_or_raw(p))
+        .collect();
+
+    let mut stale_extract_dirs = Vec::new();
+    let mut orphaned_part_files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut visited = 0usize;
+
+    for root in unique_roots {
+        let mut it = WalkDir::new(&root)
+            .follow_links(false)
+            .max_depth(MAX_STORAGE_DIAG_DEPTH)
+            .into_iter();
+        while let Some(next_entry) = it.next() {
+            visited += 1;
+            if visited > MAX_STORAGE_DIAG_ENTRIES {
+                break;
+            }
+            let Ok(entry) = next_entry else {
+                continue;
+            };
+            if entry.file_type().is_symlink() {
+                continue;
+            }
+            if entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(".peerdeck-mods"))
+            {
+                it.skip_current_dir();
+                continue;
+            }
+            if entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(EXTRACT_STAGING_DIR_NAME))
+            {
+                let dir_path = entry.path().to_path_buf();
+                if !is_under_any_protected_dir(&dir_path, &protected_dirs) {
+                    let (bytes, files) = dir_size_and_file_count_bounded(&dir_path);
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    stale_extract_dirs.push((dir_path, bytes, files));
+                }
+                it.skip_current_dir();
+                continue;
+            }
+            if entry.file_type().is_file() && is_part_file(entry.path()) {
+                let file_path = entry.path().to_path_buf();
+                if !is_under_any_protected_dir(&file_path, &protected_dirs) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(size);
+                    orphaned_part_files.push((file_path, size));
+                }
+            }
+        }
+    }
+
+    TempArtifactsScan {
+        stale_extract_dirs,
+        orphaned_part_files,
+        total_bytes,
+    }
+}
+
+fn cleanup_library_temp_artifacts(
+    library_roots: &[PathBuf],
+    active_download_dirs: &[PathBuf],
+) -> CacheCleanupResultView {
+    let scan = scan_library_temp_artifacts(library_roots, active_download_dirs);
+    let mut freed_bytes = 0u64;
+    let mut removed_files = 0usize;
+
+    for (dir, bytes, files) in scan.stale_extract_dirs {
+        let safe_target = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(EXTRACT_STAGING_DIR_NAME))
+            && std::fs::symlink_metadata(&dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+        if safe_target && std::fs::remove_dir_all(&dir).is_ok() {
+            freed_bytes = freed_bytes.saturating_add(bytes);
+            removed_files = removed_files.saturating_add(files);
+        }
+    }
+
+    for (file, bytes) in scan.orphaned_part_files {
+        let safe_target = is_part_file(&file)
+            && std::fs::symlink_metadata(&file)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+        if safe_target && std::fs::remove_file(&file).is_ok() {
+            freed_bytes = freed_bytes.saturating_add(bytes);
+            removed_files = removed_files.saturating_add(1);
+        }
+    }
+
+    CacheCleanupResultView {
+        freed_bytes,
+        removed_files,
+    }
+}
+
+fn collect_library_root_paths(state: &AppState, default_install_dir: &str) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = state
+        .store
+        .list_library_folders()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| expand_tilde_path(&f.path))
+        .collect();
+    if !default_install_dir.trim().is_empty() {
+        roots.push(expand_tilde_path(default_install_dir));
+    }
+    roots
+}
+
+async fn collect_active_download_dirs(state: &AppState) -> Vec<PathBuf> {
+    let guard = state.downloads.read().await;
+    guard
+        .values()
+        .filter(|d| {
+            d.finalizing
+                || matches!(
+                    d.record.state.as_str(),
+                    "downloading" | "queued" | "verifying" | "paused"
+                )
+        })
+        .map(|d| expand_tilde_path(&d.record.install_path))
+        .collect()
+}
+
+#[tauri::command]
+pub async fn get_storage_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<StorageDiagnosticsView, String> {
+    let default_install_dir = state.settings.read().await.install_dir.clone();
+    let library_roots = collect_library_root_paths(&state, &default_install_dir);
+    let active_download_dirs = collect_active_download_dirs(&state).await;
+    let db_path = state.db_path.clone();
+    let catalog_cache_dir = state.catalog_cache_dir.clone();
+    let artwork_cache_dir = state.local_host.source_dir().join("assets");
+    let saves_backup_dir = state.saves_backup_dir.clone();
+    let screenshots_dir = state.screenshots_dir.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let db_bytes = sqlite_db_files_bytes(&db_path);
+        let (catalog_bytes, _) = dir_size_and_file_count_bounded(&catalog_cache_dir);
+        let (artwork_bytes, _) = dir_size_and_file_count_bounded(&artwork_cache_dir);
+        let cache_bytes = db_bytes
+            .saturating_add(catalog_bytes)
+            .saturating_add(artwork_bytes);
+        let (saves_bytes, _) = dir_size_and_file_count_bounded(&saves_backup_dir);
+        let (screenshots_bytes, _) = dir_size_and_file_count_bounded(&screenshots_dir);
+        let temp_scan = scan_library_temp_artifacts(&library_roots, &active_download_dirs);
+        let temp_bytes = temp_scan.total_bytes;
+        let total_overhead_bytes = cache_bytes
+            .saturating_add(saves_bytes)
+            .saturating_add(screenshots_bytes)
+            .saturating_add(temp_bytes);
+
+        StorageDiagnosticsView {
+            cache_bytes,
+            saves_bytes,
+            screenshots_bytes,
+            temp_bytes,
+            total_overhead_bytes,
+        }
+    })
+    .await
+    .map_err(|e| format!("storage diagnostics task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn clear_peerdeck_temp_cache(
+    state: State<'_, AppState>,
+) -> Result<CacheCleanupResultView, String> {
+    let default_install_dir = state.settings.read().await.install_dir.clone();
+    let library_roots = collect_library_root_paths(&state, &default_install_dir);
+    let active_download_dirs = collect_active_download_dirs(&state).await;
+
+    let result = tokio::task::spawn_blocking(move || {
+        cleanup_library_temp_artifacts(&library_roots, &active_download_dirs)
+    })
+    .await
+    .map_err(|e| format!("temp cache cleanup task failed: {e}"))?;
+
+    let _ = state
+        .store
+        .prune_stale_metadata_cache(METADATA_CACHE_RETENTION_DAYS);
+
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,5 +1898,53 @@ mod tests {
         let empty_id = derive_clean_mod_id("!!!   ");
         assert!(empty_id.starts_with("mod-"));
         assert!(empty_id.len() <= 64);
+    }
+
+    #[test]
+    fn temp_cache_cleanup_removes_stale_extract_and_orphan_parts_preserving_active_and_games() {
+        let root = unique_test_dir("temp-cache-cleanup");
+        let library_root = root.join("Library");
+
+        let installed_game = library_root.join("hollow-knight");
+        let stale_extract = installed_game.join(EXTRACT_STAGING_DIR_NAME);
+        std::fs::create_dir_all(&stale_extract).unwrap();
+        std::fs::write(installed_game.join("game.exe"), vec![1u8; 4096]).unwrap();
+        std::fs::write(installed_game.join("archive.part1.rar"), vec![2u8; 2048]).unwrap();
+        std::fs::write(stale_extract.join("leftover.bin"), vec![3u8; 1500]).unwrap();
+        std::fs::write(installed_game.join("orphan.zip.part"), vec![4u8; 1000]).unwrap();
+
+        let active_dl = library_root.join("active-download");
+        let active_extract = active_dl.join(EXTRACT_STAGING_DIR_NAME);
+        std::fs::create_dir_all(&active_extract).unwrap();
+        std::fs::write(active_extract.join("extracting.bin"), vec![5u8; 3000]).unwrap();
+        std::fs::write(active_dl.join("inprogress.zip.part"), vec![6u8; 2500]).unwrap();
+
+        let scan_before = scan_library_temp_artifacts(
+            std::slice::from_ref(&library_root),
+            std::slice::from_ref(&active_dl),
+        );
+        assert_eq!(scan_before.total_bytes, 2500);
+
+        let cleaned = cleanup_library_temp_artifacts(
+            std::slice::from_ref(&library_root),
+            std::slice::from_ref(&active_dl),
+        );
+        assert_eq!(cleaned.freed_bytes, 2500);
+        assert_eq!(cleaned.removed_files, 2);
+
+        assert!(!stale_extract.exists());
+        assert!(!installed_game.join("orphan.zip.part").exists());
+        assert!(installed_game.join("game.exe").is_file());
+        assert!(installed_game.join("archive.part1.rar").is_file());
+        assert!(active_extract.join("extracting.bin").is_file());
+        assert!(active_dl.join("inprogress.zip.part").is_file());
+
+        let scan_after = scan_library_temp_artifacts(
+            std::slice::from_ref(&library_root),
+            std::slice::from_ref(&active_dl),
+        );
+        assert_eq!(scan_after.total_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

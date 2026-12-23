@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Award, ChevronRight, Download, X } from "lucide-react";
+import { Award, ChevronRight, Clock, Download, Flame, Layers, X } from "lucide-react";
 import * as api from "../api/client";
 import type {
   GameTrophyProgressRow,
+  GamingActivitySummaryView,
   RecentTrophyUnlockView,
+  TopPlayedGameSummaryView,
   TrophyShowcaseView,
   TrophyTier
 } from "../types/opendepot";
@@ -17,7 +19,7 @@ import { playConfirmChime, playFocusTick } from "../utils/sound";
 import type { NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
-type ShowcaseTab = "games" | "platinum" | "recent";
+type ShowcaseTab = "games" | "platinum" | "recent" | "activity";
 
 interface TrophiesShowcaseModalProps {
   open: boolean;
@@ -347,13 +349,16 @@ export function TrophiesShowcaseModal({
     () => [
       { id: "games", label: t("trophies.games") },
       { id: "platinum", label: t("trophies.platinumHall") },
-      { id: "recent", label: t("trophies.recentUnlocks") }
+      { id: "recent", label: t("trophies.recentUnlocks") },
+      { id: "activity", label: t("trophies.activity") }
     ],
     [lang]
   );
   const [tab, setTab] = useState<ShowcaseTab>("games");
   const [showcase, setShowcase] = useState<TrophyShowcaseView | null>(null);
+  const [activity, setActivity] = useState<GamingActivitySummaryView | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingActivity, setLoadingActivity] = useState(false);
   const [exportingCard, setExportingCard] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [focusIdx, setFocusIdx] = useState(0);
@@ -368,6 +373,7 @@ export function TrophiesShowcaseModal({
     const reqId = reqIdRef.current + 1;
     reqIdRef.current = reqId;
     setLoading(true);
+    setLoadingActivity(true);
     setError(null);
     setFocusIdx(0);
 
@@ -392,6 +398,26 @@ export function TrophiesShowcaseModal({
           setLoading(false);
         }
       });
+
+    api
+      .getGamingActivitySummary(30)
+      .then((summary) => {
+        if (reqIdRef.current !== reqId) {
+          return;
+        }
+        setActivity(summary);
+      })
+      .catch(() => {
+        if (reqIdRef.current !== reqId) {
+          return;
+        }
+        setActivity(null);
+      })
+      .finally(() => {
+        if (reqIdRef.current === reqId) {
+          setLoadingActivity(false);
+        }
+      });
   }, [open]);
 
   const platinumGames = useMemo(
@@ -399,9 +425,20 @@ export function TrophiesShowcaseModal({
     [showcase]
   );
 
+  const coverByGameKey = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const row of showcase?.games ?? []) {
+      map.set(`${row.source_id}::${row.game_id}`, row.cover_url);
+    }
+    return map;
+  }, [showcase]);
+
   const activeItems = useMemo<
-    Array<GameTrophyProgressRow | RecentTrophyUnlockView>
+    Array<GameTrophyProgressRow | RecentTrophyUnlockView | TopPlayedGameSummaryView>
   >(() => {
+    if (tab === "activity") {
+      return activity?.top_games ?? [];
+    }
     if (!showcase) {
       return [];
     }
@@ -412,7 +449,7 @@ export function TrophiesShowcaseModal({
       return platinumGames;
     }
     return showcase.recent_unlocks;
-  }, [showcase, platinumGames, tab]);
+  }, [showcase, platinumGames, activity, tab]);
 
   useEffect(() => {
     setFocusIdx((prev) =>
@@ -668,12 +705,14 @@ export function TrophiesShowcaseModal({
 
               <div className="ps-trophy-tabs" role="tablist" aria-label={t("trophies.title")}>
                 {tabs.map((item) => {
-                  const count =
+                  const badge =
                     item.id === "games"
                       ? showcase.games.length
                       : item.id === "platinum"
                       ? platinumGames.length
-                      : showcase.recent_unlocks.length;
+                      : item.id === "recent"
+                      ? showcase.recent_unlocks.length
+                      : t("trophies.activity30dShort");
                   return (
                     <button
                       key={item.id}
@@ -688,7 +727,7 @@ export function TrophiesShowcaseModal({
                       }}
                     >
                       <span>{item.label}</span>
-                      <span className="ps-trophy-tab-count">{count}</span>
+                      <span className="ps-trophy-tab-count">{badge}</span>
                     </button>
                   );
                 })}
@@ -899,6 +938,194 @@ export function TrophiesShowcaseModal({
                         </button>
                       );
                     })}
+                  </div>
+                )
+              )}
+
+              {tab === "activity" && (
+                loadingActivity && !activity ? (
+                  <div className="ps-trophies-empty">{t("activity.loading")}</div>
+                ) : !activity ? (
+                  <div className="ps-trophies-empty">{t("activity.empty")}</div>
+                ) : (
+                  <div className="ps-activity-panel">
+                    <div className="ps-activity-stats-grid">
+                      <div className="ps-activity-stat-cell">
+                        <span className="ps-activity-stat-kicker">
+                          <Flame size={12} strokeWidth={1.8} />
+                          <span>{t("activity.currentStreak")}</span>
+                        </span>
+                        <span className="ps-activity-stat-value">
+                          {activity.current_streak_days}{" "}
+                          <span className="ps-activity-stat-unit">
+                            {activity.current_streak_days === 1
+                              ? t("activity.day")
+                              : t("activity.days")}
+                          </span>
+                        </span>
+                      </div>
+
+                      <div className="ps-activity-stat-cell">
+                        <span className="ps-activity-stat-kicker">
+                          <Award size={12} strokeWidth={1.8} />
+                          <span>{t("activity.longestStreak")}</span>
+                        </span>
+                        <span className="ps-activity-stat-value">
+                          {activity.longest_streak_days}{" "}
+                          <span className="ps-activity-stat-unit">
+                            {activity.longest_streak_days === 1
+                              ? t("activity.day")
+                              : t("activity.days")}
+                          </span>
+                        </span>
+                      </div>
+
+                      <div className="ps-activity-stat-cell">
+                        <span className="ps-activity-stat-kicker">
+                          <Clock size={12} strokeWidth={1.8} />
+                          <span>{t("activity.hours30d")}</span>
+                        </span>
+                        <span className="ps-activity-stat-value">
+                          {activity.total_seconds_30d > 0 &&
+                          activity.total_seconds_30d < 3600 ? (
+                            <>
+                              {Math.max(1, Math.round(activity.total_seconds_30d / 60))}{" "}
+                              <span className="ps-activity-stat-unit">
+                                {t("activity.minShort")}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              {(activity.total_seconds_30d / 3600)
+                                .toFixed(1)
+                                .replace(/\.0$/, "")}{" "}
+                              <span className="ps-activity-stat-unit">
+                                {t("activity.hoursShort")}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="ps-activity-stat-cell">
+                        <span className="ps-activity-stat-kicker">
+                          <Layers size={12} strokeWidth={1.8} />
+                          <span>{t("activity.sessions30d")}</span>
+                        </span>
+                        <span className="ps-activity-stat-value">
+                          {activity.sessions_count_30d}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="ps-activity-top-head">
+                      <span className="ps-activity-top-title">
+                        {t("activity.topPlayedTitle")}
+                      </span>
+                    </div>
+
+                    {activity.top_games.length === 0 ? (
+                      <div className="ps-trophies-empty">{t("activity.empty")}</div>
+                    ) : (
+                      <div className="ps-trophy-game-list" role="list">
+                        {activity.top_games.map((row, idx) => {
+                          const maxSeconds = Math.max(
+                            1,
+                            ...activity.top_games.map((g) => g.seconds)
+                          );
+                          const barPct = Math.min(
+                            100,
+                            Math.max(4, Math.round((row.seconds / maxSeconds) * 100))
+                          );
+                          const coverUrl =
+                            coverByGameKey.get(`${row.source_id}::${row.game_id}`) ??
+                            null;
+                          const gradient = getCoverGradient(row.title);
+                          const isFocused = navActive && focusIdx === idx;
+                          const durationText =
+                            row.seconds > 0 && row.seconds < 3600
+                              ? `${Math.max(1, Math.round(row.seconds / 60))} ${t("activity.minShort")}`
+                              : `${(row.seconds / 3600).toFixed(1).replace(/\.0$/, "")} ${t("activity.hoursShort")}`;
+                          const sessionLabel =
+                            row.sessions === 1
+                              ? t("hub.session")
+                              : t("hub.sessions");
+
+                          return (
+                            <button
+                              key={`${row.source_id}::${row.game_id}`}
+                              ref={(el) => {
+                                itemRefs.current[idx] = el;
+                              }}
+                              type="button"
+                              role="listitem"
+                              className={`ps-trophy-game-row ${isFocused ? "focused" : ""}`}
+                              onMouseEnter={() => setFocusIdx(idx)}
+                              onClick={() => {
+                                playConfirmChime();
+                                onClose();
+                                onOpenGameTrophies(row.source_id, row.game_id);
+                              }}
+                            >
+                              <div className="ps-trophy-game-thumb">
+                                <SafeImage
+                                  src={coverUrl}
+                                  alt={row.title}
+                                  className="ps-tile-art"
+                                  fallback={
+                                    <div
+                                      className="ps-tile-monogram"
+                                      style={{
+                                        background: gradient.background,
+                                        fontSize: 15
+                                      }}
+                                    >
+                                      {gradient.monogram}
+                                    </div>
+                                  }
+                                />
+                              </div>
+
+                              <div className="ps-trophy-game-main">
+                                <div className="ps-trophy-game-title-row">
+                                  <span className="ps-trophy-game-title">
+                                    {row.title}
+                                  </span>
+                                  <span className="ps-trophy-game-pct">
+                                    {durationText}
+                                  </span>
+                                </div>
+                                <div className="ps-progress-track">
+                                  <div
+                                    className="ps-progress-fill"
+                                    style={{ width: `${barPct}%` }}
+                                  />
+                                </div>
+                                <div className="ps-trophy-game-meta">
+                                  <span>
+                                    {row.sessions} {sessionLabel}
+                                  </span>
+                                  {activity.total_seconds_30d > 0 && (
+                                    <span>
+                                      {Math.round(
+                                        (row.seconds / activity.total_seconds_30d) * 100
+                                      )}
+                                      %
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <ChevronRight
+                                size={16}
+                                strokeWidth={1.7}
+                                className="ps-trophy-row-chevron"
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )
               )}

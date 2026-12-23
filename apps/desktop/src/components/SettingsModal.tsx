@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Check,
@@ -15,13 +15,15 @@ import {
   Upload,
   X
 } from "lucide-react";
+import * as api from "../api/client";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type {
   AppSettings,
   DaemonStatus,
   InstalledGameView,
   LibraryFolderView,
-  SettingsSection
+  SettingsSection,
+  StorageDiagnosticsView
 } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
 import {
@@ -65,6 +67,7 @@ interface SettingsModalProps {
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
   onExportBackup: () => Promise<string | null>;
   onImportBackup: (backupJson: string) => Promise<void>;
+  onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
 const SPEED_PRESET_KBPS = [0, 10 * 1024, 25 * 1024, 50 * 1024] as const;
@@ -91,7 +94,8 @@ export function SettingsModal({
   onOpenFolder,
   onUninstallGame,
   onExportBackup,
-  onImportBackup
+  onImportBackup,
+  onNotify
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -103,6 +107,9 @@ export function SettingsModal({
   const [newFolderPath, setNewFolderPath] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [backupCopied, setBackupCopied] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<StorageDiagnosticsView | null>(null);
+  const [loadingDiagnostics, setLoadingDiagnostics] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
   const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
     getSoundPrefs()
   );
@@ -128,6 +135,60 @@ export function SettingsModal({
     }
     wasOpenRef.current = open;
   }, [open, initialSection, settings, autostartEnabled]);
+
+  useEffect(() => {
+    if (!open || section !== "storage") {
+      return;
+    }
+    let active = true;
+    setLoadingDiagnostics(true);
+    api
+      .getStorageDiagnostics()
+      .then((data) => {
+        if (active) {
+          setDiagnostics(data);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) {
+          setLoadingDiagnostics(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, section]);
+
+  const handleClearTempCache = useCallback(async () => {
+    if (clearingCache) {
+      return;
+    }
+    setClearingCache(true);
+    try {
+      const result = await api.clearPeerdeckTempCache();
+      const refreshed = await api.getStorageDiagnostics().catch(() => null);
+      if (refreshed) {
+        setDiagnostics(refreshed);
+      }
+      playConfirmChime();
+      if (result.freed_bytes > 0) {
+        onNotify?.(
+          "success",
+          `${t("settings.cacheClearedToast")} ${formatBytes(result.freed_bytes)} (${result.removed_files} ${t("settings.filesRemovedWord")})`
+        );
+      } else {
+        onNotify?.("info", t("settings.cacheAlreadyCleanToast"));
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Failed to clear temp cache."
+      );
+    } finally {
+      setClearingCache(false);
+    }
+  }, [clearingCache, effectiveLang, onNotify]);
 
   if (!open) {
     return null;
@@ -379,6 +440,81 @@ export function SettingsModal({
                       );
                     })
                   )}
+                </div>
+
+                <div className="ps-storage-diag-block">
+                  <div className="ps-storage-diag-head">
+                    <div>
+                      <div style={{ fontSize: 16, fontWeight: 400 }}>
+                        {t("settings.storageDiagnosticsTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.storageDiagnosticsDesc")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-sm"
+                      disabled={clearingCache || loadingDiagnostics}
+                      onClick={() => {
+                        handleClearTempCache().catch(() => {});
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      <span>
+                        {clearingCache
+                          ? t("settings.clearingCache")
+                          : t("settings.clearTempCache")}
+                      </span>
+                    </button>
+                  </div>
+
+                  {loadingDiagnostics && !diagnostics ? (
+                    <div style={{ fontSize: 13, color: "var(--ps-text-muted)" }}>
+                      {t("common.loading")}
+                    </div>
+                  ) : diagnostics ? (
+                    <>
+                      <div className="ps-storage-diag-grid">
+                        <div className="ps-storage-diag-cell">
+                          <span className="ps-storage-diag-label">
+                            {t("settings.diagSaves")}
+                          </span>
+                          <span className="ps-storage-diag-val">
+                            {formatBytes(diagnostics.saves_bytes)}
+                          </span>
+                        </div>
+                        <div className="ps-storage-diag-cell">
+                          <span className="ps-storage-diag-label">
+                            {t("settings.diagScreenshots")}
+                          </span>
+                          <span className="ps-storage-diag-val">
+                            {formatBytes(diagnostics.screenshots_bytes)}
+                          </span>
+                        </div>
+                        <div className="ps-storage-diag-cell">
+                          <span className="ps-storage-diag-label">
+                            {t("settings.diagCacheDb")}
+                          </span>
+                          <span className="ps-storage-diag-val">
+                            {formatBytes(diagnostics.cache_bytes)}
+                          </span>
+                        </div>
+                        <div className="ps-storage-diag-cell">
+                          <span className="ps-storage-diag-label">
+                            {t("settings.diagTempFiles")}
+                          </span>
+                          <span className="ps-storage-diag-val">
+                            {formatBytes(diagnostics.temp_bytes)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="ps-storage-diag-total">
+                        <span>{t("settings.diagTotalOverhead")}</span>
+                        <span>{formatBytes(diagnostics.total_overhead_bytes)}</span>
+                      </div>
+                    </>
+                  ) : null}
                 </div>
 
                 <div>

@@ -7,6 +7,7 @@ import type {
   BackupImportSummaryView,
   BulkScanResult,
   BulkSourceImportResult,
+  CacheCleanupResultView,
   CatalogEntryView,
   ChatGameCardView,
   ChatMessageView,
@@ -25,6 +26,7 @@ import type {
   GameSwarmStatusView,
   GameTrophiesView,
   GameTrophyProgressRow,
+  GamingActivitySummaryView,
   HydratedMetadataView,
   InstalledGameView,
   InstalledModView,
@@ -41,6 +43,7 @@ import type {
   ShareInfo,
   SocialStateView,
   SourceView,
+  StorageDiagnosticsView,
   StoreGameGroupView,
   StoreSearchPageView,
   StoreSearchParams,
@@ -103,6 +106,7 @@ interface DemoStore {
   unreadChatByPeer: Record<string, number>;
   social: SocialStateView;
   autostartEnabled: boolean;
+  storageDiagnostics: StorageDiagnosticsView;
 }
 
 function normalizeDemoTitle(title: string): string {
@@ -1728,6 +1732,14 @@ function createInitialDemoStore(): DemoStore {
     d98b12f3a10467e2: 1
   };
 
+  const storageDiagnostics: StorageDiagnosticsView = {
+    cache_bytes: 184_500_000,
+    saves_bytes: 62_400_000,
+    screenshots_bytes: 248_900_000,
+    temp_bytes: 312_400_000,
+    total_overhead_bytes: 808_200_000
+  };
+
   return {
     sources,
     games,
@@ -1748,7 +1760,8 @@ function createInitialDemoStore(): DemoStore {
     chatMessagesByPeer,
     unreadChatByPeer,
     social,
-    autostartEnabled: true
+    autostartEnabled: true,
+    storageDiagnostics
   };
 }
 
@@ -5117,4 +5130,70 @@ export async function getUnreadChatCounts(): Promise<UnreadChatCountsView> {
     }
   }
   return { total, by_peer: byPeer };
+}
+
+export async function getGamingActivitySummary(
+  days?: number
+): Promise<GamingActivitySummaryView> {
+  const windowDays = days ?? 30;
+  if (isTauriRuntime()) {
+    return invoke<GamingActivitySummaryView>("get_gaming_activity_summary", {
+      days: windowDays
+    });
+  }
+  return {
+    total_seconds_30d: 153_000,
+    sessions_count_30d: 18,
+    current_streak_days: 5,
+    longest_streak_days: 12,
+    top_games: [
+      {
+        source_id: "src-indie-commons",
+        game_id: "starlight-foundry",
+        title: "Starlight Foundry",
+        seconds: 84_600,
+        sessions: 9
+      },
+      {
+        source_id: "src-libre-arcade",
+        game_id: "vector-drift-zero",
+        title: "Vector Drift Zero",
+        seconds: 45_000,
+        sessions: 6
+      },
+      {
+        source_id: "src-libre-arcade",
+        game_id: "obsidian-protocol",
+        title: "Obsidian Protocol",
+        seconds: 23_400,
+        sessions: 3
+      }
+    ]
+  };
+}
+
+export async function getStorageDiagnostics(): Promise<StorageDiagnosticsView> {
+  if (isTauriRuntime()) {
+    return invoke<StorageDiagnosticsView>("get_storage_diagnostics");
+  }
+  const store = getDemoStore();
+  return { ...store.storageDiagnostics };
+}
+
+export async function clearPeerdeckTempCache(): Promise<CacheCleanupResultView> {
+  if (isTauriRuntime()) {
+    return invoke<CacheCleanupResultView>("clear_peerdeck_temp_cache");
+  }
+  const store = getDemoStore();
+  const freedBytes = store.storageDiagnostics.temp_bytes;
+  const removedFiles = freedBytes > 0 ? 47 : 0;
+  store.storageDiagnostics.temp_bytes = 0;
+  store.storageDiagnostics.total_overhead_bytes =
+    store.storageDiagnostics.cache_bytes +
+    store.storageDiagnostics.saves_bytes +
+    store.storageDiagnostics.screenshots_bytes;
+  return {
+    freed_bytes: freedBytes,
+    removed_files: removedFiles
+  };
 }
