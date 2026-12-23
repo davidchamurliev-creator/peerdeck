@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import * as api from "./api/client";
 import { AddGameModal } from "./components/AddGameModal";
 import { AllGamesView } from "./components/AllGamesView";
+import { ControlCenter } from "./components/ControlCenter";
 import { DownloadsDrawer } from "./components/DownloadsDrawer";
 import { FloatingNotesWidget } from "./components/FloatingNotesWidget";
 import { FriendsModal } from "./components/FriendsModal";
@@ -60,6 +61,12 @@ import type {
   UploadPeerView
 } from "./types/opendepot";
 import { getCoverGradient } from "./utils/format";
+import {
+  playBackTick,
+  playConfirmChime,
+  playFocusTick,
+  playTrophyUnlock
+} from "./utils/sound";
 
 interface ToastItem {
   id: number;
@@ -134,7 +141,16 @@ export function App() {
   );
 
   const handleSetHubExpanded = useCallback((expanded: boolean) => {
-    setHubExpanded(expanded);
+    setHubExpanded((prev) => {
+      if (prev !== expanded) {
+        if (expanded) {
+          playConfirmChime();
+        } else {
+          playBackTick();
+        }
+      }
+      return expanded;
+    });
     setFocusZone((prev) => {
       if (expanded) {
         return "hub";
@@ -164,6 +180,7 @@ export function App() {
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [friendsOpen, setFriendsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSection>("storage");
   const [addGameOpen, setAddGameOpen] = useState(false);
@@ -190,8 +207,17 @@ export function App() {
     }, 4200);
   }, []);
 
+  const trophyToastSeqRef = useRef(0);
+  const lastTrophyChimeAtRef = useRef(0);
+
   const showTrophyToast = useCallback((gameTitle: string, trophy: TrophyView) => {
-    const id = Date.now();
+    trophyToastSeqRef.current += 1;
+    const id = trophyToastSeqRef.current;
+    const now = Date.now();
+    if (now - lastTrophyChimeAtRef.current >= 320) {
+      lastTrophyChimeAtRef.current = now;
+      playTrophyUnlock();
+    }
     setTrophyNotification({ id, gameTitle, trophy });
     window.setTimeout(() => {
       setTrophyNotification((prev) => (prev && prev.id === id ? null : prev));
@@ -519,6 +545,7 @@ export function App() {
 
   const handleLaunch = useCallback(
     async (sourceId: string, gameId: string) => {
+      playConfirmChime();
       try {
         const result = await api.launchGame(sourceId, gameId);
         if (result.launched) {
@@ -531,6 +558,26 @@ export function App() {
         pushToast(
           "error",
           error instanceof Error ? error.message : "Unable to launch game."
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleToggleFavorite = useCallback(
+    async (game: InstalledGameView) => {
+      try {
+        const existing = await api.getGameProperties(game.source_id, game.game_id);
+        await api.updateGameProperties({
+          ...existing,
+          favorite: !game.favorite
+        });
+        setInstalledGames(await api.listInstalledGames());
+        setHubRefreshVersion((v) => v + 1);
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Failed to update favorite."
         );
       }
     },
@@ -855,27 +902,38 @@ export function App() {
 
   const closeTopOverlay = useCallback(() => {
     if (installTarget) {
+      playBackTick();
       setInstallTarget(null);
     } else if (propertiesTarget) {
+      playBackTick();
       setPropertiesTarget(null);
     } else if (detailGame || detailLoading) {
+      playBackTick();
       setDetailGame(null);
       setDetailLoading(false);
     } else if (addGameOpen) {
+      playBackTick();
       setAddGameOpen(false);
     } else if (settingsOpen) {
+      playBackTick();
       setSettingsOpen(false);
     } else if (friendsOpen) {
+      playBackTick();
       setFriendsOpen(false);
     } else if (downloadsOpen) {
+      playBackTick();
       setDownloadsOpen(false);
     } else if (storeSheetGame) {
+      playBackTick();
       setStoreSheetGame(null);
     } else if (storeOpen) {
+      playBackTick();
       setStoreOpen(false);
     } else if (allGamesOpen) {
+      playBackTick();
       setAllGamesOpen(false);
     } else if (searchOpen) {
+      playBackTick();
       setSearchOpen(false);
       setFocusZone("rail");
     } else if (hubExpanded) {
@@ -898,40 +956,107 @@ export function App() {
     handleSetHubExpanded
   ]);
 
-  const activateTopBarItem = useCallback((idx: number) => {
-    if (idx === 0) {
-      setSection("games");
-      setHubExpanded(false);
-      setStoreSheetGame(null);
-      setStoreOpen(false);
-      setAllGamesOpen(false);
-      setFocusZone("rail");
-    } else if (idx === 1) {
-      setSection("host");
-      setHubExpanded(false);
-      setStoreSheetGame(null);
-      setStoreOpen(false);
-      setAllGamesOpen(false);
-      setFocusZone("rail");
-    } else if (idx === 2) {
-      setSearchOpen((prev) => {
-        const next = !prev;
-        if (next) {
-          setSection("games");
-          setHubExpanded(false);
-          setFocusZone("rail");
-        }
-        return next;
-      });
-    } else if (idx === 3) {
-      setDownloadsOpen((prev) => !prev);
-    } else if (idx === 4) {
-      setFriendsOpen(true);
-    } else if (idx === 5) {
-      setSettingsInitialSection("storage");
-      setSettingsOpen(true);
-    }
+  const toggleControlCenter = useCallback(() => {
+    setControlCenterOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        playConfirmChime();
+      } else {
+        playBackTick();
+      }
+      return next;
+    });
   }, []);
+
+  const activateTopBarItem = useCallback(
+    (idx: number) => {
+      if (idx === 0) {
+        playConfirmChime();
+        setSection("games");
+        setHubExpanded(false);
+        setStoreSheetGame(null);
+        setStoreOpen(false);
+        setAllGamesOpen(false);
+        setFocusZone("rail");
+      } else if (idx === 1) {
+        playConfirmChime();
+        setSection("host");
+        setHubExpanded(false);
+        setStoreSheetGame(null);
+        setStoreOpen(false);
+        setAllGamesOpen(false);
+        setFocusZone("rail");
+      } else if (idx === 2) {
+        setSearchOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            playConfirmChime();
+            setSection("games");
+            setHubExpanded(false);
+            setFocusZone("rail");
+          } else {
+            playBackTick();
+          }
+          return next;
+        });
+      } else if (idx === 3) {
+        setDownloadsOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            playConfirmChime();
+          } else {
+            playBackTick();
+          }
+          return next;
+        });
+      } else if (idx === 4) {
+        playConfirmChime();
+        setFriendsOpen(true);
+      } else if (idx === 5) {
+        playConfirmChime();
+        setSettingsInitialSection("storage");
+        setSettingsOpen(true);
+      } else if (idx === 6) {
+        toggleControlCenter();
+      }
+    },
+    [toggleControlCenter]
+  );
+
+  useEffect(() => {
+    if (anyOverlayOpen || searchOpen || controlCenterOpen) {
+      return;
+    }
+    const handleTabShortcut = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Tab" ||
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey
+      ) {
+        return;
+      }
+      if (localOverlayRef.current) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      playConfirmChime();
+      setControlCenterOpen(true);
+    };
+    window.addEventListener("keydown", handleTabShortcut);
+    return () => window.removeEventListener("keydown", handleTabShortcut);
+  }, [anyOverlayOpen, searchOpen, controlCenterOpen]);
 
   useEffect(() => {
     if (!anyOverlayOpen && !searchOpen) {
@@ -948,7 +1073,7 @@ export function App() {
   }, [anyOverlayOpen, searchOpen, closeTopOverlay]);
 
   useEffect(() => {
-    if (anyOverlayOpen || searchOpen || focusZone !== "topbar") {
+    if (anyOverlayOpen || searchOpen || controlCenterOpen || focusZone !== "topbar") {
       return;
     }
     const handleTopBarKey = (event: KeyboardEvent) => {
@@ -967,21 +1092,41 @@ export function App() {
       }
       if (event.key === "ArrowLeft") {
         event.preventDefault();
-        setTopBarFocusIdx((prev) => Math.max(0, prev - 1));
+        setTopBarFocusIdx((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
-        setTopBarFocusIdx((prev) => Math.min(5, prev + 1));
+        setTopBarFocusIdx((prev) => {
+          const next = Math.min(6, prev + 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
       } else if (event.key === "Enter") {
         event.preventDefault();
         activateTopBarItem(topBarFocusIdx);
       } else if (event.key === "ArrowDown" || event.key === "Escape") {
         event.preventDefault();
+        playBackTick();
         setFocusZone("rail");
       }
     };
     window.addEventListener("keydown", handleTopBarKey);
     return () => window.removeEventListener("keydown", handleTopBarKey);
-  }, [anyOverlayOpen, searchOpen, focusZone, topBarFocusIdx, activateTopBarItem]);
+  }, [
+    anyOverlayOpen,
+    searchOpen,
+    controlCenterOpen,
+    focusZone,
+    topBarFocusIdx,
+    activateTopBarItem
+  ]);
 
   const gamepadStatus = useGamepad({
     onPrevTab: () => {
@@ -1013,7 +1158,13 @@ export function App() {
         return;
       }
       if (focusZone === "topbar") {
-        setTopBarFocusIdx((prev) => Math.max(0, prev - 1));
+        setTopBarFocusIdx((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
         return;
       }
       if (section === "games") {
@@ -1033,7 +1184,13 @@ export function App() {
         return;
       }
       if (focusZone === "topbar") {
-        setTopBarFocusIdx((prev) => Math.min(5, prev + 1));
+        setTopBarFocusIdx((prev) => {
+          const next = Math.min(6, prev + 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
         return;
       }
       if (section === "games") {
@@ -1135,19 +1292,39 @@ export function App() {
     }
   });
 
-  const hasActiveDownloads = useMemo(
+  const activeDownloadsCount = useMemo(
     () =>
-      downloads.some(
+      downloads.filter(
         (item) =>
           item.state === "downloading" ||
           item.state === "queued" ||
           item.state === "verifying"
-      ),
+      ).length,
     [downloads]
   );
 
+  const hasActiveDownloads = activeDownloadsCount > 0;
+
   const hasDownloadsIndicator =
     hasActiveDownloads || updater.status === "available";
+
+  const onlineFriendsCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const friend of social?.friends ?? []) {
+      if (friend.status === "online" || friend.status === "playing") {
+        ids.add(friend.node_id);
+      }
+    }
+    for (const member of social?.circle?.members ?? []) {
+      if (
+        member.node_id !== social?.node_id &&
+        (member.status === "online" || member.status === "playing")
+      ) {
+        ids.add(member.node_id);
+      }
+    }
+    return ids.size;
+  }, [social]);
 
   const detailActiveDownload = useMemo(() => {
     if (!detailGame) {
@@ -1205,6 +1382,9 @@ export function App() {
       <TopNavBar
         activeSection={section}
         onSelectSection={(next) => {
+          if (next !== section) {
+            playFocusTick();
+          }
           setSection(next);
           setHubExpanded(false);
           setFocusZone("rail");
@@ -1218,29 +1398,54 @@ export function App() {
           setSearchOpen((prev) => {
             const next = !prev;
             if (next) {
+              playConfirmChime();
               setSection("games");
               setHubExpanded(false);
               setFocusZone("rail");
+            } else {
+              playBackTick();
             }
             return next;
           });
         }}
         onCloseSearch={() => {
+          playBackTick();
           setSearchOpen(false);
           setFocusZone("rail");
         }}
         onChangeSearch={setSearchQuery}
         downloadsOpen={downloadsOpen}
-        onToggleDownloads={() => setDownloadsOpen((prev) => !prev)}
+        onToggleDownloads={() =>
+          setDownloadsOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              playConfirmChime();
+            } else {
+              playBackTick();
+            }
+            return next;
+          })
+        }
         hasDownloadsIndicator={hasDownloadsIndicator}
         friendsOpen={friendsOpen}
-        onOpenFriends={() => setFriendsOpen(true)}
+        onOpenFriends={() => {
+          playConfirmChime();
+          setFriendsOpen(true);
+        }}
         settingsOpen={settingsOpen}
         onOpenSettings={() => {
+          playConfirmChime();
           setSettingsInitialSection("storage");
           setSettingsOpen(true);
         }}
-        focused={!anyOverlayOpen && !searchOpen && focusZone === "topbar"}
+        controlCenterOpen={controlCenterOpen}
+        onToggleControlCenter={toggleControlCenter}
+        focused={
+          !anyOverlayOpen &&
+          !searchOpen &&
+          !controlCenterOpen &&
+          focusZone === "topbar"
+        }
         focusIndex={topBarFocusIdx}
       />
 
@@ -1273,7 +1478,7 @@ export function App() {
             updater={updater}
             gamepadStatus={gamepadStatus}
             pinnedNotesGameId={pinnedNotes?.gameId ?? null}
-            keyboardEnabled={!anyOverlayOpen && !searchOpen}
+            keyboardEnabled={!anyOverlayOpen && !searchOpen && !controlCenterOpen}
             onWelcomeBackdropChange={setWelcomeBackdrop}
             onOpenStore={() => setStoreOpen(true)}
             onOpenAllGames={() => setAllGamesOpen(true)}
@@ -1425,6 +1630,7 @@ export function App() {
           !downloadsOpen
         }
         games={allUnifiedGames}
+        downloads={downloads}
         onRegisterModalNav={registerModalNav}
         onClose={() => setAllGamesOpen(false)}
         onSelectGame={(game) => {
@@ -1433,7 +1639,9 @@ export function App() {
           setFocusZone("rail");
           setSearchQuery("");
           setSelectedTileId(game.key);
+          setAllGamesOpen(false);
         }}
+        onToggleFavorite={handleToggleFavorite}
       />
 
       <DownloadsDrawer
@@ -1677,6 +1885,38 @@ export function App() {
           onClose={() => setPinnedNotes(null)}
         />
       )}
+
+      <ControlCenter
+        open={controlCenterOpen && !anyOverlayOpen}
+        installedGames={installedGames}
+        hasDownloadsIndicator={hasDownloadsIndicator}
+        activeDownloadsCount={activeDownloadsCount}
+        onlineFriendsCount={onlineFriendsCount}
+        gamepadStatus={gamepadStatus}
+        onRegisterLocalOverlay={registerLocalOverlay}
+        onClose={() => setControlCenterOpen(false)}
+        onJumpHome={() => {
+          setSection("games");
+          setHubExpanded(false);
+          setStoreSheetGame(null);
+          setStoreOpen(false);
+          setAllGamesOpen(false);
+          setSearchQuery("");
+          setSelectedTileId(
+            sources.length > 0 || allUnifiedGames.length > 0
+              ? WELCOME_TILE_ID
+              : STORE_TILE_ID
+          );
+          setFocusZone("rail");
+        }}
+        onLaunchGame={handleLaunch}
+        onOpenDownloads={() => setDownloadsOpen(true)}
+        onOpenFriends={() => setFriendsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialSection("storage");
+          setSettingsOpen(true);
+        }}
+      />
 
       <TrophyToast
         notification={trophyNotification}

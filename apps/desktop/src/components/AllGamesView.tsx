@@ -1,51 +1,157 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, ChevronLeft } from "lucide-react";
-import { getCoverGradient } from "../utils/format";
-import type { NavigationHandlers, UnifiedGameItem } from "./HomeView";
+import { ArrowDownToLine, ChevronLeft, Star } from "lucide-react";
+import type { DownloadView, InstalledGameView } from "../types/opendepot";
+import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
+import { getGameKey, type NavigationHandlers, type UnifiedGameItem } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
-type LibraryFilter = "all" | "installed" | "favorites";
+type BuiltInFilter = "all" | "installed" | "favorites" | "seeding";
+type LibraryFilter = BuiltInFilter | `collection:${string}`;
+type LibrarySort = "recent" | "playtime" | "az" | "trophies";
 
 interface AllGamesViewProps {
   open: boolean;
   navActive?: boolean;
   games: UnifiedGameItem[];
+  downloads: DownloadView[];
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onClose: () => void;
   onSelectGame: (game: UnifiedGameItem) => void;
+  onToggleFavorite: (game: InstalledGameView) => Promise<void>;
+}
+
+function parseTimestamp(iso: string | null): number {
+  if (!iso) {
+    return 0;
+  }
+  const value = Date.parse(iso);
+  return Number.isFinite(value) ? value : 0;
 }
 
 export function AllGamesView({
   open,
   navActive = open,
   games,
+  downloads,
   onRegisterModalNav,
   onClose,
-  onSelectGame
+  onSelectGame,
+  onToggleFavorite
 }: AllGamesViewProps) {
   const [filter, setFilter] = useState<LibraryFilter>("all");
+  const [sort, setSort] = useState<LibrarySort>("recent");
   const [query, setQuery] = useState("");
   const [focusedIdx, setFocusedIdx] = useState(0);
+  const [togglingKey, setTogglingKey] = useState<string | null>(null);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
-  const cardRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
   const wasOpenRef = useRef(false);
+
+  const seedingKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const dl of downloads) {
+      if (dl.state === "seeding") {
+        set.add(getGameKey(dl.source_id, dl.game_id));
+      }
+    }
+    return set;
+  }, [downloads]);
+
+  const collections = useMemo(() => {
+    const unique = new Set<string>();
+    for (const game of games) {
+      for (const raw of game.installedRecord?.collections ?? []) {
+        const trimmed = raw.trim();
+        if (trimmed) {
+          unique.add(trimmed);
+        }
+      }
+    }
+    return Array.from(unique).sort((a, b) => a.localeCompare(b));
+  }, [games]);
+
+  useEffect(() => {
+    if (filter.startsWith("collection:")) {
+      const target = filter.slice("collection:".length);
+      if (!collections.includes(target)) {
+        setFilter("all");
+      }
+    }
+  }, [filter, collections]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return games.filter((game) => {
+    const matched = games.filter((game) => {
       if (filter === "installed" && !game.installed) {
         return false;
       }
       if (filter === "favorites" && !game.installedRecord?.favorite) {
         return false;
       }
+      if (filter === "seeding") {
+        const isSeeding =
+          seedingKeys.has(game.key) || Boolean(game.installedRecord?.is_local_share);
+        if (!isSeeding) {
+          return false;
+        }
+      }
+      if (filter.startsWith("collection:")) {
+        const targetCollection = filter.slice("collection:".length);
+        const gameCollections = game.installedRecord?.collections ?? [];
+        if (!gameCollections.some((c) => c.trim() === targetCollection)) {
+          return false;
+        }
+      }
       if (q && !game.title.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [games, filter, query]);
+
+    return [...matched].sort((a, b) => {
+      if (sort === "az") {
+        return a.title.localeCompare(b.title);
+      }
+      if (sort === "playtime") {
+        if (b.playtimeSeconds !== a.playtimeSeconds) {
+          return b.playtimeSeconds - a.playtimeSeconds;
+        }
+        if (a.installed !== b.installed) {
+          return a.installed ? -1 : 1;
+        }
+        return a.title.localeCompare(b.title);
+      }
+      if (sort === "trophies") {
+        const aUnlocked = a.installedRecord?.trophies_unlocked ?? 0;
+        const bUnlocked = b.installedRecord?.trophies_unlocked ?? 0;
+        const aTotal = a.installedRecord?.trophies_total ?? 0;
+        const bTotal = b.installedRecord?.trophies_total ?? 0;
+        const aRatio = aTotal > 0 ? aUnlocked / aTotal : -1;
+        const bRatio = bTotal > 0 ? bUnlocked / bTotal : -1;
+        if (bRatio !== aRatio) {
+          return bRatio - aRatio;
+        }
+        if (bUnlocked !== aUnlocked) {
+          return bUnlocked - aUnlocked;
+        }
+        if (bTotal !== aTotal) {
+          return bTotal - aTotal;
+        }
+        return a.title.localeCompare(b.title);
+      }
+      if (a.installed !== b.installed) {
+        return a.installed ? -1 : 1;
+      }
+      const aTime = parseTimestamp(a.lastPlayedAt);
+      const bTime = parseTimestamp(b.lastPlayedAt);
+      if (aTime !== bTime) {
+        return bTime - aTime;
+      }
+      return a.title.localeCompare(b.title);
+    });
+  }, [games, filter, sort, query, seedingKeys]);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -62,6 +168,23 @@ export function AllGamesView({
       return Math.min(prev, filtered.length - 1);
     });
   }, [filtered.length]);
+
+  const handleToggleFavoriteCard = useCallback(
+    async (record: InstalledGameView) => {
+      const key = getGameKey(record.source_id, record.game_id);
+      if (togglingKey === key) {
+        return;
+      }
+      playFocusTick();
+      setTogglingKey(key);
+      try {
+        await onToggleFavorite(record);
+      } finally {
+        setTogglingKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [togglingKey, onToggleFavorite]
+  );
 
   const getColumnCount = useCallback(() => {
     if (!gridRef.current) {
@@ -88,7 +211,12 @@ export function AllGamesView({
         return;
       }
       const clamped = Math.max(0, Math.min(filtered.length - 1, nextIdx));
-      setFocusedIdx(clamped);
+      setFocusedIdx((prev) => {
+        if (prev !== clamped) {
+          playFocusTick();
+        }
+        return clamped;
+      });
       scrollCardIntoView(clamped);
     },
     [filtered.length, scrollCardIntoView]
@@ -103,8 +231,8 @@ export function AllGamesView({
     onConfirm: () => {
       const target = filtered[focusedIdx];
       if (target) {
+        playConfirmChime();
         onSelectGame(target);
-        onClose();
       }
     }
   };
@@ -149,6 +277,7 @@ export function AllGamesView({
         } else if (event.key === "Escape") {
           event.preventDefault();
           target.blur();
+          playBackTick();
           onClose();
         }
         return;
@@ -172,12 +301,25 @@ export function AllGamesView({
       } else if (event.key === "Enter") {
         event.preventDefault();
         navActionsRef.current.onConfirm?.();
+      } else if (event.key === "f" || event.key === "F") {
+        const focusedGame = filtered[focusedIdx];
+        if (focusedGame?.installedRecord) {
+          event.preventDefault();
+          handleToggleFavoriteCard(focusedGame.installedRecord).catch(() => {});
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [navActive, filtered.length, moveFocus, onClose]);
+  }, [
+    navActive,
+    filtered,
+    focusedIdx,
+    moveFocus,
+    onClose,
+    handleToggleFavoriteCard
+  ]);
 
   if (!open) {
     return null;
@@ -191,50 +333,113 @@ export function AllGamesView({
       aria-label="Game Library"
     >
       <div className="ps-overlay-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 24 }}>
-          <button type="button" className="ps-back-btn" onClick={onClose}>
+        <div className="ps-store-header-left">
+          <button
+            type="button"
+            className="ps-back-btn"
+            onClick={() => {
+              playBackTick();
+              onClose();
+            }}
+          >
             <ChevronLeft size={20} strokeWidth={1.8} />
             <span>Games</span>
           </button>
           <h1 className="ps-section-title">Game Library</h1>
         </div>
 
-        <input
-          className="ps-inline-input"
-          style={{ width: 260, height: 38, fontSize: 14 }}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search library..."
-          aria-label="Search library"
-        />
+        <div className="ps-store-header-right">
+          <span className="ps-store-meta-count">
+            {filtered.length} {filtered.length === 1 ? "game" : "games"}
+          </span>
+          <input
+            className="ps-inline-input ps-store-search-input"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search library..."
+            aria-label="Search library"
+          />
+        </div>
       </div>
 
       <div className="ps-overlay-body">
-        <div className="ps-sources-strip">
-          {(
-            [
-              { id: "all", label: "All" },
-              { id: "installed", label: "Installed" },
-              { id: "favorites", label: "Favorites" }
-            ] as const
-          ).map((item) => (
-            <div
-              key={item.id}
-              className={`ps-source-chip ${filter === item.id ? "active" : ""}`}
-            >
-              <button
-                type="button"
-                className="ps-source-chip-btn"
-                onClick={() => setFilter(item.id)}
+        <div className="ps-library-toolbar">
+          <div className="ps-sources-strip" role="tablist" aria-label="Library filters">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "installed", label: "Installed" },
+                { id: "favorites", label: "Favorites" },
+                { id: "seeding", label: "Seeding" }
+              ] as const
+            ).map((item) => (
+              <div
+                key={item.id}
+                className={`ps-source-chip ${filter === item.id ? "active" : ""}`}
               >
-                <span>{item.label}</span>
-              </button>
-            </div>
-          ))}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === item.id}
+                  className="ps-source-chip-btn"
+                  onClick={() => {
+                    if (filter !== item.id) {
+                      playFocusTick();
+                    }
+                    setFilter(item.id);
+                  }}
+                >
+                  <span>{item.label}</span>
+                </button>
+              </div>
+            ))}
+
+            {collections.map((collectionName) => {
+              const id: LibraryFilter = `collection:${collectionName}`;
+              return (
+                <div
+                  key={id}
+                  className={`ps-source-chip ${filter === id ? "active" : ""}`}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === id}
+                    className="ps-source-chip-btn"
+                    onClick={() => {
+                      if (filter !== id) {
+                        playFocusTick();
+                      }
+                      setFilter(id);
+                    }}
+                  >
+                    <span>{collectionName}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="ps-store-filters">
+            <select
+              className="ps-store-select"
+              value={sort}
+              onChange={(event) => {
+                playFocusTick();
+                setSort(event.target.value as LibrarySort);
+              }}
+              aria-label="Sort library"
+            >
+              <option value="recent">Recently Played</option>
+              <option value="playtime">Playtime</option>
+              <option value="az">A-Z</option>
+              <option value="trophies">Trophies</option>
+            </select>
+          </div>
         </div>
 
         {filtered.length === 0 ? (
-          <div style={{ padding: "72px 0", textAlign: "center", color: "var(--ps-text-secondary)" }}>
+          <div className="ps-store-empty">
             No games found in this view.
           </div>
         ) : (
@@ -242,19 +447,46 @@ export function AllGamesView({
             {filtered.map((game, idx) => {
               const gradient = getCoverGradient(game.title);
               const isFocused = navActive && idx === focusedIdx;
+              const installedRecord = game.installedRecord;
+              const isFavorite = Boolean(installedRecord?.favorite);
+              const trophiesUnlocked = installedRecord?.trophies_unlocked ?? 0;
+              const trophiesTotal = installedRecord?.trophies_total ?? 0;
+
+              let quietSub = "";
+              if (sort === "trophies" && trophiesTotal > 0) {
+                quietSub = `${trophiesUnlocked} / ${trophiesTotal} trophies`;
+              } else if (game.playtimeSeconds > 0) {
+                quietSub = formatHubPlaytime(game.playtimeSeconds);
+              } else if (filter === "seeding") {
+                quietSub = "Seeding";
+              }
+
               return (
-                <button
+                <div
                   key={game.key}
                   ref={(el) => {
                     cardRefs.current[idx] = el;
                   }}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   className={`ps-poster-card ${isFocused ? "focused" : ""}`}
                   onMouseEnter={() => setFocusedIdx(idx)}
                   onClick={() => {
                     setFocusedIdx(idx);
+                    playConfirmChime();
                     onSelectGame(game);
-                    onClose();
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) {
+                      return;
+                    }
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setFocusedIdx(idx);
+                      playConfirmChime();
+                      onSelectGame(game);
+                    }
                   }}
                 >
                   <div className="ps-poster-thumb">
@@ -271,6 +503,29 @@ export function AllGamesView({
                         </div>
                       }
                     />
+                    {installedRecord && (
+                      <button
+                        type="button"
+                        className={`ps-poster-fav-btn ${isFavorite ? "active" : ""}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          handleToggleFavoriteCard(installedRecord).catch(() => {});
+                        }}
+                        aria-label={
+                          isFavorite
+                            ? `Remove ${game.title} from favorites`
+                            : `Add ${game.title} to favorites`
+                        }
+                        aria-pressed={isFavorite}
+                        title={isFavorite ? "Remove from Favorites" : "Add to Favorites"}
+                      >
+                        <Star
+                          size={13}
+                          strokeWidth={1.8}
+                          fill={isFavorite ? "currentColor" : "none"}
+                        />
+                      </button>
+                    )}
                     {!game.installed && (
                       <span className="ps-tile-download-glyph" aria-hidden="true">
                         <ArrowDownToLine size={13} strokeWidth={2} />
@@ -278,7 +533,8 @@ export function AllGamesView({
                     )}
                   </div>
                   <span className="ps-poster-title">{game.title}</span>
-                </button>
+                  {quietSub && <span className="ps-poster-sub">{quietSub}</span>}
+                </div>
               );
             })}
           </div>

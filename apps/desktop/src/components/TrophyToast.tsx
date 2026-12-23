@@ -1,5 +1,7 @@
 import { Award, X } from "lucide-react";
 import type { TrophyView } from "../types/opendepot";
+import { formatTrophyRarity } from "../utils/format";
+import { SafeImage } from "./SafeImage";
 
 export interface TrophyNotification {
   id: number;
@@ -20,22 +22,39 @@ export function TrophyToast({ notification, onDismiss }: TrophyToastProps) {
   const { gameTitle, trophy } = notification;
   const tierLabel =
     trophy.tier.charAt(0).toUpperCase() + trophy.tier.slice(1) + " Trophy";
+  const rarityLabel = formatTrophyRarity(trophy.rarity_percent);
 
   return (
     <div className="ps-trophy-toast" role="status" aria-live="polite">
-      <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
-        <Award size={22} />
-      </div>
+      <SafeImage
+        src={trophy.icon_url}
+        alt={trophy.title}
+        className="ps-trophy-icon-img ps-trophy-icon-toast"
+        fallback={
+          <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
+            <Award size={22} />
+          </div>
+        }
+      />
       <div style={{ flex: 1, minWidth: 0 }}>
         <div
           style={{
             fontSize: 11.5,
             fontWeight: 500,
             color: "var(--ps-text-secondary)",
-            marginBottom: 2
+            marginBottom: 2,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap"
           }}
         >
-          {tierLabel}
+          <span>{tierLabel}</span>
+          {rarityLabel && (
+            <span style={{ color: "var(--ps-text-muted)", fontWeight: 400 }}>
+              {rarityLabel}
+            </span>
+          )}
         </div>
         <div
           style={{

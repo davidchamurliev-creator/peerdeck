@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDownToLine, Search, Settings, Users, X } from "lucide-react";
+import {
+  ArrowDownToLine,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Users,
+  X
+} from "lucide-react";
 import type { NavSection } from "../types/opendepot";
 
 interface TopNavBarProps {
@@ -17,6 +24,8 @@ interface TopNavBarProps {
   onOpenFriends: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
+  controlCenterOpen: boolean;
+  onToggleControlCenter: () => void;
   focused: boolean;
   focusIndex: number;
 }
@@ -44,6 +53,8 @@ export function TopNavBar({
   onOpenFriends,
   settingsOpen,
   onOpenSettings,
+  controlCenterOpen,
+  onToggleControlCenter,
   focused,
   focusIndex
 }: TopNavBarProps) {
@@ -171,6 +182,17 @@ export function TopNavBar({
             title="Settings"
           >
             <Settings size={19} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-topbar-icon-btn ${controlCenterOpen ? "active" : ""} ${focused && focusIndex === 6 ? "focused" : ""}`}
+            onClick={onToggleControlCenter}
+            aria-label="Control Center"
+            aria-expanded={controlCenterOpen}
+            title="Control Center (Tab)"
+          >
+            <SlidersHorizontal size={18} strokeWidth={1.75} />
           </button>
 
           <span className="ps-topbar-clock" aria-label="Current time">

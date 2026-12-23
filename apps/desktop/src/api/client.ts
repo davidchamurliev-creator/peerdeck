@@ -2704,6 +2704,36 @@ export async function restoreSaveBackup(
   };
 }
 
+export async function autoDetectSaveFolder(
+  sourceId: string,
+  gameId: string
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("auto_detect_save_folder", {
+      sourceId,
+      gameId
+    });
+  }
+  const store = getDemoStore();
+  const existingPath = store.propertiesByGame[gameId]?.save_folder_path?.trim();
+  if (existingPath) {
+    return existingPath;
+  }
+  const gameMatch = store.games.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  if (gameMatch?.save_paths[0]) {
+    return gameMatch.save_paths[0];
+  }
+  const installedMatch = store.installed.find(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  if (installedMatch) {
+    return `~/.local/share/${gameId}/saves`;
+  }
+  return null;
+}
+
 export async function getGameTrophies(
   sourceId: string,
   gameId: string
@@ -2747,6 +2777,26 @@ export async function getGameTrophies(
         rarity_percent: 32.4
       }
     ]
+  };
+}
+
+export async function syncGameTrophies(
+  sourceId: string,
+  gameId: string
+): Promise<GameTrophiesView> {
+  if (isTauriRuntime()) {
+    return invoke<GameTrophiesView>("sync_game_trophies", { sourceId, gameId });
+  }
+  const store = getDemoStore();
+  const current = store.trophiesByGame[gameId] ?? (await getGameTrophies(sourceId, gameId));
+  const synced: GameTrophiesView = {
+    ...current,
+    trophies: current.trophies.map((t) => ({ ...t }))
+  };
+  store.trophiesByGame[gameId] = synced;
+  return {
+    ...synced,
+    trophies: synced.trophies.map((t) => ({ ...t }))
   };
 }
 

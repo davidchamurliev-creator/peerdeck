@@ -13,8 +13,11 @@ pub use screenshots::{
     scan_and_import_folder,
 };
 pub use trophies::{
-    GameTrophyState, TrophyDefinition, TrophyProgress, TrophySummary, TrophyTier,
-    TrophyUnlockedEvent, TrophyWatcher, load_game_trophies, merge_trophy_states,
-    process_trophy_trigger_file, save_game_trophies, summarize_trophies, unlock_trophy,
-    watch_trophy_trigger_file,
+    GameTrophyState, MAX_EMULATOR_ACHIEVEMENT_FILE_BYTES, MAX_TROPHY_WIRE_BYTES,
+    ParsedEmulatorAchievement, TrophyDefinition, TrophyProgress, TrophySummary, TrophyTier,
+    TrophyUnlockEvent, TrophyUnlockedEvent, TrophyWatcher, discover_emulator_achievement_files,
+    export_trophy_progress_bytes, import_and_merge_trophy_progress, load_game_trophies,
+    merge_trophy_states, parse_emulator_achievements, process_trophy_trigger_file,
+    save_cached_trophy_definitions, save_game_trophies, summarize_trophies,
+    sync_local_emulator_trophies, tier_from_rarity, unlock_trophy, watch_trophy_trigger_file,
 };

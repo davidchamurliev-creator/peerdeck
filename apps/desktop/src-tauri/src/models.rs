@@ -348,6 +348,10 @@ pub struct TrophyView {
     pub progress_current: u64,
     pub progress_target: u64,
     pub rarity_percent: f64,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub icon_gray_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

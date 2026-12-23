@@ -33,6 +33,7 @@ import type {
   UploadPeerView
 } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import { connectSmartSource } from "../utils/sources";
 import { GameHubSection } from "./GameHubSection";
 import { SafeImage } from "./SafeImage";
@@ -532,16 +533,27 @@ export function HomeView({
   });
   menuActionsRef.current = {
     onUp: () => {
-      setMenuFocusIdx((prev) => Math.max(0, prev - 1));
+      setMenuFocusIdx((prev) => {
+        const next = Math.max(0, prev - 1);
+        if (next !== prev) {
+          playFocusTick();
+        }
+        return next;
+      });
     },
     onDown: () => {
-      setMenuFocusIdx((prev) =>
-        Math.min(Math.max(0, menuItems.length - 1), prev + 1)
-      );
+      setMenuFocusIdx((prev) => {
+        const next = Math.min(Math.max(0, menuItems.length - 1), prev + 1);
+        if (next !== prev) {
+          playFocusTick();
+        }
+        return next;
+      });
     },
     onConfirm: () => {
       const target = menuItems[menuFocusIdx];
       if (target) {
+        playConfirmChime();
         setMenuOpen(false);
         target.onSelect();
       }
@@ -553,7 +565,10 @@ export function HomeView({
       return;
     }
     onRegisterLocalOverlay({
-      dismiss: () => setMenuOpen(false),
+      dismiss: () => {
+        playBackTick();
+        setMenuOpen(false);
+      },
       onUp: () => menuActionsRef.current.onUp(),
       onDown: () => menuActionsRef.current.onDown(),
       onConfirm: () => menuActionsRef.current.onConfirm()
@@ -563,6 +578,7 @@ export function HomeView({
         menuContainerRef.current &&
         !menuContainerRef.current.contains(event.target as Node)
       ) {
+        playBackTick();
         setMenuOpen(false);
       }
     };
@@ -570,6 +586,7 @@ export function HomeView({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        playBackTick();
         setMenuOpen(false);
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
@@ -600,14 +617,17 @@ export function HomeView({
   const activateTile = useCallback(
     (tile: HomeTile) => {
       if (tile.kind === "store") {
+        playConfirmChime();
         onOpenStore();
         return;
       }
       if (tile.kind === "welcome") {
+        playFocusTick();
         onSetFocusZone("welcome");
         return;
       }
       if (tile.kind === "library") {
+        playConfirmChime();
         onOpenAllGames();
         return;
       }
@@ -617,6 +637,7 @@ export function HomeView({
       }
       const activeDl = findActiveDownload(game.sourceId, game.gameId);
       if (activeDl) {
+        playConfirmChime();
         if (activeDl.state === "paused") {
           onResumeDownload(activeDl.download_id).catch(() => {});
         } else {
@@ -627,6 +648,7 @@ export function HomeView({
       if (game.installed) {
         onLaunchGame(game.sourceId, game.gameId).catch(() => {});
       } else {
+        playConfirmChime();
         onDownloadGame(game).catch(() => {});
       }
     },
@@ -695,13 +717,20 @@ export function HomeView({
         return;
       }
       if (focusZone === "actions") {
-        setActionFocusIdx((prev) => Math.max(0, prev - 1));
+        setActionFocusIdx((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
         return;
       }
       if (focusZone === "rail") {
         const prevIndex = Math.max(0, selectedIndex - 1);
         const prevTile = tiles[prevIndex];
-        if (prevTile) {
+        if (prevTile && prevTile.id !== selectedTileId) {
+          playFocusTick();
           onSelectTileId(prevTile.id);
         }
       }
@@ -716,13 +745,20 @@ export function HomeView({
         return;
       }
       if (focusZone === "actions") {
-        setActionFocusIdx((prev) => Math.min(maxActionIdx, prev + 1));
+        setActionFocusIdx((prev) => {
+          const next = Math.min(maxActionIdx, prev + 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
         return;
       }
       if (focusZone === "rail") {
         const nextIndex = Math.min(tiles.length - 1, selectedIndex + 1);
         const nextTile = tiles[nextIndex];
-        if (nextTile) {
+        if (nextTile && nextTile.id !== selectedTileId) {
+          playFocusTick();
           onSelectTileId(nextTile.id);
         }
       }
@@ -737,10 +773,12 @@ export function HomeView({
         return;
       }
       if (focusZone === "actions") {
+        playFocusTick();
         onSetFocusZone("rail");
         return;
       }
       if (focusZone === "rail") {
+        playFocusTick();
         onEnterTopBar();
       }
     },
@@ -755,8 +793,10 @@ export function HomeView({
       }
       if (focusZone === "rail") {
         if (activeTile?.kind === "welcome") {
+          playFocusTick();
           onSetFocusZone("welcome");
         } else if (activeTile) {
+          playFocusTick();
           setActionFocusIdx(0);
           onSetFocusZone("actions");
         }
@@ -784,17 +824,21 @@ export function HomeView({
           if (actionFocusIdx === 0) {
             activateTile(activeTile);
           } else {
+            playConfirmChime();
             setMenuOpen(true);
           }
         } else if (activeTile.kind === "store") {
           if (sources.length === 0 || quickConnectOpen) {
             executeQuickConnect();
           } else if (actionFocusIdx === 0) {
+            playConfirmChime();
             onOpenStore();
           } else {
+            playConfirmChime();
             setQuickConnectOpen(true);
           }
         } else if (activeTile.kind === "library") {
+          playConfirmChime();
           onOpenAllGames();
         }
       }
@@ -809,6 +853,7 @@ export function HomeView({
         return;
       }
       if (focusZone === "actions") {
+        playBackTick();
         onSetFocusZone("rail");
       }
     }
@@ -924,8 +969,10 @@ export function HomeView({
                       onClick={() => {
                         onSetFocusZone("rail");
                         if (isSelected) {
+                          playConfirmChime();
                           onOpenStore();
                         } else {
+                          playFocusTick();
                           onSelectTileId(tile.id);
                         }
                       }}
@@ -952,6 +999,9 @@ export function HomeView({
                       className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
                       onClick={() => {
                         onSetFocusZone("rail");
+                        if (!isSelected) {
+                          playFocusTick();
+                        }
                         onSelectTileId(tile.id);
                       }}
                     >
@@ -978,8 +1028,10 @@ export function HomeView({
                       onClick={() => {
                         onSetFocusZone("rail");
                         if (isSelected) {
+                          playConfirmChime();
                           onOpenAllGames();
                         } else {
+                          playFocusTick();
                           onSelectTileId(tile.id);
                         }
                       }}
@@ -1013,6 +1065,7 @@ export function HomeView({
                       if (isSelected) {
                         activateTile(tile);
                       } else {
+                        playFocusTick();
                         onSelectTileId(tile.id);
                       }
                     }}

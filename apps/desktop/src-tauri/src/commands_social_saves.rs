@@ -6,11 +6,11 @@ use std::sync::Arc;
 use chrono::Utc;
 use opendepot_p2p::{AppChannelHandler, IrohNode};
 use opendepot_saves::{
-    DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, TrophyTier,
+    DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision,
     compare_snapshots, create_save_snapshot, delete_screenshot as saves_delete_screenshot,
     detect_known_save_dir, import_screenshot as saves_import_screenshot, list_backups,
     list_screenshots as saves_list_screenshots, load_game_trophies, restore_save_snapshot,
-    store_rolling_backup,
+    save_cached_trophy_definitions, store_rolling_backup, sync_local_emulator_trophies,
 };
 use opendepot_social::{
     CIRCLE_ROLE_OWNER, DEFAULT_MAX_PRESENCE_AGE_SECS, MAX_CIRCLE_MEMBERS, PresenceActivity,
@@ -23,11 +23,16 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::models::{
     CircleMemberView, FriendView, GameModView, GameTrophiesView, PeerdeckCircleView,
-    SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView, SocialStateView, TrophyView,
+    SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView, SocialStateView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
     file_to_data_url_and_dimensions, map_connection_type, validate_safe_id_segment,
+};
+use crate::trophies_sync::{
+    auto_detect_save_dir_blocking, emit_trophy_unlocked_events, has_local_trophy_schema,
+    hydrate_steam_trophy_schema, resolve_local_steam_app_id, resolve_steam_app_id,
+    sync_trophies_with_social_peers, trophy_state_to_view,
 };
 
 pub const CHANNEL_PRESENCE: &str = "peerdeck-presence";
@@ -220,9 +225,12 @@ pub fn resolve_save_dir_for_game(
 
     let current_os = current_os_name();
     let mut title = game_id.to_string();
+    let mut install_dir: Option<PathBuf> = None;
+    let mut first_manifest_path: Option<PathBuf> = None;
 
     if let Ok(Some(installed)) = store.get_installed_game(source_id, game_id) {
         title = installed.title.clone();
+        install_dir = Some(PathBuf::from(&installed.install_path));
         if let Ok(Some(manifest)) = store.get_manifest(
             &installed.source_id,
             &installed.game_id,
@@ -236,11 +244,27 @@ pub fn resolve_save_dir_for_game(
                 {
                     let trimmed = rule.path.trim();
                     if !trimmed.is_empty() {
-                        return Some(expand_env_and_tilde(trimmed));
+                        let expanded = expand_env_and_tilde(trimmed);
+                        if expanded.is_dir() {
+                            return Some(expanded);
+                        }
+                        if first_manifest_path.is_none() {
+                            first_manifest_path = Some(expanded);
+                        }
                     }
                 }
             }
         }
+    }
+
+    let steam_app_id = resolve_local_steam_app_id(store, source_id, game_id, &title);
+    let probe_install_dir = install_dir.as_deref().unwrap_or_else(|| Path::new(""));
+    if let Some(detected) = auto_detect_save_dir_blocking(probe_install_dir, &title, steam_app_id) {
+        return Some(detected);
+    }
+
+    if let Some(manifest_path) = first_manifest_path {
+        return Some(manifest_path);
     }
 
     detect_known_save_dir(game_id, &title, current_os)
@@ -740,6 +764,48 @@ pub async fn restore_save_backup(
 }
 
 #[tauri::command]
+pub async fn auto_detect_save_folder(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<Option<String>, String> {
+    validate_safe_id_segment(&game_id)?;
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let install_dir = installed
+        .as_ref()
+        .map(|g| PathBuf::from(&g.install_path))
+        .unwrap_or_else(|| state.trophies_dir.join("_uninstalled"));
+    let title = installed
+        .as_ref()
+        .map(|g| g.title.clone())
+        .or_else(|| {
+            state
+                .store
+                .search_catalog("", Some(&source_id), None)
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|e| e.entry.game_id == game_id)
+                        .map(|e| e.entry.title)
+                })
+        })
+        .unwrap_or_else(|| game_id.clone());
+    let steam_app_id = resolve_local_steam_app_id(&state.store, &source_id, &game_id, &title);
+
+    let detected = tokio::task::spawn_blocking(move || {
+        auto_detect_save_dir_blocking(&install_dir, &title, steam_app_id)
+    })
+    .await
+    .map_err(|e| format!("auto-detect save folder task failed: {e}"))?;
+
+    Ok(detected.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
 pub async fn get_game_trophies(
     state: State<'_, AppState>,
     source_id: String,
@@ -761,55 +827,117 @@ pub async fn get_game_trophies(
     .map_err(|e| format!("trophy load task failed: {e}"))?
     .map_err(|e| format!("failed to load trophies: {e}"))?;
 
-    let progress_map: HashMap<String, _> = trophy_state
-        .progress
-        .into_iter()
-        .map(|p| (p.id.clone(), p))
-        .collect();
+    Ok(trophy_state_to_view(trophy_state))
+}
 
-    let mut trophies = Vec::with_capacity(trophy_state.definitions.len());
-    let mut unlocked_count = 0usize;
+#[tauri::command]
+pub async fn sync_game_trophies(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<GameTrophiesView, String> {
+    validate_safe_id_segment(&game_id)?;
 
-    for def in trophy_state.definitions {
-        let prog = progress_map.get(&def.id);
-        let unlocked = prog.map(|p| p.unlocked).unwrap_or(false);
-        if unlocked {
-            unlocked_count += 1;
-        }
-        let tier_str = match def.tier {
-            TrophyTier::Bronze => "bronze",
-            TrophyTier::Silver => "silver",
-            TrophyTier::Gold => "gold",
-            TrophyTier::Platinum => "platinum",
-        };
-        let rarity_percent = match def.tier {
-            TrophyTier::Bronze => 48.0,
-            TrophyTier::Silver => 24.0,
-            TrophyTier::Gold => 11.0,
-            TrophyTier::Platinum => 3.5,
-        };
-        trophies.push(TrophyView {
-            trophy_id: def.id,
-            title: def.title,
-            description: def.description,
-            tier: tier_str.to_string(),
-            unlocked,
-            unlocked_at: prog.and_then(|p| p.unlocked_at.map(|ts| ts.to_rfc3339())),
-            progress_current: prog
-                .and_then(|p| p.progress_current)
-                .unwrap_or(if unlocked { 1 } else { 0 }),
-            progress_target: prog.and_then(|p| p.progress_target).unwrap_or(1),
-            rarity_percent,
-        });
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let install_dir = installed
+        .as_ref()
+        .map(|g| PathBuf::from(&g.install_path))
+        .unwrap_or_else(|| state.trophies_dir.join("_uninstalled"));
+    let title = installed
+        .as_ref()
+        .map(|g| g.title.clone())
+        .or_else(|| {
+            state
+                .store
+                .search_catalog("", Some(&source_id), None)
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|e| e.entry.game_id == game_id)
+                        .map(|e| e.entry.title)
+                })
+        })
+        .unwrap_or_else(|| game_id.clone());
+
+    let steam_app_id =
+        resolve_steam_app_id(&state.store, &source_id, &game_id, &title, true).await;
+
+    let check_install = install_dir.clone();
+    let check_tdir = state.trophies_dir.clone();
+    let check_gid = game_id.clone();
+    let has_schema = tokio::task::spawn_blocking(move || {
+        has_local_trophy_schema(&check_install, &check_tdir, &check_gid)
+    })
+    .await
+    .map_err(|e| format!("trophy schema check task failed: {e}"))?;
+
+    if !has_schema
+        && let Some(app_id) = steam_app_id
+        && let Ok(defs) = hydrate_steam_trophy_schema(app_id).await
+        && !defs.is_empty()
+    {
+        let save_tdir = state.trophies_dir.clone();
+        let save_gid = game_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            save_cached_trophy_definitions(&save_tdir, &save_gid, &defs)
+        })
+        .await;
     }
 
-    let total_count = trophies.len();
-    Ok(GameTrophiesView {
-        game_id,
-        unlocked_count,
-        total_count,
-        trophies,
+    let emu_install = install_dir.clone();
+    let emu_tdir = state.trophies_dir.clone();
+    let emu_gid = game_id.clone();
+    let local_events = tokio::task::spawn_blocking(move || {
+        sync_local_emulator_trophies(&emu_install, &emu_tdir, &emu_gid, steam_app_id)
     })
+    .await
+    .map_err(|e| format!("emulator trophy sync task failed: {e}"))?
+    .map_err(|e| format!("failed to sync local emulator trophies: {e}"))?;
+
+    if !local_events.is_empty() {
+        emit_trophy_unlocked_events(&app, &title, &local_events);
+    }
+
+    let maybe_node = state.iroh.lock().await.clone();
+    let remote_events = if let Some(iroh_node) = maybe_node {
+        let events = sync_trophies_with_social_peers(
+            &iroh_node,
+            &state.social_store,
+            &install_dir,
+            &state.trophies_dir,
+            &game_id,
+        )
+        .await;
+        if !events.is_empty() {
+            emit_trophy_unlocked_events(&app, &title, &events);
+        }
+        events
+    } else {
+        Vec::new()
+    };
+
+    if (!local_events.is_empty() || !remote_events.is_empty())
+        && let Ok(views) = state.build_installed_views()
+    {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+
+    let final_install = install_dir;
+    let final_tdir = state.trophies_dir.clone();
+    let final_gid = game_id;
+    let trophy_state = tokio::task::spawn_blocking(move || {
+        load_game_trophies(&final_install, &final_tdir, &final_gid)
+    })
+    .await
+    .map_err(|e| format!("trophy reload task failed: {e}"))?
+    .map_err(|e| format!("failed to load trophies: {e}"))?;
+
+    Ok(trophy_state_to_view(trophy_state))
 }
 
 #[tauri::command]

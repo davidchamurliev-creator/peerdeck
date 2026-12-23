@@ -1,0 +1,621 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDownToLine,
+  Gamepad2,
+  Home,
+  Keyboard,
+  Layers,
+  Play,
+  Settings,
+  Users,
+  Volume2,
+  VolumeX
+} from "lucide-react";
+import type { GamepadStatus } from "../hooks/useGamepad";
+import type { InstalledGameView } from "../types/opendepot";
+import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import {
+  getSoundPrefs,
+  playBackTick,
+  playConfirmChime,
+  playFocusTick,
+  setSoundPrefs,
+  subscribeSoundPrefs,
+  type SoundPrefs
+} from "../utils/sound";
+import type { LocalOverlayHandlers } from "./HomeView";
+import { SafeImage } from "./SafeImage";
+
+type DockItemId =
+  | "home"
+  | "switcher"
+  | "downloads"
+  | "friends"
+  | "sound"
+  | "controller"
+  | "settings";
+
+interface ControlCenterProps {
+  open: boolean;
+  installedGames: InstalledGameView[];
+  hasDownloadsIndicator: boolean;
+  activeDownloadsCount: number;
+  onlineFriendsCount: number;
+  gamepadStatus: GamepadStatus;
+  onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
+  onClose: () => void;
+  onJumpHome: () => void;
+  onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
+  onOpenDownloads: () => void;
+  onOpenFriends: () => void;
+  onOpenSettings: () => void;
+}
+
+const DOCK_ORDER: readonly DockItemId[] = [
+  "home",
+  "switcher",
+  "downloads",
+  "friends",
+  "sound",
+  "controller",
+  "settings"
+];
+
+function parsePlayedAt(iso: string | null): number {
+  if (!iso) {
+    return 0;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function ControlCenter({
+  open,
+  installedGames,
+  hasDownloadsIndicator,
+  activeDownloadsCount,
+  onlineFriendsCount,
+  gamepadStatus,
+  onRegisterLocalOverlay,
+  onClose,
+  onJumpHome,
+  onLaunchGame,
+  onOpenDownloads,
+  onOpenFriends,
+  onOpenSettings
+}: ControlCenterProps) {
+  const [focusedIdx, setFocusedIdx] = useState(0);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switcherFocusIdx, setSwitcherFocusIdx] = useState(0);
+  const [inSwitcher, setInSwitcher] = useState(false);
+  const [controllerInfoOpen, setControllerInfoOpen] = useState(false);
+  const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
+    getSoundPrefs()
+  );
+
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    return subscribeSoundPrefs(setLocalSoundPrefs);
+  }, []);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      setFocusedIdx(0);
+      setSwitcherOpen(false);
+      setSwitcherFocusIdx(0);
+      setInSwitcher(false);
+      setControllerInfoOpen(false);
+      setLocalSoundPrefs(getSoundPrefs());
+    }
+    wasOpenRef.current = open;
+  }, [open]);
+
+  const recentGames = useMemo(() => {
+    return [...installedGames]
+      .sort((a, b) => {
+        const timeDiff =
+          parsePlayedAt(b.last_played_at) - parsePlayedAt(a.last_played_at);
+        if (timeDiff !== 0) {
+          return timeDiff;
+        }
+        const playDiff = (b.playtime_seconds ?? 0) - (a.playtime_seconds ?? 0);
+        if (playDiff !== 0) {
+          return playDiff;
+        }
+        return a.title.localeCompare(b.title);
+      })
+      .slice(0, 3);
+  }, [installedGames]);
+
+  useEffect(() => {
+    setSwitcherFocusIdx((prev) =>
+      recentGames.length === 0 ? 0 : Math.min(prev, recentGames.length - 1)
+    );
+  }, [recentGames.length]);
+
+  const closeDock = useCallback(() => {
+    playBackTick();
+    setSwitcherOpen(false);
+    setInSwitcher(false);
+    setControllerInfoOpen(false);
+    onClose();
+  }, [onClose]);
+
+  const handleLaunchFromSwitcher = useCallback(
+    (game: InstalledGameView) => {
+      setSwitcherOpen(false);
+      setInSwitcher(false);
+      onClose();
+      onLaunchGame(game.source_id, game.game_id).catch(() => {});
+    },
+    [onClose, onLaunchGame]
+  );
+
+  const activateDockItem = useCallback(
+    (itemId: DockItemId) => {
+      if (itemId === "home") {
+        playConfirmChime();
+        onClose();
+        onJumpHome();
+        return;
+      }
+      if (itemId === "switcher") {
+        playConfirmChime();
+        setControllerInfoOpen(false);
+        setSwitcherOpen((prev) => {
+          const next = !prev;
+          setInSwitcher(next && recentGames.length > 0);
+          setSwitcherFocusIdx(0);
+          return next;
+        });
+        return;
+      }
+      if (itemId === "downloads") {
+        playConfirmChime();
+        onClose();
+        onOpenDownloads();
+        return;
+      }
+      if (itemId === "friends") {
+        playConfirmChime();
+        onClose();
+        onOpenFriends();
+        return;
+      }
+      if (itemId === "sound") {
+        const nextEnabled = !soundPrefs.enabled;
+        const updated = setSoundPrefs({ enabled: nextEnabled });
+        setLocalSoundPrefs(updated);
+        if (nextEnabled) {
+          playConfirmChime();
+        }
+        return;
+      }
+      if (itemId === "controller") {
+        playFocusTick();
+        setSwitcherOpen(false);
+        setInSwitcher(false);
+        setControllerInfoOpen((prev) => !prev);
+        return;
+      }
+      if (itemId === "settings") {
+        playConfirmChime();
+        onClose();
+        onOpenSettings();
+      }
+    },
+    [
+      onClose,
+      onJumpHome,
+      recentGames.length,
+      onOpenDownloads,
+      onOpenFriends,
+      soundPrefs.enabled,
+      onOpenSettings
+    ]
+  );
+
+  const moveDockFocus = useCallback((nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(DOCK_ORDER.length - 1, nextIdx));
+    setFocusedIdx((prev) => {
+      if (prev !== clamped) {
+        playFocusTick();
+      }
+      return clamped;
+    });
+    const nextId = DOCK_ORDER[clamped];
+    if (nextId !== "switcher") {
+      setSwitcherOpen(false);
+      setInSwitcher(false);
+    }
+    if (nextId !== "controller") {
+      setControllerInfoOpen(false);
+    }
+  }, []);
+
+  const navActionsRef = useRef<LocalOverlayHandlers>({
+    dismiss: () => {}
+  });
+  navActionsRef.current = {
+    dismiss: () => {
+      closeDock();
+    },
+    onPrev: () => {
+      if (inSwitcher && switcherOpen && recentGames.length > 0) {
+        setSwitcherFocusIdx((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
+        return;
+      }
+      moveDockFocus(focusedIdx - 1);
+    },
+    onNext: () => {
+      if (inSwitcher && switcherOpen && recentGames.length > 0) {
+        setSwitcherFocusIdx((prev) => {
+          const next = Math.min(recentGames.length - 1, prev + 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
+        return;
+      }
+      moveDockFocus(focusedIdx + 1);
+    },
+    onUp: () => {
+      if (DOCK_ORDER[focusedIdx] === "switcher") {
+        if (!switcherOpen) {
+          playFocusTick();
+          setControllerInfoOpen(false);
+          setSwitcherOpen(true);
+          if (recentGames.length > 0) {
+            setInSwitcher(true);
+            setSwitcherFocusIdx(0);
+          }
+        } else if (!inSwitcher && recentGames.length > 0) {
+          playFocusTick();
+          setInSwitcher(true);
+        }
+      }
+    },
+    onDown: () => {
+      if (inSwitcher) {
+        playFocusTick();
+        setInSwitcher(false);
+      } else if (switcherOpen) {
+        playFocusTick();
+        setSwitcherOpen(false);
+      } else if (controllerInfoOpen) {
+        playFocusTick();
+        setControllerInfoOpen(false);
+      }
+    },
+    onConfirm: () => {
+      if (inSwitcher && switcherOpen) {
+        const target = recentGames[switcherFocusIdx];
+        if (target) {
+          handleLaunchFromSwitcher(target);
+        }
+        return;
+      }
+      const itemId = DOCK_ORDER[focusedIdx];
+      if (itemId) {
+        activateDockItem(itemId);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    onRegisterLocalOverlay({
+      dismiss: () => navActionsRef.current.dismiss(),
+      onPrev: () => navActionsRef.current.onPrev?.(),
+      onNext: () => navActionsRef.current.onNext?.(),
+      onUp: () => navActionsRef.current.onUp?.(),
+      onDown: () => navActionsRef.current.onDown?.(),
+      onConfirm: () => navActionsRef.current.onConfirm?.()
+    });
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
+        event.stopPropagation();
+        navActionsRef.current.dismiss();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        event.stopPropagation();
+        navActionsRef.current.onPrev?.();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        event.stopPropagation();
+        navActionsRef.current.onNext?.();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        navActionsRef.current.onUp?.();
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        event.stopPropagation();
+        navActionsRef.current.onDown?.();
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        navActionsRef.current.onConfirm?.();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+      onRegisterLocalOverlay(null);
+    };
+  }, [open, onRegisterLocalOverlay]);
+
+  if (!open) {
+    return null;
+  }
+
+  const focusedItemId = DOCK_ORDER[focusedIdx] ?? "home";
+  const controllerLabel = gamepadStatus.connected
+    ? gamepadStatus.name || "Controller Connected"
+    : "Keyboard and Mouse";
+
+  const captionTitle = (() => {
+    switch (focusedItemId) {
+      case "home":
+        return "Home";
+      case "switcher":
+        return "Switcher";
+      case "downloads":
+        return activeDownloadsCount > 0
+          ? `Downloads (${activeDownloadsCount} active)`
+          : "Downloads";
+      case "friends":
+        return onlineFriendsCount > 0
+          ? `Friends (${onlineFriendsCount} online)`
+          : "Friends";
+      case "sound":
+        return soundPrefs.enabled ? "UI Sound On" : "UI Sound Muted";
+      case "controller":
+        return controllerLabel;
+      case "settings":
+        return "Settings";
+    }
+  })();
+
+  return (
+    <div
+      className="ps-dock-backdrop"
+      onClick={closeDock}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Control Center"
+    >
+      <div
+        className="ps-dock-anchor"
+        onClick={(event) => event.stopPropagation()}
+      >
+        {switcherOpen && (
+          <div
+            className="ps-dock-popover ps-dock-switcher"
+            role="region"
+            aria-label="Recent games switcher"
+          >
+            <div className="ps-dock-popover-head">
+              <span className="ps-dock-popover-title">Switcher</span>
+              <span className="ps-dock-popover-sub">
+                {recentGames.length > 0 ? "Recent games" : "No installed games"}
+              </span>
+            </div>
+            {recentGames.length === 0 ? (
+              <div className="ps-dock-switcher-empty">
+                Install a game to switch and launch from Control Center.
+              </div>
+            ) : (
+              <div className="ps-dock-switcher-strip">
+                {recentGames.map((game, idx) => {
+                  const gradient = getCoverGradient(game.title);
+                  const isFocused = inSwitcher && switcherFocusIdx === idx;
+                  return (
+                    <button
+                      key={`${game.source_id}::${game.game_id}`}
+                      type="button"
+                      className={`ps-dock-switcher-card ${isFocused ? "focused" : ""}`}
+                      onMouseEnter={() => {
+                        setInSwitcher(true);
+                        setSwitcherFocusIdx(idx);
+                      }}
+                      onClick={() => handleLaunchFromSwitcher(game)}
+                    >
+                      <div className="ps-dock-switcher-thumb">
+                        <SafeImage
+                          src={game.cover_url}
+                          alt={game.title}
+                          className="ps-tile-art"
+                          fallback={
+                            <div
+                              className="ps-tile-monogram"
+                              style={{
+                                background: gradient.background,
+                                fontSize: 16
+                              }}
+                            >
+                              {gradient.monogram}
+                            </div>
+                          }
+                        />
+                        <span className="ps-dock-switcher-play" aria-hidden="true">
+                          <Play size={13} fill="currentColor" strokeWidth={1.8} />
+                        </span>
+                      </div>
+                      <div className="ps-dock-switcher-meta">
+                        <span className="ps-dock-switcher-name">{game.title}</span>
+                        <span className="ps-dock-switcher-time">
+                          {formatHubPlaytime(game.playtime_seconds)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {controllerInfoOpen && (
+          <div
+            className="ps-dock-popover ps-dock-controller-card"
+            role="status"
+            aria-label="Controller status"
+          >
+            <div className="ps-dock-controller-row">
+              {gamepadStatus.connected ? (
+                <Gamepad2 size={18} strokeWidth={1.7} />
+              ) : (
+                <Keyboard size={18} strokeWidth={1.7} />
+              )}
+              <div className="ps-dock-controller-text">
+                <span className="ps-dock-controller-name">{controllerLabel}</span>
+                <span className="ps-dock-controller-sub">
+                  {gamepadStatus.connected
+                    ? "Active input device"
+                    : "Arrow keys, Enter, Escape, and Tab ready"}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="ps-dock-pill" role="toolbar" aria-label="Control Center actions">
+          <button
+            type="button"
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 0 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(0);
+            }}
+            onClick={() => activateDockItem("home")}
+            aria-label="Home"
+            title="Home"
+          >
+            <Home size={20} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${switcherOpen ? "active" : ""} ${!inSwitcher && focusedIdx === 1 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(1);
+            }}
+            onClick={() => activateDockItem("switcher")}
+            aria-label="Switcher"
+            aria-expanded={switcherOpen}
+            title="Switcher"
+          >
+            <Layers size={20} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 2 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(2);
+            }}
+            onClick={() => activateDockItem("downloads")}
+            aria-label="Downloads"
+            title="Downloads"
+          >
+            <ArrowDownToLine size={20} strokeWidth={1.75} />
+            {hasDownloadsIndicator && (
+              <span className="ps-dock-dot" aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 3 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(3);
+            }}
+            onClick={() => activateDockItem("friends")}
+            aria-label="Friends"
+            title="Friends"
+          >
+            <Users size={20} strokeWidth={1.75} />
+            {onlineFriendsCount > 0 && (
+              <span className="ps-dock-count" aria-hidden="true">
+                {onlineFriendsCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!soundPrefs.enabled ? "muted" : ""} ${!inSwitcher && focusedIdx === 4 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(4);
+            }}
+            onClick={() => activateDockItem("sound")}
+            aria-label={soundPrefs.enabled ? "Mute UI sound" : "Unmute UI sound"}
+            aria-pressed={soundPrefs.enabled}
+            title={soundPrefs.enabled ? "UI Sound On" : "UI Sound Muted"}
+          >
+            {soundPrefs.enabled ? (
+              <Volume2 size={20} strokeWidth={1.75} />
+            ) : (
+              <VolumeX size={20} strokeWidth={1.75} />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${controllerInfoOpen ? "active" : ""} ${!inSwitcher && focusedIdx === 5 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(5);
+            }}
+            onClick={() => activateDockItem("controller")}
+            aria-label={controllerLabel}
+            aria-expanded={controllerInfoOpen}
+            title={controllerLabel}
+          >
+            {gamepadStatus.connected ? (
+              <Gamepad2 size={20} strokeWidth={1.75} />
+            ) : (
+              <Keyboard size={20} strokeWidth={1.75} />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 6 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(6);
+            }}
+            onClick={() => activateDockItem("settings")}
+            aria-label="Settings"
+            title="Settings"
+          >
+            <Settings size={20} strokeWidth={1.75} />
+          </button>
+        </div>
+
+        <div className="ps-dock-caption" aria-live="polite">
+          {captionTitle}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -22,6 +22,14 @@ import type {
   SettingsSection
 } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
+import {
+  getSoundPrefs,
+  playConfirmChime,
+  playFocusTick,
+  setSoundPrefs,
+  subscribeSoundPrefs,
+  type SoundPrefs
+} from "../utils/sound";
 
 interface SettingsModalProps {
   open: boolean;
@@ -84,7 +92,14 @@ export function SettingsModal({
   const [newFolderLabel, setNewFolderLabel] = useState("");
   const [newFolderPath, setNewFolderPath] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
+    getSoundPrefs()
+  );
   const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    return subscribeSoundPrefs(setLocalSoundPrefs);
+  }, []);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -94,6 +109,7 @@ export function SettingsModal({
       setAddingFolder(false);
       setNewFolderLabel("");
       setNewFolderPath("");
+      setLocalSoundPrefs(getSoundPrefs());
     }
     wasOpenRef.current = open;
   }, [open, initialSection, settings, autostartEnabled]);
@@ -700,6 +716,64 @@ export function SettingsModal({
                       }
                       aria-label="Toggle unload WebView in tray"
                     />
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        UI Sound Effects
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        Subtle procedural navigation clicks and trophy unlock chimes.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${soundPrefs.enabled ? "on" : ""}`}
+                      onClick={() => {
+                        const nextEnabled = !soundPrefs.enabled;
+                        const updated = setSoundPrefs({ enabled: nextEnabled });
+                        setLocalSoundPrefs(updated);
+                        if (nextEnabled) {
+                          playConfirmChime();
+                        }
+                      }}
+                      aria-label="Toggle UI sound effects"
+                    />
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        UI Sound Volume
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        Adjust feedback level for menu clicks and notifications.
+                      </div>
+                    </div>
+                    <div className="ps-volume-control">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        className="ps-range"
+                        disabled={!soundPrefs.enabled}
+                        value={Math.round(soundPrefs.volume * 100)}
+                        onChange={(event) => {
+                          const nextVol = Number(event.target.value) / 100;
+                          const updated = setSoundPrefs({ volume: nextVol });
+                          setLocalSoundPrefs(updated);
+                        }}
+                        onMouseUp={() => playFocusTick()}
+                        onTouchEnd={() => playFocusTick()}
+                        onKeyUp={() => playFocusTick()}
+                        aria-label="UI sound volume"
+                      />
+                      <span className="ps-volume-value">
+                        {Math.round(soundPrefs.volume * 100)}%
+                      </span>
+                    </div>
                   </div>
                 </div>
 

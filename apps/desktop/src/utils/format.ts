@@ -176,6 +176,31 @@ export function getCoverGradient(seed: string): {
   };
 }
 
+export function getTrophyRarityTier(rarityPercent: number): string {
+  if (rarityPercent < 5) {
+    return "Ultra Rare";
+  }
+  if (rarityPercent < 15) {
+    return "Very Rare";
+  }
+  if (rarityPercent < 35) {
+    return "Rare";
+  }
+  return "Common";
+}
+
+export function formatTrophyRarity(rarityPercent: number, percentFirst = false): string {
+  if (!Number.isFinite(rarityPercent) || rarityPercent <= 0) {
+    return "";
+  }
+  const tier = getTrophyRarityTier(rarityPercent);
+  const pctText = `${rarityPercent.toFixed(1)}%`;
+  if (tier === "Common") {
+    return percentFirst ? `${pctText} Common` : `Common ${pctText}`;
+  }
+  return percentFirst ? `${pctText} ${tier}` : `${tier} ${pctText}`;
+}
+
 export function buildDemoArtworkSvg(
   title: string,
   subtitle: string,

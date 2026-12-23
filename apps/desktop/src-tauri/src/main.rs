@@ -15,6 +15,7 @@ mod models;
 mod state;
 mod swarm;
 mod tray;
+mod trophies_sync;
 
 use std::sync::atomic::Ordering;
 
@@ -132,7 +133,9 @@ fn main() {
             commands_social_saves::sync_game_saves,
             commands_social_saves::resolve_save_conflict,
             commands_social_saves::restore_save_backup,
+            commands_social_saves::auto_detect_save_folder,
             commands_social_saves::get_game_trophies,
+            commands_social_saves::sync_game_trophies,
             commands_social_saves::list_screenshots,
             commands_social_saves::import_screenshot,
             commands_social_saves::delete_screenshot,

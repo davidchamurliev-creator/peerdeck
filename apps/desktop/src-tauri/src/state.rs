@@ -45,6 +45,7 @@ use crate::swarm::{
     fetch_replicated_catalog_from_peer, make_swarm_channel_handler, persist_replicated_bundle,
     query_swarm_peers_from_peer, replicated_sources_root, restore_replicated_bundles_from_disk,
 };
+use crate::trophies_sync::{CHANNEL_TROPHIES, make_trophies_channel_handler};
 
 const SETTINGS_KEY: &str = "app_settings";
 
@@ -262,6 +263,14 @@ impl AppState {
             node_id.clone(),
         );
         node.register_channel_handler(CHANNEL_SWARM.to_string(), swarm_handler)
+            .await;
+
+        let trophies_handler = make_trophies_channel_handler(
+            Arc::clone(&self.store),
+            self.trophies_dir.clone(),
+            Arc::clone(&self.social_store),
+        );
+        node.register_channel_handler(CHANNEL_TROPHIES.to_string(), trophies_handler)
             .await;
 
         for (sid, origin, dir) in restore_replicated_bundles_from_disk(&self.catalog_cache_dir) {

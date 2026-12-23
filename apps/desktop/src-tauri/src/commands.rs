@@ -13,7 +13,9 @@ use opendepot_runner::{
     LaunchOverrides, RunnerError, launch_and_track_with_overrides, resolve_safe_path,
     uninstall_game_dir, verify_installed_files,
 };
-use opendepot_saves::{DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup};
+use opendepot_saves::{
+    DEFAULT_MAX_BACKUPS, create_save_snapshot, store_rolling_backup, sync_local_emulator_trophies,
+};
 use opendepot_social::PresenceActivity;
 use opendepot_spec::{
     CatalogEntry, DistributionInfo, ExternalIds, GameMetadata, LaunchConfig, ManifestDocument,
@@ -48,6 +50,9 @@ use crate::state::{
     normalize_dht_public_key, source_to_view, trust_status_to_string, validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
+use crate::trophies_sync::{
+    emit_trophy_unlocked_events, push_trophies_to_social_peers, resolve_local_steam_app_id,
+};
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -1248,6 +1253,49 @@ pub async fn launch_game(
     let title_for_msg = installed.title.clone();
     let version_for_msg = installed.version.clone();
     let title_for_rescan = installed.title.clone();
+    let title_for_trophies = installed.title.clone();
+    let steam_app_id = manifest
+        .payload
+        .metadata
+        .external_ids
+        .steam
+        .filter(|id| *id > 0)
+        .or_else(|| resolve_local_steam_app_id(&state.store, &source_id, &game_id, &installed.title));
+    let exit_notify = Arc::new(tokio::sync::Notify::new());
+
+    let watcher_notify = Arc::clone(&exit_notify);
+    let watcher_app = app.clone();
+    let watcher_install_dir = install_path.clone();
+    let watcher_trophies_dir = state.trophies_dir.clone();
+    let watcher_game_id = game_id.clone();
+    let watcher_title = installed.title.clone();
+
+    let watcher_handle = tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = watcher_notify.notified() => break,
+                _ = interval.tick() => {}
+            }
+            let dir = watcher_install_dir.clone();
+            let tdir = watcher_trophies_dir.clone();
+            let gid = watcher_game_id.clone();
+            if let Ok(Ok(events)) = tokio::task::spawn_blocking(move || {
+                sync_local_emulator_trophies(&dir, &tdir, &gid, steam_app_id)
+            })
+            .await
+                && !events.is_empty()
+            {
+                emit_trophy_unlocked_events(&watcher_app, &watcher_title, &events);
+                let st = watcher_app.state::<AppState>();
+                if let Ok(views) = st.build_installed_views() {
+                    emit_if_window_exists(&watcher_app, "library-updated", views);
+                }
+            }
+        }
+    });
 
     tauri::async_runtime::spawn(async move {
         let outcome = launch_and_track_with_overrides(
@@ -1257,8 +1305,33 @@ pub async fn launch_game(
             &overrides,
         )
         .await;
+        exit_notify.notify_one();
+        let _ = watcher_handle.await;
 
         let st = app_handle.state::<AppState>();
+        let final_dir = install_path.clone();
+        let final_tdir = st.trophies_dir.clone();
+        let final_gid = game_for_task.clone();
+        let mut unlocked_on_exit = false;
+        if let Ok(Ok(events)) = tokio::task::spawn_blocking(move || {
+            sync_local_emulator_trophies(&final_dir, &final_tdir, &final_gid, steam_app_id)
+        })
+        .await
+            && !events.is_empty()
+        {
+            emit_trophy_unlocked_events(&app_handle, &title_for_trophies, &events);
+            unlocked_on_exit = true;
+        }
+
+        if let Some(iroh_node) = st.iroh.lock().await.clone() {
+            let social_bg = Arc::clone(&st.social_store);
+            let tdir_bg = st.trophies_dir.clone();
+            let gid_bg = game_for_task.clone();
+            tauri::async_runtime::spawn(async move {
+                push_trophies_to_social_peers(iroh_node, social_bg, tdir_bg, gid_bg).await;
+            });
+        }
+
         match outcome {
             Ok(elapsed_secs) => {
                 if let Err(err) =
@@ -1296,6 +1369,9 @@ pub async fn launch_game(
                 auto_backup_game_saves(&st, &src_for_task, &game_for_task).await;
             }
             Err(err) => {
+                if unlocked_on_exit && let Ok(views) = st.build_installed_views() {
+                    emit_if_window_exists(&app_handle, "library-updated", views);
+                }
                 error!(game_id = %game_for_task, error = %err, "game execution failed");
             }
         }

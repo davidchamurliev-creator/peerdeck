@@ -32,14 +32,14 @@
 ## 4. Exact 1-to-1 PlayStation 5 Home Screen Anatomy (`Games` View)
 - Viewport: `100vh`, `overflow: hidden`, fluid safe padding (`--ps-pad-x`).
 - 3-Tier Spatial Vertical Navigation across 5 focus zones (`topbar`, `rail`, `actions`, `hub`, `welcome`) with full keyboard and gamepad parity:
-  - `topbar`: 6 focusable items (`Games`, `Host`, `Search`, `Downloads`, `Friends`, `Settings`); `ArrowDown` or `Escape` returns to `rail`.
+  - `topbar`: 7 focusable items (`Games`, `Host`, `Search`, `Downloads`, `Friends`, `Settings`, `Control Center`); `ArrowDown` or `Escape` returns to `rail`.
   - `rail`: `ArrowUp` enters `topbar`; `ArrowLeft`/`ArrowRight` moves tiles; `ArrowDown` enters `welcome` on Welcome tile or `actions` on Store, Library, or Game tiles; `Enter` quick-activates.
   - `actions`: `ArrowLeft`/`ArrowRight` switches between Primary CTA and Secondary circle button (`More` or `+`); `ArrowUp` or `Escape` returns to `rail`; `ArrowDown` on a Game tile expands into `hub`.
   - `hub`: card-by-card 2D navigation across all 6 horizontal Game Hub card rows; `ArrowUp` from row 0 or `Escape` collapses back to `actions`.
   - `welcome`: 2D grid navigation across visible widgets and `Edit Widgets` using computed grid column count; `ArrowUp` from top row or `Escape` returns to `rail`.
 - Top Bar (`--ps-topbar-height`):
   - Left: only 2 quiet tabs (`Games`, `Host`). Active tab `#ffffff` weight `500`, inactive `rgba(255,255,255,0.5)` weight `300`.
-  - Right: optional active search filter chip with clear `X` when filtered, minimal monochrome icons with zero boxes/borders (Search, Downloads with tiny crisp white dot only when active or update ready, Friends, Settings), and light-weight clock (`12:55`).
+  - Right: optional active search filter chip with clear `X` when filtered, minimal monochrome icons with zero boxes/borders (Search, Downloads with tiny crisp white dot only when active or update ready, Friends, Settings, Control Center), and light-weight clock (`12:55`).
 - Upper-Left Tile Rail (horizontal scrollable strip with smooth snap):
   - Tile 0 (ALWAYS far left): **Store** tile (`--ps-tile-idle` square idle, `--ps-tile-selected` focused, `16px` radius, clean matte `#16181f` surface with crisp white shopping bag icon and quiet label below only when focused).
   - Tile 1: **Welcome Hub** tile (clean minimal monochrome hub icon inside `.ps-tile-system`, caption `Welcome` when focused). Default initial focus whenever at least 1 source or game exists; falls back to `Store` only when completely empty.
@@ -93,5 +93,19 @@
   - Visible poster rows lacking artwork automatically batch-hydrate up to 12 titles via `hydrate_store_metadata` (220ms debounce) and patch cover/hero artwork in place without layout shifts.
   - Selecting any Store title opens `StoreGameSheet`, a monochrome PS5 modal featuring a full-bleed hero backdrop with dark scrim, quiet `Verified Peerdeck` or `External Source` indicator, a 1-click primary white pill (`Install`, `Play`, or `Downloading XX%` / `Paused XX%`), and borderless translucent download option rows (`Verified Swarm`, `Magnet`, `Direct`) with per-row 1-click install and full keyboard/gamepad navigation.
 - **Host Flow (`Host` top tab only):** Clean separated studio screen with Share Code (`iroh:...`) 1-click copy, `+ Add Game`, `Scan Folder`, shared games management (artwork/unshare), and active upload peers.
-- **Settings (`Settings` gear):** Clean PS5-style left-menu + right-panel overlay housing `Storage` (multi-drive manager), `Downloads`, `Updates`, `System` (autostart, tray unload, SteamGridDB key).
+- **Settings (`Settings` gear):** Clean PS5-style left-menu + right-panel overlay housing `Storage` (multi-drive manager), `Downloads`, `Updates`, `System` (autostart, tray unload, UI Sound Effects toggle and volume slider, SteamGridDB key).
 - **Executable Auto-Detection (`Properties -> General`):** Single-click `Auto-Detect Executable` button calls `rescan_installed_game_executable` to rebind the primary game binary after running external installers.
+
+## 7. Control Center Dock, Procedural Audio Engine, and Game Library
+- **PS5 Control Center Bottom Dock (`ControlCenter.tsx`):**
+  - Floating monochrome obsidian pill dock anchored bottom-center (`rgba(18, 20, 26, 0.86)`, `backdrop-filter: blur(28px)`, `1px solid rgba(255,255,255,0.12)` hairline, crisp `#ffffff` focus ring).
+  - Opened via `Tab` (when not typing in a text field and no modal is open) or the monochrome Control Center button in `TopNavBar`.
+  - Houses 7 monochrome dock actions: `Home` (jumps to Welcome Hub), `Switcher` (floating 3-game recently played strip with 1-click launch), `Downloads` (crisp white active indicator dot), `Friends` (monochrome online count), `Sound` (1-click UI sound mute toggle), `Controller` (connected gamepad name or `Keyboard and Mouse`), and `Settings`.
+  - Registers with `App.tsx`'s `localOverlayRef` so keyboard arrows, Enter, Escape, Tab, and Gamepad D-pad, Confirm, and Back operate cleanly.
+- **Procedural PS5 Audio Engine (`utils/sound.ts`):**
+  - Pure Web Audio API synthesis with zero external audio assets and lazy `AudioContext` initialization on first user gesture; safely no-ops when muted or unavailable.
+  - Persists `{ enabled, volume }` in `localStorage` under `peerdeck.sound.v1` (default `{ enabled: true, volume: 0.35 }`) and syncs live between `Settings -> System` and the Control Center dock.
+  - Synthesizes four subtle tactile sounds: `playFocusTick` (~32ms filtered sine+triangle click at 520Hz to 360Hz), `playConfirmChime` (~95ms warm dual harmonic 587Hz + 880Hz), `playBackTick` (~55ms soft downward 420Hz to 240Hz click), and `playTrophyUnlock` (~480ms ascending 3-note crystalline shimmer triggered automatically by `showTrophyToast`).
+- **Upgraded Game Library (`AllGamesView.tsx`):**
+  - Monochrome PS5 filter strip with `All`, `Installed`, `Favorites`, `Seeding` (active seeding transfers or local shares), and dynamic custom collection pills derived from `installedGames[].collections`.
+  - Monochrome sort selector (`Recently Played`, `Playtime`, `A-Z`, `Trophies`) paired with quiet per-card playtime or trophy progress subtitle and a 1-click monochrome Favorite star toggle on installed poster cards, preserving full 2D keyboard and gamepad grid navigation.

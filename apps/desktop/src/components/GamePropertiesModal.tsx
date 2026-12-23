@@ -5,10 +5,12 @@ import {
   Camera,
   CloudUpload,
   FileText,
+  FolderOpen,
   Image,
   ImagePlus,
   Pin,
   Puzzle,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
@@ -32,7 +34,12 @@ import type {
   ScreenshotView,
   TrophyView
 } from "../types/opendepot";
-import { formatBytes, formatDateTime, getCoverGradient } from "../utils/format";
+import {
+  formatBytes,
+  formatDateTime,
+  formatTrophyRarity,
+  getCoverGradient
+} from "../utils/format";
 import type { LocalOverlayHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
@@ -183,9 +190,11 @@ export function GamePropertiesModal({
 
   const [backups, setBackups] = useState<SaveBackupView[]>([]);
   const [syncingSaves, setSyncingSaves] = useState(false);
+  const [detectingSaveFolder, setDetectingSaveFolder] = useState(false);
   const [saveConflict, setSaveConflict] = useState<SaveConflictView | null>(null);
 
   const [trophies, setTrophies] = useState<GameTrophiesView | null>(null);
+  const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [screenshots, setScreenshots] = useState<ScreenshotView[]>([]);
   const [lightboxShot, setLightboxShot] = useState<ScreenshotView | null>(null);
   const [mods, setMods] = useState<GameModView[]>([]);
@@ -476,6 +485,52 @@ export function GamePropertiesModal({
     }
   };
 
+  const handleChooseSaveFolder = async () => {
+    try {
+      const picked = await api.pickFolder();
+      if (!picked) {
+        return;
+      }
+      setProps((prev) => (prev ? { ...prev, save_folder_path: picked } : prev));
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Failed to select save folder."
+      );
+    }
+  };
+
+  const handleAutoDetectSaveFolder = async () => {
+    if (!props || detectingSaveFolder) {
+      return;
+    }
+    setDetectingSaveFolder(true);
+    try {
+      const detected = await api.autoDetectSaveFolder(
+        game.source_id,
+        game.game_id
+      );
+      if (detected && detected.trim()) {
+        setProps((prev) =>
+          prev ? { ...prev, save_folder_path: detected } : prev
+        );
+        onNotify("success", "Detected save folder");
+      } else {
+        onNotify(
+          "info",
+          "No save folder detected yet. Choose manually or launch the game once."
+        );
+      }
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Could not detect save folder."
+      );
+    } finally {
+      setDetectingSaveFolder(false);
+    }
+  };
+
   const handleSyncSaves = async () => {
     setSyncingSaves(true);
     try {
@@ -493,6 +548,26 @@ export function GamePropertiesModal({
       );
     } finally {
       setSyncingSaves(false);
+    }
+  };
+
+  const handleSyncTrophies = async () => {
+    if (syncingTrophies) {
+      return;
+    }
+    setSyncingTrophies(true);
+    try {
+      const synced = await api.syncGameTrophies(game.source_id, game.game_id);
+      setTrophies(synced);
+      await onUpdated();
+      onNotify("success", "Trophies synced");
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Trophy sync failed."
+      );
+    } finally {
+      setSyncingTrophies(false);
     }
   };
 
@@ -928,9 +1003,10 @@ export function GamePropertiesModal({
                 <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
                   <div className="ps-field">
                     <label className="ps-label">Save Folder Path</label>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                       <input
                         className="ps-input ps-mono"
+                        style={{ flex: 1, minWidth: 200 }}
                         value={props.save_folder_path}
                         onChange={(event) =>
                           setProps({ ...props, save_folder_path: event.target.value })
@@ -939,7 +1015,27 @@ export function GamePropertiesModal({
                       />
                       <button
                         type="button"
+                        className="ps-btn"
+                        style={{ flexShrink: 0 }}
+                        onClick={handleChooseSaveFolder}
+                      >
+                        <FolderOpen size={14} />
+                        <span>Choose Folder</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ps-btn"
+                        style={{ flexShrink: 0 }}
+                        disabled={detectingSaveFolder}
+                        onClick={handleAutoDetectSaveFolder}
+                      >
+                        <Search size={14} />
+                        <span>{detectingSaveFolder ? "Detecting..." : "Auto-Detect"}</span>
+                      </button>
+                      <button
+                        type="button"
                         className="ps-btn ps-btn-primary"
+                        style={{ flexShrink: 0 }}
                         disabled={syncingSaves}
                         onClick={handleSyncSaves}
                       >
@@ -1035,96 +1131,122 @@ export function GamePropertiesModal({
                 </div>
               )}
 
-              {tab === "trophies" && !trophies && (
-                <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "12px 0" }}>
-                  No trophy definitions available for this title yet.
-                </div>
-              )}
-
-              {tab === "trophies" && trophies && (
+              {tab === "trophies" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
                     <div>
                       <div style={{ fontSize: 18, fontWeight: 400 }}>
-                        {trophies.unlocked_count} / {trophies.total_count} Trophies
+                        {trophies
+                          ? `${trophies.unlocked_count} / ${trophies.total_count} Trophies`
+                          : "Trophies"}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        {Math.round(
-                          (trophies.unlocked_count / Math.max(1, trophies.total_count)) * 100
-                        )}
-                        % complete
+                        {trophies && trophies.total_count > 0
+                          ? `${Math.round((trophies.unlocked_count / Math.max(1, trophies.total_count)) * 100)}% complete`
+                          : "No trophy definitions available for this title yet."}
                       </div>
                     </div>
-                    {trophies.trophies[0] && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <button
                         type="button"
-                        className="ps-btn ps-btn-sm"
-                        onClick={() =>
-                          onTriggerTrophyToast(
-                            game.title,
-                            trophies.trophies.find((t) => t.unlocked) ?? trophies.trophies[0]
-                          )
-                        }
+                        className="ps-btn ps-btn-primary ps-btn-sm"
+                        disabled={syncingTrophies}
+                        onClick={handleSyncTrophies}
                       >
-                        <Sparkles size={13} />
-                        <span>Preview Toast</span>
+                        <RefreshCw size={13} />
+                        <span>
+                          {syncingTrophies ? "Syncing..." : "Sync and Fetch Trophies"}
+                        </span>
                       </button>
-                    )}
+                      {trophies?.trophies[0] && (
+                        <button
+                          type="button"
+                          className="ps-btn ps-btn-sm"
+                          onClick={() =>
+                            onTriggerTrophyToast(
+                              game.title,
+                              trophies.trophies.find((t) => t.unlocked) ?? trophies.trophies[0]
+                            )
+                          }
+                        >
+                          <Sparkles size={13} />
+                          <span>Preview Toast</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="ps-row-list">
-                    {trophies.trophies.map((trophy) => {
-                      const pct = Math.min(
-                        100,
-                        Math.round(
-                          (trophy.progress_current / Math.max(1, trophy.progress_target)) *
-                            100
-                        )
-                      );
-                      return (
-                        <div
-                          key={trophy.trophy_id}
-                          className="ps-row-item"
-                          style={{ opacity: trophy.unlocked ? 1 : 0.65 }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 14, flex: 1, minWidth: 0 }}>
-                            <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
-                              <Award size={20} />
-                            </div>
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                <span style={{ fontWeight: 500, fontSize: 14.5 }}>
-                                  {trophy.title}
-                                </span>
-                                <span style={{ fontSize: 12, color: "var(--ps-text-muted)", textTransform: "capitalize" }}>
-                                  {trophy.tier}, {trophy.rarity_percent}%
-                                </span>
-                              </div>
-                              <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 3 }}>
-                                {trophy.description}
-                              </div>
-                              {!trophy.unlocked && trophy.progress_target > 1 && (
-                                <div style={{ marginTop: 8, maxWidth: 260 }}>
-                                  <div className="ps-progress-track">
-                                    <div
-                                      className="ps-progress-fill"
-                                      style={{ width: `${pct}%` }}
-                                    />
+                  {!trophies || trophies.trophies.length === 0 ? (
+                    <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
+                      No trophy definitions available for this title yet.
+                    </div>
+                  ) : (
+                    <div className="ps-row-list">
+                      {trophies.trophies.map((trophy) => {
+                        const pct = Math.min(
+                          100,
+                          Math.round(
+                            (trophy.progress_current / Math.max(1, trophy.progress_target)) *
+                              100
+                          )
+                        );
+                        const iconSrc = trophy.unlocked
+                          ? trophy.icon_url
+                          : (trophy.icon_gray_url ?? trophy.icon_url);
+                        const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
+                        return (
+                          <div
+                            key={trophy.trophy_id}
+                            className="ps-row-item"
+                            style={{ opacity: trophy.unlocked ? 1 : 0.65 }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 14, flex: 1, minWidth: 0 }}>
+                              <SafeImage
+                                src={iconSrc}
+                                alt={trophy.title}
+                                className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
+                                fallback={
+                                  <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
+                                    <Award size={20} />
                                   </div>
-                                  <div style={{ fontSize: 11, color: "var(--ps-text-muted)", marginTop: 3 }}>
-                                    {trophy.progress_current} / {trophy.progress_target}
-                                  </div>
+                                }
+                              />
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                  <span style={{ fontWeight: 500, fontSize: 14.5 }}>
+                                    {trophy.title}
+                                  </span>
+                                  <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
+                                    <span style={{ textTransform: "capitalize" }}>{trophy.tier}</span>
+                                    {rarityLabel ? `, ${rarityLabel}` : ""}
+                                  </span>
                                 </div>
-                              )}
+                                <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 3 }}>
+                                  {trophy.description}
+                                </div>
+                                {!trophy.unlocked && trophy.progress_target > 1 && (
+                                  <div style={{ marginTop: 8, maxWidth: 260 }}>
+                                    <div className="ps-progress-track">
+                                      <div
+                                        className="ps-progress-fill"
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--ps-text-muted)", marginTop: 3 }}>
+                                      {trophy.progress_current} / {trophy.progress_target}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", textAlign: "right", flexShrink: 0 }}>
+                              {trophy.unlocked ? formatDateTime(trophy.unlocked_at) : "Locked"}
                             </div>
                           </div>
-                          <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", textAlign: "right", flexShrink: 0 }}>
-                            {trophy.unlocked ? formatDateTime(trophy.unlocked_at) : "Locked"}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 

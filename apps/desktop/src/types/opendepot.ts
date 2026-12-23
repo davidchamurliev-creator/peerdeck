@@ -374,6 +374,8 @@ export interface TrophyView {
   progress_current: number;
   progress_target: number;
   rarity_percent: number;
+  icon_url?: string | null;
+  icon_gray_url?: string | null;
 }
 
 export interface GameTrophiesView {

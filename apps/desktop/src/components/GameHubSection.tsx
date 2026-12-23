@@ -45,8 +45,10 @@ import {
   formatDateTime,
   formatHubPlaytime,
   formatRelativeDate,
+  formatTrophyRarity,
   getCoverGradient
 } from "../utils/format";
+import { playConfirmChime, playFocusTick } from "../utils/sound";
 import type {
   LocalOverlayHandlers,
   NavigationHandlers,
@@ -160,6 +162,7 @@ export function GameHubSection({
   const [backups, setBackups] = useState<SaveBackupView[]>([]);
   const [swarmStatus, setSwarmStatus] = useState<GameSwarmStatusView | null>(null);
   const [syncingSaves, setSyncingSaves] = useState(false);
+  const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuFocusIdx, setMenuFocusIdx] = useState(0);
@@ -202,6 +205,7 @@ export function GameHubSection({
       setBackups([]);
       setSwarmStatus(null);
       setSyncingSaves(false);
+      setSyncingTrophies(false);
       setTogglingModId(null);
       setMenuOpen(false);
       setMenuFocusIdx(0);
@@ -640,6 +644,33 @@ export function GameHubSection({
     }
   }, [game.installed, game.key, game.installedRecord, game.sourceId, game.gameId, syncingSaves, onNotify, onOpenProperties]);
 
+  const handleSyncTrophies = useCallback(async () => {
+    if (!game.installed || syncingTrophies) {
+      return;
+    }
+    const requestGameKey = game.key;
+    setSyncingTrophies(true);
+    try {
+      const synced = await api.syncGameTrophies(game.sourceId, game.gameId);
+      if (activeGameKeyRef.current !== requestGameKey) {
+        return;
+      }
+      setTrophies(synced);
+      onNotify("success", "Trophies synced");
+    } catch (error) {
+      if (activeGameKeyRef.current === requestGameKey) {
+        onNotify(
+          "error",
+          error instanceof Error ? error.message : "Unable to sync trophies."
+        );
+      }
+    } finally {
+      if (activeGameKeyRef.current === requestGameKey) {
+        setSyncingTrophies(false);
+      }
+    }
+  }, [game.installed, game.key, game.sourceId, game.gameId, syncingTrophies, onNotify]);
+
   const handleToggleMod = useCallback(
     async (mod: GameModView) => {
       if (togglingModId === mod.mod_id) {
@@ -888,16 +919,29 @@ export function GameHubSection({
   const hubNavRef = useRef<NavigationHandlers>({});
   hubNavRef.current = {
     onLeft: () => {
-      setFocusedCard((prev) => Math.max(0, prev - 1));
+      setFocusedCard((prev) => {
+        const next = Math.max(0, prev - 1);
+        if (next !== prev) {
+          playFocusTick();
+        }
+        return next;
+      });
     },
     onRight: () => {
       const rowLen = sectionRowCounts[focusedSection] ?? 1;
-      setFocusedCard((prev) => Math.min(Math.max(0, rowLen - 1), prev + 1));
+      setFocusedCard((prev) => {
+        const next = Math.min(Math.max(0, rowLen - 1), prev + 1);
+        if (next !== prev) {
+          playFocusTick();
+        }
+        return next;
+      });
     },
     onDown: () => {
       if (focusedSection < sectionRowCounts.length - 1) {
         const nextSection = focusedSection + 1;
         const nextRowLen = sectionRowCounts[nextSection] ?? 1;
+        playFocusTick();
         setFocusedSection(nextSection);
         setFocusedCard((prev) => Math.min(prev, Math.max(0, nextRowLen - 1)));
       }
@@ -906,6 +950,7 @@ export function GameHubSection({
       if (focusedSection > 0) {
         const nextSection = focusedSection - 1;
         const nextRowLen = sectionRowCounts[nextSection] ?? 1;
+        playFocusTick();
         setFocusedSection(nextSection);
         setFocusedCard((prev) => Math.min(prev, Math.max(0, nextRowLen - 1)));
       } else {
@@ -913,6 +958,7 @@ export function GameHubSection({
       }
     },
     onConfirm: () => {
+      playConfirmChime();
       activateFocusedCard();
     },
     onBack: () => {
@@ -1283,9 +1329,10 @@ export function GameHubSection({
           <h2 className="ps-hub-section-title">Trophies</h2>
           <div className="ps-hub-row">
             {game.installedRecord ? (
-              <button
+              <div
                 ref={(el) => setCardRef(1, 0, el)}
-                type="button"
+                role="button"
+                tabIndex={0}
                 className={`ps-hub-card ps-hub-trophy-summary ${isCardFocused(1, 0) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
@@ -1294,6 +1341,16 @@ export function GameHubSection({
                   }
                 }}
                 onClick={() => onOpenProperties(game.installedRecord!, "trophies")}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) {
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOpenProperties(game.installedRecord!, "trophies");
+                  }
+                }}
               >
                 <div className="ps-hub-card-kicker">
                   <Award size={14} strokeWidth={1.7} />
@@ -1313,11 +1370,28 @@ export function GameHubSection({
                   <span className="ps-trophy-gold">G {trophySummary.tiers.gold}</span>
                   <span className="ps-trophy-silver">S {trophySummary.tiers.silver}</span>
                   <span className="ps-trophy-bronze">B {trophySummary.tiers.bronze}</span>
-                  <span className="ps-hub-card-sub" style={{ marginLeft: "auto" }}>
-                    {trophySummary.percent}%
-                  </span>
                 </div>
-              </button>
+                <div className="ps-hub-card-footer-row">
+                  <span className="ps-hub-card-sub">
+                    {trophySummary.percent}% complete
+                  </span>
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-sm"
+                    disabled={syncingTrophies}
+                    onClick={(event) => {
+                      if (!expanded) {
+                        return;
+                      }
+                      event.stopPropagation();
+                      handleSyncTrophies();
+                    }}
+                  >
+                    <RefreshCw size={13} strokeWidth={1.8} />
+                    <span>{syncingTrophies ? "Syncing..." : "Sync Trophies"}</span>
+                  </button>
+                </div>
+              </div>
             ) : (
               <div
                 ref={(el) => setCardRef(1, 0, el)}
@@ -1354,40 +1428,56 @@ export function GameHubSection({
               </div>
             )}
 
-            {(trophies?.trophies ?? []).map((trophy, idx) => (
-              <button
-                key={trophy.trophy_id}
-                ref={(el) => setCardRef(1, idx + 1, el)}
-                type="button"
-                className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(1, idx + 1) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(1);
-                    setFocusedCard(idx + 1);
-                  }
-                }}
-                onClick={() => {
-                  if (game.installedRecord) {
-                    onOpenProperties(game.installedRecord, "trophies");
-                  }
-                }}
-              >
-                <div className="ps-hub-trophy-top">
-                  <span className={`ps-trophy-medal ${tierClassName(trophy.tier)}`}>
-                    <Award size={18} strokeWidth={1.7} />
-                  </span>
-                  <div className="ps-hub-trophy-meta">
-                    <span className="ps-hub-trophy-title">{trophy.title}</span>
-                    <span className="ps-hub-card-sub">
-                      {trophy.unlocked
-                        ? `Unlocked ${formatDateOnly(trophy.unlocked_at)}`
-                        : `Progress ${trophy.progress_current} / ${trophy.progress_target}`}
-                    </span>
+            {(trophies?.trophies ?? []).map((trophy, idx) => {
+              const iconSrc = trophy.unlocked
+                ? trophy.icon_url
+                : (trophy.icon_gray_url ?? trophy.icon_url);
+              const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
+              return (
+                <button
+                  key={trophy.trophy_id}
+                  ref={(el) => setCardRef(1, idx + 1, el)}
+                  type="button"
+                  className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(1, idx + 1) ? "focused" : ""}`}
+                  onMouseEnter={() => {
+                    if (expanded && isFocused) {
+                      setFocusedSection(1);
+                      setFocusedCard(idx + 1);
+                    }
+                  }}
+                  onClick={() => {
+                    if (game.installedRecord) {
+                      onOpenProperties(game.installedRecord, "trophies");
+                    }
+                  }}
+                >
+                  <div className="ps-hub-trophy-top">
+                    <SafeImage
+                      src={iconSrc}
+                      alt={trophy.title}
+                      className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
+                      fallback={
+                        <span className={`ps-trophy-medal ${tierClassName(trophy.tier)}`}>
+                          <Award size={18} strokeWidth={1.7} />
+                        </span>
+                      }
+                    />
+                    <div className="ps-hub-trophy-meta">
+                      <span className="ps-hub-trophy-title">{trophy.title}</span>
+                      <span className="ps-hub-card-sub">
+                        {trophy.unlocked
+                          ? `Unlocked ${formatDateOnly(trophy.unlocked_at)}`
+                          : `Progress ${trophy.progress_current} / ${trophy.progress_target}`}
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <p className="ps-hub-trophy-desc">{trophy.description}</p>
-              </button>
-            ))}
+                  <p className="ps-hub-trophy-desc">{trophy.description}</p>
+                  {rarityLabel && (
+                    <div className="ps-hub-trophy-rarity">{rarityLabel}</div>
+                  )}
+                </button>
+              );
+            })}
 
             {(!trophies || trophies.trophies.length === 0) && (
               <div
