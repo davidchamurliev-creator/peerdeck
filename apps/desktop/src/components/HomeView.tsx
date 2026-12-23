@@ -3,10 +3,14 @@ import {
   ArrowDownToLine,
   Award,
   Camera,
+  Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CloudUpload,
   Compass,
   FileText,
+  FolderPlus,
   HardDrive,
   LayoutGrid,
   MoreHorizontal,
@@ -40,6 +44,7 @@ import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import { connectSmartSource } from "../utils/sources";
 import { GameHubSection } from "./GameHubSection";
 import { SafeImage } from "./SafeImage";
+import type { TrophyShowcaseTab } from "./TrophiesShowcaseModal";
 import {
   WelcomeHubPanel,
   type WelcomeBackdropMode
@@ -98,6 +103,9 @@ interface HomeContextMenuItem {
   icon: typeof Settings2;
   danger?: boolean;
   dividerBefore?: boolean;
+  keepMenuOpen?: boolean;
+  submenu?: boolean;
+  trailingCount?: number;
   onSelect: () => void;
 }
 
@@ -241,7 +249,7 @@ interface HomeViewProps {
   onOpenAllGames: () => void;
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
-  onOpenTrophiesShowcase: () => void;
+  onOpenTrophiesShowcase: (tab?: TrophyShowcaseTab) => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
@@ -252,6 +260,10 @@ interface HomeViewProps {
   onOpenTrustDetail: (sourceId: string, gameId: string) => Promise<void>;
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
   onToggleFavoriteGame?: (game: InstalledGameView) => Promise<void>;
+  onUpdateGameCollections?: (
+    game: InstalledGameView,
+    nextCollections: string[]
+  ) => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
@@ -305,6 +317,7 @@ export function HomeView({
   onOpenTrustDetail,
   onUninstallGame,
   onToggleFavoriteGame,
+  onUpdateGameCollections,
   onTogglePinNotes,
   onAddIroh,
   onAddHttps,
@@ -313,6 +326,9 @@ export function HomeView({
 }: HomeViewProps) {
   const t = createTranslator(lang);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [collectionsSubmenuOpen, setCollectionsSubmenuOpen] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState("");
+  const [savingCollections, setSavingCollections] = useState(false);
   const [menuFocusIdx, setMenuFocusIdx] = useState(0);
   const [actionFocusIdx, setActionFocusIdx] = useState(0);
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
@@ -345,6 +361,8 @@ export function HomeView({
 
   useEffect(() => {
     setMenuOpen(false);
+    setCollectionsSubmenuOpen(false);
+    setNewCollectionName("");
     setMenuFocusIdx(0);
     setActionFocusIdx(0);
     if (activeTile?.kind !== "store") {
@@ -397,6 +415,73 @@ export function HomeView({
     ? findActiveDownload(activeGame.sourceId, activeGame.gameId)
     : undefined;
 
+  const allCollections = useMemo(() => {
+    const unique = new Set<string>();
+    for (const game of installedGames) {
+      for (const raw of game.collections ?? []) {
+        const trimmed = raw.trim();
+        if (trimmed) {
+          unique.add(trimmed);
+        }
+      }
+    }
+    return Array.from(unique).sort((a, b) => a.localeCompare(b));
+  }, [installedGames]);
+
+  const handleToggleCollectionMembership = useCallback(
+    async (record: InstalledGameView, collectionName: string) => {
+      if (!onUpdateGameCollections || savingCollections) {
+        return;
+      }
+      const clean = collectionName.trim();
+      if (!clean) {
+        return;
+      }
+      const current = (record.collections ?? [])
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const exists = current.some(
+        (c) => c.toLowerCase() === clean.toLowerCase()
+      );
+      const next = exists
+        ? current.filter((c) => c.toLowerCase() !== clean.toLowerCase())
+        : [...current, clean];
+      setSavingCollections(true);
+      try {
+        playFocusTick();
+        await onUpdateGameCollections(record, next);
+      } finally {
+        setSavingCollections(false);
+      }
+    },
+    [onUpdateGameCollections, savingCollections]
+  );
+
+  const handleAddNewCollection = useCallback(
+    async (record: InstalledGameView) => {
+      const clean = newCollectionName.trim();
+      if (!clean || !onUpdateGameCollections || savingCollections) {
+        return;
+      }
+      const current = (record.collections ?? [])
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const exists = current.some(
+        (c) => c.toLowerCase() === clean.toLowerCase()
+      );
+      const next = exists ? current : [...current, clean];
+      setSavingCollections(true);
+      try {
+        playConfirmChime();
+        await onUpdateGameCollections(record, next);
+        setNewCollectionName("");
+      } finally {
+        setSavingCollections(false);
+      }
+    },
+    [newCollectionName, onUpdateGameCollections, savingCollections]
+  );
+
   const menuItems = useMemo<HomeContextMenuItem[]>(() => {
     if (!activeGame) {
       return [];
@@ -413,6 +498,22 @@ export function HomeView({
           icon: Star,
           onSelect: () => {
             onToggleFavoriteGame(record).catch(() => {});
+          }
+        });
+      }
+      if (onUpdateGameCollections) {
+        const count = (record.collections ?? [])
+          .map((c) => c.trim())
+          .filter(Boolean).length;
+        items.push({
+          id: "collections",
+          label: t("collections.title"),
+          icon: FolderPlus,
+          keepMenuOpen: true,
+          submenu: true,
+          trailingCount: count > 0 ? count : undefined,
+          onSelect: () => {
+            setCollectionsSubmenuOpen(true);
           }
         });
       }
@@ -537,6 +638,7 @@ export function HomeView({
     onOpenTrustDetail,
     onUninstallGame,
     onToggleFavoriteGame,
+    onUpdateGameCollections,
     onResumeDownload,
     onPauseDownload,
     onDownloadGame
@@ -545,6 +647,9 @@ export function HomeView({
   useEffect(() => {
     if (menuOpen) {
       setMenuFocusIdx(0);
+    } else {
+      setCollectionsSubmenuOpen(false);
+      setNewCollectionName("");
     }
   }, [menuOpen]);
 
@@ -590,7 +695,9 @@ export function HomeView({
       const target = menuItems[menuFocusIdx];
       if (target) {
         playConfirmChime();
-        setMenuOpen(false);
+        if (!target.keepMenuOpen) {
+          setMenuOpen(false);
+        }
         target.onSelect();
       }
     }
@@ -603,11 +710,27 @@ export function HomeView({
     onRegisterLocalOverlay({
       dismiss: () => {
         playBackTick();
-        setMenuOpen(false);
+        if (collectionsSubmenuOpen) {
+          setCollectionsSubmenuOpen(false);
+        } else {
+          setMenuOpen(false);
+        }
       },
-      onUp: () => menuActionsRef.current.onUp(),
-      onDown: () => menuActionsRef.current.onDown(),
-      onConfirm: () => menuActionsRef.current.onConfirm()
+      onUp: () => {
+        if (!collectionsSubmenuOpen) {
+          menuActionsRef.current.onUp();
+        }
+      },
+      onDown: () => {
+        if (!collectionsSubmenuOpen) {
+          menuActionsRef.current.onDown();
+        }
+      },
+      onConfirm: () => {
+        if (!collectionsSubmenuOpen) {
+          menuActionsRef.current.onConfirm();
+        }
+      }
     });
     const handleOutsideClick = (event: MouseEvent) => {
       if (
@@ -619,12 +742,39 @@ export function HomeView({
       }
     };
     const handleMenuKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const inInput =
+        target !== null &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         playBackTick();
-        setMenuOpen(false);
-      } else if (event.key === "ArrowUp") {
+        if (collectionsSubmenuOpen) {
+          setCollectionsSubmenuOpen(false);
+        } else {
+          setMenuOpen(false);
+        }
+        return;
+      }
+
+      if (collectionsSubmenuOpen) {
+        if (inInput) {
+          return;
+        }
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          event.stopPropagation();
+          playBackTick();
+          setCollectionsSubmenuOpen(false);
+        }
+        return;
+      }
+
+      if (event.key === "ArrowUp") {
         event.preventDefault();
         event.stopPropagation();
         menuActionsRef.current.onUp();
@@ -648,7 +798,7 @@ export function HomeView({
       window.removeEventListener("keydown", handleMenuKey, true);
       onRegisterLocalOverlay(null);
     };
-  }, [menuOpen, isHubOpen, onRegisterLocalOverlay]);
+  }, [menuOpen, isHubOpen, collectionsSubmenuOpen, onRegisterLocalOverlay]);
 
   const activateTile = useCallback(
     (tile: HomeTile) => {
@@ -1383,30 +1533,143 @@ export function HomeView({
 
                       {menuOpen && (
                         <div className="ps-context-menu" role="menu">
-                          {menuItems.map((item, idx) => {
-                            const Icon = item.icon;
-                            return (
-                              <div key={item.id}>
-                                {item.dividerBefore && <div className="ps-context-divider" />}
+                          {collectionsSubmenuOpen && activeGame.installedRecord ? (
+                            <div className="ps-context-collections">
+                              <button
+                                type="button"
+                                className="ps-context-item ps-context-back-item"
+                                onClick={() => {
+                                  playBackTick();
+                                  setCollectionsSubmenuOpen(false);
+                                }}
+                              >
+                                <ChevronLeft size={15} strokeWidth={1.8} />
+                                <span>{t("collections.title")}</span>
+                              </button>
+                              <div className="ps-context-divider" />
+                              {allCollections.length === 0 ? (
+                                <div className="ps-context-collections-empty">
+                                  {t("collections.emptyExisting")}
+                                </div>
+                              ) : (
+                                <div className="ps-context-collections-list">
+                                  {allCollections.map((name) => {
+                                    const member = (
+                                      activeGame.installedRecord?.collections ?? []
+                                    ).some(
+                                      (c) =>
+                                        c.trim().toLowerCase() === name.toLowerCase()
+                                    );
+                                    return (
+                                      <button
+                                        key={name}
+                                        type="button"
+                                        role="menuitemcheckbox"
+                                        aria-checked={member}
+                                        disabled={savingCollections}
+                                        className={`ps-context-item ps-context-collection-row ${member ? "active" : ""}`}
+                                        onClick={() => {
+                                          if (activeGame.installedRecord) {
+                                            handleToggleCollectionMembership(
+                                              activeGame.installedRecord,
+                                              name
+                                            ).catch(() => {});
+                                          }
+                                        }}
+                                      >
+                                        <span
+                                          className={`ps-repack-check ${member ? "checked" : ""}`}
+                                          aria-hidden="true"
+                                        >
+                                          {member && (
+                                            <Check size={11} strokeWidth={2.4} />
+                                          )}
+                                        </span>
+                                        <span className="ps-context-collection-name">
+                                          {name}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              <div className="ps-context-divider" />
+                              <form
+                                className="ps-context-collection-form"
+                                onSubmit={(event) => {
+                                  event.preventDefault();
+                                  if (activeGame.installedRecord) {
+                                    handleAddNewCollection(
+                                      activeGame.installedRecord
+                                    ).catch(() => {});
+                                  }
+                                }}
+                              >
+                                <input
+                                  className="ps-context-collection-input"
+                                  value={newCollectionName}
+                                  onChange={(event) =>
+                                    setNewCollectionName(event.target.value)
+                                  }
+                                  placeholder={t("collections.newPlaceholder")}
+                                  aria-label={t("collections.newPlaceholder")}
+                                  disabled={savingCollections}
+                                  autoFocus
+                                />
                                 <button
-                                  ref={(el) => {
-                                    menuItemRefs.current[idx] = el;
-                                  }}
-                                  type="button"
-                                  role="menuitem"
-                                  className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
-                                  onMouseEnter={() => setMenuFocusIdx(idx)}
-                                  onClick={() => {
-                                    setMenuOpen(false);
-                                    item.onSelect();
-                                  }}
+                                  type="submit"
+                                  className="ps-context-collection-add"
+                                  disabled={
+                                    savingCollections || !newCollectionName.trim()
+                                  }
+                                  aria-label={t("common.add")}
                                 >
-                                  <Icon size={16} strokeWidth={1.7} />
-                                  <span>{item.label}</span>
+                                  <Plus size={14} strokeWidth={2} />
                                 </button>
-                              </div>
-                            );
-                          })}
+                              </form>
+                            </div>
+                          ) : (
+                            menuItems.map((item, idx) => {
+                              const Icon = item.icon;
+                              return (
+                                <div key={item.id}>
+                                  {item.dividerBefore && (
+                                    <div className="ps-context-divider" />
+                                  )}
+                                  <button
+                                    ref={(el) => {
+                                      menuItemRefs.current[idx] = el;
+                                    }}
+                                    type="button"
+                                    role="menuitem"
+                                    className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
+                                    onMouseEnter={() => setMenuFocusIdx(idx)}
+                                    onClick={() => {
+                                      if (!item.keepMenuOpen) {
+                                        setMenuOpen(false);
+                                      }
+                                      item.onSelect();
+                                    }}
+                                  >
+                                    <Icon size={16} strokeWidth={1.7} />
+                                    <span style={{ flex: 1 }}>{item.label}</span>
+                                    {item.trailingCount !== undefined && (
+                                      <span className="ps-context-count-pill">
+                                        {item.trailingCount}
+                                      </span>
+                                    )}
+                                    {item.submenu && (
+                                      <ChevronRight
+                                        size={14}
+                                        strokeWidth={1.8}
+                                        style={{ opacity: 0.6 }}
+                                      />
+                                    )}
+                                  </button>
+                                </div>
+                              );
+                            })
+                          )}
                         </div>
                       )}
                     </div>

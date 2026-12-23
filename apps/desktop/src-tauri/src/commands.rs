@@ -24,7 +24,7 @@ use opendepot_spec::{
 };
 use opendepot_store::{
     DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
-    StoreSearchFilter, SwarmPeerRecord, normalize_game_title,
+    StoreSearchFilter, SwarmPeerRecord, clean_release_title, normalize_game_title,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes};
 use serde::{Deserialize, Serialize};
@@ -50,15 +50,16 @@ use crate::models::{
     AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
     CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DownloadOptionView, DownloadView,
     GameDetailView, GameSwarmStatusView, GamingActivitySummaryView, HydratedMetadataView,
-    InstalledGameView, LaunchResult, MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView,
-    SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView,
-    VerifyResult,
+    InstalledGameView, LaunchResult, LocalTorrentInspectView, MagnetHealthView, PlaySessionView,
+    PlaytimeAnalyticsView, SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult,
+    TopPlayedGameSummaryView, VerifyResult,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
     AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, current_os_name,
-    emit_if_window_exists, external_source_to_view, is_iroh_transport_label, map_connection_type,
-    normalize_dht_public_key, source_to_view, trust_status_to_string, validate_safe_id_segment,
+    emit_if_window_exists, expand_tilde_path, external_source_to_view, is_external_like_source_id,
+    is_iroh_transport_label, map_connection_type, normalize_dht_public_key, source_to_view,
+    trust_status_to_string, validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 use crate::trophies_sync::{
@@ -71,6 +72,8 @@ const SOUVENIR_COOLDOWN_SECS: i64 = 10;
 const MAX_PROBE_MAGNET_URIS: usize = 8;
 const MAX_PROBE_MAGNET_CONCURRENCY: usize = 4;
 const MAX_BULK_SOURCE_IMPORT_URLS: usize = 25;
+pub const MAX_TORRENT_FILE_BYTES: usize = 10 * 1024 * 1024;
+const LOCAL_TORRENT_SOURCE_ID: &str = "local-torrent";
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -1061,7 +1064,7 @@ pub async fn launch_game(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("game is not installed: {game_id}"))?;
 
-    let is_external = source_id.starts_with("ext-");
+    let is_external = is_external_like_source_id(&source_id);
     let install_path = Path::new(&installed.install_path).to_path_buf();
 
     let props = state
@@ -4190,6 +4193,226 @@ pub async fn install_external_game(
     Err("unsupported download URI scheme: expected magnet:? or https:// or http://".to_string())
 }
 
+fn read_validated_local_torrent_bytes(raw_path: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("torrent file path cannot be empty".to_string());
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let meta = std::fs::symlink_metadata(&expanded)
+        .map_err(|e| format!("unable to access torrent file {}: {e}", expanded.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err("symlinks are not allowed for local torrent files".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err("selected torrent path is not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("selected torrent file is empty".to_string());
+    }
+    if meta.len() > MAX_TORRENT_FILE_BYTES as u64 {
+        return Err(format!(
+            "torrent file exceeds maximum allowed size of {} bytes",
+            MAX_TORRENT_FILE_BYTES
+        ));
+    }
+    let bytes = std::fs::read(&expanded)
+        .map_err(|e| format!("failed to read torrent file {}: {e}", expanded.display()))?;
+    if bytes.is_empty() {
+        return Err("selected torrent file is empty".to_string());
+    }
+    if bytes.len() > MAX_TORRENT_FILE_BYTES {
+        return Err(format!(
+            "torrent file exceeds maximum allowed size of {} bytes",
+            MAX_TORRENT_FILE_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub async fn inspect_local_torrent_file(
+    state: State<'_, AppState>,
+    path: String,
+    keep_languages: Option<Vec<String>>,
+) -> Result<LocalTorrentInspectView, String> {
+    let torrent_bytes =
+        tokio::task::spawn_blocking(move || read_validated_local_torrent_bytes(&path))
+            .await
+            .map_err(|e| format!("torrent file read task failed: {e}"))??;
+
+    let engine = state.ensure_engine().await?;
+    let languages = resolve_repack_languages(&state, keep_languages).await;
+    let lang_refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+    let inspection = engine
+        .inspect_torrent_bytes(torrent_bytes, &lang_refs)
+        .await
+        .map_err(|e| format!("failed to inspect local torrent file: {e}"))?;
+
+    Ok(LocalTorrentInspectView {
+        name: inspection.name,
+        infohash: inspection.infohash,
+        total_size_bytes: inspection.total_size_bytes,
+        files: inspection.files,
+    })
+}
+
+#[tauri::command]
+pub async fn install_local_torrent_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    title: Option<String>,
+    target_folder_id: Option<String>,
+    only_files: Option<Vec<usize>>,
+) -> Result<DownloadView, String> {
+    let torrent_bytes =
+        tokio::task::spawn_blocking(move || read_validated_local_torrent_bytes(&path))
+            .await
+            .map_err(|e| format!("torrent file read task failed: {e}"))??;
+
+    let engine = state.ensure_engine().await?;
+    let languages = resolve_repack_languages(&state, None).await;
+    let lang_refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+    let inspection = engine
+        .inspect_torrent_bytes(torrent_bytes.clone(), &lang_refs)
+        .await
+        .map_err(|e| format!("failed to inspect local torrent file: {e}"))?;
+
+    let selected_files = if let Some(indices) = only_files.filter(|v| !v.is_empty()) {
+        Some(indices)
+    } else {
+        let smart_filter = state.settings.read().await.smart_repack_filter;
+        if smart_filter && inspection.files.iter().any(|f| f.is_optional_repack) {
+            let chosen = select_smart_repack_indices(&inspection.files, &lang_refs);
+            if chosen.is_empty() {
+                None
+            } else {
+                Some(chosen)
+            }
+        } else {
+            None
+        }
+    };
+
+    let display_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let cleaned = clean_release_title(&inspection.name);
+            if cleaned.is_empty() {
+                inspection.name.clone()
+            } else {
+                cleaned
+            }
+        });
+
+    let normalized_title = normalize_game_title(&display_title);
+    let game_id = sanitize_external_game_id(&normalized_title, &inspection.infohash)?;
+
+    let existing_download = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .find(|d| {
+                d.record.source_id == LOCAL_TORRENT_SOURCE_ID
+                    && d.record.game_id == game_id
+                    && d.record.state != "error"
+                    && d.record.state != "completed"
+            })
+            .map(|d| d.to_view())
+    };
+    if let Some(existing) = existing_download {
+        return Ok(existing);
+    }
+
+    let default_install_dir = {
+        let cfg = state.settings.read().await;
+        cfg.install_dir.clone()
+    };
+    let install_root = resolve_target_install_root(
+        &state,
+        &default_install_dir,
+        target_folder_id.as_deref(),
+    );
+    let install_dir = install_root.join(&game_id);
+    tokio::fs::create_dir_all(&install_dir)
+        .await
+        .map_err(|e| format!("failed to create install directory: {e}"))?;
+
+    let selected_size_bytes: u64 = match selected_files.as_ref() {
+        Some(indices) => {
+            let wanted: HashSet<usize> = indices.iter().copied().collect();
+            inspection
+                .files
+                .iter()
+                .filter(|f| wanted.contains(&f.index))
+                .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
+        }
+        None => inspection.total_size_bytes,
+    };
+
+    let progress = engine
+        .add_torrent_bytes_with_files(torrent_bytes, install_dir.clone(), selected_files)
+        .await
+        .map_err(|e| format!("failed to start local torrent download: {e}"))?;
+
+    let total_bytes = if progress.total_bytes > 0 {
+        progress.total_bytes
+    } else if selected_size_bytes > 0 {
+        selected_size_bytes
+    } else {
+        inspection.total_size_bytes
+    };
+
+    let download_id = format!("dl-torrent-{}-{}", game_id, Utc::now().timestamp_millis());
+    let platform = current_os_name().to_string();
+
+    let record = DownloadRecord {
+        download_id: download_id.clone(),
+        source_id: LOCAL_TORRENT_SOURCE_ID.to_string(),
+        game_id,
+        title: display_title,
+        version: "torrent".to_string(),
+        platform,
+        infohash: progress.infohash,
+        state: "downloading".to_string(),
+        progress_percent: progress.progress_percent,
+        downloaded_bytes: progress.downloaded_bytes,
+        total_bytes,
+        install_path: install_dir.to_string_lossy().to_string(),
+        error_message: None,
+        updated_at: Utc::now(),
+    };
+
+    state
+        .store
+        .upsert_download(&record)
+        .map_err(|e| e.to_string())?;
+
+    let tracked = TrackedDownload {
+        record,
+        download_speed_bps: progress.download_speed_bps,
+        upload_speed_bps: progress.upload_speed_bps,
+        peers: progress.peers,
+        connection_type: Some("internet_direct".to_string()),
+        target_folder_id,
+        external_download_key: None,
+        finalizing: false,
+    };
+    let view = tracked.to_view();
+    {
+        let mut guard = state.downloads.write().await;
+        guard.insert(download_id, tracked);
+    }
+
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views);
+    Ok(view)
+}
+
 #[tauri::command]
 pub async fn rescan_installed_game_executable(
     app: AppHandle,
@@ -4417,5 +4640,40 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn validates_local_torrent_file_size_and_type() {
+        let base = std::env::temp_dir().join(format!(
+            "peerdeck-torrent-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let missing = base.join("does-not-exist.torrent");
+        assert!(read_validated_local_torrent_bytes(missing.to_str().unwrap()).is_err());
+
+        let valid = base.join("valid.torrent");
+        std::fs::write(&valid, b"d8:announce0:e").unwrap();
+        let bytes = read_validated_local_torrent_bytes(valid.to_str().unwrap()).unwrap();
+        assert_eq!(bytes, b"d8:announce0:e");
+
+        let oversized = base.join("oversized.torrent");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len((MAX_TORRENT_FILE_BYTES as u64) + 1).unwrap();
+        drop(file);
+        let err = read_validated_local_torrent_bytes(oversized.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("exceeds maximum"));
+
+        #[cfg(unix)]
+        {
+            let link = base.join("link.torrent");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            let err = read_validated_local_torrent_bytes(link.to_str().unwrap()).unwrap_err();
+            assert!(err.contains("symlinks"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

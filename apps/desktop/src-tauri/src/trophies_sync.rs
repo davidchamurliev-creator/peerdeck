@@ -1253,7 +1253,7 @@ fn resolve_game_cover_for_showcase(
         .map(|s| s.document.payload.transports.https_mirrors.clone())
         .unwrap_or_default();
 
-    let manifest_cover = if rec.source_id.starts_with("ext-") {
+    let manifest_cover = if crate::state::is_external_like_source_id(&rec.source_id) {
         let cached = store
             .get_cached_metadata(&normalize_game_title(&rec.title))
             .ok()

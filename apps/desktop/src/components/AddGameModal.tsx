@@ -437,7 +437,8 @@ export function AddGameModal({
           genres: [candidate.launcher_hint || "Local"],
           summary: "",
           auto_fetch_artwork: true,
-          steam_app_id: candidate.steam_app_id ?? undefined
+          steam_app_id: candidate.steam_app_id ?? undefined,
+          playtime_seconds: candidate.playtime_seconds ?? undefined
         });
         created.push(entry);
       }
@@ -1085,6 +1086,19 @@ export function AddGameModal({
                                   {t("addGame.steamAppId")} {item.steam_app_id}
                                 </span>
                               )}
+                              {typeof item.playtime_seconds === "number" &&
+                                item.playtime_seconds > 0 && (
+                                  <span className="ps-source-kind-tag">
+                                    {item.playtime_seconds >= 3600
+                                      ? `${(item.playtime_seconds / 3600)
+                                          .toFixed(1)
+                                          .replace(/\.0$/, "")} ${t("addGame.steamPlaytimeHrs")}`
+                                      : `${Math.max(
+                                          1,
+                                          Math.round(item.playtime_seconds / 60)
+                                        )} ${t("addGame.steamPlaytimeMin")}`}
+                                  </span>
+                                )}
                             </div>
                             <div
                               className="ps-mono"

@@ -132,6 +132,13 @@ export interface TorrentFileEntry {
   recommended_selected: boolean;
 }
 
+export interface LocalTorrentInspectView {
+  name: string;
+  infohash: string;
+  total_size_bytes: number;
+  files: TorrentFileEntry[];
+}
+
 export interface CompatRunnerInfo {
   id: string;
   name: string;
@@ -306,6 +313,7 @@ export interface AddLocalGameRequest {
   cover_url?: string | null;
   hero_url?: string | null;
   steam_app_id?: number | null;
+  playtime_seconds?: number | null;
 }
 
 export type AddLocalGameInput = AddLocalGameRequest;
@@ -341,6 +349,7 @@ export interface DiscoveredPcGameView {
   size_bytes: number;
   launcher_hint: string;
   steam_app_id?: number | null;
+  playtime_seconds?: number | null;
 }
 
 export interface ShareInfo {

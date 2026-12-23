@@ -59,6 +59,11 @@ const GamePropertiesModal = lazy(() =>
 const HostView = lazy(() =>
   import("./components/HostView").then((m) => ({ default: m.HostView }))
 );
+const LocalTorrentModal = lazy(() =>
+  import("./components/LocalTorrentModal").then((m) => ({
+    default: m.LocalTorrentModal
+  }))
+);
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
@@ -96,6 +101,7 @@ import type {
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
 import type { AddGameModalTab } from "./components/AddGameModal";
+import type { TrophyShowcaseTab } from "./components/TrophiesShowcaseModal";
 import { getCoverGradient } from "./utils/format";
 import { getUiLanguage, resolveUiLanguage, setUiLanguage, translate } from "./utils/i18n";
 import {
@@ -237,6 +243,9 @@ export function App() {
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [friendsOpen, setFriendsOpen] = useState(false);
   const [trophiesOpen, setTrophiesOpen] = useState(false);
+  const [trophiesInitialTab, setTrophiesInitialTab] =
+    useState<TrophyShowcaseTab>("games");
+  const [localTorrentPath, setLocalTorrentPath] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] =
@@ -712,6 +721,75 @@ export function App() {
     [refreshAll, pushToast]
   );
 
+  const handleUpdateGameCollections = useCallback(
+    async (game: InstalledGameView, nextCollections: string[]) => {
+      try {
+        const cleaned: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of nextCollections) {
+          const trimmed = raw.trim();
+          const key = trimmed.toLowerCase();
+          if (trimmed && !seen.has(key)) {
+            seen.add(key);
+            cleaned.push(trimmed);
+          }
+        }
+        const existing = await api.getGameProperties(game.source_id, game.game_id);
+        await api.updateGameProperties({
+          ...existing,
+          collections: cleaned
+        });
+        await refreshAll();
+        const lang = getUiLanguage();
+        pushToast(
+          "success",
+          `${game.title}: ${translate(lang, "collections.updatedToast")}`
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Failed to update collections."
+        );
+      }
+    },
+    [refreshAll, pushToast]
+  );
+
+  const openTrophiesShowcase = useCallback((tab: TrophyShowcaseTab = "games") => {
+    playConfirmChime();
+    setTrophiesInitialTab(tab);
+    setTrophiesOpen(true);
+  }, []);
+
+  const handlePickLocalTorrent = useCallback(async () => {
+    try {
+      const picked = await api.pickTorrentFile();
+      if (!picked) {
+        return;
+      }
+      playConfirmChime();
+      setLocalTorrentPath(picked);
+    } catch (error) {
+      pushToast(
+        "error",
+        error instanceof Error ? error.message : "Unable to select .torrent file."
+      );
+    }
+  }, [pushToast]);
+
+  const handleLocalTorrentInstalled = useCallback(
+    async (download: DownloadView) => {
+      setDownloads(await api.listDownloads());
+      setDownloadsOpen(true);
+      const lang = getUiLanguage();
+      pushToast(
+        "success",
+        `${translate(lang, "torrent.startedToast")}: ${download.title}`
+      );
+    },
+    [pushToast]
+  );
+
   const handlePauseDownload = useCallback(
     async (downloadId: string) => {
       try {
@@ -1103,6 +1181,7 @@ export function App() {
   );
 
   const anyOverlayOpen =
+    localTorrentPath !== null ||
     installTarget !== null ||
     propertiesTarget !== null ||
     detailGame !== null ||
@@ -1117,7 +1196,10 @@ export function App() {
     allGamesOpen;
 
   const closeTopOverlay = useCallback(() => {
-    if (installTarget) {
+    if (localTorrentPath) {
+      playBackTick();
+      setLocalTorrentPath(null);
+    } else if (installTarget) {
       playBackTick();
       setInstallTarget(null);
     } else if (propertiesTarget) {
@@ -1159,6 +1241,7 @@ export function App() {
       handleSetHubExpanded(false);
     }
   }, [
+    localTorrentPath,
     installTarget,
     propertiesTarget,
     detailGame,
@@ -1233,8 +1316,7 @@ export function App() {
         playConfirmChime();
         setFriendsOpen(true);
       } else if (idx === 5) {
-        playConfirmChime();
-        setTrophiesOpen(true);
+        openTrophiesShowcase("games");
       } else if (idx === 6) {
         playConfirmChime();
         setSettingsInitialSection("storage");
@@ -1243,7 +1325,7 @@ export function App() {
         toggleControlCenter();
       }
     },
-    [toggleControlCenter]
+    [toggleControlCenter, openTrophiesShowcase]
   );
 
   useEffect(() => {
@@ -1819,10 +1901,7 @@ export function App() {
           setFriendsOpen(true);
         }}
         trophiesOpen={trophiesOpen}
-        onOpenTrophies={() => {
-          playConfirmChime();
-          setTrophiesOpen(true);
-        }}
+        onOpenTrophies={() => openTrophiesShowcase("games")}
         settingsOpen={settingsOpen}
         onOpenSettings={() => {
           playConfirmChime();
@@ -1881,10 +1960,7 @@ export function App() {
             onOpenAllGames={() => setAllGamesOpen(true)}
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
-            onOpenTrophiesShowcase={() => {
-              playConfirmChime();
-              setTrophiesOpen(true);
-            }}
+            onOpenTrophiesShowcase={(tab) => openTrophiesShowcase(tab ?? "games")}
             onLaunchGame={handleLaunch}
             onDownloadGame={handleDownloadUnified}
             onPauseDownload={handlePauseDownload}
@@ -1898,6 +1974,7 @@ export function App() {
             onOpenTrustDetail={openGameDetail}
             onUninstallGame={handleUninstallGame}
             onToggleFavoriteGame={handleToggleFavorite}
+            onUpdateGameCollections={handleUpdateGameCollections}
             onTogglePinNotes={handleTogglePinNotes}
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
@@ -1948,6 +2025,7 @@ export function App() {
             open={storeOpen}
             navActive={
               storeOpen &&
+              !localTorrentPath &&
               !storeSheetGame &&
               !detailGame &&
               !detailLoading &&
@@ -1975,6 +2053,7 @@ export function App() {
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}
             onSourcesImported={refreshAll}
+            onInstallLocalTorrent={handlePickLocalTorrent}
             onRemoveSource={handleRemoveSource}
             onSelectGame={(group) => setStoreSheetGame(group)}
             onNotify={pushToast}
@@ -1986,6 +2065,7 @@ export function App() {
             group={storeSheetGame}
             navActive={
               storeSheetGame !== null &&
+              !localTorrentPath &&
               !detailGame &&
               !detailLoading &&
               !installTarget &&
@@ -2038,6 +2118,7 @@ export function App() {
             open={allGamesOpen}
             navActive={
               allGamesOpen &&
+              !localTorrentPath &&
               !storeOpen &&
               !storeSheetGame &&
               !detailGame &&
@@ -2054,6 +2135,7 @@ export function App() {
             downloads={downloads}
             lang={uiLang}
             onRegisterModalNav={registerModalNav}
+            onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setAllGamesOpen(false)}
             onSelectGame={(game) => {
               setSection("games");
@@ -2064,6 +2146,7 @@ export function App() {
               setAllGamesOpen(false);
             }}
             onToggleFavorite={handleToggleFavorite}
+            onUpdateGameCollections={handleUpdateGameCollections}
           />
         )}
 
@@ -2078,6 +2161,7 @@ export function App() {
             soundOnQueueComplete={soundOnQueueComplete}
             onToggleSoundOnQueueComplete={handleToggleSoundOnQueueComplete}
             onOpenDownloadFolder={handleOpenDownloadFolder}
+            onInstallLocalTorrent={handlePickLocalTorrent}
             onClose={() => setDownloadsOpen(false)}
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
@@ -2215,6 +2299,7 @@ export function App() {
             open={trophiesOpen}
             navActive={
               trophiesOpen &&
+              !localTorrentPath &&
               !installTarget &&
               !propertiesTarget &&
               !detailGame &&
@@ -2222,12 +2307,25 @@ export function App() {
               !addGameOpen &&
               !settingsOpen
             }
+            initialTab={trophiesInitialTab}
             playerName={social?.display_name ?? "Player"}
             lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onClose={() => setTrophiesOpen(false)}
             onOpenGameTrophies={handleOpenGameTrophies}
             onNotify={pushToast}
+          />
+        )}
+
+        {localTorrentPath && (
+          <LocalTorrentModal
+            filePath={localTorrentPath}
+            smartRepackFilter={settings.smart_repack_filter ?? true}
+            preferredRepackLanguages={settings.preferred_repack_languages}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setLocalTorrentPath(null)}
+            onInstalled={handleLocalTorrentInstalled}
           />
         )}
 
@@ -2389,7 +2487,7 @@ export function App() {
             onLaunchGame={handleLaunch}
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
-            onOpenTrophiesShowcase={() => setTrophiesOpen(true)}
+            onOpenTrophiesShowcase={() => openTrophiesShowcase("games")}
             onToggleFullscreen={toggleFullscreen}
             onOpenSettings={() => {
               setSettingsInitialSection("storage");

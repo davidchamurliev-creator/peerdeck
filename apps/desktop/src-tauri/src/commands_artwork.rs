@@ -397,6 +397,16 @@ pub async fn add_local_game(
     let source_doc = bundle.source.clone();
     let sync_result = state.verify_and_ingest_bundle(bundle, None)?;
 
+    let existing_installed = state
+        .store
+        .get_installed_game(&sync_result.source_id, &shared_game.game_id)
+        .ok()
+        .flatten();
+    let seeded_playtime = normalized_request.playtime_seconds.unwrap_or(0);
+    let playtime_seconds = existing_installed
+        .as_ref()
+        .map(|rec| rec.playtime_seconds.max(seeded_playtime))
+        .unwrap_or(seeded_playtime);
     let installed_record = InstalledGameRecord {
         source_id: sync_result.source_id.clone(),
         game_id: shared_game.game_id.clone(),
@@ -405,8 +415,8 @@ pub async fn add_local_game(
         title: shared_game.title.clone(),
         install_path: shared_game.folder_path.clone(),
         size_bytes: shared_game.total_size_bytes,
-        playtime_seconds: 0,
-        last_played_at: None,
+        playtime_seconds,
+        last_played_at: existing_installed.and_then(|rec| rec.last_played_at),
         installed_at: Utc::now(),
     };
     state

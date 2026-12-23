@@ -32,6 +32,7 @@ import type {
   InstalledModView,
   LaunchResult,
   LibraryFolderView,
+  LocalTorrentInspectView,
   MagnetHealthView,
   PeerdeckCircleView,
   PlaySessionView,
@@ -276,7 +277,7 @@ function createInitialDemoStore(): DemoStore {
       curators_total: 0,
       last_synced_at: "2026-12-17T07:00:00Z",
       transport_used: "HTTPS JSON",
-      entry_count: 5,
+      entry_count: 6,
       source_kind: "external_json"
     }
   ];
@@ -1550,6 +1551,24 @@ function createInitialDemoStore(): DemoStore {
       steam_app_id: null
     },
     {
+      option_id: "ext-hollow-signal-direct",
+      normalized_title: normalizeDemoTitle("Hollow Signal"),
+      title: "Hollow Signal",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:hollow-signal-direct",
+      raw_title: "Hollow Signal v2.1.0 Direct Portable Mirror",
+      protocol: "http",
+      uri: "https://cdn.hydralinks.example/releases/hollow-signal-2.1.0-portable.zip",
+      file_size_text: "3.18 GB",
+      file_size_bytes: 3_414_000_000,
+      upload_date: "2026-12-12T15:20:00Z",
+      genres: ["Adventure", "Puzzle", "Sci-Fi"],
+      summary:
+        "Atmospheric deep-sea sonar mystery where you decode drifting beacons and repair abandoned research rigs.",
+      steam_app_id: null
+    },
+    {
       option_id: "ext-solstice-vanguard-1",
       normalized_title: normalizeDemoTitle("Solstice Vanguard"),
       title: "Solstice Vanguard",
@@ -2526,7 +2545,7 @@ export async function addLocalGame(
       version: created.version,
       install_path: request.folder_path,
       size_bytes: created.total_size_bytes,
-      playtime_seconds: 0,
+      playtime_seconds: request.playtime_seconds ?? 0,
       last_played_at: null,
       trust_status: "verified",
       revocation_reason: null,
@@ -4918,7 +4937,8 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
       executable: "HollywoodAnimal.exe",
       size_bytes: 8_420_000_000,
       launcher_hint: "Games Folder",
-      steam_app_id: null
+      steam_app_id: null,
+      playtime_seconds: null
     },
     {
       title: "Balatro",
@@ -4926,7 +4946,8 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
       executable: "Balatro.exe",
       size_bytes: 165_000_000,
       launcher_hint: "Steam",
-      steam_app_id: 2379780
+      steam_app_id: 2379780,
+      playtime_seconds: 51_420
     },
     {
       title: "Cyberpunk 2077",
@@ -4934,7 +4955,8 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
       executable: "bin/x64/Cyberpunk2077.exe",
       size_bytes: 74_200_000_000,
       launcher_hint: "GOG",
-      steam_app_id: null
+      steam_app_id: null,
+      playtime_seconds: null
     }
   ];
 }
@@ -5196,4 +5218,111 @@ export async function clearPeerdeckTempCache(): Promise<CacheCleanupResultView> 
     freed_bytes: freedBytes,
     removed_files: removedFiles
   };
+}
+
+function inferTorrentTitleFromPath(path: string): string {
+  const leaf =
+    path.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? "Local Torrent";
+  const withoutExt = leaf.replace(/\.torrent$/i, "");
+  const cleaned = withoutExt.replace(/[._]+/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned || "Local Torrent";
+}
+
+export async function pickTorrentFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("pick_torrent_file");
+  }
+  return "C:\\Users\\David\\Downloads\\Hollow.Signal.v2.1.0.Multi-Repack.torrent";
+}
+
+export async function inspectLocalTorrentFile(
+  path: string,
+  keepLanguages?: string[]
+): Promise<LocalTorrentInspectView> {
+  if (isTauriRuntime()) {
+    return invoke<LocalTorrentInspectView>("inspect_local_torrent_file", {
+      path,
+      keepLanguages: keepLanguages ?? null
+    });
+  }
+  const store = getDemoStore();
+  const name = inferTorrentTitleFromPath(path);
+  const slug =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "local-torrent";
+  const langs =
+    keepLanguages ??
+    store.settings.preferred_repack_languages ??
+    ["english", "russian"];
+  const files = buildDemoTorrentFiles(`local:${slug}`, 16_800_000_000, langs);
+  const totalSizeBytes = files.reduce((sum, entry) => sum + entry.size_bytes, 0);
+  const infohash = `${hashSeed(path).toString(16).padStart(8, "0")}${hashSeed(`${path}:btih`).toString(16).padStart(8, "0")}${hashSeed(slug).toString(16).padStart(8, "0")}${hashSeed(`${slug}:v1`).toString(16).padStart(8, "0")}${hashSeed("peerdeck").toString(16).padStart(8, "0")}`;
+  return {
+    name,
+    infohash,
+    total_size_bytes: totalSizeBytes,
+    files
+  };
+}
+
+export async function installLocalTorrentFile(
+  path: string,
+  title?: string,
+  targetFolderId?: string | null,
+  onlyFiles?: number[]
+): Promise<DownloadView> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView>("install_local_torrent_file", {
+      path,
+      title: title ?? null,
+      targetFolderId: targetFolderId ?? null,
+      onlyFiles: onlyFiles ?? null
+    });
+  }
+  const store = getDemoStore();
+  const inspected = await inspectLocalTorrentFile(
+    path,
+    store.settings.preferred_repack_languages
+  );
+  const resolvedTitle = title?.trim() || inspected.name;
+  const slug =
+    resolvedTitle
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || `torrent-${Date.now().toString(36)}`;
+  const chosenFolder =
+    store.libraryFolders.find((f) => f.folder_id === targetFolderId) ??
+    store.libraryFolders.find((f) => f.is_default) ??
+    store.libraryFolders[0];
+  let totalBytes = inspected.total_size_bytes;
+  if (onlyFiles && onlyFiles.length > 0) {
+    const selectedSet = new Set(onlyFiles);
+    const selectedSum = inspected.files
+      .filter((entry) => selectedSet.has(entry.index))
+      .reduce((acc, entry) => acc + entry.size_bytes, 0);
+    if (selectedSum > 0) {
+      totalBytes = selectedSum;
+    }
+  }
+  const download: DownloadView = {
+    download_id: `dl-torrent-${Date.now().toString(36)}`,
+    source_id: "local-torrent",
+    game_id: slug,
+    title: resolvedTitle,
+    version: "torrent",
+    state: "downloading",
+    progress_percent: 6,
+    downloaded_bytes: Math.floor(totalBytes * 0.06),
+    total_bytes: totalBytes,
+    download_speed_bps: 26_400_000,
+    upload_speed_bps: 1_200_000,
+    peers: 19,
+    error_message: null,
+    connection_type: "internet_direct",
+    target_folder_id: chosenFolder?.folder_id ?? null
+  };
+  store.downloads = [download, ...store.downloads];
+  return download;
 }

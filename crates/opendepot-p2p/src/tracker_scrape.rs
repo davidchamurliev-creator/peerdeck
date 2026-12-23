@@ -13,6 +13,14 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
 const MAX_TRACKERS: usize = 6;
+const MIN_TRACKERS_BEFORE_FALLBACK: usize = 2;
+
+pub const FALLBACK_OPEN_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://explodie.org:6969/announce",
+];
 const TOTAL_SCRAPE_TIMEOUT: Duration = Duration::from_millis(2500);
 const HTTP_SCRAPE_TIMEOUT: Duration = Duration::from_millis(2200);
 const UDP_STEP_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -249,6 +257,62 @@ pub fn parse_magnet_infohash_and_trackers(magnet_uri: &str) -> Option<([u8; 20],
     }
 
     infohash.map(|(bytes, canonical_hex)| (bytes, canonical_hex, trackers))
+}
+
+fn percent_encode_tracker_url(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let hi = (byte >> 4) & 0x0f;
+            let lo = byte & 0x0f;
+            out.push(
+                char::from_digit(hi as u32, 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit(lo as u32, 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+        }
+    }
+    out
+}
+
+pub(crate) fn merge_fallback_trackers(mut trackers: Vec<String>) -> Vec<String> {
+    if trackers.len() < MIN_TRACKERS_BEFORE_FALLBACK {
+        for &fallback in FALLBACK_OPEN_TRACKERS {
+            if trackers.len() >= MAX_TRACKERS {
+                break;
+            }
+            if !trackers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(fallback))
+            {
+                trackers.push(fallback.to_string());
+            }
+        }
+    }
+    trackers
+}
+
+pub fn enrich_magnet_with_fallback_trackers(magnet_uri: &str) -> String {
+    let Some((_, _, trackers)) = parse_magnet_infohash_and_trackers(magnet_uri) else {
+        return magnet_uri.to_string();
+    };
+    if !trackers.is_empty() {
+        return magnet_uri.to_string();
+    }
+    let mut enriched = magnet_uri.trim().to_string();
+    for &tracker in FALLBACK_OPEN_TRACKERS {
+        enriched.push_str("&tr=");
+        enriched.push_str(&percent_encode_tracker_url(tracker));
+    }
+    enriched
 }
 
 fn is_safe_ipv4(ip: Ipv4Addr) -> bool {
@@ -679,7 +743,9 @@ pub(crate) fn aggregate_scrape_results(
 }
 
 pub async fn scrape_magnet_health(magnet_uri: &str) -> Option<MagnetHealth> {
-    let (infohash_bytes, infohash_hex, trackers) = parse_magnet_infohash_and_trackers(magnet_uri)?;
+    let (infohash_bytes, infohash_hex, parsed_trackers) =
+        parse_magnet_infohash_and_trackers(magnet_uri)?;
+    let trackers = merge_fallback_trackers(parsed_trackers);
 
     if let Some(cached) = cache_get(&infohash_hex) {
         return Some(cached);
@@ -959,5 +1025,51 @@ mod tests {
         assert_eq!(empty.completed, 0);
         assert_eq!(empty.trackers_queried, 4);
         assert_eq!(empty.trackers_responded, 0);
+    }
+
+    #[test]
+    fn enriches_trackerless_magnets_and_preserves_existing_trackers() {
+        let trackerless =
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Hydra+Release";
+        let enriched = enrich_magnet_with_fallback_trackers(trackerless);
+        assert!(enriched.starts_with(trackerless));
+        let (_, hex_str, parsed_trackers) =
+            parse_magnet_infohash_and_trackers(&enriched).expect("enriched magnet parses");
+        assert_eq!(hex_str, "0123456789abcdef0123456789abcdef01234567");
+        let expected: Vec<String> = FALLBACK_OPEN_TRACKERS
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+        assert_eq!(parsed_trackers, expected);
+
+        let with_one_tracker = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\
+            &tr=udp%3A%2F%2Fcustom.tracker.org%3A6969%2Fannounce";
+        assert_eq!(
+            enrich_magnet_with_fallback_trackers(with_one_tracker),
+            with_one_tracker
+        );
+
+        let invalid = "https://example.com/game.torrent";
+        assert_eq!(enrich_magnet_with_fallback_trackers(invalid), invalid);
+
+        let merged_empty = merge_fallback_trackers(Vec::new());
+        assert_eq!(merged_empty, expected);
+
+        let merged_single = merge_fallback_trackers(vec![
+            "udp://custom.tracker.org:6969/announce".to_string(),
+        ]);
+        assert_eq!(merged_single.len(), 1 + FALLBACK_OPEN_TRACKERS.len());
+        assert_eq!(merged_single[0], "udp://custom.tracker.org:6969/announce");
+
+        let merged_dedup = merge_fallback_trackers(vec![
+            FALLBACK_OPEN_TRACKERS[0].to_string(),
+        ]);
+        assert_eq!(merged_dedup.len(), FALLBACK_OPEN_TRACKERS.len());
+
+        let existing_two = vec![
+            "udp://t1.example.org:6969/announce".to_string(),
+            "udp://t2.example.org:6969/announce".to_string(),
+        ];
+        assert_eq!(merge_fallback_trackers(existing_two.clone()), existing_two);
     }
 }

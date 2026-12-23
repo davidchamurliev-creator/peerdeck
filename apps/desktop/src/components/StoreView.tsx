@@ -4,6 +4,7 @@ import {
   ArrowDownToLine,
   Check,
   ChevronLeft,
+  FileDown,
   FileJson,
   Gamepad2,
   RefreshCw,
@@ -63,6 +64,7 @@ interface StoreViewProps {
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
   onSourcesImported?: () => Promise<void>;
+  onInstallLocalTorrent?: () => Promise<void> | void;
   onRemoveSource: (sourceId: string) => Promise<void>;
   onSelectGame: (group: StoreGameGroupView) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
@@ -93,6 +95,7 @@ export function StoreView({
   onAddHttps,
   onAddDht,
   onSourcesImported,
+  onInstallLocalTorrent,
   onRemoveSource,
   onSelectGame,
   onNotify
@@ -101,6 +104,8 @@ export function StoreView({
   const [sourceInput, setSourceInput] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [importingJson, setImportingJson] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeGenre, setActiveGenre] = useState<string | null>(null);
@@ -719,6 +724,31 @@ export function StoreView({
     }
   };
 
+  const importJsonFile = useCallback(
+    async (file: File) => {
+      if (file.size > 25 * 1024 * 1024) {
+        onNotify("error", t("store.jsonTooLarge"));
+        return;
+      }
+      setImportingJson(true);
+      try {
+        const content = await file.text();
+        const baseName = file.name.replace(/\.json$/i, "").trim() || null;
+        const created = await api.importLocalJsonSource(baseName, content);
+        await onSourcesImported?.();
+        onNotify("success", `Imported ${created.name} (${created.entry_count} entries).`);
+      } catch (error) {
+        onNotify(
+          "error",
+          error instanceof Error ? error.message : "Failed to import JSON catalog."
+        );
+      } finally {
+        setImportingJson(false);
+      }
+    },
+    [onSourcesImported, onNotify, lang]
+  );
+
   const handleImportLocalJson = async (
     event: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -727,24 +757,57 @@ export function StoreView({
     if (!file) {
       return;
     }
-    if (file.size > 25 * 1024 * 1024) {
-      onNotify("error", "JSON catalog file exceeds the 25 MB limit.");
+    await importJsonFile(file);
+  };
+
+  const handleDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types.includes("Files")) {
       return;
     }
-    setImportingJson(true);
-    try {
-      const content = await file.text();
-      const baseName = file.name.replace(/\.json$/i, "").trim() || null;
-      const created = await api.importLocalJsonSource(baseName, content);
-      await onSourcesImported?.();
-      onNotify("success", `Imported ${created.name} (${created.entry_count} entries).`);
-    } catch (error) {
-      onNotify(
-        "error",
-        error instanceof Error ? error.message : "Failed to import JSON catalog."
-      );
-    } finally {
-      setImportingJson(false);
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+
+  const handleDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types.includes("Files")) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types.includes("Files")) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = async (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const droppedFiles = Array.from(event.dataTransfer?.files ?? []);
+    const jsonFiles = droppedFiles.filter(
+      (f) =>
+        f.name.toLowerCase().endsWith(".json") ||
+        f.type === "application/json"
+    );
+    if (jsonFiles.length === 0) {
+      onNotify("error", t("store.dropJsonOnly"));
+      return;
+    }
+    for (const file of jsonFiles) {
+      await importJsonFile(file);
     }
   };
 
@@ -758,7 +821,22 @@ export function StoreView({
       role="dialog"
       aria-modal="true"
       aria-label={t("store.title")}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={(event) => {
+        handleDrop(event).catch(() => {});
+      }}
     >
+      {dragActive && (
+        <div className="ps-store-drop-overlay" aria-live="polite">
+          <div className="ps-store-drop-card">
+            <FileJson size={34} strokeWidth={1.5} />
+            <div className="ps-store-drop-title">{t("store.dropJsonTitle")}</div>
+            <div className="ps-store-drop-sub">{t("store.dropJsonSub")}</div>
+          </div>
+        </div>
+      )}
       <div className="ps-overlay-header">
         <div className="ps-store-header-left">
           <button type="button" className="ps-back-btn" onClick={onClose}>
@@ -842,6 +920,19 @@ export function StoreView({
             <FileJson size={15} />
             <span>{importingJson ? t("common.importing") : t("store.importJson")}</span>
           </button>
+          {onInstallLocalTorrent && (
+            <button
+              type="button"
+              className="ps-btn ps-store-json-btn"
+              onClick={() => {
+                onInstallLocalTorrent();
+              }}
+              title={t("torrent.installBtn")}
+            >
+              <FileDown size={15} />
+              <span>{t("torrent.installBtn")}</span>
+            </button>
+          )}
         </form>
 
         <div className="ps-store-toolbar">

@@ -238,6 +238,8 @@ pub struct AddLocalGameRequest {
     pub hero_url: Option<String>,
     #[serde(default)]
     pub steam_app_id: Option<u64>,
+    #[serde(default)]
+    pub playtime_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -681,6 +683,8 @@ pub struct DiscoveredPcGameView {
     pub launcher_hint: String,
     #[serde(default)]
     pub steam_app_id: Option<u64>,
+    #[serde(default)]
+    pub playtime_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -756,4 +760,12 @@ pub struct StorageDiagnosticsView {
 pub struct CacheCleanupResultView {
     pub freed_bytes: u64,
     pub removed_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalTorrentInspectView {
+    pub name: String,
+    pub infohash: String,
+    pub total_size_bytes: u64,
+    pub files: Vec<opendepot_p2p::TorrentFileEntry>,
 }

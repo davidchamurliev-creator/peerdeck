@@ -185,3 +185,18 @@
   - The Home Screen game action `...` context menu for installed games adds a 1-click `Add to Favorites` / `Remove from Favorites` entry (`onToggleFavoriteGame`) wired through `get_game_properties`, `update_game_properties`, full state refresh, and localized toast confirmation.
 - **Peerdeck Storage Diagnostics & Safe Cache Cleanup (`SettingsModal.tsx -> Storage`):**
   - Adds a quiet monochrome `Peerdeck Storage and Cache` section calling `get_storage_diagnostics` to show Saves, Screenshots, Cache and DB, Temp Files, and total Peerdeck data overhead, paired with a 1-click `Clear Temp and Stale Cache` pill calling `clear_peerdeck_temp_cache`, refreshing diagnostics, and notifying the player of freed space.
+
+## 13. Wave 21 Local Torrent Installer, Quick Collections, and Activity Polish
+- **1-Click Local `.torrent` Installer with Smart Repack File Picker (`LocalTorrentModal.tsx`, `StoreView.tsx`, `DownloadsDrawer.tsx`, `App.tsx`):**
+  - Adds a quiet monochrome `Install .torrent` pill in the `StoreView` connect bar (next to `Import .json File`) and in the `DownloadsDrawer` header.
+  - Invokes `pick_torrent_file` and `inspect_local_torrent_file` to open a lazy-loaded obsidian modal featuring an editable game title initialized from `inspect.name`, Total / Selected / Skipped byte telemetry, infohash snippet, a `Smart Filter (Skip extra voices)` toggle pill, `Select All`, and a scrollable file checklist with per-file checkboxes and `Optional` language pack tags.
+  - Primary white `Install Selected` button calls `install_local_torrent_file` with `onlyFiles`, refreshes downloads, opens `DownloadsDrawer`, and displays a localized confirmation toast.
+- **Drag and Drop Local Hydra JSON Import (`StoreView.tsx`):**
+  - Dropping one or more `.json` files anywhere onto `StoreView` displays a frosted monochrome drop overlay and imports each local catalog via `import_local_json_source` with a strict 25 MiB per-file guard.
+- **Custom Game Collections Quick-Manager (`HomeView.tsx`, `AllGamesView.tsx`, `App.tsx`):**
+  - Installed games in the Home Screen `...` context menu gain a `Collections` submenu listing every existing custom collection with instant checkable membership toggles and an inline `New collection name...` input (press Enter to create and assign immediately via `get_game_properties` and `update_game_properties`).
+  - `AllGamesView` adds a subtle `+ New Collection` pill next to the collection filter strip opening an inline monochrome creator with optional installed-game assignment pills, shows member counts on collection tabs, and surfaces each title's collection count cleanly when filtering.
+- **Direct Activity Deep-Link & Steam Playtime Import (`WelcomeHubPanel.tsx`, `TrophiesShowcaseModal.tsx`, `AddGameModal.tsx`):**
+  - `TrophiesShowcaseModal` accepts `initialTab` (`games`, `platinum`, `recent`, `activity`) so clicking the `WelcomeHubPanel` streak and 30-day playtime strip opens directly on the `Activity` tab.
+  - `AddGameModal` Auto-Detect displays imported Steam playtime badges (e.g., `14.3 hrs Steam`) when `playtime_seconds > 0` and forwards `playtime_seconds` into `add_local_game`.
+  - Demo mode includes `playtime_seconds: 51_420` on `Balatro` and a 3rd Direct HTTPS mirror option on `Hollow Signal` across `peerdeck_swarm`, `magnet`, and `http` to exercise protocol filtering live.

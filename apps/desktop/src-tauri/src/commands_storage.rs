@@ -1018,6 +1018,7 @@ fn discover_pc_game_folders_with_steam(
                 size_bytes,
                 launcher_hint: "Steam".to_string(),
                 steam_app_id: Some(app.app_id),
+                playtime_seconds: app.playtime_seconds,
             });
         }
     }
@@ -1077,6 +1078,7 @@ fn discover_pc_game_folders_with_steam(
                 size_bytes,
                 launcher_hint: launcher_hint.clone(),
                 steam_app_id: None,
+                playtime_seconds: None,
             });
         }
     }
@@ -1456,6 +1458,117 @@ pub async fn pick_mod_file_or_folder(pick_folder: Option<bool>) -> Result<Option
             .output()
             .await
             .map_err(|e| format!("failed to open Linux mod archive picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn pick_torrent_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = tokio::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Select torrent file\" of type {\"torrent\", \"org.bittorrent.torrent\"})",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open macOS torrent file picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$d.AutoUpgradeEnabled = $true; ",
+            "$d.Filter = 'Torrent Files (*.torrent)|*.torrent'; ",
+            "$d.Title = 'Select torrent file'; ",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        );
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-STA",
+                    "-Command",
+                    SCRIPT,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("failed to join Windows torrent file picker task: {e}"))?
+        .map_err(|e| format!("failed to open Windows torrent file picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let zenity_res = tokio::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Select torrent file",
+                "--file-filter=Torrent Files | *.torrent",
+            ])
+            .output()
+            .await;
+
+        let output = match zenity_res {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                tokio::process::Command::new("kdialog")
+                    .args([
+                        "--getopenfilename",
+                        ".",
+                        "*.torrent",
+                        "--title",
+                        "Select torrent file",
+                    ])
+                    .output()
+                    .await
+                    .map_err(|e| format!("failed to open Linux torrent file picker: {e}"))?
+            }
+            Err(err) => {
+                return Err(format!("failed to open Linux torrent file picker: {err}"));
+            }
+        };
+
         if !output.status.success() {
             return Ok(None);
         }
@@ -1857,6 +1970,31 @@ mod tests {
 "#;
         std::fs::write(steamapps.join("appmanifest_367520.acf"), acf).unwrap();
 
+        let userdata_cfg = steam_root.join("userdata").join("424242").join("config");
+        std::fs::create_dir_all(&userdata_cfg).unwrap();
+        let localconfig = r#"
+"UserLocalConfigStore"
+{
+    "Software"
+    {
+        "Valve"
+        {
+            "Steam"
+            {
+                "apps"
+                {
+                    "367520"
+                    {
+                        "Playtime" "185"
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+        std::fs::write(userdata_cfg.join("localconfig.vdf"), localconfig).unwrap();
+
         let other_dir = common.join("Other Indie");
         std::fs::create_dir_all(&other_dir).unwrap();
         std::fs::write(other_dir.join("OtherIndie.exe"), vec![0u8; 2048]).unwrap();
@@ -1876,12 +2014,14 @@ mod tests {
         assert_eq!(hk.launcher_hint, "Steam");
         assert_eq!(hk.size_bytes, 9_500_000_000);
         assert_eq!(hk.executable, "hollow_knight.exe");
+        assert_eq!(hk.playtime_seconds, Some(185 * 60));
 
         let other = discovered
             .iter()
             .find(|g| g.steam_app_id.is_none())
             .expect("generic fallback game discovered");
         assert_eq!(other.title, "Other Indie");
+        assert_eq!(other.playtime_seconds, None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

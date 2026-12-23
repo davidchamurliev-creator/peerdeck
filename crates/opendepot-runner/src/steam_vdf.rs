@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -7,6 +7,8 @@ const MAX_VDF_DEPTH: usize = 32;
 const MAX_STEAM_MANIFESTS: usize = 500;
 const MAX_VDF_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ACF_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_LOCALCONFIG_VDF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STEAM_USERDATA_PROFILES: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SteamLibraryApp {
@@ -16,6 +18,8 @@ pub struct SteamLibraryApp {
     pub full_install_path: String,
     pub size_on_disk: u64,
     pub last_played_unix: Option<i64>,
+    #[serde(default)]
+    pub playtime_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,7 +317,123 @@ pub fn parse_steam_appmanifest_acf(content: &str, steamapps_dir: &Path) -> Optio
         full_install_path,
         size_on_disk,
         last_played_unix,
+        playtime_seconds: None,
     })
+}
+
+fn find_vdf_map<'a>(
+    entries: &'a [(String, VdfValue)],
+    key: &str,
+) -> Option<&'a [(String, VdfValue)]> {
+    for (k, v) in entries {
+        if k.eq_ignore_ascii_case(key)
+            && let VdfValue::Map(children) = v
+        {
+            return Some(children.as_slice());
+        }
+    }
+    None
+}
+
+pub fn parse_steam_localconfig_playtime_minutes(content: &str) -> HashMap<u64, u64> {
+    if content.len() > MAX_LOCALCONFIG_VDF_BYTES as usize {
+        return HashMap::new();
+    }
+    let doc = parse_vdf_document(content);
+    let Some(root) = find_vdf_map(&doc, "UserLocalConfigStore") else {
+        return HashMap::new();
+    };
+    let Some(software) = find_vdf_map(root, "Software") else {
+        return HashMap::new();
+    };
+    let Some(valve) = find_vdf_map(software, "Valve") else {
+        return HashMap::new();
+    };
+    let Some(steam) = find_vdf_map(valve, "Steam") else {
+        return HashMap::new();
+    };
+    let Some(apps) = find_vdf_map(steam, "apps") else {
+        return HashMap::new();
+    };
+
+    let mut result: HashMap<u64, u64> = HashMap::new();
+    for (app_key, app_val) in apps {
+        let Ok(app_id) = app_key.trim().parse::<u64>() else {
+            continue;
+        };
+        if app_id == 0 {
+            continue;
+        }
+        let VdfValue::Map(fields) = app_val else {
+            continue;
+        };
+        for (field_key, field_val) in fields {
+            if field_key.eq_ignore_ascii_case("playtime")
+                && let VdfValue::Str(raw_minutes) = field_val
+                && let Ok(minutes) = raw_minutes.trim().parse::<u64>()
+                && minutes > 0
+            {
+                result
+                    .entry(app_id)
+                    .and_modify(|cur| *cur = (*cur).max(minutes))
+                    .or_insert(minutes);
+            }
+        }
+    }
+    result
+}
+
+pub fn discover_steam_playtime_seconds(steam_roots: &[PathBuf]) -> HashMap<u64, u64> {
+    let mut playtimes: HashMap<u64, u64> = HashMap::new();
+    let mut scanned_profiles = 0usize;
+
+    for root in steam_roots {
+        if scanned_profiles >= MAX_STEAM_USERDATA_PROFILES {
+            break;
+        }
+        let userdata_dir = root.join("userdata");
+        let is_real_dir = fs::symlink_metadata(&userdata_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_real_dir {
+            continue;
+        }
+        let Ok(read_dir) = fs::read_dir(&userdata_dir) else {
+            continue;
+        };
+        let mut profile_dirs: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                fs::symlink_metadata(path)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            })
+            .collect();
+        profile_dirs.sort();
+
+        for profile_dir in profile_dirs {
+            if scanned_profiles >= MAX_STEAM_USERDATA_PROFILES {
+                break;
+            }
+            scanned_profiles += 1;
+
+            let localconfig_path = profile_dir.join("config").join("localconfig.vdf");
+            let Some(content) = read_bounded_text(&localconfig_path, MAX_LOCALCONFIG_VDF_BYTES)
+            else {
+                continue;
+            };
+            for (app_id, minutes) in parse_steam_localconfig_playtime_minutes(&content) {
+                let seconds = minutes.saturating_mul(60);
+                playtimes
+                    .entry(app_id)
+                    .and_modify(|cur| *cur = (*cur).max(seconds))
+                    .or_insert(seconds);
+            }
+        }
+    }
+
+    playtimes
 }
 
 fn read_bounded_text(path: &Path, max_bytes: u64) -> Option<String> {
@@ -366,6 +486,7 @@ pub fn discover_steam_installed_apps(steam_roots: &[PathBuf]) -> Vec<SteamLibrar
         }
     }
 
+    let playtimes = discover_steam_playtime_seconds(steam_roots);
     let mut discovered: Vec<SteamLibraryApp> = Vec::new();
     let mut seen_app_ids: HashSet<u64> = HashSet::new();
     let mut scanned_manifests = 0usize;
@@ -400,12 +521,13 @@ pub fn discover_steam_installed_apps(steam_roots: &[PathBuf]) -> Vec<SteamLibrar
             let Some(content) = read_bounded_text(&manifest_path, MAX_ACF_FILE_BYTES) else {
                 continue;
             };
-            let Some(app) = parse_steam_appmanifest_acf(&content, &steamapps_dir) else {
+            let Some(mut app) = parse_steam_appmanifest_acf(&content, &steamapps_dir) else {
                 continue;
             };
             if !Path::new(&app.full_install_path).exists() {
                 continue;
             }
+            app.playtime_seconds = playtimes.get(&app.app_id).copied();
             if seen_app_ids.insert(app.app_id) {
                 discovered.push(app);
             }
@@ -514,6 +636,7 @@ mod tests {
                     .into_owned(),
                 size_on_disk: 8_589_934_592,
                 last_played_unix: Some(1_710_000_123),
+                playtime_seconds: None,
             }
         );
 
@@ -671,5 +794,117 @@ mod tests {
         );
         assert_eq!(apps[1].size_on_disk, 60_000_000_000);
         assert_eq!(apps[1].last_played_unix, Some(1_712_000_000));
+        assert_eq!(apps[1].playtime_seconds, None);
+    }
+
+    #[test]
+    fn parses_localconfig_playtime_minutes_and_hydrates_installed_apps() {
+        let localconfig_a = r#"
+"userlocalconfigstore"
+{
+    "software"
+    {
+        "valve"
+        {
+            "steam"
+            {
+                "Apps"
+                {
+                    "1145360"
+                    {
+                        "LastPlayed"    "1705000000"
+                        "playtime"      "120"
+                    }
+                    "1245620"
+                    {
+                        "Playtime"      "90"
+                    }
+                    "504230"
+                    {
+                        "Playtime"      "0"
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+        let minutes = parse_steam_localconfig_playtime_minutes(localconfig_a);
+        assert_eq!(minutes.get(&1_145_360), Some(&120));
+        assert_eq!(minutes.get(&1_245_620), Some(&90));
+        assert_eq!(minutes.get(&504_230), None);
+
+        let localconfig_b = r#"
+"UserLocalConfigStore"
+{
+    "Software"
+    {
+        "Valve"
+        {
+            "Steam"
+            {
+                "apps"
+                {
+                    "1145360"
+                    {
+                        "Playtime"      "45"
+                    }
+                    "1245620"
+                    {
+                        "Playtime"      "300"
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+        let temp = tempdir().unwrap();
+        let steam_root = temp.path().join("Steam");
+        let steamapps = steam_root.join("steamapps");
+        fs::create_dir_all(steamapps.join("common/Hades")).unwrap();
+        fs::create_dir_all(steamapps.join("common/EldenRing")).unwrap();
+
+        fs::write(
+            steamapps.join("appmanifest_1145360.acf"),
+            r#"
+"AppState"
+{
+    "appid"         "1145360"
+    "name"          "Hades"
+    "installdir"    "Hades"
+    "SizeOnDisk"    "12000000000"
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            steamapps.join("appmanifest_1245620.acf"),
+            r#"
+"AppState"
+{
+    "appid"         "1245620"
+    "name"          "ELDEN RING"
+    "installdir"    "EldenRing"
+    "SizeOnDisk"    "60000000000"
+}
+"#,
+        )
+        .unwrap();
+
+        let profile_1_cfg = steam_root.join("userdata/111111/config");
+        let profile_2_cfg = steam_root.join("userdata/222222/config");
+        fs::create_dir_all(&profile_1_cfg).unwrap();
+        fs::create_dir_all(&profile_2_cfg).unwrap();
+        fs::write(profile_1_cfg.join("localconfig.vdf"), localconfig_a).unwrap();
+        fs::write(profile_2_cfg.join("localconfig.vdf"), localconfig_b).unwrap();
+
+        let apps = discover_steam_installed_apps(&[steam_root]);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].app_id, 1_145_360);
+        assert_eq!(apps[0].playtime_seconds, Some(120 * 60));
+        assert_eq!(apps[1].app_id, 1_245_620);
+        assert_eq!(apps[1].playtime_seconds, Some(300 * 60));
     }
 }

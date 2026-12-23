@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, ChevronLeft, Star } from "lucide-react";
+import { ArrowDownToLine, Check, ChevronLeft, Plus, Star, X } from "lucide-react";
 import type { DownloadView, InstalledGameView } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
-import { getGameKey, type NavigationHandlers, type UnifiedGameItem } from "./HomeView";
+import {
+  getGameKey,
+  type LocalOverlayHandlers,
+  type NavigationHandlers,
+  type UnifiedGameItem
+} from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 type BuiltInFilter = "all" | "installed" | "favorites" | "seeding";
@@ -18,9 +23,14 @@ interface AllGamesViewProps {
   downloads: DownloadView[];
   lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
+  onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
   onSelectGame: (game: UnifiedGameItem) => void;
   onToggleFavorite: (game: InstalledGameView) => Promise<void>;
+  onUpdateGameCollections?: (
+    game: InstalledGameView,
+    nextCollections: string[]
+  ) => Promise<void>;
 }
 
 function parseTimestamp(iso: string | null): number {
@@ -38,9 +48,11 @@ export function AllGamesView({
   downloads,
   lang = "en",
   onRegisterModalNav,
+  onRegisterLocalOverlay,
   onClose,
   onSelectGame,
-  onToggleFavorite
+  onToggleFavorite,
+  onUpdateGameCollections
 }: AllGamesViewProps) {
   const t = createTranslator(lang);
   const [filter, setFilter] = useState<LibraryFilter>("all");
@@ -48,6 +60,11 @@ export function AllGamesView({
   const [query, setQuery] = useState("");
   const [focusedIdx, setFocusedIdx] = useState(0);
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState("");
+  const [selectedAssignKeys, setSelectedAssignKeys] = useState<Record<string, boolean>>({});
+  const [creatingCollection, setCreatingCollection] = useState(false);
+  const [draftCollections, setDraftCollections] = useState<string[]>([]);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -63,18 +80,39 @@ export function AllGamesView({
     return set;
   }, [downloads]);
 
-  const collections = useMemo(() => {
-    const unique = new Set<string>();
+  const installedGamesList = useMemo(
+    () =>
+      games
+        .map((g) => g.installedRecord)
+        .filter((rec): rec is InstalledGameView => rec !== null),
+    [games]
+  );
+
+  const collectionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const draft of draftCollections) {
+      const trimmed = draft.trim();
+      if (trimmed && !counts.has(trimmed)) {
+        counts.set(trimmed, 0);
+      }
+    }
     for (const game of games) {
+      const seenForGame = new Set<string>();
       for (const raw of game.installedRecord?.collections ?? []) {
         const trimmed = raw.trim();
-        if (trimmed) {
-          unique.add(trimmed);
+        if (trimmed && !seenForGame.has(trimmed)) {
+          seenForGame.add(trimmed);
+          counts.set(trimmed, (counts.get(trimmed) ?? 0) + 1);
         }
       }
     }
-    return Array.from(unique).sort((a, b) => a.localeCompare(b));
-  }, [games]);
+    return counts;
+  }, [games, draftCollections]);
+
+  const collections = useMemo(
+    () => Array.from(collectionCounts.keys()).sort((a, b) => a.localeCompare(b)),
+    [collectionCounts]
+  );
 
   useEffect(() => {
     if (filter.startsWith("collection:")) {
@@ -160,9 +198,52 @@ export function AllGamesView({
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setFocusedIdx(0);
+      setCreatorOpen(false);
+      setNewCollectionName("");
+      setSelectedAssignKeys({});
     }
     wasOpenRef.current = open;
   }, [open]);
+
+  const handleCreateCollection = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const cleanName = newCollectionName.trim();
+    if (!cleanName || creatingCollection) {
+      return;
+    }
+    const chosenGames = installedGamesList.filter(
+      (rec) => selectedAssignKeys[getGameKey(rec.source_id, rec.game_id)]
+    );
+    setCreatingCollection(true);
+    try {
+      if (chosenGames.length > 0 && onUpdateGameCollections) {
+        for (const rec of chosenGames) {
+          const current = (rec.collections ?? [])
+            .map((c) => c.trim())
+            .filter(Boolean);
+          const exists = current.some(
+            (c) => c.toLowerCase() === cleanName.toLowerCase()
+          );
+          if (!exists) {
+            await onUpdateGameCollections(rec, [...current, cleanName]);
+          }
+        }
+      } else {
+        setDraftCollections((prev) =>
+          prev.some((c) => c.toLowerCase() === cleanName.toLowerCase())
+            ? prev
+            : [...prev, cleanName]
+        );
+      }
+      playConfirmChime();
+      setFilter(`collection:${cleanName}`);
+      setNewCollectionName("");
+      setSelectedAssignKeys({});
+      setCreatorOpen(false);
+    } finally {
+      setCreatingCollection(false);
+    }
+  };
 
   useEffect(() => {
     setFocusedIdx((prev) => {
@@ -258,6 +339,21 @@ export function AllGamesView({
   }, [navActive, onRegisterModalNav]);
 
   useEffect(() => {
+    if (!navActive || !creatorOpen) {
+      return;
+    }
+    onRegisterLocalOverlay?.({
+      dismiss: () => {
+        playBackTick();
+        setCreatorOpen(false);
+      }
+    });
+    return () => {
+      onRegisterLocalOverlay?.(null);
+    };
+  }, [navActive, creatorOpen, onRegisterLocalOverlay]);
+
+  useEffect(() => {
     if (!navActive) {
       return;
     }
@@ -266,6 +362,16 @@ export function AllGamesView({
         return;
       }
       const target = event.target as HTMLElement | null;
+      if (creatorOpen) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          target?.blur?.();
+          playBackTick();
+          setCreatorOpen(false);
+        }
+        return;
+      }
       const inField =
         target !== null &&
         (target.tagName === "INPUT" ||
@@ -303,6 +409,9 @@ export function AllGamesView({
         event.preventDefault();
         navActionsRef.current.onDown?.();
       } else if (event.key === "Enter") {
+        if (target && target.closest(".ps-collection-creator")) {
+          return;
+        }
         event.preventDefault();
         navActionsRef.current.onConfirm?.();
       } else if (event.key === "f" || event.key === "F") {
@@ -314,10 +423,11 @@ export function AllGamesView({
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [
     navActive,
+    creatorOpen,
     filtered,
     focusedIdx,
     moveFocus,
@@ -401,6 +511,7 @@ export function AllGamesView({
 
             {collections.map((collectionName) => {
               const id: LibraryFilter = `collection:${collectionName}`;
+              const count = collectionCounts.get(collectionName) ?? 0;
               return (
                 <div
                   key={id}
@@ -419,10 +530,25 @@ export function AllGamesView({
                     }}
                   >
                     <span>{collectionName}</span>
+                    <span className="ps-collection-chip-count">{count}</span>
                   </button>
                 </div>
               );
             })}
+
+            {onUpdateGameCollections && (
+              <button
+                type="button"
+                className={`ps-store-filter-pill ${creatorOpen ? "active" : ""}`}
+                onClick={() => {
+                  playFocusTick();
+                  setCreatorOpen((prev) => !prev);
+                }}
+              >
+                <Plus size={13} strokeWidth={2} />
+                <span>{t("collections.newBtn")}</span>
+              </button>
+            )}
           </div>
 
           <div className="ps-store-filters">
@@ -443,6 +569,82 @@ export function AllGamesView({
           </div>
         </div>
 
+        {creatorOpen && onUpdateGameCollections && (
+          <form
+            className="ps-collection-creator"
+            onSubmit={(event) => {
+              handleCreateCollection(event).catch(() => {});
+            }}
+          >
+            <div className="ps-collection-creator-row">
+              <input
+                className="ps-inline-input"
+                style={{ flex: 1, minWidth: 200 }}
+                value={newCollectionName}
+                onChange={(event) => setNewCollectionName(event.target.value)}
+                placeholder={t("collections.newPlaceholder")}
+                aria-label={t("collections.newPlaceholder")}
+                disabled={creatingCollection}
+                autoFocus
+              />
+              <button
+                type="submit"
+                className="ps-btn ps-btn-primary ps-btn-sm"
+                disabled={creatingCollection || !newCollectionName.trim()}
+              >
+                <Plus size={14} />
+                <span>{t("collections.createAndAssign")}</span>
+              </button>
+              <button
+                type="button"
+                className="ps-icon-btn"
+                style={{ width: 34, height: 34 }}
+                onClick={() => setCreatorOpen(false)}
+                aria-label={t("common.close")}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {installedGamesList.length === 0 ? (
+              <div className="ps-collection-creator-hint">
+                {t("collections.noInstalledGames")}
+              </div>
+            ) : (
+              <>
+                <div className="ps-collection-creator-hint">
+                  {t("collections.pickGamesHint")}
+                </div>
+                <div className="ps-collection-assign-strip">
+                  {installedGamesList.map((rec) => {
+                    const key = getGameKey(rec.source_id, rec.game_id);
+                    const picked = Boolean(selectedAssignKeys[key]);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`ps-collection-assign-pill ${picked ? "selected" : ""}`}
+                        aria-pressed={picked}
+                        disabled={creatingCollection}
+                        onClick={() => {
+                          playFocusTick();
+                          setSelectedAssignKeys((prev) => ({
+                            ...prev,
+                            [key]: !prev[key]
+                          }));
+                        }}
+                      >
+                        {picked && <Check size={12} strokeWidth={2.2} />}
+                        <span>{rec.title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </form>
+        )}
+
         {filtered.length === 0 ? (
           <div className="ps-store-empty">{t("library.empty")}</div>
         ) : (
@@ -454,15 +656,31 @@ export function AllGamesView({
               const isFavorite = Boolean(installedRecord?.favorite);
               const trophiesUnlocked = installedRecord?.trophies_unlocked ?? 0;
               const trophiesTotal = installedRecord?.trophies_total ?? 0;
+              const gameCollectionCount = (installedRecord?.collections ?? [])
+                .map((c) => c.trim())
+                .filter(Boolean).length;
+              const isFiltering = filter !== "all" || query.trim().length > 0;
 
-              let quietSub = "";
+              const subParts: string[] = [];
               if (sort === "trophies" && trophiesTotal > 0) {
-                quietSub = `${trophiesUnlocked} / ${trophiesTotal} ${t("library.trophiesWord")}`;
+                subParts.push(
+                  `${trophiesUnlocked} / ${trophiesTotal} ${t("library.trophiesWord")}`
+                );
               } else if (game.playtimeSeconds > 0) {
-                quietSub = formatHubPlaytime(game.playtimeSeconds);
+                subParts.push(formatHubPlaytime(game.playtimeSeconds));
               } else if (filter === "seeding") {
-                quietSub = t("library.seeding");
+                subParts.push(t("library.seeding"));
               }
+              if (isFiltering && gameCollectionCount > 0) {
+                subParts.push(
+                  `${gameCollectionCount} ${
+                    gameCollectionCount === 1
+                      ? t("collections.singular")
+                      : t("collections.plural")
+                  }`
+                );
+              }
+              const quietSub = subParts.join(", ");
 
               return (
                 <div

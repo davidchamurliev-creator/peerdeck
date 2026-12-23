@@ -41,3 +41,11 @@ pub struct TorrentFileEntry {
     pub detected_language: Option<String>,
     pub recommended_selected: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalTorrentInspection {
+    pub name: String,
+    pub infohash: String,
+    pub total_size_bytes: u64,
+    pub files: Vec<TorrentFileEntry>,
+}

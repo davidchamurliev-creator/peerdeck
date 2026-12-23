@@ -39,6 +39,7 @@ import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
+import type { TrophyShowcaseTab } from "./TrophiesShowcaseModal";
 
 export const WELCOME_HUB_STORAGE_KEY = "peerdeck.welcomeHub.v1";
 export const WELCOME_CUSTOM_WALLPAPER_KEY = "peerdeck.welcomeWallpaper.v1";
@@ -252,7 +253,7 @@ interface WelcomeHubPanelProps {
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onOpenStorageSettings: () => void;
   onOpenFriends: () => void;
-  onOpenTrophiesShowcase: () => void;
+  onOpenTrophiesShowcase: (tab?: TrophyShowcaseTab) => void;
   onOpenDownloads: () => void;
   onOpenStore: () => void;
   onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
@@ -693,7 +694,7 @@ export function WelcomeHubPanel({
         onOpenFriends();
         break;
       case "trophies":
-        onOpenTrophiesShowcase();
+        onOpenTrophiesShowcase("games");
         break;
       case "downloads":
         onOpenDownloads();
@@ -977,7 +978,7 @@ export function WelcomeHubPanel({
               setFocusIdx(idx);
             }
           }}
-          onClick={onOpenTrophiesShowcase}
+          onClick={() => onOpenTrophiesShowcase("games")}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) {
               return;
@@ -985,7 +986,7 @@ export function WelcomeHubPanel({
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               e.stopPropagation();
-              onOpenTrophiesShowcase();
+              onOpenTrophiesShowcase("games");
             }
           }}
         >
@@ -1317,7 +1318,7 @@ export function WelcomeHubPanel({
             <button
               type="button"
               className="ps-welcome-activity-strip"
-              onClick={onOpenTrophiesShowcase}
+              onClick={() => onOpenTrophiesShowcase("activity")}
             >
               {activitySummary.current_streak_days > 0 && (
                 <span className="ps-welcome-activity-item">

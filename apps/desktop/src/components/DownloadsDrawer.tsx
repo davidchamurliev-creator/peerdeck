@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Download, FolderOpen, Pause, Play, X } from "lucide-react";
+import { Download, FileDown, FolderOpen, Pause, Play, X } from "lucide-react";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type { AppSettings, DownloadView } from "../types/opendepot";
 import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
@@ -20,6 +20,7 @@ interface DownloadsDrawerProps {
   soundOnQueueComplete: boolean;
   onToggleSoundOnQueueComplete: (enabled: boolean) => void;
   onOpenDownloadFolder?: (item: DownloadView) => Promise<void>;
+  onInstallLocalTorrent?: () => Promise<void> | void;
   onClose: () => void;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
@@ -37,6 +38,7 @@ export function DownloadsDrawer({
   soundOnQueueComplete,
   onToggleSoundOnQueueComplete,
   onOpenDownloadFolder,
+  onInstallLocalTorrent,
   onClose,
   onPauseDownload,
   onResumeDownload,
@@ -155,14 +157,29 @@ export function DownloadsDrawer({
       >
         <div className="ps-drawer-header">
           <h2 className="ps-modal-title">{t("downloads.title")}</h2>
-          <button
-            type="button"
-            className="ps-icon-btn"
-            onClick={onClose}
-            aria-label={t("common.close")}
-          >
-            <X size={17} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {onInstallLocalTorrent && (
+              <button
+                type="button"
+                className="ps-btn ps-btn-sm"
+                onClick={() => {
+                  onInstallLocalTorrent();
+                }}
+                title={t("torrent.installBtn")}
+              >
+                <FileDown size={13} />
+                <span>{t("torrent.installBtn")}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="ps-icon-btn"
+              onClick={onClose}
+              aria-label={t("common.close")}
+            >
+              <X size={17} />
+            </button>
+          </div>
         </div>
 
         <div className="ps-drawer-body">

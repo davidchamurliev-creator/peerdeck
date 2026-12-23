@@ -16,7 +16,8 @@ use librqbit::{
 
 use crate::error::P2pError;
 use crate::torrent::classify_repack_file;
-use crate::types::{DownloadProgress, TorrentFileEntry};
+use crate::tracker_scrape::enrich_magnet_with_fallback_trackers;
+use crate::types::{DownloadProgress, LocalTorrentInspection, TorrentFileEntry};
 
 #[async_trait]
 pub trait ContentEngine: Send + Sync {
@@ -27,6 +28,19 @@ pub trait ContentEngine: Send + Sync {
         initial_peers: Vec<SocketAddr>,
         overwrite: bool,
     ) -> Result<DownloadProgress, P2pError>;
+
+    async fn add_torrent_bytes_with_files(
+        &self,
+        torrent_bytes: Vec<u8>,
+        output_folder: PathBuf,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<DownloadProgress, P2pError>;
+
+    async fn inspect_torrent_bytes(
+        &self,
+        torrent_bytes: Vec<u8>,
+        keep_languages: &[&str],
+    ) -> Result<LocalTorrentInspection, P2pError>;
 
     async fn add_magnet(
         &self,
@@ -93,6 +107,39 @@ fn entries_from_meta(
             }
         })
         .collect()
+}
+
+fn inspection_from_meta(
+    info_hash: &Id20,
+    info: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+    keep_languages: &[&str],
+) -> LocalTorrentInspection {
+    let files = entries_from_meta(info, keep_languages);
+    let total_size_bytes = files
+        .iter()
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.size_bytes));
+    let infohash = info_hash.as_string();
+    let name = info
+        .name()
+        .map(|n| n.into_owned())
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            files.first().and_then(|f| {
+                f.path
+                    .split('/')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_else(|| infohash.clone());
+    LocalTorrentInspection {
+        name,
+        infohash,
+        total_size_bytes,
+        files,
+    }
 }
 
 fn progress_from_handle(handle: &ManagedTorrent) -> DownloadProgress {
@@ -255,6 +302,70 @@ impl ContentEngine for RqbitEngine {
         Ok(progress_from_handle(&handle))
     }
 
+    async fn add_torrent_bytes_with_files(
+        &self,
+        torrent_bytes: Vec<u8>,
+        output_folder: PathBuf,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<DownloadProgress, P2pError> {
+        tokio::fs::create_dir_all(&output_folder).await?;
+        let output_folder_str = output_folder
+            .to_str()
+            .ok_or_else(|| P2pError::InvalidPath(output_folder.display().to_string()))?
+            .to_owned();
+
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(output_folder_str),
+            only_files: only_files.filter(|files| !files.is_empty()),
+            ..Default::default()
+        };
+
+        let response = self
+            .session
+            .add_torrent(AddTorrent::from_bytes(torrent_bytes), Some(opts))
+            .await
+            .map_err(|e| P2pError::Engine(e.to_string()))?;
+
+        let handle = response
+            .into_handle()
+            .ok_or_else(|| P2pError::Engine("torrent added without handle".to_string()))?;
+
+        Ok(progress_from_handle(&handle))
+    }
+
+    async fn inspect_torrent_bytes(
+        &self,
+        torrent_bytes: Vec<u8>,
+        keep_languages: &[&str],
+    ) -> Result<LocalTorrentInspection, P2pError> {
+        let opts = AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+
+        let response = self
+            .session
+            .add_torrent(AddTorrent::from_bytes(torrent_bytes), Some(opts))
+            .await
+            .map_err(|e| P2pError::Engine(e.to_string()))?;
+
+        match response {
+            AddTorrentResponse::ListOnly(list_only) => Ok(inspection_from_meta(
+                &list_only.info_hash,
+                &list_only.info,
+                keep_languages,
+            )),
+            AddTorrentResponse::AlreadyManaged(_, handle)
+            | AddTorrentResponse::Added(_, handle) => {
+                let ih = handle.info_hash();
+                handle
+                    .with_metadata(|meta| inspection_from_meta(&ih, &meta.info, keep_languages))
+                    .map_err(|e| P2pError::Engine(e.to_string()))
+            }
+        }
+    }
+
     async fn add_magnet(
         &self,
         magnet_uri: &str,
@@ -290,9 +401,10 @@ impl ContentEngine for RqbitEngine {
             ..Default::default()
         };
 
+        let effective_magnet = enrich_magnet_with_fallback_trackers(magnet_uri);
         let response = self
             .session
-            .add_torrent(AddTorrent::from_url(magnet_uri), Some(opts))
+            .add_torrent(AddTorrent::from_url(effective_magnet), Some(opts))
             .await
             .map_err(|e| P2pError::Engine(e.to_string()))?;
 
@@ -314,10 +426,11 @@ impl ContentEngine for RqbitEngine {
             ..Default::default()
         };
 
+        let effective_magnet = enrich_magnet_with_fallback_trackers(magnet_uri);
         let response = tokio::time::timeout(
             timeout,
             self.session
-                .add_torrent(AddTorrent::from_url(magnet_uri), Some(opts)),
+                .add_torrent(AddTorrent::from_url(effective_magnet), Some(opts)),
         )
         .await
         .map_err(|_| {
@@ -385,5 +498,58 @@ impl ContentEngine for RqbitEngine {
             .wait_until_completed()
             .await
             .map_err(|e| P2pError::Engine(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::create_torrent_from_path;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn inspects_local_torrent_bytes_and_tags_repack_files() {
+        let dir = tempdir().unwrap();
+        let content_dir = dir.path().join("Cyberpunk Repack");
+        std::fs::create_dir_all(&content_dir).unwrap();
+        std::fs::write(content_dir.join("setup.exe"), vec![1u8; 4096]).unwrap();
+        std::fs::write(content_dir.join("fg-selective-english.bin"), vec![2u8; 2048]).unwrap();
+        std::fs::write(content_dir.join("fg-selective-french.bin"), vec![3u8; 2048]).unwrap();
+
+        let created = create_torrent_from_path(&content_dir, Some("Cyberpunk Repack"), &[])
+            .await
+            .unwrap();
+
+        let engine = RqbitEngine::new(dir.path().join("session"), false, None)
+            .await
+            .unwrap();
+        let inspection = engine
+            .inspect_torrent_bytes(created.torrent_bytes, &["english"])
+            .await
+            .unwrap();
+        engine.stop().await;
+
+        assert_eq!(inspection.name, "Cyberpunk Repack");
+        assert_eq!(inspection.infohash, created.infohash_v1);
+        assert_eq!(inspection.total_size_bytes, 8192);
+        assert_eq!(inspection.files.len(), 3);
+
+        let english = inspection
+            .files
+            .iter()
+            .find(|f| f.path.contains("english"))
+            .unwrap();
+        assert!(english.is_optional_repack);
+        assert_eq!(english.detected_language.as_deref(), Some("english"));
+        assert!(english.recommended_selected);
+
+        let french = inspection
+            .files
+            .iter()
+            .find(|f| f.path.contains("french"))
+            .unwrap();
+        assert!(french.is_optional_repack);
+        assert_eq!(french.detected_language.as_deref(), Some("french"));
+        assert!(!french.recommended_selected);
     }
 }

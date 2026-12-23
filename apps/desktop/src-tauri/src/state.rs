@@ -1313,7 +1313,7 @@ impl AppState {
                 .unwrap_or_default();
 
             let (trust_status, revocation_reason, manifest_cover, manifest_hero) =
-                if rec.source_id.starts_with("ext-") {
+                if is_external_like_source_id(&rec.source_id) {
                     let cached_meta = self
                         .store
                         .get_cached_metadata(&normalize_game_title(&rec.title))
@@ -1718,6 +1718,10 @@ pub fn current_os_name() -> &'static str {
     }
 }
 
+pub fn is_external_like_source_id(source_id: &str) -> bool {
+    source_id.starts_with("ext-") || source_id == "local-torrent"
+}
+
 pub fn validate_safe_id_segment(value: &str) -> Result<(), String> {
     let trimmed = value.trim();
     if trimmed.is_empty()
@@ -2025,7 +2029,7 @@ pub fn spawn_download_poller(app: AppHandle) {
                 }
 
                 if let Some(record) = completion_candidate {
-                    if record.source_id.starts_with("ext-") {
+                    if is_external_like_source_id(&record.source_id) {
                         let app_clone = app.clone();
                         let dl_id_clone = download_id.clone();
                         tauri::async_runtime::spawn(async move {

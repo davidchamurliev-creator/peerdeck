@@ -20,6 +20,10 @@ pub use iroh_transport::{
 pub use sync::{HttpsCatalogTransport, HybridCatalogSync};
 pub use torrent::{classify_repack_file, create_torrent_from_path, select_smart_repack_indices};
 pub use tracker_scrape::{
-    MagnetHealth, parse_magnet_infohash_and_trackers, scrape_magnet_health,
+    FALLBACK_OPEN_TRACKERS, MagnetHealth, enrich_magnet_with_fallback_trackers,
+    parse_magnet_infohash_and_trackers, scrape_magnet_health,
 };
-pub use types::{CreatedTorrent, DownloadProgress, FetchedSourceBundle, TorrentFileEntry};
+pub use types::{
+    CreatedTorrent, DownloadProgress, FetchedSourceBundle, LocalTorrentInspection,
+    TorrentFileEntry,
+};

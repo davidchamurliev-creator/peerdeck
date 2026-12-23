@@ -19,11 +19,12 @@ import { playConfirmChime, playFocusTick } from "../utils/sound";
 import type { NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
-type ShowcaseTab = "games" | "platinum" | "recent" | "activity";
+export type TrophyShowcaseTab = "games" | "platinum" | "recent" | "activity";
 
 interface TrophiesShowcaseModalProps {
   open: boolean;
   navActive: boolean;
+  initialTab?: TrophyShowcaseTab;
   playerName?: string;
   lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
@@ -337,6 +338,7 @@ function tierClassName(tier: TrophyTier | string): string {
 export function TrophiesShowcaseModal({
   open,
   navActive,
+  initialTab = "games",
   playerName = "Player",
   lang = "en",
   onRegisterModalNav,
@@ -345,7 +347,7 @@ export function TrophiesShowcaseModal({
   onNotify
 }: TrophiesShowcaseModalProps) {
   const t = createTranslator(lang);
-  const tabs: ReadonlyArray<{ id: ShowcaseTab; label: string }> = useMemo(
+  const tabs: ReadonlyArray<{ id: TrophyShowcaseTab; label: string }> = useMemo(
     () => [
       { id: "games", label: t("trophies.games") },
       { id: "platinum", label: t("trophies.platinumHall") },
@@ -354,7 +356,7 @@ export function TrophiesShowcaseModal({
     ],
     [lang]
   );
-  const [tab, setTab] = useState<ShowcaseTab>("games");
+  const [tab, setTab] = useState<TrophyShowcaseTab>(initialTab);
   const [showcase, setShowcase] = useState<TrophyShowcaseView | null>(null);
   const [activity, setActivity] = useState<GamingActivitySummaryView | null>(null);
   const [loading, setLoading] = useState(false);
@@ -372,6 +374,7 @@ export function TrophiesShowcaseModal({
     }
     const reqId = reqIdRef.current + 1;
     reqIdRef.current = reqId;
+    setTab(initialTab);
     setLoading(true);
     setLoadingActivity(true);
     setError(null);
@@ -418,7 +421,7 @@ export function TrophiesShowcaseModal({
           setLoadingActivity(false);
         }
       });
-  }, [open]);
+  }, [open, initialTab]);
 
   const platinumGames = useMemo(
     () => (showcase?.games ?? []).filter((g) => g.has_platinum),
