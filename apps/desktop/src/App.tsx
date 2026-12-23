@@ -76,6 +76,7 @@ const TrophiesShowcaseModal = lazy(() =>
 import type {
   AppSettings,
   CatalogEntryView,
+  ChatMessageView,
   DaemonStatus,
   DownloadOptionView,
   DownloadView,
@@ -90,6 +91,7 @@ import type {
   SourceView,
   StoreGameGroupView,
   TrophyView,
+  UnreadChatCountsView,
   UploadPeerView
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
@@ -215,6 +217,12 @@ export function App() {
   const [uploadPeers, setUploadPeers] = useState<UploadPeerView[]>([]);
   const [libraryFolders, setLibraryFolders] = useState<LibraryFolderView[]>([]);
   const [social, setSocial] = useState<SocialStateView | null>(null);
+  const [unreadChatCounts, setUnreadChatCounts] = useState<UnreadChatCountsView>({
+    total: 0,
+    by_peer: {}
+  });
+  const [incomingChatMessage, setIncomingChatMessage] =
+    useState<ChatMessageView | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus>(DEFAULT_DAEMON);
@@ -305,7 +313,8 @@ export function App() {
       nextPeers,
       nextSocial,
       nextAutostart,
-      nextStorePage
+      nextStorePage,
+      nextUnreadChat
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -320,7 +329,8 @@ export function App() {
       api.getAutostartEnabled().catch(() => false),
       api
         .searchStoreCatalog({ sort: "recent", limit: 4, offset: 0 })
-        .catch(() => null)
+        .catch(() => null),
+      api.getUnreadChatCounts().catch(() => ({ total: 0, by_peer: {} }))
     ]);
 
     setSources(nextSources);
@@ -334,6 +344,7 @@ export function App() {
     setUploadPeers(nextPeers);
     setSocial(nextSocial);
     setAutostartEnabled(nextAutostart);
+    setUnreadChatCounts(nextUnreadChat);
     if (nextStorePage) {
       setStoreTotalCount(nextStorePage.total_count);
       setFeaturedStoreGames(nextStorePage.items);
@@ -428,6 +439,32 @@ export function App() {
         await api.subscribeTrophyUnlocked((payload) => {
           if (active) {
             showTrophyToast(payload.gameTitle, payload.trophy);
+          }
+        })
+      );
+      register(
+        await api.subscribeChatMessageReceived((message) => {
+          if (!active) {
+            return;
+          }
+          if (!message.is_self) {
+            playFocusTick();
+          }
+          setIncomingChatMessage(message);
+          api
+            .getUnreadChatCounts()
+            .then((counts) => {
+              if (active) {
+                setUnreadChatCounts(counts);
+              }
+            })
+            .catch(() => {});
+        })
+      );
+      register(
+        await api.subscribeUnreadChatUpdated((counts) => {
+          if (active) {
+            setUnreadChatCounts(counts);
           }
         })
       );
@@ -1766,6 +1803,7 @@ export function App() {
         }
         hasDownloadsIndicator={hasDownloadsIndicator}
         friendsOpen={friendsOpen}
+        unreadChatTotal={unreadChatCounts.total}
         onOpenFriends={() => {
           playConfirmChime();
           setFriendsOpen(true);
@@ -2041,8 +2079,28 @@ export function App() {
           <FriendsModal
             open={friendsOpen}
             social={social}
+            unreadByPeer={unreadChatCounts.by_peer}
+            incomingChatMessage={incomingChatMessage}
+            installedGames={installedGames}
+            shareInfo={shareInfo}
             lang={uiLang}
             onClose={() => setFriendsOpen(false)}
+            onUnreadCountsChanged={setUnreadChatCounts}
+            onConnectSharedGame={async (shareCode) => {
+              try {
+                await handleAddIroh(shareCode);
+                setFriendsOpen(false);
+                setStoreOpen(true);
+              } catch (error) {
+                pushToast(
+                  "error",
+                  error instanceof Error
+                    ? error.message
+                    : "Failed to connect shared game."
+                );
+              }
+            }}
+            onNotify={pushToast}
             onSetDisplayName={async (name) => {
               try {
                 setSocial(await api.setDisplayName(name));
@@ -2153,10 +2211,12 @@ export function App() {
               !addGameOpen &&
               !settingsOpen
             }
+            playerName={social?.display_name ?? "Player"}
             lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onClose={() => setTrophiesOpen(false)}
             onOpenGameTrophies={handleOpenGameTrophies}
+            onNotify={pushToast}
           />
         )}
 
@@ -2268,6 +2328,7 @@ export function App() {
             game={propertiesTarget.game}
             initialTab={propertiesTarget.tab}
             pinnedNotesGameId={pinnedNotes?.gameId ?? null}
+            lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => {
               setPropertiesTarget(null);
@@ -2293,6 +2354,7 @@ export function App() {
             hasDownloadsIndicator={hasDownloadsIndicator}
             activeDownloadsCount={activeDownloadsCount}
             onlineFriendsCount={onlineFriendsCount}
+            unreadChatTotal={unreadChatCounts.total}
             gamepadStatus={gamepadStatus}
             isFullscreen={isFullscreen}
             lang={uiLang}

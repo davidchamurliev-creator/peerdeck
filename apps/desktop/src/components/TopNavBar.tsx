@@ -23,6 +23,7 @@ interface TopNavBarProps {
   onToggleDownloads: () => void;
   hasDownloadsIndicator: boolean;
   friendsOpen: boolean;
+  unreadChatTotal?: number;
   onOpenFriends: () => void;
   trophiesOpen: boolean;
   onOpenTrophies: () => void;
@@ -55,6 +56,7 @@ export function TopNavBar({
   onToggleDownloads,
   hasDownloadsIndicator,
   friendsOpen,
+  unreadChatTotal = 0,
   onOpenFriends,
   trophiesOpen,
   onOpenTrophies,
@@ -177,10 +179,23 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${friendsOpen ? "active" : ""} ${focused && focusIndex === 4 ? "focused" : ""}`}
             onClick={onOpenFriends}
-            aria-label={t("nav.friends")}
-            title={t("nav.friends")}
+            aria-label={
+              unreadChatTotal > 0
+                ? `${t("nav.friends")} (${unreadChatTotal})`
+                : t("nav.friends")
+            }
+            title={
+              unreadChatTotal > 0
+                ? `${t("nav.friends")} (${unreadChatTotal})`
+                : t("nav.friends")
+            }
           >
             <Users size={19} strokeWidth={1.75} />
+            {unreadChatTotal > 0 && (
+              <span className="ps-topbar-badge" aria-hidden="true">
+                {unreadChatTotal > 99 ? "99+" : unreadChatTotal}
+              </span>
+            )}
           </button>
 
           <button

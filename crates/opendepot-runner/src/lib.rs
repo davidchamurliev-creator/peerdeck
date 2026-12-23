@@ -1,6 +1,13 @@
 pub mod compat;
+pub mod mods;
+pub mod steam_vdf;
 
 pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
+pub use mods::{InstalledModManifest, install_mod_from_path, set_mod_enabled, uninstall_mod};
+pub use steam_vdf::{
+    SteamLibraryApp, discover_steam_installed_apps, parse_steam_appmanifest_acf,
+    parse_steam_library_folders_vdf,
+};
 
 use chrono::{DateTime, Utc};
 use opendepot_spec::{ManifestDocument, RevocationList, SpecError, validate_safe_relative_path};
@@ -36,6 +43,8 @@ pub enum RunnerError {
         required_bytes: u64,
         available_bytes: u64,
     },
+    #[error("mod error: {0}")]
+    ModError(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

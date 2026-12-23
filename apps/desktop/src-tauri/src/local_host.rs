@@ -447,7 +447,10 @@ impl LocalHost {
                 summary,
                 genres,
                 license: "Local Share".to_string(),
-                external_ids: ExternalIds::default(),
+                external_ids: ExternalIds {
+                    steam: request.steam_app_id.filter(|&id| id > 0),
+                    ..ExternalIds::default()
+                },
                 cover_url: cover_url.clone(),
                 hero_url: hero_url.clone(),
                 logo_url: None,

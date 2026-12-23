@@ -63,6 +63,19 @@ export interface StoreSearchPageView {
   items: StoreGameGroupView[];
 }
 
+export interface StoreSearchParams {
+  query?: string;
+  sourceId?: string | null;
+  genre?: string | null;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+  min_size_bytes?: number;
+  max_size_bytes?: number;
+  controller_only?: boolean;
+  trust_filter?: "verified" | "external" | null;
+}
+
 export interface DownloadOptionView {
   option_id: string;
   source_id: string;
@@ -95,6 +108,7 @@ export interface HydratedMetadataView {
   review_summary?: string | null;
   review_count?: number | null;
   controller_support?: string | null;
+  protondb_tier?: string | null;
   trailer_url?: string | null;
   min_requirements?: string | null;
   rec_requirements?: string | null;
@@ -291,7 +305,10 @@ export interface AddLocalGameRequest {
   auto_fetch_artwork?: boolean;
   cover_url?: string | null;
   hero_url?: string | null;
+  steam_app_id?: number | null;
 }
+
+export type AddLocalGameInput = AddLocalGameRequest;
 
 export interface UpdateLocalGameRequest {
   game_id: string;
@@ -323,6 +340,7 @@ export interface DiscoveredPcGameView {
   executable: string;
   size_bytes: number;
   launcher_hint: string;
+  steam_app_id?: number | null;
 }
 
 export interface ShareInfo {
@@ -471,6 +489,43 @@ export interface GameModView {
   enabled: boolean;
   installed: boolean;
   updated_at: string;
+}
+
+export interface InstalledModView {
+  source_id: string;
+  game_id: string;
+  mod_id: string;
+  name: string;
+  version: string;
+  target_subdir: string;
+  enabled: boolean;
+  install_path: string;
+  file_count?: number;
+}
+
+export interface ChatGameCardView {
+  source_id: string;
+  game_id: string;
+  title: string;
+  share_code: string;
+  cover_url: string | null;
+}
+
+export interface ChatMessageView {
+  message_id: string;
+  sender_node_id: string;
+  recipient_node_id: string;
+  sender_display_name: string;
+  body: string;
+  game_card: ChatGameCardView | null;
+  sent_at: string;
+  is_self: boolean;
+  delivered: boolean;
+}
+
+export interface UnreadChatCountsView {
+  total: number;
+  by_peer: Record<string, number>;
 }
 
 export type FriendPresenceStatus = "online" | "playing" | "away" | "offline";

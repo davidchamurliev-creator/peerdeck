@@ -8,6 +8,8 @@ import type {
   BulkScanResult,
   BulkSourceImportResult,
   CatalogEntryView,
+  ChatGameCardView,
+  ChatMessageView,
   CompatRunnerInfo,
   DaemonStatus,
   DailyPlaytimePointView,
@@ -25,6 +27,7 @@ import type {
   GameTrophyProgressRow,
   HydratedMetadataView,
   InstalledGameView,
+  InstalledModView,
   LaunchResult,
   LibraryFolderView,
   MagnetHealthView,
@@ -40,11 +43,13 @@ import type {
   SourceView,
   StoreGameGroupView,
   StoreSearchPageView,
+  StoreSearchParams,
   SyncResult,
   TorrentFileEntry,
   TrophyShowcaseView,
   TrophyTier,
   TrophyView,
+  UnreadChatCountsView,
   UpdateLocalGameRequest,
   UploadPeerView,
   VerifyResult
@@ -93,6 +98,9 @@ interface DemoStore {
   trophiesByGame: Record<string, GameTrophiesView>;
   screenshotsByGame: Record<string, ScreenshotView[]>;
   modsByGame: Record<string, GameModView[]>;
+  installedModsByGame: Record<string, InstalledModView[]>;
+  chatMessagesByPeer: Record<string, ChatMessageView[]>;
+  unreadChatByPeer: Record<string, number>;
   social: SocialStateView;
   autostartEnabled: boolean;
 }
@@ -1604,8 +1612,121 @@ function createInitialDemoStore(): DemoStore {
       genres: ["Racing", "Arcade"],
       summary: "Midnight mountain pass time-attack racer with full controller telemetry.",
       steam_app_id: 2410202
+    },
+    {
+      option_id: "ext-titan-horizon",
+      normalized_title: normalizeDemoTitle("Titan Horizon"),
+      title: "Titan Horizon",
+      source_id: "src-hydra-community",
+      source_name: "Hydra Repack Index",
+      download_key: "ext:src-hydra-community:titan-horizon",
+      raw_title: "Titan Horizon Complete Edition v2.1",
+      protocol: "magnet",
+      uri: "magnet:?xt=urn:btih:cc1234bc5678de901234fa5678bc901234de5678",
+      file_size_text: "68.5 GB",
+      file_size_bytes: 73_551_000_000,
+      upload_date: "2026-12-17T08:00:00Z",
+      genres: ["Action", "Sci-Fi", "RPG"],
+      summary: "Expansive orbital frontier RPG with seamless planetary drops and full DualSense haptics.",
+      steam_app_id: 2410203
     }
   ];
+
+  const installedModsByGame: Record<string, InstalledModView[]> = {
+    "src-indie-commons::starlight-foundry": [
+      {
+        source_id: "src-indie-commons",
+        game_id: "starlight-foundry",
+        mod_id: "local-mod-blueprints",
+        name: "Orbital Megabase Blueprints",
+        version: "2.3.1",
+        target_subdir: "mods/blueprints",
+        enabled: true,
+        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\mods\\blueprints"
+      },
+      {
+        source_id: "src-indie-commons",
+        game_id: "starlight-foundry",
+        mod_id: "local-mod-hud",
+        name: "Telemetry HUD Pro",
+        version: "1.1.0",
+        target_subdir: "mods/hud",
+        enabled: true,
+        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\mods\\hud"
+      },
+      {
+        source_id: "src-indie-commons",
+        game_id: "starlight-foundry",
+        mod_id: "local-mod-deep-belt",
+        name: "Deep Belt Expansion",
+        version: "0.9.4",
+        target_subdir: "data/expansions",
+        enabled: false,
+        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\data\\expansions"
+      }
+    ]
+  };
+
+  const chatMessagesByPeer: Record<string, ChatMessageView[]> = {
+    d98b12f3a10467e2: [
+      {
+        message_id: "msg-mina-1",
+        sender_node_id: "d98b12f3a10467e2",
+        recipient_node_id: social.node_id,
+        sender_display_name: "Mina",
+        body: "Hey! Our Starlight Foundry co-op belt is live if you want to join tonight.",
+        game_card: null,
+        sent_at: "2026-12-18T01:12:00Z",
+        is_self: false,
+        delivered: true
+      },
+      {
+        message_id: "msg-self-1",
+        sender_node_id: social.node_id,
+        recipient_node_id: "d98b12f3a10467e2",
+        sender_display_name: social.display_name,
+        body: "Sounds great, hopping on in 10 minutes!",
+        game_card: null,
+        sent_at: "2026-12-18T01:15:00Z",
+        is_self: true,
+        delivered: true
+      },
+      {
+        message_id: "msg-mina-2",
+        sender_node_id: "d98b12f3a10467e2",
+        recipient_node_id: social.node_id,
+        sender_display_name: "Mina",
+        body: "Also seeding Hollow Signal v2.1.0 directly from my swarm node if you want to pull it.",
+        game_card: {
+          source_id: "src-indie-commons",
+          game_id: "hollow-signal",
+          title: "Hollow Signal",
+          share_code: "iroh:d98b12f3a10467e2819b2c4d6e8f0a1234567890",
+          cover_url: hollowCover
+        },
+        sent_at: "2026-12-18T01:22:00Z",
+        is_self: false,
+        delivered: true
+      }
+    ],
+    a41f8e20c78349b1: [
+      {
+        message_id: "msg-alex-1",
+        sender_node_id: "a41f8e20c78349b1",
+        recipient_node_id: social.node_id,
+        sender_display_name: "Alex",
+        body: "LAN speed is flying tonight. Grabbed Vector Drift Zero in under 20 seconds.",
+        game_card: null,
+        sent_at: "2026-12-18T00:45:00Z",
+        is_self: false,
+        delivered: true
+      }
+    ]
+  };
+
+  const unreadChatByPeer: Record<string, number> = {
+    d98b12f3a10467e2: 1
+  };
 
   return {
     sources,
@@ -1623,6 +1744,9 @@ function createInitialDemoStore(): DemoStore {
     trophiesByGame,
     screenshotsByGame,
     modsByGame,
+    installedModsByGame,
+    chatMessagesByPeer,
+    unreadChatByPeer,
     social,
     autostartEnabled: true
   };
@@ -2178,6 +2302,28 @@ export async function subscribeTrophyUnlocked(
         gameTitle: event.payload.gameTitle ?? event.payload.game_title ?? "Game",
         trophy: event.payload.trophy
       });
+    });
+  }
+  return () => {};
+}
+
+export async function subscribeChatMessageReceived(
+  handler: (message: ChatMessageView) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<ChatMessageView>("chat-message-received", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function subscribeUnreadChatUpdated(
+  handler: (counts: UnreadChatCountsView) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<UnreadChatCountsView>("unread-chat-updated", (event) => {
+      handler(event.payload);
     });
   }
   return () => {};
@@ -3379,14 +3525,9 @@ export async function stopSeedingLocalGame(gameId: string): Promise<void> {
   );
 }
 
-export async function searchStoreCatalog(params?: {
-  query?: string;
-  sourceId?: string | null;
-  genre?: string | null;
-  sort?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<StoreSearchPageView> {
+export async function searchStoreCatalog(
+  params?: StoreSearchParams
+): Promise<StoreSearchPageView> {
   if (isTauriRuntime()) {
     return invoke<StoreSearchPageView>("search_store_catalog", {
       query: params?.query ?? null,
@@ -3394,7 +3535,11 @@ export async function searchStoreCatalog(params?: {
       genre: params?.genre ?? null,
       sort: params?.sort ?? null,
       limit: params?.limit ?? 120,
-      offset: params?.offset ?? 0
+      offset: params?.offset ?? 0,
+      minSizeBytes: params?.min_size_bytes ?? null,
+      maxSizeBytes: params?.max_size_bytes ?? null,
+      controllerOnly: params?.controller_only ?? null,
+      trustFilter: params?.trust_filter ?? null
     });
   }
 
@@ -3405,6 +3550,10 @@ export async function searchStoreCatalog(params?: {
   const sortMode = params?.sort ?? "recent";
   const limit = Math.max(1, params?.limit ?? 120);
   const offset = Math.max(0, params?.offset ?? 0);
+  const minSizeBytes = params?.min_size_bytes;
+  const maxSizeBytes = params?.max_size_bytes;
+  const controllerOnly = Boolean(params?.controller_only);
+  const trustFilter = params?.trust_filter ?? null;
 
   const installedSet = new Set(
     store.installed.map((item) => normalizeDemoTitle(item.title))
@@ -3497,6 +3646,31 @@ export async function searchStoreCatalog(params?: {
     list = list.filter((item) =>
       item.genres.some((g) => g.toLowerCase() === genreFilter)
     );
+  }
+
+  if (trustFilter === "verified") {
+    list = list.filter((item) => item.best_trust_status === "verified");
+  } else if (trustFilter === "external") {
+    list = list.filter((item) => item.best_trust_status === "external");
+  }
+
+  if (typeof minSizeBytes === "number" && minSizeBytes > 0) {
+    list = list.filter((item) => item.best_size_bytes >= minSizeBytes);
+  }
+
+  if (typeof maxSizeBytes === "number" && maxSizeBytes > 0) {
+    list = list.filter((item) => item.best_size_bytes <= maxSizeBytes);
+  }
+
+  if (controllerOnly) {
+    list = list.filter((item) => {
+      const meta = store.hydratedMeta[item.normalized_title];
+      if (meta && meta.controller_support) {
+        return meta.controller_support.toLowerCase().includes("full");
+      }
+      const seed = hashSeed(item.normalized_title || item.title);
+      return seed % 3 !== 1;
+    });
   }
 
   list.sort((a, b) => {
@@ -3841,6 +4015,8 @@ export async function getStoreGameRichDetails(
     "Full Controller Support"
   ];
   const controllerSupport = controllerOptions[seed % controllerOptions.length];
+  const protonTiers = ["Platinum", "Gold", "Native"];
+  const protondbTier = protonTiers[seed % protonTiers.length];
   const minRequirements =
     "OS: Windows 10 64-bit / Linux / macOS 13+\nProcessor: Quad-Core 3.0 GHz (Intel i5-9400 / Ryzen 5 2600)\nMemory: 8 GB RAM\nGraphics: GTX 1060 6GB / RX 580 8GB\nStorage: 20 GB available space";
   const recRequirements =
@@ -3869,6 +4045,7 @@ export async function getStoreGameRichDetails(
     review_summary: reviewSummary,
     review_count: reviewCount,
     controller_support: controllerSupport,
+    protondb_tier: protondbTier,
     trailer_url: null,
     min_requirements: minRequirements,
     rec_requirements: recRequirements
@@ -4727,21 +4904,217 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
       folder_path: "E:\\Games\\Hollywood Animal",
       executable: "HollywoodAnimal.exe",
       size_bytes: 8_420_000_000,
-      launcher_hint: "Games Folder"
+      launcher_hint: "Games Folder",
+      steam_app_id: null
     },
     {
       title: "Balatro",
       folder_path: "D:\\SteamLibrary\\steamapps\\common\\Balatro",
       executable: "Balatro.exe",
       size_bytes: 165_000_000,
-      launcher_hint: "Steam"
+      launcher_hint: "Steam",
+      steam_app_id: 2379780
     },
     {
       title: "Cyberpunk 2077",
       folder_path: "D:\\GOG Games\\Cyberpunk 2077",
       executable: "bin/x64/Cyberpunk2077.exe",
       size_bytes: 74_200_000_000,
-      launcher_hint: "GOG"
+      launcher_hint: "GOG",
+      steam_app_id: null
     }
   ];
+}
+
+export async function listInstalledMods(
+  sourceId: string,
+  gameId: string
+): Promise<InstalledModView[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledModView[]>("list_installed_mods", {
+      sourceId,
+      gameId
+    });
+  }
+  const key = `${sourceId}::${gameId}`;
+  const store = getDemoStore();
+  const list = store.installedModsByGame[key] ?? [];
+  return list.map((item) => ({ ...item }));
+}
+
+export async function pickModFileOrFolder(
+  pickFolder?: boolean
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("pick_mod_file_or_folder", {
+      pickFolder: Boolean(pickFolder)
+    });
+  }
+  return pickFolder
+    ? "C:\\Users\\David\\Downloads\\HD-Texture-Overhaul"
+    : "C:\\Users\\David\\Downloads\\Community-QoL-Pack-v1.2.zip";
+}
+
+export async function installLocalMod(
+  sourceId: string,
+  gameId: string,
+  modPath: string,
+  name?: string,
+  targetSubdir?: string
+): Promise<InstalledModView> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledModView>("install_local_mod", {
+      sourceId,
+      gameId,
+      modPath,
+      name: name ?? null,
+      targetSubdir: targetSubdir ?? null
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  const existing = store.installedModsByGame[key] ?? [];
+  const rawLeaf = modPath.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? "Local Mod";
+  const inferredName = rawLeaf.replace(/\.zip$/i, "").trim() || "Local Mod";
+  const cleanSubdir = (targetSubdir ?? "").trim().replace(/^[/\\]+|[/\\]+$/g, "");
+  const installedGame = store.installed.find(
+    (g) => g.source_id === sourceId && g.game_id === gameId
+  );
+  const basePath = installedGame?.install_path ?? `C:\\Games\\Peerdeck\\${gameId}`;
+  const created: InstalledModView = {
+    source_id: sourceId,
+    game_id: gameId,
+    mod_id: `local-mod-${Date.now().toString(36)}`,
+    name: name?.trim() || inferredName,
+    version: "1.0.0",
+    target_subdir: cleanSubdir,
+    enabled: true,
+    install_path: cleanSubdir ? `${basePath}\\${cleanSubdir.replace(/\//g, "\\")}` : basePath,
+    file_count: 14
+  };
+  store.installedModsByGame[key] = [created, ...existing];
+  return { ...created };
+}
+
+export async function setLocalModEnabled(
+  sourceId: string,
+  gameId: string,
+  modId: string,
+  enabled: boolean
+): Promise<InstalledModView[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledModView[]>("set_local_mod_enabled", {
+      sourceId,
+      gameId,
+      modId,
+      enabled
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  const list = store.installedModsByGame[key] ?? [];
+  const target = list.find((item) => item.mod_id === modId);
+  if (!target) {
+    throw new Error("Mod not found");
+  }
+  target.enabled = enabled;
+  return list.map((item) => ({ ...item }));
+}
+
+export async function uninstallLocalMod(
+  sourceId: string,
+  gameId: string,
+  modId: string
+): Promise<InstalledModView[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledModView[]>("uninstall_local_mod", {
+      sourceId,
+      gameId,
+      modId
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  store.installedModsByGame[key] = (store.installedModsByGame[key] ?? []).filter(
+    (item) => item.mod_id !== modId
+  );
+  return (store.installedModsByGame[key] ?? []).map((item) => ({ ...item }));
+}
+
+export async function listFriendChatMessages(
+  peerNodeId: string,
+  limit?: number
+): Promise<ChatMessageView[]> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessageView[]>("list_friend_chat_messages", {
+      peerNodeId,
+      limit: limit ?? null
+    });
+  }
+  const store = getDemoStore();
+  const all = store.chatMessagesByPeer[peerNodeId] ?? [];
+  const slice = typeof limit === "number" && limit > 0 ? all.slice(-limit) : all;
+  return slice.map((item) => ({
+    ...item,
+    game_card: item.game_card ? { ...item.game_card } : null
+  }));
+}
+
+export async function sendFriendChatMessage(
+  peerNodeId: string,
+  body: string,
+  gameCard?: ChatGameCardView | null
+): Promise<ChatMessageView> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessageView>("send_friend_chat_message", {
+      peerNodeId,
+      body,
+      gameCard: gameCard ?? null
+    });
+  }
+  const store = getDemoStore();
+  const friend = store.social.friends.find((f) => f.node_id === peerNodeId);
+  const delivered = Boolean(friend && friend.status !== "offline");
+  const created: ChatMessageView = {
+    message_id: `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    sender_node_id: store.social.node_id,
+    recipient_node_id: peerNodeId,
+    sender_display_name: store.social.display_name,
+    body: body.trim(),
+    game_card: gameCard ? { ...gameCard } : null,
+    sent_at: new Date().toISOString(),
+    is_self: true,
+    delivered
+  };
+  const existing = store.chatMessagesByPeer[peerNodeId] ?? [];
+  store.chatMessagesByPeer[peerNodeId] = [...existing, created];
+  return {
+    ...created,
+    game_card: created.game_card ? { ...created.game_card } : null
+  };
+}
+
+export async function markFriendChatRead(peerNodeId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<unknown>("mark_friend_chat_read", { peerNodeId });
+    return;
+  }
+  const store = getDemoStore();
+  delete store.unreadChatByPeer[peerNodeId];
+}
+
+export async function getUnreadChatCounts(): Promise<UnreadChatCountsView> {
+  if (isTauriRuntime()) {
+    return invoke<UnreadChatCountsView>("get_unread_chat_counts");
+  }
+  const store = getDemoStore();
+  const byPeer: Record<string, number> = {};
+  let total = 0;
+  for (const [peerId, count] of Object.entries(store.unreadChatByPeer)) {
+    if (count > 0) {
+      byPeer[peerId] = count;
+      total += count;
+    }
+  }
+  return { total, by_peer: byPeer };
 }

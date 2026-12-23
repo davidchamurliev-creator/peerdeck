@@ -1,3 +1,4 @@
+use crate::chat::{MAX_CHAT_MESSAGES_PER_PEER, SignedChatMessage};
 use crate::circle::{
     CIRCLE_ROLE_MEMBER, CIRCLE_ROLE_OWNER, CircleConfig, CircleInvite, CircleMember,
     MAX_CIRCLE_MEMBERS, decode_circle_invite,
@@ -10,6 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +41,10 @@ struct SocialState {
     self_profile: SocialProfile,
     friends: Vec<FriendRecord>,
     circles: Vec<CircleConfig>,
+    #[serde(default)]
+    chat_messages: HashMap<String, Vec<SignedChatMessage>>,
+    #[serde(default)]
+    unread_chat_counts: HashMap<String, u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +210,8 @@ impl SocialStore {
             },
             friends: Vec::new(),
             circles: Vec::new(),
+            chat_messages: HashMap::new(),
+            unread_chat_counts: HashMap::new(),
         };
         persist_state(path, &state)?;
         Ok(Self {
@@ -631,5 +639,91 @@ impl SocialStore {
             .iter()
             .find(|circle| circle.circle_id == circle_id)
             .cloned()
+    }
+
+    pub fn record_chat_message(
+        &mut self,
+        peer_node_id: &str,
+        msg: SignedChatMessage,
+        incoming: bool,
+    ) -> Result<bool, SocialError> {
+        let trimmed_peer = peer_node_id.trim();
+        if trimmed_peer.is_empty() {
+            return Err(SocialError::InvalidField {
+                field: "peer_node_id".to_string(),
+                reason: "must not be empty".to_string(),
+            });
+        }
+        if msg.message_id.trim().is_empty() {
+            return Err(SocialError::InvalidField {
+                field: "message_id".to_string(),
+                reason: "must not be empty".to_string(),
+            });
+        }
+        if let Some(existing) = self.state.chat_messages.get(trimmed_peer)
+            && existing
+                .iter()
+                .any(|item| item.message_id == msg.message_id)
+        {
+            return Ok(false);
+        }
+        let mut next_state = self.state.clone();
+        let history = next_state
+            .chat_messages
+            .entry(trimmed_peer.to_string())
+            .or_default();
+        history.push(msg);
+        if history.len() > MAX_CHAT_MESSAGES_PER_PEER {
+            let excess = history.len() - MAX_CHAT_MESSAGES_PER_PEER;
+            history.drain(0..excess);
+        }
+        if incoming {
+            let unread = next_state
+                .unread_chat_counts
+                .entry(trimmed_peer.to_string())
+                .or_insert(0);
+            *unread = unread.saturating_add(1);
+        }
+        self.commit(next_state)?;
+        Ok(true)
+    }
+
+    pub fn list_chat_messages(&self, peer_node_id: &str, limit: usize) -> Vec<SignedChatMessage> {
+        let trimmed_peer = peer_node_id.trim();
+        match self.state.chat_messages.get(trimmed_peer) {
+            Some(history) => {
+                let start = history.len().saturating_sub(limit);
+                history[start..].to_vec()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    pub fn mark_chat_read(&mut self, peer_node_id: &str) -> Result<(), SocialError> {
+        let trimmed_peer = peer_node_id.trim();
+        if trimmed_peer.is_empty() {
+            return Err(SocialError::InvalidField {
+                field: "peer_node_id".to_string(),
+                reason: "must not be empty".to_string(),
+            });
+        }
+        let mut next_state = self.state.clone();
+        next_state
+            .unread_chat_counts
+            .insert(trimmed_peer.to_string(), 0);
+        self.commit(next_state)?;
+        Ok(())
+    }
+
+    pub fn unread_chat_counts(&self) -> HashMap<String, u32> {
+        self.state.unread_chat_counts.clone()
+    }
+
+    pub fn total_unread_chat_count(&self) -> u32 {
+        self.state
+            .unread_chat_counts
+            .values()
+            .copied()
+            .fold(0u32, u32::saturating_add)
     }
 }

@@ -24,7 +24,7 @@ use opendepot_spec::{
 };
 use opendepot_store::{
     DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
-    SwarmPeerRecord, normalize_game_title,
+    StoreSearchFilter, SwarmPeerRecord, normalize_game_title,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes};
 use serde::{Deserialize, Serialize};
@@ -2702,7 +2702,56 @@ fn build_peerdeck_store_groups(
     Ok(list)
 }
 
+fn filter_peerdeck_store_groups(
+    store: &Store,
+    groups: Vec<StoreGameGroupView>,
+    min_size_bytes: Option<u64>,
+    max_size_bytes: Option<u64>,
+    controller_only: bool,
+    trust_mode: Option<&str>,
+) -> Vec<StoreGameGroupView> {
+    groups
+        .into_iter()
+        .filter(|group| {
+            if let Some(min_b) = min_size_bytes
+                && group.best_size_bytes < min_b
+            {
+                return false;
+            }
+            if let Some(max_b) = max_size_bytes
+                && group.best_size_bytes > max_b
+            {
+                return false;
+            }
+            if let Some(mode) = trust_mode {
+                if mode.eq_ignore_ascii_case("verified")
+                    && !group.best_trust_status.eq_ignore_ascii_case("verified")
+                {
+                    return false;
+                }
+                if mode.eq_ignore_ascii_case("external") {
+                    return false;
+                }
+            }
+            if controller_only {
+                let has_ctrl = store
+                    .get_cached_metadata(&group.normalized_title)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.controller_support)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_ctrl {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn search_store_catalog(
     state: State<'_, AppState>,
     query: Option<String>,
@@ -2711,6 +2760,10 @@ pub async fn search_store_catalog(
     sort: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    min_size_bytes: Option<u64>,
+    max_size_bytes: Option<u64>,
+    controller_only: Option<bool>,
+    trust_filter: Option<String>,
 ) -> Result<StoreSearchPageView, String> {
     let q = query.as_deref().unwrap_or("").trim();
     let src_filter = source_id
@@ -2725,6 +2778,32 @@ pub async fn search_store_catalog(
         .unwrap_or("recent");
     let page_limit = limit.unwrap_or(48).clamp(1, 200);
     let page_offset = offset.unwrap_or(0);
+    let ctrl_only = controller_only.unwrap_or(false);
+    let trust_mode = trust_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
+    if let (Some(min_b), Some(max_b)) = (min_size_bytes, max_size_bytes)
+        && min_b > max_b
+    {
+        return Ok(StoreSearchPageView {
+            total_count: 0,
+            items: Vec::new(),
+        });
+    }
+
+    let make_ext_filter = |ext_src: Option<&str>, lim: usize, off: usize| StoreSearchFilter {
+        query: (!q.is_empty()).then(|| q.to_string()),
+        source_id: ext_src.map(str::to_string),
+        genre: genre_filter.map(str::to_string),
+        sort: sort_key.to_string(),
+        min_size_bytes,
+        max_size_bytes,
+        controller_only: ctrl_only,
+        limit: lim,
+        offset: off,
+    };
 
     let installed = state
         .store
@@ -2742,37 +2821,45 @@ pub async fn search_store_catalog(
 
     if let Some(sid) = src_filter {
         if sid.starts_with("ext-") {
-            let page = state
+            if trust_mode.is_some_and(|m| m.eq_ignore_ascii_case("verified")) {
+                return Ok(StoreSearchPageView {
+                    total_count: 0,
+                    items: Vec::new(),
+                });
+            }
+            let (ext_items, total_count) = state
                 .store
-                .search_external_grouped(
-                    q,
-                    Some(sid),
-                    genre_filter,
-                    sort_key,
-                    page_limit,
-                    page_offset,
-                )
+                .search_store_groups_filtered(&make_ext_filter(Some(sid), page_limit, page_offset))
                 .map_err(|e| e.to_string())?;
-            let items = page
-                .items
+            let items = ext_items
                 .into_iter()
                 .map(|g| external_group_to_view(g, &installed_norm_titles))
                 .collect();
-            return Ok(StoreSearchPageView {
-                total_count: page.total_count,
-                items,
-            });
+            return Ok(StoreSearchPageView { total_count, items });
         }
 
-        let peerdeck_groups = build_peerdeck_store_groups(
-            &state,
-            q,
-            Some(sid),
-            genre_filter,
-            sort_key,
-            &installed_keys,
-            &installed_norm_titles,
-        )?;
+        if trust_mode.is_some_and(|m| m.eq_ignore_ascii_case("external")) {
+            return Ok(StoreSearchPageView {
+                total_count: 0,
+                items: Vec::new(),
+            });
+        }
+        let peerdeck_groups = filter_peerdeck_store_groups(
+            &state.store,
+            build_peerdeck_store_groups(
+                &state,
+                q,
+                Some(sid),
+                genre_filter,
+                sort_key,
+                &installed_keys,
+                &installed_norm_titles,
+            )?,
+            min_size_bytes,
+            max_size_bytes,
+            ctrl_only,
+            trust_mode,
+        );
         let total_count = peerdeck_groups.len();
         let items = peerdeck_groups
             .into_iter()
@@ -2782,30 +2869,55 @@ pub async fn search_store_catalog(
         return Ok(StoreSearchPageView { total_count, items });
     }
 
-    let mut peerdeck_groups = build_peerdeck_store_groups(
-        &state,
-        q,
-        None,
-        genre_filter,
-        sort_key,
-        &installed_keys,
-        &installed_norm_titles,
-    )?;
-
-    if peerdeck_groups.is_empty() {
-        let page = state
+    if trust_mode.is_some_and(|m| m.eq_ignore_ascii_case("external")) {
+        let (ext_items, total_count) = state
             .store
-            .search_external_grouped(q, None, genre_filter, sort_key, page_limit, page_offset)
+            .search_store_groups_filtered(&make_ext_filter(None, page_limit, page_offset))
             .map_err(|e| e.to_string())?;
-        let items = page
-            .items
+        let items = ext_items
             .into_iter()
             .map(|g| external_group_to_view(g, &installed_norm_titles))
             .collect();
-        return Ok(StoreSearchPageView {
-            total_count: page.total_count,
-            items,
-        });
+        return Ok(StoreSearchPageView { total_count, items });
+    }
+
+    let mut peerdeck_groups = filter_peerdeck_store_groups(
+        &state.store,
+        build_peerdeck_store_groups(
+            &state,
+            q,
+            None,
+            genre_filter,
+            sort_key,
+            &installed_keys,
+            &installed_norm_titles,
+        )?,
+        min_size_bytes,
+        max_size_bytes,
+        ctrl_only,
+        trust_mode,
+    );
+
+    if trust_mode.is_some_and(|m| m.eq_ignore_ascii_case("verified")) {
+        let total_count = peerdeck_groups.len();
+        let items = peerdeck_groups
+            .into_iter()
+            .skip(page_offset)
+            .take(page_limit)
+            .collect();
+        return Ok(StoreSearchPageView { total_count, items });
+    }
+
+    if peerdeck_groups.is_empty() {
+        let (ext_items, total_count) = state
+            .store
+            .search_store_groups_filtered(&make_ext_filter(None, page_limit, page_offset))
+            .map_err(|e| e.to_string())?;
+        let items = ext_items
+            .into_iter()
+            .map(|g| external_group_to_view(g, &installed_norm_titles))
+            .collect();
+        return Ok(StoreSearchPageView { total_count, items });
     }
 
     let mut peerdeck_titles = HashSet::with_capacity(peerdeck_groups.len());
@@ -2818,12 +2930,26 @@ pub async fn search_store_catalog(
         {
             let matching_opts: Vec<_> = ext_opts
                 .into_iter()
-                .filter(|opt| match genre_filter {
-                    Some(target_genre) => opt
-                        .genres
-                        .iter()
-                        .any(|g| g.eq_ignore_ascii_case(target_genre)),
-                    None => true,
+                .filter(|opt| {
+                    if let Some(target_genre) = genre_filter
+                        && !opt
+                            .genres
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(target_genre))
+                    {
+                        return false;
+                    }
+                    if let Some(min_b) = min_size_bytes
+                        && opt.file_size_bytes < min_b
+                    {
+                        return false;
+                    }
+                    if let Some(max_b) = max_size_bytes
+                        && opt.file_size_bytes > max_b
+                    {
+                        return false;
+                    }
+                    true
                 })
                 .collect();
             if !matching_opts.is_empty() {
@@ -2855,33 +2981,32 @@ pub async fn search_store_catalog(
     let ext_total = if remaining == 0 {
         state
             .store
-            .search_external_grouped(q, None, genre_filter, sort_key, 1, 0)
+            .search_store_groups_filtered(&make_ext_filter(None, 1, 0))
             .map_err(|e| e.to_string())?
-            .total_count
+            .1
     } else if overlap_count == 0 {
-        let ext_page = state
+        let (ext_items, ext_total) = state
             .store
-            .search_external_grouped(q, None, genre_filter, sort_key, remaining, ext_skip_target)
+            .search_store_groups_filtered(&make_ext_filter(None, remaining, ext_skip_target))
             .map_err(|e| e.to_string())?;
-        for ext_group in ext_page.items {
+        for ext_group in ext_items {
             items.push(external_group_to_view(ext_group, &installed_norm_titles));
         }
-        ext_page.total_count
+        ext_total
     } else {
         let mut raw_cursor = 0usize;
         let mut non_overlap_skipped = 0usize;
         let chunk_size = 200usize;
         loop {
-            let ext_page = state
+            let (ext_items, known_total) = state
                 .store
-                .search_external_grouped(q, None, genre_filter, sort_key, chunk_size, raw_cursor)
+                .search_store_groups_filtered(&make_ext_filter(None, chunk_size, raw_cursor))
                 .map_err(|e| e.to_string())?;
-            let known_total = ext_page.total_count;
-            let fetched_len = ext_page.items.len();
+            let fetched_len = ext_items.len();
             if fetched_len == 0 {
                 break known_total;
             }
-            for ext_group in ext_page.items {
+            for ext_group in ext_items {
                 if peerdeck_titles.contains(&ext_group.normalized_title) {
                     continue;
                 }

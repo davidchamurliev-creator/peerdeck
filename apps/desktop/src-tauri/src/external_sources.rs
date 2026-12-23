@@ -26,6 +26,7 @@ const MAX_HYDRATE_BATCH: usize = 12;
 const MAX_HYDRATE_CONCURRENCY: usize = 4;
 const MAX_STEAM_APPDETAILS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STEAM_APPREVIEWS_BYTES: usize = 512 * 1024;
+const MAX_PROTONDB_BYTES: usize = 32 * 1024;
 const MAX_STEAM_SCREENSHOTS: usize = 8;
 const MAX_REQUIREMENTS_CHARS: usize = 600;
 const USER_AGENT: &str = "PeerDeck/0.1";
@@ -138,6 +139,12 @@ struct SteamReleaseDate {
 struct SteamMetacritic {
     #[serde(default)]
     score: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProtonDbSummary {
+    #[serde(default)]
+    tier: Option<String>,
 }
 
 pub fn compute_external_source_id(url: &str) -> String {
@@ -280,6 +287,10 @@ fn parse_hydra_source_inner(
 }
 
 fn build_safe_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    build_safe_http_client_with_timeout(Duration::from_secs(timeout_secs))
+}
+
+fn build_safe_http_client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
     let redirect_policy = Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects");
@@ -291,8 +302,8 @@ fn build_safe_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> 
     });
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .timeout(timeout)
         .dns_resolver(Arc::new(SafePublicDnsResolver))
         .redirect(redirect_policy)
         .build()
@@ -455,8 +466,9 @@ pub async fn hydrate_rich_game_details(
             let needs_reviews = cached.review_score_percent.is_none()
                 && cached.review_summary.is_none()
                 && cached.review_count.is_none();
+            let needs_protondb = cached.protondb_tier.is_none();
 
-            if needs_details || needs_reviews {
+            if needs_details || needs_reviews || needs_protondb {
                 let details_client = build_safe_http_client(8).ok();
                 let reviews_client = build_safe_http_client(4).ok();
 
@@ -480,8 +492,16 @@ pub async fn hydrate_rich_game_details(
                         None
                     }
                 };
+                let protondb_fut = async {
+                    if needs_protondb {
+                        fetch_protondb_tier(app_id).await
+                    } else {
+                        None
+                    }
+                };
 
-                let (details_opt, reviews_opt) = tokio::join!(details_fut, reviews_fut);
+                let (details_opt, reviews_opt, protondb_opt) =
+                    tokio::join!(details_fut, reviews_fut, protondb_fut);
                 let mut updated = false;
                 if let Some(details) = details_opt {
                     apply_steam_details_to_cached(&mut cached, app_id, details);
@@ -489,6 +509,10 @@ pub async fn hydrate_rich_game_details(
                 }
                 if let Some(reviews) = reviews_opt {
                     apply_steam_reviews_to_cached(&mut cached, reviews);
+                    updated = true;
+                }
+                if let Some(tier) = protondb_opt {
+                    cached.protondb_tier = Some(tier);
                     updated = true;
                 }
                 if updated {
@@ -524,13 +548,29 @@ pub async fn hydrate_rich_game_details(
     )
     .await;
 
-    if let Some(app_id) = meta.steam_app_id
-        && let Ok(review_http) = build_safe_http_client(4)
-        && let Some(reviews) = fetch_steam_review_summary(&review_http, app_id).await
-    {
-        apply_steam_reviews_to_cached(&mut meta, reviews);
-        meta.fetched_at = Utc::now();
-        let _ = store.upsert_cached_metadata(&meta);
+    if let Some(app_id) = meta.steam_app_id {
+        let review_client = build_safe_http_client(4).ok();
+        let reviews_fut = async {
+            match review_client.as_ref() {
+                Some(http) => fetch_steam_review_summary(http, app_id).await,
+                None => None,
+            }
+        };
+        let protondb_fut = fetch_protondb_tier(app_id);
+        let (reviews_opt, protondb_opt) = tokio::join!(reviews_fut, protondb_fut);
+        let mut updated = false;
+        if let Some(reviews) = reviews_opt {
+            apply_steam_reviews_to_cached(&mut meta, reviews);
+            updated = true;
+        }
+        if let Some(tier) = protondb_opt {
+            meta.protondb_tier = Some(tier);
+            updated = true;
+        }
+        if updated {
+            meta.fetched_at = Utc::now();
+            let _ = store.upsert_cached_metadata(&meta);
+        }
     }
 
     Ok(cached_to_view(meta))
@@ -638,6 +678,7 @@ async fn fetch_and_cache_single_metadata(
         trailer_url: None,
         min_requirements: None,
         rec_requirements: None,
+        protondb_tier: None,
     };
 
     if let Some(app_id) = steam_app_id
@@ -878,6 +919,47 @@ async fn fetch_steam_review_summary(
     parse_steam_review_summary_bytes(&buf)
 }
 
+pub fn parse_protondb_tier_bytes(bytes: &[u8]) -> Option<String> {
+    let parsed: ProtonDbSummary = serde_json::from_slice(bytes).ok()?;
+    let tier = parsed.tier?.trim().to_ascii_lowercase();
+    match tier.as_str() {
+        "platinum" => Some("Platinum".to_string()),
+        "gold" => Some("Gold".to_string()),
+        "silver" => Some("Silver".to_string()),
+        "bronze" => Some("Bronze".to_string()),
+        "native" => Some("Native".to_string()),
+        "borked" => Some("Borked".to_string()),
+        _ => None,
+    }
+}
+
+pub async fn fetch_protondb_tier(app_id: u64) -> Option<String> {
+    let client = build_safe_http_client_with_timeout(Duration::from_millis(3500)).ok()?;
+    let url = format!("https://www.protondb.com/api/v1/reports/summaries/{app_id}.json");
+    let mut resp = client.get(&url).send().await.ok()?;
+    if let Some(remote) = resp.remote_addr()
+        && is_disallowed_ip(remote.ip())
+    {
+        return None;
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_PROTONDB_BYTES as u64
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_PROTONDB_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    parse_protondb_tier_bytes(&buf)
+}
+
 async fn fetch_steam_app_details(
     client: &reqwest::Client,
     app_id: u64,
@@ -1048,6 +1130,7 @@ fn cached_to_view(meta: CachedGameMetadata) -> HydratedMetadataView {
         trailer_url: meta.trailer_url,
         min_requirements: meta.min_requirements,
         rec_requirements: meta.rec_requirements,
+        protondb_tier: meta.protondb_tier,
     }
 }
 
@@ -1202,5 +1285,36 @@ mod tests {
         assert!(sid.starts_with("ext-"));
         assert_eq!(name, "Local Repacks");
         assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn parse_protondb_tier_bytes_normalizes_valid_tiers_and_ignores_unknown() {
+        assert_eq!(
+            parse_protondb_tier_bytes(br#"{"tier":"platinum","score":0.95}"#).as_deref(),
+            Some("Platinum")
+        );
+        assert_eq!(
+            parse_protondb_tier_bytes(br#"{"tier":" GOLD "}"#).as_deref(),
+            Some("Gold")
+        );
+        assert_eq!(
+            parse_protondb_tier_bytes(br#"{"tier":"Silver"}"#).as_deref(),
+            Some("Silver")
+        );
+        assert_eq!(
+            parse_protondb_tier_bytes(br#"{"tier":"bronze"}"#).as_deref(),
+            Some("Bronze")
+        );
+        assert_eq!(
+            parse_protondb_tier_bytes(br#"{"tier":"native"}"#).as_deref(),
+            Some("Native")
+        );
+        assert_eq!(
+            parse_protondb_tier_bytes(br#"{"tier":"borked"}"#).as_deref(),
+            Some("Borked")
+        );
+        assert_eq!(parse_protondb_tier_bytes(br#"{"tier":"pending"}"#), None);
+        assert_eq!(parse_protondb_tier_bytes(br#"{}"#), None);
+        assert_eq!(parse_protondb_tier_bytes(b"not-json"), None);
     }
 }

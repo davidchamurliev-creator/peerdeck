@@ -1,10 +1,12 @@
 use crate::store::replace_existing_via_backup;
 use crate::{
-    CIRCLE_INVITE_PREFIX, CIRCLE_ROLE_MEMBER, CIRCLE_ROLE_OWNER, CircleInvite,
-    DEFAULT_MAX_PRESENCE_AGE_SECS, DOMAIN_PRESENCE, MAX_CIRCLE_MEMBERS, MAX_FUTURE_SKEW_SECS,
-    MAX_INVITE_HEX_LEN, PresenceActivity, PresenceHeartbeatPayload, SocialError, SocialStore,
-    canonical_json_bytes, decode_circle_invite, encode_circle_invite, generate_signing_key,
-    sign_presence, verify_presence, verifying_key_from_hex,
+    CHAT_SIGNATURE_DOMAIN, CIRCLE_INVITE_PREFIX, CIRCLE_ROLE_MEMBER, CIRCLE_ROLE_OWNER,
+    ChatGameShareCard, ChatMessagePayload, CircleInvite, DEFAULT_MAX_PRESENCE_AGE_SECS,
+    DOMAIN_PRESENCE, MAX_CHAT_BODY_CHARS, MAX_CHAT_FRESHNESS_SECS, MAX_CHAT_MESSAGES_PER_PEER,
+    MAX_CIRCLE_MEMBERS, MAX_FUTURE_SKEW_SECS, MAX_INVITE_HEX_LEN, PresenceActivity,
+    PresenceHeartbeatPayload, SignedChatMessage, SocialError, SocialStore, canonical_json_bytes,
+    decode_circle_invite, encode_circle_invite, generate_signing_key, sign_chat_message,
+    sign_presence, verify_chat_message, verify_presence, verifying_key_from_hex,
 };
 use chrono::{Duration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
@@ -509,4 +511,413 @@ fn windows_backup_replace_overwrites_and_rolls_back_on_error() {
     let err = replace_existing_via_backup(&missing_temp, &dest, "social.json").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(std::fs::read(&dest).expect("restored dest"), b"new-content");
+}
+
+fn sample_game_card() -> ChatGameShareCard {
+    ChatGameShareCard {
+        source_id: "steam".to_string(),
+        game_id: "1145360".to_string(),
+        title: "Hades".to_string(),
+        share_code: "peerdeck-game:abcdef0123456789".to_string(),
+        cover_url: Some("https://cdn.example.com/covers/hades.jpg".to_string()),
+    }
+}
+
+fn sample_chat_payload(
+    message_id: &str,
+    body: &str,
+    game_card: Option<ChatGameShareCard>,
+    sent_at: chrono::DateTime<Utc>,
+) -> ChatMessagePayload {
+    ChatMessagePayload {
+        message_id: message_id.to_string(),
+        sender_node_id: "node-alice".to_string(),
+        recipient_node_id: "node-bob".to_string(),
+        sender_display_name: "Alice".to_string(),
+        body: body.to_string(),
+        game_card,
+        sent_at,
+    }
+}
+
+fn manually_sign_chat_payload(
+    payload: &ChatMessagePayload,
+    key: &SigningKey,
+) -> SignedChatMessage {
+    let canonical = canonical_json_bytes(payload).expect("canonical chat json");
+    let mut bytes = Vec::with_capacity(CHAT_SIGNATURE_DOMAIN.len() + canonical.len());
+    bytes.extend_from_slice(CHAT_SIGNATURE_DOMAIN.as_bytes());
+    bytes.extend_from_slice(&canonical);
+    let signature_hex = hex::encode(key.sign(&bytes).to_bytes());
+    SignedChatMessage {
+        message_id: payload.message_id.clone(),
+        sender_node_id: payload.sender_node_id.clone(),
+        recipient_node_id: payload.recipient_node_id.clone(),
+        sender_display_name: payload.sender_display_name.clone(),
+        body: payload.body.clone(),
+        game_card: payload.game_card.clone(),
+        sent_at: payload.sent_at,
+        signature_hex,
+    }
+}
+
+#[test]
+fn chat_sign_and_verify_text_and_game_card_happy_path() {
+    let key = generate_signing_key();
+    let pub_hex = hex::encode(key.verifying_key().to_bytes());
+    let now = Utc::now();
+
+    let text_payload = sample_chat_payload("msg-text-1", "Ready for co-op?", None, now);
+    let signed_text = sign_chat_message(text_payload.clone(), &key).expect("sign text chat");
+    let manual_text = manually_sign_chat_payload(&text_payload, &key);
+    assert_eq!(signed_text.signature_hex, manual_text.signature_hex);
+    verify_chat_message(&signed_text, &pub_hex, now + Duration::seconds(15), true)
+        .expect("verify fresh text chat");
+
+    let card_payload = sample_chat_payload(
+        "msg-card-1",
+        "Check out this game",
+        Some(sample_game_card()),
+        now,
+    );
+    let signed_card = sign_chat_message(card_payload, &key).expect("sign card chat");
+    verify_chat_message(&signed_card, &pub_hex, now - Duration::seconds(10), true)
+        .expect("verify fresh card chat");
+
+    let card_only_payload = sample_chat_payload(
+        "msg-card-only",
+        "   ",
+        Some(ChatGameShareCard {
+            cover_url: None,
+            ..sample_game_card()
+        }),
+        now,
+    );
+    let signed_card_only = sign_chat_message(card_only_payload, &key).expect("sign card only");
+    verify_chat_message(&signed_card_only, &pub_hex, now, true).expect("verify card only");
+}
+
+#[test]
+fn chat_tampering_and_wrong_or_weak_key_rejected() {
+    let key = generate_signing_key();
+    let other_key = generate_signing_key();
+    let pub_hex = hex::encode(key.verifying_key().to_bytes());
+    let other_pub_hex = hex::encode(other_key.verifying_key().to_bytes());
+    let now = Utc::now();
+
+    let signed = sign_chat_message(
+        sample_chat_payload(
+            "msg-tamper",
+            "Original body",
+            Some(sample_game_card()),
+            now,
+        ),
+        &key,
+    )
+    .expect("sign");
+
+    let mut tampered_body = signed.clone();
+    tampered_body.body = "Tampered body".to_string();
+    assert!(matches!(
+        verify_chat_message(&tampered_body, &pub_hex, now, true),
+        Err(SocialError::InvalidSignature(_))
+    ));
+
+    let mut tampered_share_code = signed.clone();
+    tampered_share_code
+        .game_card
+        .as_mut()
+        .expect("card")
+        .share_code = "peerdeck-game:forged".to_string();
+    assert!(matches!(
+        verify_chat_message(&tampered_share_code, &pub_hex, now, true),
+        Err(SocialError::InvalidSignature(_))
+    ));
+
+    let mut tampered_recipient = signed.clone();
+    tampered_recipient.recipient_node_id = "node-eve".to_string();
+    assert!(matches!(
+        verify_chat_message(&tampered_recipient, &pub_hex, now, true),
+        Err(SocialError::InvalidSignature(_))
+    ));
+
+    let mut tampered_sent_at = signed.clone();
+    tampered_sent_at.sent_at = now + Duration::seconds(1);
+    assert!(matches!(
+        verify_chat_message(&tampered_sent_at, &pub_hex, now, true),
+        Err(SocialError::InvalidSignature(_))
+    ));
+
+    assert!(matches!(
+        verify_chat_message(&signed, &other_pub_hex, now, true),
+        Err(SocialError::InvalidSignature(_))
+    ));
+
+    let weak_hex = hex::encode([0u8; 32]);
+    assert!(matches!(
+        verify_chat_message(&signed, &weak_hex, now, true),
+        Err(SocialError::InvalidKey(_))
+    ));
+}
+
+#[test]
+fn chat_rejects_oversized_body_stale_future_timestamps_and_invalid_cover_url() {
+    let key = generate_signing_key();
+    let pub_hex = hex::encode(key.verifying_key().to_bytes());
+    let now = Utc::now();
+
+    let exact_limit_body = "ж".repeat(MAX_CHAT_BODY_CHARS);
+    let exact_signed = sign_chat_message(
+        sample_chat_payload("msg-exact-limit", &exact_limit_body, None, now),
+        &key,
+    )
+    .expect("exact 2000 chars allowed");
+    verify_chat_message(&exact_signed, &pub_hex, now, true).expect("verify exact limit");
+
+    let oversized_body = "a".repeat(MAX_CHAT_BODY_CHARS + 1);
+    let oversized_payload = sample_chat_payload("msg-big", &oversized_body, None, now);
+    assert!(matches!(
+        sign_chat_message(oversized_payload.clone(), &key),
+        Err(SocialError::InvalidField { ref field, .. }) if field == "body"
+    ));
+    let forged_oversized = manually_sign_chat_payload(&oversized_payload, &key);
+    assert!(matches!(
+        verify_chat_message(&forged_oversized, &pub_hex, now, true),
+        Err(SocialError::InvalidField { ref field, .. }) if field == "body"
+    ));
+
+    let empty_payload = sample_chat_payload("msg-empty", "   ", None, now);
+    assert!(matches!(
+        sign_chat_message(empty_payload, &key),
+        Err(SocialError::InvalidField { ref field, .. }) if field == "body"
+    ));
+
+    let long_id = "m".repeat(129);
+    assert!(matches!(
+        sign_chat_message(sample_chat_payload(&long_id, "hi", None, now), &key),
+        Err(SocialError::InvalidField { ref field, .. }) if field == "message_id"
+    ));
+
+    let stale_msg = sign_chat_message(
+        sample_chat_payload(
+            "msg-stale",
+            "old message",
+            None,
+            now - Duration::seconds(MAX_CHAT_FRESHNESS_SECS + 1),
+        ),
+        &key,
+    )
+    .expect("sign stale");
+    assert!(matches!(
+        verify_chat_message(&stale_msg, &pub_hex, now, true),
+        Err(SocialError::StaleChatMessage {
+            age_secs: 301,
+            max_age_secs: 300
+        })
+    ));
+    verify_chat_message(&stale_msg, &pub_hex, now, false)
+        .expect("stale allowed when check_freshness is false");
+
+    let future_msg = sign_chat_message(
+        sample_chat_payload(
+            "msg-future",
+            "future message",
+            None,
+            now + Duration::seconds(MAX_CHAT_FRESHNESS_SECS + 1),
+        ),
+        &key,
+    )
+    .expect("sign future");
+    assert!(matches!(
+        verify_chat_message(&future_msg, &pub_hex, now, true),
+        Err(SocialError::FutureChatMessage {
+            skew_secs: 301,
+            max_skew_secs: 300
+        })
+    ));
+    verify_chat_message(&future_msg, &pub_hex, now, false)
+        .expect("future allowed when check_freshness is false");
+
+    for bad_url in [
+        "http://cdn.example.com/hades.jpg".to_string(),
+        "javascript:alert(1)".to_string(),
+        format!("https://cdn.example.com/{}", "a".repeat(500)),
+    ] {
+        let mut card = sample_game_card();
+        card.cover_url = Some(bad_url);
+        let bad_payload = sample_chat_payload("msg-bad-cover", "hi", Some(card), now);
+        assert!(matches!(
+            sign_chat_message(bad_payload.clone(), &key),
+            Err(SocialError::InvalidField { ref field, .. }) if field == "game_card.cover_url"
+        ));
+        let forged_bad_cover = manually_sign_chat_payload(&bad_payload, &key);
+        assert!(matches!(
+            verify_chat_message(&forged_bad_cover, &pub_hex, now, true),
+            Err(SocialError::InvalidField { ref field, .. }) if field == "game_card.cover_url"
+        ));
+    }
+
+    let mut bad_title_card = sample_game_card();
+    bad_title_card.title = "t".repeat(201);
+    assert!(matches!(
+        sign_chat_message(
+            sample_chat_payload("msg-bad-title", "hi", Some(bad_title_card), now),
+            &key
+        ),
+        Err(SocialError::InvalidField { ref field, .. }) if field == "game_card.title"
+    ));
+
+    let mut bad_code_card = sample_game_card();
+    bad_code_card.share_code = "c".repeat(1025);
+    assert!(matches!(
+        sign_chat_message(
+            sample_chat_payload("msg-bad-code", "hi", Some(bad_code_card), now),
+            &key
+        ),
+        Err(SocialError::InvalidField { ref field, .. }) if field == "game_card.share_code"
+    ));
+}
+
+#[test]
+fn chat_store_records_deduplicates_caps_tracks_unread_and_persists() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("social.json");
+    let key = generate_signing_key();
+    let now = Utc::now();
+
+    let mut store = SocialStore::load_or_init(&path, "node-self", "Self").expect("init");
+
+    let msg_in_1 = sign_chat_message(
+        sample_chat_payload("bob-1", "Hey there", Some(sample_game_card()), now),
+        &key,
+    )
+    .expect("sign bob-1");
+    assert!(
+        store
+            .record_chat_message("node-bob", msg_in_1.clone(), true)
+            .expect("record bob-1")
+    );
+    assert!(
+        !store
+            .record_chat_message("node-bob", msg_in_1.clone(), true)
+            .expect("dedup bob-1")
+    );
+    assert_eq!(store.unread_chat_counts().get("node-bob"), Some(&1));
+    assert_eq!(store.total_unread_chat_count(), 1);
+
+    let msg_out = sign_chat_message(
+        sample_chat_payload("bob-2", "On my way", None, now + Duration::seconds(2)),
+        &key,
+    )
+    .expect("sign bob-2");
+    assert!(
+        store
+            .record_chat_message("node-bob", msg_out, false)
+            .expect("record outgoing")
+    );
+    assert_eq!(store.unread_chat_counts().get("node-bob"), Some(&1));
+
+    let carol_msg = sign_chat_message(
+        sample_chat_payload("carol-1", "Match?", None, now + Duration::seconds(3)),
+        &key,
+    )
+    .expect("sign carol-1");
+    assert!(
+        store
+            .record_chat_message("node-carol", carol_msg.clone(), true)
+            .expect("record carol-1")
+    );
+    assert_eq!(store.unread_chat_counts().get("node-carol"), Some(&1));
+    assert_eq!(store.total_unread_chat_count(), 2);
+
+    store.mark_chat_read("node-bob").expect("mark bob read");
+    assert_eq!(store.unread_chat_counts().get("node-bob"), Some(&0));
+    assert_eq!(store.unread_chat_counts().get("node-carol"), Some(&1));
+    assert_eq!(store.total_unread_chat_count(), 1);
+
+    let total_inserted = MAX_CHAT_MESSAGES_PER_PEER + 10;
+    for idx in 0..total_inserted {
+        let msg = sign_chat_message(
+            sample_chat_payload(
+                &format!("ring-{idx}"),
+                &format!("message {idx}"),
+                None,
+                now + Duration::seconds(idx as i64),
+            ),
+            &key,
+        )
+        .expect("sign ring msg");
+        assert!(
+            store
+                .record_chat_message("node-ring", msg, true)
+                .expect("record ring msg")
+        );
+    }
+
+    let all_ring = store.list_chat_messages("node-ring", MAX_CHAT_MESSAGES_PER_PEER + 50);
+    assert_eq!(all_ring.len(), MAX_CHAT_MESSAGES_PER_PEER);
+    assert_eq!(all_ring[0].message_id, "ring-10");
+    assert_eq!(
+        all_ring[MAX_CHAT_MESSAGES_PER_PEER - 1].message_id,
+        format!("ring-{}", total_inserted - 1)
+    );
+
+    let latest_three = store.list_chat_messages("node-ring", 3);
+    assert_eq!(latest_three.len(), 3);
+    assert_eq!(
+        latest_three[0].message_id,
+        format!("ring-{}", total_inserted - 3)
+    );
+    assert_eq!(
+        latest_three[2].message_id,
+        format!("ring-{}", total_inserted - 1)
+    );
+    assert!(store.list_chat_messages("node-ring", 0).is_empty());
+
+    let reloaded = SocialStore::load_or_init(&path, "node-self", "Ignored").expect("reload");
+    let reloaded_bob = reloaded.list_chat_messages("node-bob", 10);
+    assert_eq!(reloaded_bob.len(), 2);
+    assert_eq!(reloaded_bob[0], msg_in_1);
+    assert_eq!(reloaded_bob[1].message_id, "bob-2");
+    assert_eq!(reloaded.list_chat_messages("node-carol", 10), vec![carol_msg]);
+    assert_eq!(reloaded.unread_chat_counts().get("node-bob"), Some(&0));
+    assert_eq!(reloaded.unread_chat_counts().get("node-carol"), Some(&1));
+    assert_eq!(
+        reloaded.unread_chat_counts().get("node-ring"),
+        Some(&(total_inserted as u32))
+    );
+    assert_eq!(
+        reloaded.total_unread_chat_count(),
+        1 + total_inserted as u32
+    );
+    assert_eq!(
+        reloaded.list_chat_messages("node-ring", MAX_CHAT_MESSAGES_PER_PEER).len(),
+        MAX_CHAT_MESSAGES_PER_PEER
+    );
+}
+
+#[test]
+fn social_store_loads_legacy_state_without_chat_fields() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("legacy_social.json");
+    let legacy_json = json!({
+        "schema_version": 1,
+        "self_profile": {
+            "node_id": "node-legacy",
+            "display_name": "Legacy Player"
+        },
+        "friends": [],
+        "circles": []
+    });
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&legacy_json).expect("serialize legacy"),
+    )
+    .expect("write legacy");
+
+    let store = SocialStore::load_or_init(&path, "node-legacy", "Ignored").expect("load legacy");
+    assert_eq!(store.self_profile().node_id, "node-legacy");
+    assert!(store.list_chat_messages("node-bob", 50).is_empty());
+    assert!(store.unread_chat_counts().is_empty());
+    assert_eq!(store.total_unread_chat_count(), 0);
 }

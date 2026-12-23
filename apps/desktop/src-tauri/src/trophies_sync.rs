@@ -897,6 +897,7 @@ pub async fn resolve_steam_app_id(
                 trailer_url: None,
                 min_requirements: None,
                 rec_requirements: None,
+                protondb_tier: None,
             });
         meta.steam_app_id = Some(app_id);
         let _ = store.upsert_cached_metadata(&meta);

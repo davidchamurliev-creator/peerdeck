@@ -1,26 +1,47 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Award,
   Check,
+  ChevronLeft,
   Copy,
+  Download,
   Edit3,
+  Gamepad2,
   LogOut,
+  MessageSquare,
   Plus,
   RefreshCw,
+  Send,
   Trash2,
   UserPlus,
   X
 } from "lucide-react";
 import * as api from "../api/client";
-import type { FriendTrophySummaryView, SocialStateView } from "../types/opendepot";
-import { formatDateTime } from "../utils/format";
+import type {
+  ChatGameCardView,
+  ChatMessageView,
+  FriendTrophySummaryView,
+  InstalledGameView,
+  ShareInfo,
+  SocialStateView,
+  UnreadChatCountsView
+} from "../types/opendepot";
+import { formatDateTime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import { SafeImage } from "./SafeImage";
 
 interface FriendsModalProps {
   open: boolean;
   social: SocialStateView | null;
+  unreadByPeer?: Record<string, number>;
+  incomingChatMessage?: ChatMessageView | null;
+  installedGames?: InstalledGameView[];
+  shareInfo?: ShareInfo | null;
   lang?: ResolvedUiLanguage;
   onClose: () => void;
+  onUnreadCountsChanged?: (counts: UnreadChatCountsView) => void;
+  onConnectSharedGame?: (shareCode: string) => Promise<void>;
+  onNotify?: (tone: "info" | "success" | "error", message: string) => void;
   onSetDisplayName: (name: string) => Promise<void>;
   onAddFriend: (code: string, displayName?: string) => Promise<void>;
   onRemoveFriend: (nodeId: string) => Promise<void>;
@@ -34,8 +55,15 @@ interface FriendsModalProps {
 export function FriendsModal({
   open,
   social,
+  unreadByPeer = {},
+  incomingChatMessage = null,
+  installedGames = [],
+  shareInfo = null,
   lang = "en",
   onClose,
+  onUnreadCountsChanged,
+  onConnectSharedGame,
+  onNotify,
   onSetDisplayName,
   onAddFriend,
   onRemoveFriend,
@@ -58,6 +86,29 @@ export function FriendsModal({
     Record<string, FriendTrophySummaryView | "loading" | "offline">
   >({});
 
+  const [activeChatPeerId, setActiveChatPeerId] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessageView[]>([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatInput, setChatInput] = useState("");
+  const [chatSending, setChatSending] = useState(false);
+  const [sharePickerOpen, setSharePickerOpen] = useState(false);
+  const [attachedGameCard, setAttachedGameCard] = useState<ChatGameCardView | null>(
+    null
+  );
+  const [connectingCardId, setConnectingCardId] = useState<string | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatReqIdRef = useRef(0);
+
+  const shareableGames = useMemo(() => {
+    return [...installedGames].sort((a, b) => {
+      const shareDiff = Number(Boolean(b.is_local_share)) - Number(Boolean(a.is_local_share));
+      if (shareDiff !== 0) {
+        return shareDiff;
+      }
+      return a.title.localeCompare(b.title);
+    });
+  }, [installedGames]);
+
   useEffect(() => {
     if (social) {
       setNameDraft(social.display_name);
@@ -67,12 +118,167 @@ export function FriendsModal({
   useEffect(() => {
     if (!open) {
       setTrophySummaries({});
+      setActiveChatPeerId(null);
+      setChatMessages([]);
+      setChatInput("");
+      setSharePickerOpen(false);
+      setAttachedGameCard(null);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || !activeChatPeerId) {
+      return;
+    }
+    const reqId = chatReqIdRef.current + 1;
+    chatReqIdRef.current = reqId;
+    setChatLoading(true);
+    setSharePickerOpen(false);
+    setAttachedGameCard(null);
+
+    api
+      .listFriendChatMessages(activeChatPeerId, 100)
+      .then((msgs) => {
+        if (chatReqIdRef.current !== reqId) {
+          return;
+        }
+        setChatMessages(msgs);
+      })
+      .catch((error) => {
+        if (chatReqIdRef.current !== reqId) {
+          return;
+        }
+        setChatMessages([]);
+        onNotify?.(
+          "error",
+          error instanceof Error ? error.message : "Unable to load chat messages."
+        );
+      })
+      .finally(() => {
+        if (chatReqIdRef.current === reqId) {
+          setChatLoading(false);
+        }
+      });
+
+    api
+      .markFriendChatRead(activeChatPeerId)
+      .then(() => api.getUnreadChatCounts())
+      .then((counts) => {
+        onUnreadCountsChanged?.(counts);
+      })
+      .catch(() => {});
+  }, [open, activeChatPeerId, onUnreadCountsChanged, onNotify]);
+
+  useEffect(() => {
+    if (!open || !activeChatPeerId || !incomingChatMessage) {
+      return;
+    }
+    const matchesPeer =
+      incomingChatMessage.sender_node_id === activeChatPeerId ||
+      incomingChatMessage.recipient_node_id === activeChatPeerId;
+    if (!matchesPeer) {
+      return;
+    }
+    setChatMessages((prev) => {
+      if (prev.some((m) => m.message_id === incomingChatMessage.message_id)) {
+        return prev;
+      }
+      return [...prev, incomingChatMessage];
+    });
+    if (!incomingChatMessage.is_self) {
+      api
+        .markFriendChatRead(activeChatPeerId)
+        .then(() => api.getUnreadChatCounts())
+        .then((counts) => {
+          onUnreadCountsChanged?.(counts);
+        })
+        .catch(() => {});
+    }
+  }, [open, activeChatPeerId, incomingChatMessage, onUnreadCountsChanged]);
+
+  useEffect(() => {
+    if (!activeChatPeerId) {
+      return;
+    }
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [activeChatPeerId, chatMessages.length]);
 
   if (!open) {
     return null;
   }
+
+  const activeChatFriend = activeChatPeerId
+    ? social?.friends.find((f) => f.node_id === activeChatPeerId) ?? null
+    : null;
+
+  const handleSelectGameToShare = (game: InstalledGameView) => {
+    const shareCode =
+      shareInfo?.swarm_share_code?.trim() ||
+      shareInfo?.internet_share_code?.trim() ||
+      social?.friend_code?.trim() ||
+      "";
+    const safeCoverUrl =
+      game.cover_url &&
+      game.cover_url.startsWith("https://") &&
+      game.cover_url.length <= 512
+        ? game.cover_url
+        : null;
+    setAttachedGameCard({
+      source_id: game.source_id,
+      game_id: game.game_id,
+      title: game.title,
+      share_code: shareCode,
+      cover_url: safeCoverUrl
+    });
+    setSharePickerOpen(false);
+  };
+
+  const handleSendChat = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!activeChatPeerId || chatSending) {
+      return;
+    }
+    const trimmed = chatInput.trim();
+    if (!trimmed && !attachedGameCard) {
+      return;
+    }
+    setChatSending(true);
+    try {
+      const sent = await api.sendFriendChatMessage(
+        activeChatPeerId,
+        trimmed,
+        attachedGameCard
+      );
+      setChatMessages((prev) => {
+        if (prev.some((m) => m.message_id === sent.message_id)) {
+          return prev;
+        }
+        return [...prev, sent];
+      });
+      setChatInput("");
+      setAttachedGameCard(null);
+      setSharePickerOpen(false);
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Failed to send message."
+      );
+    } finally {
+      setChatSending(false);
+    }
+  };
+
+  const handleConnectCard = async (messageId: string, shareCode: string) => {
+    if (!shareCode.trim() || !onConnectSharedGame || connectingCardId) {
+      return;
+    }
+    setConnectingCardId(messageId);
+    try {
+      await onConnectSharedGame(shareCode.trim());
+    } finally {
+      setConnectingCardId(null);
+    }
+  };
 
   const handleToggleFriendTrophies = async (nodeId: string) => {
     if (trophySummaries[nodeId]) {
@@ -121,8 +327,20 @@ export function FriendsModal({
         aria-label={t("friends.title")}
       >
         <div className="ps-modal-header">
-          <div>
-            <h2 className="ps-modal-title">{t("friends.title")}</h2>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            {activeChatFriend && (
+              <button
+                type="button"
+                className="ps-btn ps-btn-ghost ps-btn-sm"
+                onClick={() => setActiveChatPeerId(null)}
+              >
+                <ChevronLeft size={15} />
+                <span>{t("friends.backToFriends")}</span>
+              </button>
+            )}
+            <h2 className="ps-modal-title">
+              {activeChatFriend ? activeChatFriend.display_name : t("friends.title")}
+            </h2>
           </div>
           <button
             type="button"
@@ -138,6 +356,213 @@ export function FriendsModal({
           {!social ? (
             <div style={{ padding: 36, textAlign: "center", color: "var(--ps-text-secondary)" }}>
               {t("friends.loadingProfile")}
+            </div>
+          ) : activeChatFriend ? (
+            <div className="ps-chat-pane">
+              <div className="ps-chat-peer-bar">
+                <div className="ps-avatar" style={{ width: 34, height: 34, fontSize: 12 }}>
+                  {activeChatFriend.display_name.slice(0, 2).toUpperCase()}
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                    {activeChatFriend.display_name}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--ps-text-secondary)" }}>
+                    {activeChatFriend.status === "playing" && activeChatFriend.current_game
+                      ? `${t("common.playing")} ${activeChatFriend.current_game}`
+                      : activeChatFriend.status === "online"
+                      ? t("common.online")
+                      : activeChatFriend.status === "away"
+                      ? t("common.away")
+                      : `${t("friends.lastSeen")} ${formatDateTime(activeChatFriend.last_seen_at)}`}
+                  </div>
+                </div>
+                <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)" }}>
+                  {t("friends.chatWith")}
+                </span>
+              </div>
+
+              <div className="ps-chat-messages" role="log" aria-live="polite">
+                {chatLoading ? (
+                  <div className="ps-chat-empty">{t("common.loading")}</div>
+                ) : chatMessages.length === 0 ? (
+                  <div className="ps-chat-empty">{t("friends.chatEmpty")}</div>
+                ) : (
+                  chatMessages.map((msg) => {
+                    const card = msg.game_card;
+                    const cardGradient = card ? getCoverGradient(card.title) : null;
+                    return (
+                      <div
+                        key={msg.message_id}
+                        className={`ps-chat-row ${msg.is_self ? "self" : "peer"}`}
+                      >
+                        <div className={`ps-chat-bubble ${msg.is_self ? "self" : "peer"}`}>
+                          {!msg.is_self && (
+                            <div className="ps-chat-sender">{msg.sender_display_name}</div>
+                          )}
+                          {msg.body && <div className="ps-chat-text">{msg.body}</div>}
+
+                          {card && (
+                            <div className="ps-chat-game-card">
+                              <div className="ps-chat-game-thumb">
+                                <SafeImage
+                                  src={card.cover_url}
+                                  alt={card.title}
+                                  className="ps-tile-art"
+                                  fallback={
+                                    <div
+                                      className="ps-tile-monogram"
+                                      style={{
+                                        background: cardGradient?.background,
+                                        fontSize: 14
+                                      }}
+                                    >
+                                      {cardGradient?.monogram}
+                                    </div>
+                                  }
+                                />
+                              </div>
+                              <div className="ps-chat-game-info">
+                                <div className="ps-chat-game-kicker">
+                                  {t("friends.sharedGameCard")}
+                                </div>
+                                <div className="ps-chat-game-title">{card.title}</div>
+                              </div>
+                              {card.share_code && onConnectSharedGame && (
+                                <button
+                                  type="button"
+                                  className="ps-btn ps-btn-primary ps-btn-sm"
+                                  disabled={connectingCardId === msg.message_id}
+                                  onClick={() => {
+                                    handleConnectCard(
+                                      msg.message_id,
+                                      card.share_code
+                                    ).catch(() => {});
+                                  }}
+                                >
+                                  <Download size={13} />
+                                  <span>{t("friends.connectInstall")}</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="ps-chat-meta">
+                            <span>{formatDateTime(msg.sent_at)}</span>
+                            {msg.is_self && (
+                              <span>
+                                {msg.delivered
+                                  ? t("friends.delivered")
+                                  : t("friends.savedLocally")}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={chatEndRef} />
+              </div>
+
+              {sharePickerOpen && (
+                <div className="ps-chat-share-picker">
+                  <div className="ps-chat-share-picker-head">
+                    <span className="ps-label">{t("friends.pickGameToShare")}</span>
+                    <button
+                      type="button"
+                      className="ps-icon-btn"
+                      style={{ width: 26, height: 26 }}
+                      onClick={() => setSharePickerOpen(false)}
+                      aria-label={t("common.close")}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  {shareableGames.length === 0 ? (
+                    <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
+                      {t("friends.noGamesToShare")}
+                    </div>
+                  ) : (
+                    <div className="ps-chat-share-list">
+                      {shareableGames.map((game) => {
+                        const gradient = getCoverGradient(game.title);
+                        return (
+                          <button
+                            key={`${game.source_id}::${game.game_id}`}
+                            type="button"
+                            className="ps-chat-share-option"
+                            onClick={() => handleSelectGameToShare(game)}
+                          >
+                            <div className="ps-chat-share-thumb">
+                              <SafeImage
+                                src={game.cover_url}
+                                alt={game.title}
+                                className="ps-tile-art"
+                                fallback={
+                                  <div
+                                    className="ps-tile-monogram"
+                                    style={{ background: gradient.background, fontSize: 11 }}
+                                  >
+                                    {gradient.monogram}
+                                  </div>
+                                }
+                              />
+                            </div>
+                            <span className="ps-chat-share-title">{game.title}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {attachedGameCard && (
+                <div className="ps-chat-attached-bar">
+                  <Gamepad2 size={14} />
+                  <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {t("friends.attachedGame")}: {attachedGameCard.title}
+                  </span>
+                  <button
+                    type="button"
+                    className="ps-icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    onClick={() => setAttachedGameCard(null)}
+                    aria-label={t("common.clear")}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+
+              <form className="ps-chat-composer" onSubmit={handleSendChat}>
+                <button
+                  type="button"
+                  className={`ps-btn ps-btn-sm ${sharePickerOpen || attachedGameCard ? "ps-btn-primary" : ""}`}
+                  onClick={() => setSharePickerOpen((prev) => !prev)}
+                  title={t("friends.shareGame")}
+                >
+                  <Gamepad2 size={14} />
+                  <span>{t("friends.shareGame")}</span>
+                </button>
+                <input
+                  className="ps-input"
+                  style={{ flex: 1, minWidth: 140 }}
+                  value={chatInput}
+                  onChange={(event) => setChatInput(event.target.value)}
+                  placeholder={t("friends.chatPlaceholder")}
+                  aria-label={t("friends.chatPlaceholder")}
+                />
+                <button
+                  type="submit"
+                  className="ps-btn ps-btn-primary ps-btn-sm"
+                  disabled={chatSending || (!chatInput.trim() && !attachedGameCard)}
+                >
+                  <Send size={13} />
+                  <span>{chatSending ? t("friends.sending") : t("friends.send")}</span>
+                </button>
+              </form>
             </div>
           ) : (
             <>
@@ -395,6 +820,7 @@ export function FriendsModal({
                   <div className="ps-row-list">
                     {social.friends.map((friend) => {
                       const trophyEntry = trophySummaries[friend.node_id];
+                      const unreadCount = unreadByPeer[friend.node_id] ?? 0;
                       return (
                         <div key={friend.node_id} className="ps-row-item">
                           <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
@@ -426,7 +852,20 @@ export function FriendsModal({
                             </div>
                           </div>
 
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-sm"
+                              onClick={() => setActiveChatPeerId(friend.node_id)}
+                            >
+                              <MessageSquare size={13} />
+                              <span>{t("friends.chat")}</span>
+                              {unreadCount > 0 && (
+                                <span className="ps-chat-unread-badge">
+                                  {unreadCount > 99 ? "99+" : unreadCount}
+                                </span>
+                              )}
+                            </button>
                             <button
                               type="button"
                               className={`ps-btn ps-btn-sm ${trophyEntry ? "ps-btn-primary" : ""}`}

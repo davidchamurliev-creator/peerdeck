@@ -47,6 +47,7 @@ interface ControlCenterProps {
   hasDownloadsIndicator: boolean;
   activeDownloadsCount: number;
   onlineFriendsCount: number;
+  unreadChatTotal?: number;
   gamepadStatus: GamepadStatus;
   isFullscreen?: boolean;
   lang?: ResolvedUiLanguage;
@@ -87,6 +88,7 @@ export function ControlCenter({
   hasDownloadsIndicator,
   activeDownloadsCount,
   onlineFriendsCount,
+  unreadChatTotal = 0,
   gamepadStatus,
   isFullscreen = false,
   lang = "en",
@@ -408,6 +410,9 @@ export function ControlCenter({
           ? `${t("cc.downloads")} (${activeDownloadsCount})`
           : t("cc.downloads");
       case "friends":
+        if (unreadChatTotal > 0) {
+          return `${t("cc.friends")} (${unreadChatTotal} ${t("friends.unreadMessages")})`;
+        }
         return onlineFriendsCount > 0
           ? `${t("cc.friends")} (${onlineFriendsCount})`
           : t("cc.friends");
@@ -580,15 +585,27 @@ export function ControlCenter({
               setFocusedIdx(3);
             }}
             onClick={() => activateDockItem("friends")}
-            aria-label={t("cc.friends")}
-            title={t("cc.friends")}
+            aria-label={
+              unreadChatTotal > 0
+                ? `${t("cc.friends")} (${unreadChatTotal})`
+                : t("cc.friends")
+            }
+            title={
+              unreadChatTotal > 0
+                ? `${t("cc.friends")} (${unreadChatTotal} ${t("friends.unreadMessages")})`
+                : t("cc.friends")
+            }
           >
             <Users size={20} strokeWidth={1.75} />
-            {onlineFriendsCount > 0 && (
+            {unreadChatTotal > 0 ? (
               <span className="ps-dock-count" aria-hidden="true">
+                {unreadChatTotal > 99 ? "99+" : unreadChatTotal}
+              </span>
+            ) : onlineFriendsCount > 0 ? (
+              <span className="ps-dock-count ps-dock-count-subtle" aria-hidden="true">
                 {onlineFriendsCount}
               </span>
-            )}
+            ) : null}
           </button>
 
           <button

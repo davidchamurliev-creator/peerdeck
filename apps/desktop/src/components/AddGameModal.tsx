@@ -436,7 +436,8 @@ export function AddGameModal({
           executable: candidate.executable,
           genres: [candidate.launcher_hint || "Local"],
           summary: "",
-          auto_fetch_artwork: true
+          auto_fetch_artwork: true,
+          steam_app_id: candidate.steam_app_id ?? undefined
         });
         created.push(entry);
       }
@@ -1079,6 +1080,11 @@ export function AddGameModal({
                                 {item.title}
                               </span>
                               <span className="ps-source-kind-tag">{item.launcher_hint}</span>
+                              {typeof item.steam_app_id === "number" && item.steam_app_id > 0 && (
+                                <span className="ps-source-kind-tag ps-mono">
+                                  {t("addGame.steamAppId")} {item.steam_app_id}
+                                </span>
+                              )}
                             </div>
                             <div
                               className="ps-mono"

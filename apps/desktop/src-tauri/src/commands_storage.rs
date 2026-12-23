@@ -1,12 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use opendepot_runner::{
-    RunnerError, inspect_drive_space, move_game_installation, open_in_file_manager,
-    verify_all_files,
+    InstalledModManifest, RunnerError, discover_steam_installed_apps, inspect_drive_space,
+    install_mod_from_path, move_game_installation, open_in_file_manager, set_mod_enabled,
+    uninstall_mod, verify_all_files,
 };
-use opendepot_store::{GamePropertiesRecord, LibraryFolderRecord, clean_release_title};
+use opendepot_store::{
+    GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, clean_release_title,
+};
 use tauri::{AppHandle, State};
 use walkdir::WalkDir;
 
@@ -14,7 +18,7 @@ use crate::autostart;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
     AppSettings, DiscoveredPcGameView, DiskSpaceCheckView, GameProperties, InstalledGameView,
-    LibraryFolderView, UploadPeerView, VerifyResult,
+    InstalledModView, LibraryFolderView, UploadPeerView, VerifyResult,
 };
 use crate::state::{
     AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
@@ -24,6 +28,9 @@ use crate::trophies_sync::resolve_local_steam_app_id;
 
 const MAX_DISCOVERED_PC_GAMES: usize = 150;
 const MAX_DISCOVERY_SIZE_FILES: usize = 5_000;
+const MAX_MOD_ID_PREFIX_LEN: usize = 48;
+
+static LOCAL_MOD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[tauri::command]
 pub async fn list_library_folders(
@@ -891,12 +898,124 @@ fn compute_bounded_dir_size(dir: &Path, max_files: usize) -> u64 {
     total_bytes
 }
 
-fn discover_pc_game_folders_in_roots(
+fn add_existing_steam_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    let is_real_dir = std::fs::symlink_metadata(&path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_real_dir {
+        return;
+    }
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(canonical) {
+        roots.push(path);
+    }
+}
+
+fn collect_steam_vdf_roots(library_folders: &[LibraryFolderRecord]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for drive in 'C'..='Z' {
+            let drive_root = PathBuf::from(format!("{drive}:\\"));
+            if !drive_root.exists() {
+                continue;
+            }
+            add_existing_steam_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("Program Files (x86)").join("Steam"),
+            );
+            add_existing_steam_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("Program Files").join("Steam"),
+            );
+            add_existing_steam_root(&mut roots, &mut seen, drive_root.join("Steam"));
+            add_existing_steam_root(&mut roots, &mut seen, drive_root.join("SteamLibrary"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        add_existing_steam_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/Library/Application Support/Steam"),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        add_existing_steam_root(&mut roots, &mut seen, expand_tilde_path("~/.steam/steam"));
+        add_existing_steam_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/.local/share/Steam"),
+        );
+        add_existing_steam_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/.var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        );
+    }
+
+    for folder in library_folders {
+        let expanded = expand_tilde_path(&folder.path);
+        if expanded.join("steamapps").is_dir() {
+            add_existing_steam_root(&mut roots, &mut seen, expanded);
+        }
+    }
+
+    roots
+}
+
+fn discover_pc_game_folders_with_steam(
+    steam_roots: &[PathBuf],
     roots: Vec<(PathBuf, String)>,
     installed_canonical_paths: &HashSet<PathBuf>,
 ) -> Vec<DiscoveredPcGameView> {
     let mut seen_game_dirs: HashSet<PathBuf> = installed_canonical_paths.clone();
     let mut discovered = Vec::new();
+
+    if !steam_roots.is_empty() {
+        let steam_apps = discover_steam_installed_apps(steam_roots);
+        for app in steam_apps {
+            if discovered.len() >= MAX_DISCOVERED_PC_GAMES {
+                break;
+            }
+            let install_dir = PathBuf::from(&app.full_install_path);
+            let is_real_dir = std::fs::symlink_metadata(&install_dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_real_dir {
+                continue;
+            }
+            let canonical_dir =
+                std::fs::canonicalize(&install_dir).unwrap_or_else(|_| install_dir.clone());
+            if !seen_game_dirs.insert(canonical_dir) {
+                continue;
+            }
+            let detected = detect_best_game_executable(&install_dir, &app.name);
+            let Some(executable) = detected.relative_path.filter(|_| !detected.is_installer) else {
+                continue;
+            };
+            let size_bytes = if app.size_on_disk > 0 {
+                app.size_on_disk
+            } else {
+                compute_bounded_dir_size(&install_dir, MAX_DISCOVERY_SIZE_FILES)
+            };
+            discovered.push(DiscoveredPcGameView {
+                title: app.name,
+                folder_path: app.full_install_path,
+                executable,
+                size_bytes,
+                launcher_hint: "Steam".to_string(),
+                steam_app_id: Some(app.app_id),
+            });
+        }
+    }
 
     for (root, launcher_hint) in roots {
         if discovered.len() >= MAX_DISCOVERED_PC_GAMES {
@@ -952,6 +1071,7 @@ fn discover_pc_game_folders_in_roots(
                 executable,
                 size_bytes,
                 launcher_hint: launcher_hint.clone(),
+                steam_app_id: None,
             });
         }
     }
@@ -987,17 +1107,369 @@ pub async fn auto_discover_pc_game_folders(
         .collect();
 
     tokio::task::spawn_blocking(move || {
+        let steam_roots = collect_steam_vdf_roots(&library_folders);
         let roots = collect_pc_game_library_roots(&library_folders);
-        discover_pc_game_folders_in_roots(roots, &installed_paths)
+        discover_pc_game_folders_with_steam(&steam_roots, roots, &installed_paths)
     })
     .await
     .map_err(|e| format!("pc game auto-discovery task failed: {e}"))
 }
 
+fn derive_clean_mod_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= MAX_MOD_ID_PREFIX_LEN {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let prefix = if trimmed.is_empty() { "mod" } else { trimmed };
+    let seq = LOCAL_MOD_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seed = format!("{prefix}:{now_nanos}:{seq}:{}", std::process::id());
+    let digest = blake3::hash(seed.as_bytes()).to_hex();
+    let suffix = &digest.as_str()[..8];
+    format!("{prefix}-{suffix}")
+}
+
+fn read_mod_file_count(install_dir: Option<&Path>, mod_id: &str) -> usize {
+    let Some(root) = install_dir else {
+        return 0;
+    };
+    let manifest_path = root
+        .join(".peerdeck-mods")
+        .join("manifests")
+        .join(format!("{mod_id}.json"));
+    let Ok(raw) = std::fs::read(&manifest_path) else {
+        return 0;
+    };
+    serde_json::from_slice::<InstalledModManifest>(&raw)
+        .map(|m| m.files.len())
+        .unwrap_or(0)
+}
+
+fn build_installed_mod_views(
+    state: &AppState,
+    source_id: &str,
+    game_id: &str,
+) -> Result<Vec<InstalledModView>, String> {
+    let records = state
+        .store
+        .list_installed_mods(source_id, game_id)
+        .map_err(|e| e.to_string())?;
+    let install_dir = state
+        .store
+        .get_installed_game(source_id, game_id)
+        .ok()
+        .flatten()
+        .map(|g| expand_tilde_path(&g.install_path));
+
+    let mut views: Vec<InstalledModView> = records
+        .into_iter()
+        .map(|rec| {
+            let file_count = read_mod_file_count(install_dir.as_deref(), &rec.mod_id);
+            InstalledModView {
+                source_id: rec.source_id,
+                game_id: rec.game_id,
+                mod_id: rec.mod_id,
+                name: rec.name,
+                version: rec.version,
+                target_subdir: rec.target_subdir,
+                enabled: rec.enabled,
+                install_path: rec.install_path,
+                file_count,
+            }
+        })
+        .collect();
+    views.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.mod_id.cmp(&b.mod_id))
+    });
+    Ok(views)
+}
+
+#[tauri::command]
+pub async fn list_installed_mods(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<Vec<InstalledModView>, String> {
+    build_installed_mod_views(&state, &source_id, &game_id)
+}
+
+#[tauri::command]
+pub async fn install_local_mod(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    mod_path: String,
+    name: Option<String>,
+    target_subdir: Option<String>,
+) -> Result<InstalledModView, String> {
+    let trimmed_path = mod_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("mod path cannot be empty".to_string());
+    }
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let install_dir = expand_tilde_path(&installed.install_path);
+    let source_path = expand_tilde_path(trimmed_path);
+
+    let mod_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "Local Mod".to_string());
+
+    let mod_id = derive_clean_mod_id(&mod_name);
+    let subdir = target_subdir
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .replace('\\', "/");
+
+    let install_dir_for_task = install_dir.clone();
+    let mod_id_for_task = mod_id.clone();
+    let mod_name_for_task = mod_name.clone();
+    let subdir_for_task = subdir.clone();
+
+    let manifest = tokio::task::spawn_blocking(move || {
+        install_mod_from_path(
+            &install_dir_for_task,
+            &source_path,
+            &mod_id_for_task,
+            &mod_name_for_task,
+            &subdir_for_task,
+        )
+    })
+    .await
+    .map_err(|e| format!("mod install task failed: {e}"))?
+    .map_err(|e| format!("failed to install mod: {e}"))?;
+
+    let target_install_path = if manifest.target_subdir.is_empty() {
+        install_dir
+    } else {
+        install_dir.join(&manifest.target_subdir)
+    }
+    .to_string_lossy()
+    .to_string();
+
+    let record = InstalledModRecord {
+        source_id: source_id.clone(),
+        game_id: game_id.clone(),
+        mod_id: manifest.mod_id.clone(),
+        name: manifest.name.clone(),
+        version: "local".to_string(),
+        target_subdir: manifest.target_subdir.clone(),
+        enabled: true,
+        install_path: target_install_path.clone(),
+    };
+    state
+        .store
+        .upsert_installed_mod(&record)
+        .map_err(|e| e.to_string())?;
+
+    Ok(InstalledModView {
+        source_id,
+        game_id,
+        mod_id: manifest.mod_id,
+        name: manifest.name,
+        version: record.version,
+        target_subdir: manifest.target_subdir,
+        enabled: true,
+        install_path: target_install_path,
+        file_count: manifest.files.len(),
+    })
+}
+
+#[tauri::command]
+pub async fn set_local_mod_enabled(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    mod_id: String,
+    enabled: bool,
+) -> Result<Vec<InstalledModView>, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let mods = state
+        .store
+        .list_installed_mods(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    if !mods.iter().any(|m| m.mod_id == mod_id) {
+        return Err(format!("mod not found: {mod_id}"));
+    }
+
+    let install_dir = expand_tilde_path(&installed.install_path);
+    let mod_id_for_task = mod_id.clone();
+
+    tokio::task::spawn_blocking(move || set_mod_enabled(&install_dir, &mod_id_for_task, enabled))
+        .await
+        .map_err(|e| format!("mod toggle task failed: {e}"))?
+        .map_err(|e| format!("failed to toggle mod: {e}"))?;
+
+    state
+        .store
+        .set_mod_enabled(&source_id, &game_id, &mod_id, enabled)
+        .map_err(|e| e.to_string())?;
+
+    build_installed_mod_views(&state, &source_id, &game_id)
+}
+
+#[tauri::command]
+pub async fn uninstall_local_mod(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    mod_id: String,
+) -> Result<Vec<InstalledModView>, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let install_dir = expand_tilde_path(&installed.install_path);
+    let mod_id_for_task = mod_id.clone();
+
+    tokio::task::spawn_blocking(move || uninstall_mod(&install_dir, &mod_id_for_task))
+        .await
+        .map_err(|e| format!("mod uninstall task failed: {e}"))?
+        .map_err(|e| format!("failed to uninstall mod: {e}"))?;
+
+    state
+        .store
+        .remove_installed_mod(&source_id, &game_id, &mod_id)
+        .map_err(|e| e.to_string())?;
+
+    build_installed_mod_views(&state, &source_id, &game_id)
+}
+
+#[tauri::command]
+pub async fn pick_mod_file_or_folder(pick_folder: Option<bool>) -> Result<Option<String>, String> {
+    if pick_folder == Some(true) {
+        return crate::commands_artwork::pick_folder().await;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = tokio::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Select mod archive\" of type {\"public.zip-archive\"})",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open macOS mod archive picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$d.AutoUpgradeEnabled = $true; ",
+            "$d.Filter = 'Mod Archives (*.zip)|*.zip'; ",
+            "$d.Title = 'Select mod archive'; ",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        );
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-STA",
+                    "-Command",
+                    SCRIPT,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("failed to join Windows mod archive picker task: {e}"))?
+        .map_err(|e| format!("failed to open Windows mod archive picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let output = tokio::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Select mod archive",
+                "--file-filter=Mod Archives | *.zip",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open Linux mod archive picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static DISCOVERY_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1044,7 +1516,8 @@ mod tests {
                 .unwrap_or_else(|_| already_installed_dir.clone()),
         );
 
-        let discovered = discover_pc_game_folders_in_roots(
+        let discovered = discover_pc_game_folders_with_steam(
+            &[],
             vec![(games_root.clone(), "Games Folder".to_string())],
             &installed_set,
         );
@@ -1054,11 +1527,76 @@ mod tests {
         assert_eq!(discovered[0].executable, "HollywoodAnimal.exe");
         assert_eq!(discovered[0].size_bytes, 6144);
         assert_eq!(discovered[0].launcher_hint, "Games Folder");
+        assert_eq!(discovered[0].steam_app_id, None);
         assert_eq!(
             PathBuf::from(&discovered[0].folder_path),
             hollywood_dir
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_pc_game_folders_uses_steam_vdf_first_without_duplicates() {
+        let root = unique_test_dir("steam-vdf-discover");
+        let steam_root = root.join("Steam");
+        let steamapps = steam_root.join("steamapps");
+        let common = steamapps.join("common");
+        let game_dir = common.join("HollowKnight");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(game_dir.join("hollow_knight.exe"), vec![0u8; 4096]).unwrap();
+
+        let acf = r#"
+"AppState"
+{
+    "appid" "367520"
+    "name" "Hollow Knight"
+    "installdir" "HollowKnight"
+    "SizeOnDisk" "9500000000"
+}
+"#;
+        std::fs::write(steamapps.join("appmanifest_367520.acf"), acf).unwrap();
+
+        let other_dir = common.join("Other Indie");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(other_dir.join("OtherIndie.exe"), vec![0u8; 2048]).unwrap();
+
+        let discovered = discover_pc_game_folders_with_steam(
+            std::slice::from_ref(&steam_root),
+            vec![(common.clone(), "Steam".to_string())],
+            &HashSet::new(),
+        );
+
+        assert_eq!(discovered.len(), 2);
+        let hk = discovered
+            .iter()
+            .find(|g| g.steam_app_id == Some(367520))
+            .expect("Steam VDF game discovered");
+        assert_eq!(hk.title, "Hollow Knight");
+        assert_eq!(hk.launcher_hint, "Steam");
+        assert_eq!(hk.size_bytes, 9_500_000_000);
+        assert_eq!(hk.executable, "hollow_knight.exe");
+
+        let other = discovered
+            .iter()
+            .find(|g| g.steam_app_id.is_none())
+            .expect("generic fallback game discovered");
+        assert_eq!(other.title, "Other Indie");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn derive_clean_mod_id_is_valid_bounded_and_unique() {
+        let long_name = "Super Ultra HD Textures Pack!!! (v2.5) ".repeat(4);
+        let id1 = derive_clean_mod_id(&long_name);
+        let id2 = derive_clean_mod_id(&long_name);
+        assert_ne!(id1, id2);
+        assert!(id1.len() <= 64);
+        assert!(id1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+
+        let empty_id = derive_clean_mod_id("!!!   ");
+        assert!(empty_id.starts_with("mod-"));
+        assert!(empty_id.len() <= 64);
     }
 }

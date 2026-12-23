@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use chrono::Utc;
 use opendepot_p2p::{AppChannelHandler, IrohNode};
@@ -14,8 +16,10 @@ use opendepot_saves::{
     save_cached_trophy_definitions, store_rolling_backup, sync_local_emulator_trophies,
 };
 use opendepot_social::{
-    CIRCLE_ROLE_OWNER, DEFAULT_MAX_PRESENCE_AGE_SECS, MAX_CIRCLE_MEMBERS, PresenceActivity,
-    SignedPresenceHeartbeat, SocialStore, encode_circle_invite,
+    CIRCLE_ROLE_OWNER, ChatGameShareCard, ChatMessagePayload, DEFAULT_MAX_PRESENCE_AGE_SECS,
+    MAX_CHAT_MESSAGES_PER_PEER, MAX_CIRCLE_MEMBERS, PresenceActivity, SignedChatMessage,
+    SignedPresenceHeartbeat, SocialStore, encode_circle_invite, sign_chat_message,
+    verify_chat_message, verifying_key_from_hex,
 };
 use opendepot_store::{InstalledModRecord, Store};
 use serde::{Deserialize, Serialize};
@@ -23,9 +27,9 @@ use tauri::{AppHandle, State};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::models::{
-    CircleMemberView, FriendTrophySummaryView, FriendView, GameModView, GameTrophiesView,
-    PeerdeckCircleView, SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView,
-    SocialStateView, TrophyShowcaseView,
+    ChatGameCardView, ChatMessageView, CircleMemberView, FriendTrophySummaryView, FriendView,
+    GameModView, GameTrophiesView, PeerdeckCircleView, SaveBackupView, SaveConflictView,
+    SaveSyncResult, ScreenshotView, SocialStateView, TrophyShowcaseView, UnreadChatCountsView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
@@ -40,8 +44,13 @@ use crate::trophies_sync::{
 
 pub const CHANNEL_PRESENCE: &str = "peerdeck-presence";
 pub const CHANNEL_SAVES: &str = "peerdeck-saves";
+pub const CHANNEL_CHAT: &str = "peerdeck/chat/v1";
 
 const CIRCLE_INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_CHAT_PAYLOAD_BYTES: usize = 64 * 1024;
+const CHAT_SEND_TIMEOUT: Duration = Duration::from_secs(4);
+
+static CHAT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -122,6 +131,159 @@ pub fn make_presence_channel_handler(social_store: Arc<AsyncMutex<SocialStore>>)
                     DEFAULT_MAX_PRESENCE_AGE_SECS,
                 )
                 .map_err(|e| format!("presence rejected: {e}"))?;
+            Ok(b"{\"ok\":true}".to_vec())
+        })
+    })
+}
+
+fn normalize_peer_node_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    IrohNode::parse_node_id(trimmed)
+        .unwrap_or_else(|_| trimmed.strip_prefix("iroh:").unwrap_or(trimmed).to_string())
+}
+
+fn resolve_pinned_chat_public_key(
+    social_store: &SocialStore,
+    sender_node_id: &str,
+) -> Option<(String, String)> {
+    let sender = sender_node_id.trim();
+    if sender.is_empty() {
+        return None;
+    }
+    if let Some(friend) = social_store
+        .list_friends()
+        .into_iter()
+        .find(|f| f.node_id.trim().eq_ignore_ascii_case(sender))
+    {
+        if let Some(pk) = friend.public_key_hex {
+            return Some((friend.node_id, pk));
+        }
+        if verifying_key_from_hex(friend.node_id.trim()).is_ok() {
+            return Some((friend.node_id.clone(), friend.node_id));
+        }
+        return None;
+    }
+    for circle in social_store.list_circles() {
+        if circle.owner_node_id.trim().eq_ignore_ascii_case(sender)
+            && verifying_key_from_hex(circle.owner_node_id.trim()).is_ok()
+        {
+            return Some((circle.owner_node_id.clone(), circle.owner_node_id));
+        }
+        if let Some(member) = circle
+            .members
+            .into_iter()
+            .find(|m| m.node_id.trim().eq_ignore_ascii_case(sender))
+            && verifying_key_from_hex(member.node_id.trim()).is_ok()
+        {
+            return Some((member.node_id.clone(), member.node_id));
+        }
+    }
+    None
+}
+
+fn chat_message_to_view(
+    msg: SignedChatMessage,
+    is_self: bool,
+    delivered: bool,
+) -> ChatMessageView {
+    let game_card = msg.game_card.map(|card| ChatGameCardView {
+        source_id: card.source_id,
+        game_id: card.game_id,
+        title: card.title,
+        share_code: card.share_code,
+        cover_url: card.cover_url,
+    });
+    ChatMessageView {
+        message_id: msg.message_id,
+        sender_node_id: msg.sender_node_id,
+        recipient_node_id: msg.recipient_node_id,
+        sender_display_name: msg.sender_display_name,
+        body: msg.body,
+        game_card,
+        sent_at: msg.sent_at.to_rfc3339(),
+        is_self,
+        delivered,
+    }
+}
+
+fn build_unread_chat_counts_view(social_store: &SocialStore) -> UnreadChatCountsView {
+    UnreadChatCountsView {
+        total: social_store.total_unread_chat_count(),
+        by_peer: social_store.unread_chat_counts(),
+    }
+}
+
+fn generate_chat_message_id() -> String {
+    let seq = CHAT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = Utc::now();
+    let nanos = now.timestamp_nanos_opt().unwrap_or(0);
+    let seed = format!("{nanos}:{seq}:{}", std::process::id());
+    let digest = blake3::hash(seed.as_bytes()).to_hex();
+    format!("msg-{}-{}", now.timestamp_millis(), &digest.as_str()[..12])
+}
+
+pub fn make_chat_channel_handler(
+    social_store: Arc<AsyncMutex<SocialStore>>,
+    local_node_id: String,
+    app_handle: Arc<StdMutex<Option<AppHandle>>>,
+) -> AppChannelHandler {
+    Arc::new(move |remote_peer, payload| {
+        let store = Arc::clone(&social_store);
+        let self_node_id = local_node_id.clone();
+        let app_ref = Arc::clone(&app_handle);
+        Box::pin(async move {
+            if payload.len() > MAX_CHAT_PAYLOAD_BYTES {
+                return Err(format!(
+                    "chat payload exceeds maximum size of {MAX_CHAT_PAYLOAD_BYTES} bytes"
+                ));
+            }
+            let msg: SignedChatMessage = serde_json::from_slice(&payload)
+                .map_err(|e| format!("invalid chat payload: {e}"))?;
+            if !msg
+                .sender_node_id
+                .trim()
+                .eq_ignore_ascii_case(remote_peer.trim())
+            {
+                return Err(
+                    "chat sender_node_id does not match authenticated peer".to_string(),
+                );
+            }
+            if !msg
+                .recipient_node_id
+                .trim()
+                .eq_ignore_ascii_case(self_node_id.trim())
+            {
+                return Err("chat recipient_node_id does not match local node".to_string());
+            }
+
+            let emitted_unread = {
+                let mut guard = store.lock().await;
+                let Some((peer_key, pinned_key)) =
+                    resolve_pinned_chat_public_key(&guard, &msg.sender_node_id)
+                else {
+                    return Err("unauthorized chat sender".to_string());
+                };
+                verify_chat_message(&msg, &pinned_key, Utc::now(), true)
+                    .map_err(|e| format!("chat message rejected: {e}"))?;
+                let inserted = guard
+                    .record_chat_message(&peer_key, msg.clone(), true)
+                    .map_err(|e| format!("failed to store chat message: {e}"))?;
+                if inserted {
+                    Some(build_unread_chat_counts_view(&guard))
+                } else {
+                    None
+                }
+            };
+
+            if let Some(unread_view) = emitted_unread {
+                let maybe_app = app_ref.lock().ok().and_then(|g| g.clone());
+                if let Some(app) = maybe_app {
+                    let msg_view = chat_message_to_view(msg, false, true);
+                    emit_if_window_exists(&app, "chat-message-received", msg_view);
+                    emit_if_window_exists(&app, "unread-chat-updated", unread_view);
+                }
+            }
+
             Ok(b"{\"ok\":true}".to_vec())
         })
     })
@@ -1294,10 +1456,13 @@ pub async fn add_friend(
             let short: String = normalized_node_id.chars().take(8).collect();
             format!("Peer {short}")
         });
+    let pinned_pk = verifying_key_from_hex(&normalized_node_id)
+        .ok()
+        .map(|vk| hex::encode(vk.to_bytes()));
     {
         let mut guard = state.social_store.lock().await;
         guard
-            .add_friend(&normalized_node_id, &fallback_label, None)
+            .add_friend(&normalized_node_id, &fallback_label, pinned_pk)
             .map_err(|e| e.to_string())?;
     }
     let activity = state.current_activity.read().await.clone();
@@ -1387,6 +1552,133 @@ pub async fn create_circle_invite(
         .create_circle_invite(&circle_id, CIRCLE_INVITE_TTL_SECS)
         .map_err(|e| e.to_string())?;
     encode_circle_invite(&invite).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_friend_chat_messages(
+    state: State<'_, AppState>,
+    peer_node_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<ChatMessageView>, String> {
+    let clean_peer_id = normalize_peer_node_id(&peer_node_id);
+    if clean_peer_id.is_empty() {
+        return Err("peer_node_id cannot be empty".to_string());
+    }
+    let max_limit = limit.unwrap_or(100).clamp(1, MAX_CHAT_MESSAGES_PER_PEER);
+    let iroh_node_id = state.local_host.iroh_node_id();
+    let guard = state.social_store.lock().await;
+    let self_node_id = iroh_node_id.unwrap_or_else(|| guard.self_profile().node_id.clone());
+    let messages = guard.list_chat_messages(&clean_peer_id, max_limit);
+    let views = messages
+        .into_iter()
+        .map(|msg| {
+            let is_self = msg
+                .sender_node_id
+                .trim()
+                .eq_ignore_ascii_case(self_node_id.trim());
+            chat_message_to_view(msg, is_self, true)
+        })
+        .collect();
+    Ok(views)
+}
+
+#[tauri::command]
+pub async fn send_friend_chat_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_node_id: String,
+    body: String,
+    game_card: Option<ChatGameCardView>,
+) -> Result<ChatMessageView, String> {
+    let clean_peer_id = normalize_peer_node_id(&peer_node_id);
+    if clean_peer_id.is_empty() {
+        return Err("peer_node_id cannot be empty".to_string());
+    }
+    let self_node_id = state
+        .local_host
+        .iroh_node_id()
+        .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+    let sender_display_name = {
+        let guard = state.social_store.lock().await;
+        guard.self_profile().display_name.clone()
+    };
+
+    let validated_card = game_card.map(|card| ChatGameShareCard {
+        source_id: card.source_id.trim().to_string(),
+        game_id: card.game_id.trim().to_string(),
+        title: card.title.trim().to_string(),
+        share_code: card.share_code.trim().to_string(),
+        cover_url: card
+            .cover_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") && u.len() <= 512)
+            .map(str::to_string),
+    });
+
+    let payload = ChatMessagePayload {
+        message_id: generate_chat_message_id(),
+        sender_node_id: self_node_id,
+        recipient_node_id: clean_peer_id.clone(),
+        sender_display_name,
+        body: body.trim().to_string(),
+        game_card: validated_card,
+        sent_at: Utc::now(),
+    };
+
+    let signed = sign_chat_message(payload, &state.social_signing_key).map_err(|e| e.to_string())?;
+
+    {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .record_chat_message(&clean_peer_id, signed.clone(), false)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let payload_bytes = serde_json::to_vec(&signed).map_err(|e| e.to_string())?;
+    let delivered = match state.ensure_iroh_node().await {
+        Ok(node) => matches!(
+            tokio::time::timeout(
+                CHAT_SEND_TIMEOUT,
+                node.send_channel_rpc(&clean_peer_id, CHANNEL_CHAT, payload_bytes),
+            )
+            .await,
+            Ok(Ok(_))
+        ),
+        Err(_) => false,
+    };
+
+    let _ = app;
+    Ok(chat_message_to_view(signed, true, delivered))
+}
+
+#[tauri::command]
+pub async fn mark_friend_chat_read(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_node_id: String,
+) -> Result<(), String> {
+    let clean_peer_id = normalize_peer_node_id(&peer_node_id);
+    if clean_peer_id.is_empty() {
+        return Err("peer_node_id cannot be empty".to_string());
+    }
+    let unread_view = {
+        let mut guard = state.social_store.lock().await;
+        guard
+            .mark_chat_read(&clean_peer_id)
+            .map_err(|e| e.to_string())?;
+        build_unread_chat_counts_view(&guard)
+    };
+    emit_if_window_exists(&app, "unread-chat-updated", unread_view);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_unread_chat_counts(
+    state: State<'_, AppState>,
+) -> Result<UnreadChatCountsView, String> {
+    let guard = state.social_store.lock().await;
+    Ok(build_unread_chat_counts_view(&guard))
 }
 
 async fn build_social_state_view(state: &AppState) -> Result<SocialStateView, String> {
@@ -1774,5 +2066,130 @@ mod tests {
         webp.push(((h_minus_1 >> 8) & 0xFF) as u8);
         webp.push(((h_minus_1 >> 16) & 0xFF) as u8);
         assert_eq!(probe_image_dimensions(&webp), Some((1280, 720)));
+    }
+
+    #[tokio::test]
+    async fn chat_channel_verifies_ed25519_recipient_and_records_unread() {
+        let root = unique_temp_dir("chat-auth");
+        let social_path = root.join("social.json");
+
+        let self_key = generate_signing_key();
+        let self_node_id = hex::encode(self_key.verifying_key().to_bytes());
+        let friend_key = generate_signing_key();
+        let friend_node_id = hex::encode(friend_key.verifying_key().to_bytes());
+        let attacker_key = generate_signing_key();
+        let attacker_node_id = hex::encode(attacker_key.verifying_key().to_bytes());
+
+        let mut social = SocialStore::load_or_init(&social_path, &self_node_id, "Host").unwrap();
+        social
+            .add_friend(&friend_node_id, "Alice", Some(friend_node_id.clone()))
+            .unwrap();
+        let social_store = Arc::new(AsyncMutex::new(social));
+
+        let handler = make_chat_channel_handler(
+            Arc::clone(&social_store),
+            self_node_id.clone(),
+            Arc::new(StdMutex::new(None)),
+        );
+
+        let oversized = vec![b'a'; MAX_CHAT_PAYLOAD_BYTES + 1];
+        assert!((handler)(friend_node_id.clone(), oversized).await.is_err());
+
+        let stranger_msg = sign_chat_message(
+            ChatMessagePayload {
+                message_id: "msg-stranger-1".to_string(),
+                sender_node_id: attacker_node_id.clone(),
+                recipient_node_id: self_node_id.clone(),
+                sender_display_name: "Stranger".to_string(),
+                body: "Hello".to_string(),
+                game_card: None,
+                sent_at: Utc::now(),
+            },
+            &attacker_key,
+        )
+        .unwrap();
+        assert!(
+            (handler)(
+                attacker_node_id.clone(),
+                serde_json::to_vec(&stranger_msg).unwrap()
+            )
+            .await
+            .is_err()
+        );
+
+        let wrong_recipient = sign_chat_message(
+            ChatMessagePayload {
+                message_id: "msg-wrong-rec".to_string(),
+                sender_node_id: friend_node_id.clone(),
+                recipient_node_id: attacker_node_id.clone(),
+                sender_display_name: "Alice".to_string(),
+                body: "Wrong target".to_string(),
+                game_card: None,
+                sent_at: Utc::now(),
+            },
+            &friend_key,
+        )
+        .unwrap();
+        assert!(
+            (handler)(
+                friend_node_id.clone(),
+                serde_json::to_vec(&wrong_recipient).unwrap()
+            )
+            .await
+            .is_err()
+        );
+
+        let forged_msg = sign_chat_message(
+            ChatMessagePayload {
+                message_id: "msg-forged".to_string(),
+                sender_node_id: friend_node_id.clone(),
+                recipient_node_id: self_node_id.clone(),
+                sender_display_name: "Alice".to_string(),
+                body: "Forged".to_string(),
+                game_card: None,
+                sent_at: Utc::now(),
+            },
+            &attacker_key,
+        )
+        .unwrap();
+        assert!(
+            (handler)(
+                friend_node_id.clone(),
+                serde_json::to_vec(&forged_msg).unwrap()
+            )
+            .await
+            .is_err()
+        );
+
+        let valid_msg = sign_chat_message(
+            ChatMessagePayload {
+                message_id: "msg-valid-1".to_string(),
+                sender_node_id: friend_node_id.clone(),
+                recipient_node_id: self_node_id.clone(),
+                sender_display_name: "Alice".to_string(),
+                body: "Ready to play?".to_string(),
+                game_card: Some(ChatGameShareCard {
+                    source_id: "local-src".to_string(),
+                    game_id: "hollow-knight".to_string(),
+                    title: "Hollow Knight".to_string(),
+                    share_code: "iroh:abc123".to_string(),
+                    cover_url: Some("https://cdn.example.org/cover.jpg".to_string()),
+                }),
+                sent_at: Utc::now(),
+            },
+            &friend_key,
+        )
+        .unwrap();
+        let valid_bytes = serde_json::to_vec(&valid_msg).unwrap();
+        assert!((handler)(friend_node_id.clone(), valid_bytes.clone()).await.is_ok());
+        assert!((handler)(friend_node_id.clone(), valid_bytes).await.is_ok());
+
+        let guard = social_store.lock().await;
+        let stored = guard.list_chat_messages(&friend_node_id, 10);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].message_id, "msg-valid-1");
+        assert_eq!(guard.total_unread_chat_count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -33,7 +33,8 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{error, info, warn};
 
 use crate::commands_social_saves::{
-    CHANNEL_PRESENCE, CHANNEL_SAVES, make_presence_channel_handler, make_saves_channel_handler,
+    CHANNEL_CHAT, CHANNEL_PRESENCE, CHANNEL_SAVES, make_chat_channel_handler,
+    make_presence_channel_handler, make_saves_channel_handler,
 };
 use crate::local_host::LocalHost;
 use crate::models::{
@@ -112,6 +113,7 @@ pub struct AppState {
     pub unload_webview_on_close: AtomicBool,
     pub allow_exit: AtomicBool,
     pub tray_active: AtomicBool,
+    pub app_handle: Arc<StdMutex<Option<AppHandle>>>,
 }
 
 impl AppState {
@@ -195,7 +197,14 @@ impl AppState {
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
             allow_exit: AtomicBool::new(false),
             tray_active: AtomicBool::new(false),
+            app_handle: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    pub fn set_app_handle(&self, handle: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(handle);
+        }
     }
 
     pub async fn ensure_engine(&self) -> Result<RqbitEngine, String> {
@@ -271,6 +280,14 @@ impl AppState {
             Arc::clone(&self.social_store),
         );
         node.register_channel_handler(CHANNEL_TROPHIES.to_string(), trophies_handler)
+            .await;
+
+        let chat_handler = make_chat_channel_handler(
+            Arc::clone(&self.social_store),
+            node_id.clone(),
+            Arc::clone(&self.app_handle),
+        );
+        node.register_channel_handler(CHANNEL_CHAT.to_string(), chat_handler)
             .await;
 
         for (sid, origin, dir) in restore_replicated_bundles_from_disk(&self.catalog_cache_dir) {

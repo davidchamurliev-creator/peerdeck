@@ -12,6 +12,7 @@ import {
   FolderTree,
   Gamepad2,
   Globe,
+  MonitorCheck,
   Pause,
   Play,
   ShieldCheck,
@@ -913,6 +914,7 @@ export function StoreGameSheet({
             {(richDetails?.review_score_percent ||
               richDetails?.review_summary ||
               richDetails?.controller_support ||
+              richDetails?.protondb_tier ||
               richDetails?.developer ||
               richDetails?.release_date ||
               (richDetails?.metacritic_score !== null &&
@@ -935,6 +937,14 @@ export function StoreGameSheet({
                   <span className="ps-store-sheet-controller">
                     <Gamepad2 size={13} strokeWidth={1.7} />
                     <span>{richDetails.controller_support}</span>
+                  </span>
+                )}
+                {richDetails.protondb_tier && (
+                  <span className="ps-store-sheet-controller">
+                    <MonitorCheck size={13} strokeWidth={1.7} />
+                    <span>
+                      {t("sheet.protondb")} {richDetails.protondb_tier}
+                    </span>
                   </span>
                 )}
                 {richDetails.developer && <span>{richDetails.developer}</span>}

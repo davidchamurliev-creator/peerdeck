@@ -1,3 +1,4 @@
+mod chat;
 mod circle;
 mod error;
 mod presence;
@@ -6,6 +7,11 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub use chat::{
+    CHAT_SIGNATURE_DOMAIN, ChatGameShareCard, ChatMessagePayload, MAX_CHAT_BODY_CHARS,
+    MAX_CHAT_FRESHNESS_SECS, MAX_CHAT_MESSAGES_PER_PEER, SignedChatMessage, sign_chat_message,
+    verify_chat_message,
+};
 pub use circle::{
     CIRCLE_INVITE_PREFIX, CIRCLE_ROLE_MEMBER, CIRCLE_ROLE_OWNER, CircleConfig, CircleInvite,
     CircleMember, MAX_CIRCLE_MEMBERS, MAX_INVITE_HEX_LEN, MIN_INVITE_SECRET_BYTES,

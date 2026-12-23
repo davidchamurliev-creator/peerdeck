@@ -17,6 +17,10 @@ pub enum SocialError {
     StalePresence { age_secs: i64, max_age_secs: i64 },
     #[error("presence heartbeat timestamp is too far in the future: skew {skew_secs}s exceeds max {max_skew_secs}s")]
     FuturePresence { skew_secs: i64, max_skew_secs: i64 },
+    #[error("chat message is stale: age {age_secs}s exceeds max {max_age_secs}s")]
+    StaleChatMessage { age_secs: i64, max_age_secs: i64 },
+    #[error("chat message timestamp is too far in the future: skew {skew_secs}s exceeds max {max_skew_secs}s")]
+    FutureChatMessage { skew_secs: i64, max_skew_secs: i64 },
     #[error("public key mismatch for node {node_id}")]
     PublicKeyMismatch { node_id: String },
     #[error("invalid circle invite: {0}")]

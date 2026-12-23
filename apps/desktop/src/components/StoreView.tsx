@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   FileJson,
+  Gamepad2,
   RefreshCw,
   Share2,
   X
@@ -18,6 +19,28 @@ import type { NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 type StoreSortMode = "recent" | "title" | "sources" | "size";
+type StoreTrustFilter = "" | "verified" | "external";
+type StoreSizeFilter = "" | "under5" | "5to25" | "25to60" | "60plus";
+
+const GIB = 1024 * 1024 * 1024;
+
+function resolveSizeBounds(sizeFilter: StoreSizeFilter): {
+  min_size_bytes?: number;
+  max_size_bytes?: number;
+} {
+  switch (sizeFilter) {
+    case "under5":
+      return { max_size_bytes: 5 * GIB };
+    case "5to25":
+      return { min_size_bytes: 5 * GIB, max_size_bytes: 25 * GIB };
+    case "25to60":
+      return { min_size_bytes: 25 * GIB, max_size_bytes: 60 * GIB };
+    case "60plus":
+      return { min_size_bytes: 60 * GIB };
+    default:
+      return {};
+  }
+}
 
 const PAGE_SIZE = 120;
 const GRID_GAP = 20;
@@ -81,6 +104,9 @@ export function StoreView({
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeGenre, setActiveGenre] = useState<string | null>(null);
+  const [trustFilter, setTrustFilter] = useState<StoreTrustFilter>("");
+  const [sizeFilter, setSizeFilter] = useState<StoreSizeFilter>("");
+  const [controllerOnly, setControllerOnly] = useState(false);
   const [sortBy, setSortBy] = useState<StoreSortMode>("recent");
   const [searchFilter, setSearchFilter] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -208,6 +234,8 @@ export function StoreView({
       scrollRef.current.scrollTop = 0;
     }
 
+    const sizeBounds = resolveSizeBounds(sizeFilter);
+
     api
       .searchStoreCatalog({
         query: debouncedQuery || undefined,
@@ -215,7 +243,11 @@ export function StoreView({
         genre: activeGenre,
         sort: sortBy,
         limit: PAGE_SIZE,
-        offset: 0
+        offset: 0,
+        min_size_bytes: sizeBounds.min_size_bytes,
+        max_size_bytes: sizeBounds.max_size_bytes,
+        controller_only: controllerOnly || undefined,
+        trust_filter: trustFilter || null
       })
       .then((page) => {
         if (queryRequestIdRef.current !== reqId) {
@@ -255,6 +287,9 @@ export function StoreView({
     debouncedQuery,
     effectiveSourceId,
     activeGenre,
+    trustFilter,
+    sizeFilter,
+    controllerOnly,
     sortBy,
     catalogVersion,
     sources.length,
@@ -269,6 +304,7 @@ export function StoreView({
     const reqId = queryRequestIdRef.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
+    const sizeBounds = resolveSizeBounds(sizeFilter);
 
     api
       .searchStoreCatalog({
@@ -277,7 +313,11 @@ export function StoreView({
         genre: activeGenre,
         sort: sortBy,
         limit: PAGE_SIZE,
-        offset: items.length
+        offset: items.length,
+        min_size_bytes: sizeBounds.min_size_bytes,
+        max_size_bytes: sizeBounds.max_size_bytes,
+        controller_only: controllerOnly || undefined,
+        trust_filter: trustFilter || null
       })
       .then((page) => {
         if (queryRequestIdRef.current !== reqId) {
@@ -319,6 +359,9 @@ export function StoreView({
     debouncedQuery,
     effectiveSourceId,
     activeGenre,
+    trustFilter,
+    sizeFilter,
+    controllerOnly,
     sortBy,
     items.length,
     mergeGenres
@@ -880,6 +923,44 @@ export function StoreView({
           )}
 
           <div className="ps-store-filters">
+            <select
+              className="ps-store-select"
+              value={trustFilter}
+              onChange={(event) =>
+                setTrustFilter(event.target.value as StoreTrustFilter)
+              }
+              aria-label={t("store.filterTrustAll")}
+            >
+              <option value="">{t("store.filterTrustAll")}</option>
+              <option value="verified">{t("store.filterTrustVerified")}</option>
+              <option value="external">{t("store.filterTrustExternal")}</option>
+            </select>
+
+            <select
+              className="ps-store-select"
+              value={sizeFilter}
+              onChange={(event) =>
+                setSizeFilter(event.target.value as StoreSizeFilter)
+              }
+              aria-label={t("store.filterSizeAny")}
+            >
+              <option value="">{t("store.filterSizeAny")}</option>
+              <option value="under5">{t("store.filterSizeUnder5")}</option>
+              <option value="5to25">{t("store.filterSize5to25")}</option>
+              <option value="25to60">{t("store.filterSize25to60")}</option>
+              <option value="60plus">{t("store.filterSize60Plus")}</option>
+            </select>
+
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${controllerOnly ? "active" : ""}`}
+              aria-pressed={controllerOnly}
+              onClick={() => setControllerOnly((prev) => !prev)}
+            >
+              <Gamepad2 size={14} strokeWidth={1.75} />
+              <span>{t("store.filterController")}</span>
+            </button>
+
             {knownGenres.length > 0 && (
               <select
                 className="ps-store-select"

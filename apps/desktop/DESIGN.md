@@ -157,3 +157,19 @@
   - `DownloadsDrawer` provides a quiet monochrome Cancel/Remove (`X`) button per row backed by `cancel_and_remove_download`, an `Open Folder` action on completed transfers, and a `Sound on Queue Complete` footer toggle (stored in `localStorage`) that plays `playTrophyUnlock()` and displays a localized completion toast when active downloads transition from `> 0` to `0`.
   - `StoreGameSheet` adds a quiet `Copy Magnet` pill next to `Files` on magnet options and an `Open Folder` pill next to `Play` when a game is already installed.
   - `Settings -> System` adds the `Auto-Sync External JSON Sources (every 6h)` toggle bound to `auto_sync_external_sources` in `AppSettings`.
+
+## 11. Wave 15-17 Safe Mod Manager, E2E P2P Friends Chat, Trophy Card Export, and Smart Store Filters
+- **Safe Local Mod Manager (`GamePropertiesModal.tsx -> Mods`):**
+  - Supports installing `.zip` archives (`Install Mod (.zip)`) or local folders (`Install Mod Folder`) via `pick_mod_file_or_folder` with an inline monochrome confirmation strip for optional mod naming and target subfolder (`mods`, `BepInEx/plugins`, or game root) calling `install_local_mod`.
+  - Lists every installed mod (`list_installed_mods`) with version, target subfolder, monochrome enable/disable switch (`set_local_mod_enabled` restoring original backed-up files on disable), and 1-click `Remove` (`uninstall_local_mod` restoring original game files).
+  - Displays a clean empty state explaining automatic backup of overwritten files and 1-click rollback.
+- **E2E Signed P2P Friends Chat & 1-Click Game Share Cards (`FriendsModal.tsx`, `TopNavBar.tsx`, `ControlCenter.tsx`, `App.tsx`):**
+  - Each friend row adds a quiet `Chat` button with a crisp white monochrome unread count pill whenever unread messages exist (`get_unread_chat_counts`, `unread-chat-updated`, and `chat-message-received` events with subtle `playFocusTick()` audio feedback).
+  - `TopNavBar` and `ControlCenter` display matching monochrome unread count badges on the Friends button when `unreadChatTotal > 0`.
+  - Clicking `Chat` opens an inline monochrome PS5 direct chat pane inside `FriendsModal` (`list_friend_chat_messages`, `mark_friend_chat_read`, `send_friend_chat_message`) with timestamped signed messages (`Delivered` or `Saved locally`), a `Share Game` picker for sending 1-click `ChatGameCardView` payloads, and compact monochrome shared game cards featuring cover art and a 1-click `Connect / Install` action.
+- **PS5 Trophy Card PNG Exporter (`TrophiesShowcaseModal.tsx`):**
+  - Adds a quiet monochrome `Save Trophy Card (PNG)` pill in the Trophy Level banner that renders a 1200x630 obsidian `#0a0b0e` card on an offscreen `<canvas>` with Peerdeck branding, display name, Trophy Level and progress bar, Platinum/Gold/Silver/Bronze counts with subtle metallic tier accents, and up to 4 top completed titles, triggering a `peerdeck-trophy-card.png` download.
+- **ProtonDB Compatibility Badge, Smart Store Filters, and Steam AppID Discovery (`StoreGameSheet.tsx`, `StoreView.tsx`, `AddGameModal.tsx`):**
+  - `StoreGameSheet` displays a quiet monochrome `ProtonDB <tier>` indicator alongside Controller Support and Steam Reviews when `protondb_tier` is hydrated.
+  - `StoreView` extends `.ps-store-filters` with monochrome Trust scope (`All Sources`, `Verified Swarm`, `External`), Size range (`Any Size`, `Under 5 GB`, `5-25 GB`, `25-60 GB`, `60+ GB`), and a toggleable `Controller` pill wired directly into `search_store_catalog`.
+  - `AddGameModal` displays a quiet monochrome `Steam AppID` tag on VDF-discovered Steam games and forwards `steam_app_id` to `add_local_game`.

@@ -1,6 +1,6 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, SourceDocument, TrustSummary};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -204,6 +204,8 @@ pub struct CachedGameMetadata {
     pub min_requirements: Option<String>,
     #[serde(default)]
     pub rec_requirements: Option<String>,
+    #[serde(default)]
+    pub protondb_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -227,6 +229,19 @@ pub struct StoreGroupSummary {
 pub struct ExternalSearchPage {
     pub total_count: usize,
     pub items: Vec<StoreGroupSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoreSearchFilter {
+    pub query: Option<String>,
+    pub source_id: Option<String>,
+    pub genre: Option<String>,
+    pub sort: String,
+    pub min_size_bytes: Option<u64>,
+    pub max_size_bytes: Option<u64>,
+    pub controller_only: bool,
+    pub limit: usize,
+    pub offset: usize,
 }
 
 pub struct Store {
@@ -265,6 +280,9 @@ impl Store {
         let conn = self.lock_conn()?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -32000;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
@@ -447,6 +465,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_ext_dl_source ON external_downloads(source_id);
             CREATE INDEX IF NOT EXISTS idx_ext_dl_norm ON external_downloads(normalized_title);
             CREATE INDEX IF NOT EXISTS idx_ext_dl_upload ON external_downloads(upload_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_size ON external_downloads(file_size_bytes);
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_source_size ON external_downloads(source_id, file_size_bytes);
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_norm_size ON external_downloads(normalized_title, file_size_bytes DESC);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS external_downloads_fts USING fts5(
                 download_key UNINDEXED,
@@ -475,7 +496,8 @@ impl Store {
                 controller_support TEXT,
                 trailer_url TEXT,
                 min_requirements TEXT,
-                rec_requirements TEXT
+                rec_requirements TEXT,
+                protondb_tier TEXT
             );
 
             CREATE TABLE IF NOT EXISTS play_sessions (
@@ -506,6 +528,12 @@ impl Store {
         ensure_column_exists(&conn, "metadata_cache", "trailer_url", "TEXT")?;
         ensure_column_exists(&conn, "metadata_cache", "min_requirements", "TEXT")?;
         ensure_column_exists(&conn, "metadata_cache", "rec_requirements", "TEXT")?;
+        ensure_column_exists(&conn, "metadata_cache", "protondb_tier", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_metadata_cache_controller
+                ON metadata_cache(normalized_title)
+                WHERE controller_support IS NOT NULL AND TRIM(controller_support) != '';",
+        )?;
         Ok(())
     }
 
@@ -1603,6 +1631,14 @@ impl Store {
         Ok(inserted)
     }
 
+    pub fn search_store_groups_filtered(
+        &self,
+        filter: &StoreSearchFilter,
+    ) -> Result<(Vec<StoreGroupSummary>, usize), StoreError> {
+        let page = self.run_store_groups_filtered(filter, &[])?;
+        Ok((page.items, page.total_count))
+    }
+
     pub fn search_external_grouped(
         &self,
         query: &str,
@@ -1612,7 +1648,19 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<ExternalSearchPage, StoreError> {
-        self.search_external_grouped_excluding(query, source_id, genre, sort, limit, offset, &[])
+        let filter = StoreSearchFilter {
+            query: (!query.trim().is_empty()).then(|| query.to_string()),
+            source_id: source_id.map(str::to_string),
+            genre: genre.map(str::to_string),
+            sort: sort.to_string(),
+            min_size_bytes: None,
+            max_size_bytes: None,
+            controller_only: false,
+            limit,
+            offset,
+        };
+        let (items, total_count) = self.search_store_groups_filtered(&filter)?;
+        Ok(ExternalSearchPage { total_count, items })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1626,11 +1674,48 @@ impl Store {
         offset: usize,
         exclude_normalized_titles: &[String],
     ) -> Result<ExternalSearchPage, StoreError> {
+        let filter = StoreSearchFilter {
+            query: (!query.trim().is_empty()).then(|| query.to_string()),
+            source_id: source_id.map(str::to_string),
+            genre: genre.map(str::to_string),
+            sort: sort.to_string(),
+            min_size_bytes: None,
+            max_size_bytes: None,
+            controller_only: false,
+            limit,
+            offset,
+        };
+        self.run_store_groups_filtered(&filter, exclude_normalized_titles)
+    }
+
+    fn run_store_groups_filtered(
+        &self,
+        filter: &StoreSearchFilter,
+        exclude_normalized_titles: &[String],
+    ) -> Result<ExternalSearchPage, StoreError> {
+        if let (Some(min_bytes), Some(max_bytes)) = (filter.min_size_bytes, filter.max_size_bytes)
+            && min_bytes > max_bytes
+        {
+            return Ok(ExternalSearchPage {
+                total_count: 0,
+                items: Vec::new(),
+            });
+        }
+
         let conn = self.lock_conn()?;
-        let trimmed = query.trim();
-        let genre_filter = genre.map(str::trim).filter(|g| !g.is_empty());
-        let clamped_limit = limit.clamp(1, 200);
-        let order_clause = external_group_order_clause(sort);
+        let trimmed = filter.query.as_deref().unwrap_or("").trim();
+        let source_filter = filter
+            .source_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let genre_filter = filter
+            .genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        let clamped_limit = filter.limit.clamp(1, 200);
+        let order_clause = external_group_order_clause(&filter.sort);
         let exclude_json = if exclude_normalized_titles.is_empty() {
             None
         } else {
@@ -1638,43 +1723,55 @@ impl Store {
         };
 
         if trimmed.is_empty() {
-            return run_external_grouped_all(
+            return execute_external_grouped_query(
                 &conn,
-                source_id,
+                ExternalQueryMode::All,
+                source_filter,
                 genre_filter,
+                filter.min_size_bytes,
+                filter.max_size_bytes,
+                filter.controller_only,
                 exclude_json.as_deref(),
                 order_clause,
                 clamped_limit,
-                offset,
+                filter.offset,
             );
         }
 
         let use_like = contains_special_search_chars(trimmed);
         if !use_like
             && let Some(fts_query) = build_fts5_prefix_query(trimmed)
-            && let Ok(page) = run_external_grouped_fts(
+            && let Ok(page) = execute_external_grouped_query(
                 &conn,
-                &fts_query,
-                source_id,
+                ExternalQueryMode::Fts(&fts_query),
+                source_filter,
                 genre_filter,
+                filter.min_size_bytes,
+                filter.max_size_bytes,
+                filter.controller_only,
                 exclude_json.as_deref(),
                 order_clause,
                 clamped_limit,
-                offset,
+                filter.offset,
             )
         {
             return Ok(page);
         }
 
-        run_external_grouped_like(
+        let escaped = escape_like_pattern(&trimmed.to_lowercase());
+        let pattern = format!("%{escaped}%");
+        execute_external_grouped_query(
             &conn,
-            trimmed,
-            source_id,
+            ExternalQueryMode::Like(pattern),
+            source_filter,
             genre_filter,
+            filter.min_size_bytes,
+            filter.max_size_bytes,
+            filter.controller_only,
             exclude_json.as_deref(),
             order_clause,
             clamped_limit,
-            offset,
+            filter.offset,
         )
     }
 
@@ -1727,7 +1824,8 @@ impl Store {
                     cover_url, hero_url, summary, genres_json, fetched_at,
                     screenshots_json, release_date, developer, metacritic_score,
                     review_score_percent, review_summary, review_count,
-                    controller_support, trailer_url, min_requirements, rec_requirements
+                    controller_support, trailer_url, min_requirements, rec_requirements,
+                    protondb_tier
              FROM metadata_cache
              WHERE normalized_title = ?1",
         )?;
@@ -1747,7 +1845,8 @@ impl Store {
                     cover_url, hero_url, summary, genres_json, fetched_at,
                     screenshots_json, release_date, developer, metacritic_score,
                     review_score_percent, review_summary, review_count,
-                    controller_support, trailer_url, min_requirements, rec_requirements
+                    controller_support, trailer_url, min_requirements, rec_requirements,
+                    protondb_tier
              FROM metadata_cache
              ORDER BY fetched_at DESC, normalized_title ASC",
         )?;
@@ -1780,8 +1879,9 @@ impl Store {
                 cover_url, hero_url, summary, genres_json, fetched_at,
                 screenshots_json, release_date, developer, metacritic_score,
                 review_score_percent, review_summary, review_count,
-                controller_support, trailer_url, min_requirements, rec_requirements
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                controller_support, trailer_url, min_requirements, rec_requirements,
+                protondb_tier
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             ON CONFLICT(normalized_title) DO UPDATE SET
                 steam_app_id = excluded.steam_app_id,
                 resolved_title = excluded.resolved_title,
@@ -1800,7 +1900,8 @@ impl Store {
                 controller_support = excluded.controller_support,
                 trailer_url = excluded.trailer_url,
                 min_requirements = excluded.min_requirements,
-                rec_requirements = excluded.rec_requirements",
+                rec_requirements = excluded.rec_requirements,
+                protondb_tier = excluded.protondb_tier",
             params![
                 meta.normalized_title,
                 steam_app_id,
@@ -1820,7 +1921,8 @@ impl Store {
                 meta.controller_support,
                 meta.trailer_url,
                 meta.min_requirements,
-                meta.rec_requirements
+                meta.rec_requirements,
+                meta.protondb_tier
             ],
         )?;
         tx.execute(
@@ -2975,31 +3077,106 @@ fn build_external_grouped_sql(
     )
 }
 
-fn run_external_grouped_all(
+enum ExternalQueryMode<'a> {
+    All,
+    Fts(&'a str),
+    Like(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_external_grouped_query(
     conn: &Connection,
+    mode: ExternalQueryMode<'_>,
     source_id: Option<&str>,
     genre: Option<&str>,
+    min_size_bytes: Option<u64>,
+    max_size_bytes: Option<u64>,
+    controller_only: bool,
     exclude_json: Option<&str>,
     order_clause: &str,
     limit: usize,
     offset: usize,
 ) -> Result<ExternalSearchPage, StoreError> {
-    let from_where = "FROM external_downloads d
-        WHERE (?1 IS NULL OR d.source_id = ?1)
-          AND (?2 IS NULL OR EXISTS (
-              SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?2)
-          ))
-          AND (?3 IS NULL OR d.normalized_title NOT IN (SELECT value FROM json_each(?3)))";
-    let sql = build_external_grouped_sql(from_where, order_clause, "?4", "?5");
+    let mut from_sql = match &mode {
+        ExternalQueryMode::Fts(_) => {
+            "FROM external_downloads_fts f JOIN external_downloads d ON d.download_key = f.download_key"
+                .to_string()
+        }
+        ExternalQueryMode::All | ExternalQueryMode::Like(_) => {
+            "FROM external_downloads d".to_string()
+        }
+    };
+    if controller_only {
+        from_sql.push_str(" JOIN metadata_cache mc_ctrl ON mc_ctrl.normalized_title = d.normalized_title");
+    }
+
+    let mut filter_params: Vec<Value> = Vec::new();
+    let mut where_clauses: Vec<String> = Vec::new();
+
+    match mode {
+        ExternalQueryMode::All => {}
+        ExternalQueryMode::Fts(fts_query) => {
+            filter_params.push(Value::Text(fts_query.to_string()));
+            where_clauses.push(format!("external_downloads_fts MATCH ?{}", filter_params.len()));
+        }
+        ExternalQueryMode::Like(pattern) => {
+            filter_params.push(Value::Text(pattern));
+            let idx = filter_params.len();
+            where_clauses.push(format!(
+                "(LOWER(d.clean_title) LIKE ?{idx} ESCAPE '\\' OR LOWER(d.raw_title) LIKE ?{idx} ESCAPE '\\' OR LOWER(d.source_name) LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
+    }
+
+    if controller_only {
+        where_clauses.push(
+            "mc_ctrl.controller_support IS NOT NULL AND TRIM(mc_ctrl.controller_support) != ''"
+                .to_string(),
+        );
+    }
+    if let Some(sid) = source_id {
+        filter_params.push(Value::Text(sid.to_string()));
+        where_clauses.push(format!("d.source_id = ?{}", filter_params.len()));
+    }
+    if let Some(target_genre) = genre {
+        filter_params.push(Value::Text(target_genre.to_string()));
+        let idx = filter_params.len();
+        where_clauses.push(format!(
+            "EXISTS (SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?{idx}))"
+        ));
+    }
+    if let Some(min_bytes) = min_size_bytes {
+        filter_params.push(Value::Integer(u64_to_i64(min_bytes)));
+        where_clauses.push(format!("d.file_size_bytes >= ?{}", filter_params.len()));
+    }
+    if let Some(max_bytes) = max_size_bytes {
+        filter_params.push(Value::Integer(u64_to_i64(max_bytes)));
+        where_clauses.push(format!("d.file_size_bytes <= ?{}", filter_params.len()));
+    }
+    if let Some(excl) = exclude_json {
+        filter_params.push(Value::Text(excl.to_string()));
+        where_clauses.push(format!(
+            "d.normalized_title NOT IN (SELECT value FROM json_each(?{}))",
+            filter_params.len()
+        ));
+    }
+
+    let from_where = if where_clauses.is_empty() {
+        from_sql
+    } else {
+        format!("{from_sql} WHERE {}", where_clauses.join(" AND "))
+    };
+
+    let mut query_params = filter_params.clone();
+    query_params.push(Value::Integer(u64_to_i64(limit as u64)));
+    let limit_param = format!("?{}", query_params.len());
+    query_params.push(Value::Integer(u64_to_i64(offset as u64)));
+    let offset_param = format!("?{}", query_params.len());
+
+    let sql = build_external_grouped_sql(&from_where, order_clause, &limit_param, &offset_param);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
-        params![
-            source_id,
-            genre,
-            exclude_json,
-            u64_to_i64(limit as u64),
-            u64_to_i64(offset as u64)
-        ],
+        params_from_iter(query_params.iter()),
         map_store_group_summary_row,
     )?;
     let parsed = collect_rows(rows)?;
@@ -3008,114 +3185,9 @@ fn run_external_grouped_all(
     } else if offset > 0 {
         let count_sql = format!("SELECT COUNT(DISTINCT d.normalized_title) {from_where}");
         let count: i64 =
-            conn.query_row(&count_sql, params![source_id, genre, exclude_json], |row| {
+            conn.query_row(&count_sql, params_from_iter(filter_params.iter()), |row| {
                 row.get(0)
             })?;
-        usize::try_from(count).unwrap_or(0)
-    } else {
-        0
-    };
-    let items = parsed.into_iter().map(|(item, _)| item).collect();
-    Ok(ExternalSearchPage { total_count, items })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_external_grouped_fts(
-    conn: &Connection,
-    fts_query: &str,
-    source_id: Option<&str>,
-    genre: Option<&str>,
-    exclude_json: Option<&str>,
-    order_clause: &str,
-    limit: usize,
-    offset: usize,
-) -> Result<ExternalSearchPage, StoreError> {
-    let from_where = "FROM external_downloads_fts f
-        JOIN external_downloads d ON d.download_key = f.download_key
-        WHERE external_downloads_fts MATCH ?1
-          AND (?2 IS NULL OR d.source_id = ?2)
-          AND (?3 IS NULL OR EXISTS (
-              SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?3)
-          ))
-          AND (?4 IS NULL OR d.normalized_title NOT IN (SELECT value FROM json_each(?4)))";
-    let sql = build_external_grouped_sql(from_where, order_clause, "?5", "?6");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![
-            fts_query,
-            source_id,
-            genre,
-            exclude_json,
-            u64_to_i64(limit as u64),
-            u64_to_i64(offset as u64)
-        ],
-        map_store_group_summary_row,
-    )?;
-    let parsed = collect_rows(rows)?;
-    let total_count = if let Some((_, count)) = parsed.first() {
-        *count
-    } else if offset > 0 {
-        let count_sql = format!("SELECT COUNT(DISTINCT d.normalized_title) {from_where}");
-        let count: i64 = conn.query_row(
-            &count_sql,
-            params![fts_query, source_id, genre, exclude_json],
-            |row| row.get(0),
-        )?;
-        usize::try_from(count).unwrap_or(0)
-    } else {
-        0
-    };
-    let items = parsed.into_iter().map(|(item, _)| item).collect();
-    Ok(ExternalSearchPage { total_count, items })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_external_grouped_like(
-    conn: &Connection,
-    query: &str,
-    source_id: Option<&str>,
-    genre: Option<&str>,
-    exclude_json: Option<&str>,
-    order_clause: &str,
-    limit: usize,
-    offset: usize,
-) -> Result<ExternalSearchPage, StoreError> {
-    let escaped = escape_like_pattern(&query.to_lowercase());
-    let pattern = format!("%{escaped}%");
-    let from_where = "FROM external_downloads d
-        WHERE (
-            LOWER(d.clean_title) LIKE ?1 ESCAPE '\\'
-            OR LOWER(d.raw_title) LIKE ?1 ESCAPE '\\'
-            OR LOWER(d.source_name) LIKE ?1 ESCAPE '\\'
-        )
-          AND (?2 IS NULL OR d.source_id = ?2)
-          AND (?3 IS NULL OR EXISTS (
-              SELECT 1 FROM json_each(d.genres_json) WHERE LOWER(json_each.value) = LOWER(?3)
-          ))
-          AND (?4 IS NULL OR d.normalized_title NOT IN (SELECT value FROM json_each(?4)))";
-    let sql = build_external_grouped_sql(from_where, order_clause, "?5", "?6");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![
-            pattern,
-            source_id,
-            genre,
-            exclude_json,
-            u64_to_i64(limit as u64),
-            u64_to_i64(offset as u64)
-        ],
-        map_store_group_summary_row,
-    )?;
-    let parsed = collect_rows(rows)?;
-    let total_count = if let Some((_, count)) = parsed.first() {
-        *count
-    } else if offset > 0 {
-        let count_sql = format!("SELECT COUNT(DISTINCT d.normalized_title) {from_where}");
-        let count: i64 = conn.query_row(
-            &count_sql,
-            params![pattern, source_id, genre, exclude_json],
-            |row| row.get(0),
-        )?;
         usize::try_from(count).unwrap_or(0)
     } else {
         0
@@ -3208,6 +3280,7 @@ fn map_cached_metadata_row(
     let trailer_url: Option<String> = row.get(16)?;
     let min_requirements: Option<String> = row.get(17)?;
     let rec_requirements: Option<String> = row.get(18)?;
+    let protondb_tier: Option<String> = row.get(19)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
@@ -3232,6 +3305,7 @@ fn map_cached_metadata_row(
             trailer_url,
             min_requirements,
             rec_requirements,
+            protondb_tier,
         })
     })())
 }
@@ -4814,6 +4888,7 @@ mod tests {
         assert_eq!(migrated_legacy.trailer_url, None);
         assert_eq!(migrated_legacy.min_requirements, None);
         assert_eq!(migrated_legacy.rec_requirements, None);
+        assert_eq!(migrated_legacy.protondb_tier, None);
 
         let now = Utc::now();
         let rich = CachedGameMetadata {
@@ -4839,6 +4914,7 @@ mod tests {
             trailer_url: Some("https://cdn.example/bg3-trailer.mp4".to_string()),
             min_requirements: Some("Intel I5 4690 / 8 GB RAM / GTX 970".to_string()),
             rec_requirements: Some("Intel i7 8700K / 16 GB RAM / RTX 2060 Super".to_string()),
+            protondb_tier: Some("platinum".to_string()),
         };
         store.upsert_cached_metadata(&rich).unwrap();
         assert_eq!(
@@ -4992,5 +5068,503 @@ mod tests {
             Some(enriched.clone())
         );
         assert_eq!(reopened.list_cached_metadata().unwrap(), vec![enriched]);
+    }
+
+    #[test]
+    fn metadata_cache_protondb_tier_persistence_and_legacy_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy-pre-protondb.db");
+        let fetched_at = Utc::now() - Duration::minutes(45);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE metadata_cache (
+                    normalized_title TEXT PRIMARY KEY,
+                    steam_app_id INTEGER,
+                    resolved_title TEXT NOT NULL,
+                    cover_url TEXT,
+                    hero_url TEXT,
+                    summary TEXT,
+                    genres_json TEXT NOT NULL DEFAULT '[]',
+                    fetched_at TEXT NOT NULL,
+                    screenshots_json TEXT NOT NULL DEFAULT '[]',
+                    release_date TEXT,
+                    developer TEXT,
+                    metacritic_score INTEGER,
+                    review_score_percent INTEGER,
+                    review_summary TEXT,
+                    review_count INTEGER,
+                    controller_support TEXT,
+                    trailer_url TEXT,
+                    min_requirements TEXT,
+                    rec_requirements TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO metadata_cache (
+                    normalized_title, steam_app_id, resolved_title,
+                    cover_url, hero_url, summary, genres_json, fetched_at,
+                    screenshots_json, release_date, developer, metacritic_score,
+                    review_score_percent, review_summary, review_count,
+                    controller_support, trailer_url, min_requirements, rec_requirements
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    "elden ring",
+                    1_245_620i64,
+                    "Elden Ring",
+                    Some("https://cdn.example/er-cover.jpg"),
+                    Some("https://cdn.example/er-hero.jpg"),
+                    Some("Action RPG in the Lands Between"),
+                    "[\"Action\",\"RPG\"]",
+                    format_sortable_timestamp(fetched_at),
+                    "[\"https://cdn.example/er-1.jpg\"]",
+                    Some("25 Feb, 2022"),
+                    Some("FromSoftware"),
+                    Some(96i64),
+                    Some(93i64),
+                    Some("Very Positive"),
+                    Some(750_000i64),
+                    Some("full"),
+                    Some("https://cdn.example/er-trailer.mp4"),
+                    Some("Intel Core i5-8400 / 12 GB RAM"),
+                    Some("Intel Core i7-8700K / 16 GB RAM")
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            let temp_store: i64 = conn
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .unwrap();
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 1);
+            assert_eq!(temp_store, 2);
+            assert_eq!(cache_size, -32000);
+        }
+
+        let migrated = store.get_cached_metadata("elden ring").unwrap().unwrap();
+        assert_eq!(migrated.protondb_tier, None);
+        assert_eq!(migrated.controller_support.as_deref(), Some("full"));
+
+        let with_tier = CachedGameMetadata {
+            protondb_tier: Some("gold".to_string()),
+            ..migrated
+        };
+        store.upsert_cached_metadata(&with_tier).unwrap();
+        assert_eq!(
+            store.get_cached_metadata("elden ring").unwrap(),
+            Some(with_tier.clone())
+        );
+
+        let updated_tier = CachedGameMetadata {
+            protondb_tier: Some("platinum".to_string()),
+            ..with_tier
+        };
+        store.upsert_cached_metadata(&updated_tier).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_cached_metadata("elden ring").unwrap(),
+            Some(updated_tier.clone())
+        );
+        assert_eq!(reopened.list_cached_metadata().unwrap(), vec![updated_tier]);
+
+        let legacy_json = serde_json::json!({
+            "normalized_title": "hades ii",
+            "steam_app_id": 1145350,
+            "resolved_title": "Hades II",
+            "cover_url": null,
+            "hero_url": null,
+            "summary": "Sequel dungeon crawler",
+            "genres": ["Action"],
+            "fetched_at": Utc::now()
+        });
+        let parsed: CachedGameMetadata = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.protondb_tier, None);
+    }
+
+    #[test]
+    fn search_store_groups_filtered_size_range_and_controller_support() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "src-a".to_string(),
+                name: "Source A".to_string(),
+                url: "https://example.invalid/a.json".to_string(),
+                entry_count: 0,
+                last_synced_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "src-b".to_string(),
+                name: "Source B".to_string(),
+                url: "https://example.invalid/b.json".to_string(),
+                entry_count: 0,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        let small_norm = normalize_game_title("Celeste [RePack]");
+        let medium_norm = normalize_game_title("Hades [RePack]");
+        let large_norm = normalize_game_title("Starfield [RePack]");
+        let blank_ctrl_norm = normalize_game_title("Factorio [RePack]");
+
+        let entries_a = vec![
+            ExternalDownloadRecord {
+                download_key: "src-a:celeste".to_string(),
+                source_id: "src-a".to_string(),
+                source_name: "Source A".to_string(),
+                raw_title: "Celeste [RePack]".to_string(),
+                clean_title: "Celeste".to_string(),
+                normalized_title: small_norm.clone(),
+                file_size_text: "1.2 GB".to_string(),
+                file_size_bytes: 1_200_000_000,
+                uris: vec!["magnet:?xt=urn:btih:1".to_string()],
+                upload_date: Some("2025-01-10T00:00:00Z".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["Indie".to_string()],
+            },
+            ExternalDownloadRecord {
+                download_key: "src-a:hades".to_string(),
+                source_id: "src-a".to_string(),
+                source_name: "Source A".to_string(),
+                raw_title: "Hades [RePack]".to_string(),
+                clean_title: "Hades".to_string(),
+                normalized_title: medium_norm.clone(),
+                file_size_text: "8.0 GB".to_string(),
+                file_size_bytes: 8_000_000_000,
+                uris: vec!["magnet:?xt=urn:btih:2".to_string()],
+                upload_date: Some("2025-02-10T00:00:00Z".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["Action".to_string()],
+            },
+            ExternalDownloadRecord {
+                download_key: "src-a:starfield".to_string(),
+                source_id: "src-a".to_string(),
+                source_name: "Source A".to_string(),
+                raw_title: "Starfield [RePack]".to_string(),
+                clean_title: "Starfield".to_string(),
+                normalized_title: large_norm.clone(),
+                file_size_text: "95.0 GB".to_string(),
+                file_size_bytes: 95_000_000_000,
+                uris: vec!["magnet:?xt=urn:btih:3".to_string()],
+                upload_date: Some("2025-03-10T00:00:00Z".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["RPG".to_string()],
+            },
+        ];
+        let entries_b = vec![
+            ExternalDownloadRecord {
+                download_key: "src-b:hades".to_string(),
+                source_id: "src-b".to_string(),
+                source_name: "Source B".to_string(),
+                raw_title: "Hades [GOG]".to_string(),
+                clean_title: "Hades".to_string(),
+                normalized_title: medium_norm.clone(),
+                file_size_text: "12.0 GB".to_string(),
+                file_size_bytes: 12_000_000_000,
+                uris: vec!["magnet:?xt=urn:btih:4".to_string()],
+                upload_date: Some("2025-02-20T00:00:00Z".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["Action".to_string()],
+            },
+            ExternalDownloadRecord {
+                download_key: "src-b:factorio".to_string(),
+                source_id: "src-b".to_string(),
+                source_name: "Source B".to_string(),
+                raw_title: "Factorio [RePack]".to_string(),
+                clean_title: "Factorio".to_string(),
+                normalized_title: blank_ctrl_norm.clone(),
+                file_size_text: "5.0 GB".to_string(),
+                file_size_bytes: 5_000_000_000,
+                uris: vec!["magnet:?xt=urn:btih:5".to_string()],
+                upload_date: Some("2025-04-01T00:00:00Z".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["Simulation".to_string()],
+            },
+        ];
+        store.replace_external_downloads("src-a", &entries_a).unwrap();
+        store.replace_external_downloads("src-b", &entries_b).unwrap();
+
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: small_norm.clone(),
+                resolved_title: "Celeste".to_string(),
+                fetched_at: now,
+                controller_support: Some("full".to_string()),
+                ..CachedGameMetadata::default()
+            })
+            .unwrap();
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: medium_norm.clone(),
+                resolved_title: "Hades".to_string(),
+                fetched_at: now,
+                controller_support: Some("partial".to_string()),
+                ..CachedGameMetadata::default()
+            })
+            .unwrap();
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: blank_ctrl_norm.clone(),
+                resolved_title: "Factorio".to_string(),
+                fetched_at: now,
+                controller_support: Some("   ".to_string()),
+                ..CachedGameMetadata::default()
+            })
+            .unwrap();
+
+        let (ctrl_items, ctrl_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                controller_only: true,
+                sort: "title".to_string(),
+                limit: 20,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(ctrl_total, 2);
+        assert_eq!(ctrl_items[0].normalized_title, small_norm);
+        assert_eq!(ctrl_items[1].normalized_title, medium_norm);
+        assert_eq!(ctrl_items[1].option_count, 2);
+
+        let (mid_items, mid_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                min_size_bytes: Some(2_000_000_000),
+                max_size_bytes: Some(10_000_000_000),
+                sort: "title".to_string(),
+                limit: 20,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(mid_total, 2);
+        assert_eq!(mid_items[0].normalized_title, blank_ctrl_norm);
+        assert_eq!(mid_items[1].normalized_title, medium_norm);
+        assert_eq!(mid_items[1].option_count, 1);
+        assert_eq!(mid_items[1].best_size_bytes, 8_000_000_000);
+
+        let (combo_items, combo_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                min_size_bytes: Some(2_000_000_000),
+                max_size_bytes: Some(10_000_000_000),
+                controller_only: true,
+                sort: "title".to_string(),
+                limit: 20,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(combo_total, 1);
+        assert_eq!(combo_items[0].normalized_title, medium_norm);
+
+        let (empty_items, empty_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                min_size_bytes: Some(20_000_000_000),
+                max_size_bytes: Some(10_000_000_000),
+                limit: 20,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(empty_total, 0);
+        assert!(empty_items.is_empty());
+
+        let (past_end_items, past_end_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                controller_only: true,
+                sort: "title".to_string(),
+                limit: 10,
+                offset: 50,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(past_end_total, 2);
+        assert!(past_end_items.is_empty());
+    }
+
+    #[test]
+    fn external_downloads_50k_stress_ingest_and_filtered_fts_search() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let source_count = 5usize;
+        let per_source = 10_000usize;
+        let mut total_ingested = 0usize;
+
+        for s in 0..source_count {
+            let source_id = format!("hydra-src-{s}");
+            let source_name = format!("Hydra Source {s}");
+            store
+                .upsert_external_source(&ExternalSourceRecord {
+                    source_id: source_id.clone(),
+                    name: source_name.clone(),
+                    url: format!("https://example.invalid/{source_id}.json"),
+                    entry_count: 0,
+                    last_synced_at: now + Duration::seconds(s as i64),
+                })
+                .unwrap();
+
+            let mut entries = Vec::with_capacity(per_source);
+            for i in 0..per_source {
+                let day = ((i + s) % 28) + 1;
+                let month = (((i + s) / 28) % 12) + 1;
+                let (raw_title, clean_title, normalized_title, file_size_bytes) = if i < 20 {
+                    let raw = format!("Valkyrie Nebula {i:02} [Build {s}{i:02}] [RePack]");
+                    let clean = format!("Valkyrie Nebula {i:02}");
+                    let norm = format!("valkyrie nebula {i:02}");
+                    let size = (i as u64 + 1) * 1_000_000_000 + (s as u64) * 50_000_000;
+                    (raw, clean, norm, size)
+                } else {
+                    let raw = format!("Atlas Frontier {s} {i:05} [Build {i}] [RePack]");
+                    let clean = format!("Atlas Frontier {s} {i:05}");
+                    let norm = format!("atlas frontier {s} {i:05}");
+                    let size = ((i % 80) as u64 + 1) * 1_000_000_000;
+                    (raw, clean, norm, size)
+                };
+
+                entries.push(ExternalDownloadRecord {
+                    download_key: format!("{source_id}:{i}"),
+                    source_id: source_id.clone(),
+                    source_name: source_name.clone(),
+                    raw_title,
+                    clean_title,
+                    normalized_title,
+                    file_size_text: format!("{:.1} GB", file_size_bytes as f64 / 1_000_000_000.0),
+                    file_size_bytes,
+                    uris: vec![format!("magnet:?xt=urn:btih:{s:02x}{i:038x}")],
+                    upload_date: Some(format!("2025-{month:02}-{day:02}T00:00:00Z")),
+                    steam_app_id: None,
+                    cover_url: None,
+                    hero_url: None,
+                    summary: None,
+                    genres: vec![],
+                });
+            }
+
+            let count = store
+                .replace_external_downloads(&source_id, &entries)
+                .unwrap();
+            assert_eq!(count, per_source);
+            total_ingested += count;
+        }
+
+        assert_eq!(total_ingested, 50_000);
+        let stored_sum: usize = store
+            .list_external_sources()
+            .unwrap()
+            .into_iter()
+            .map(|src| src.entry_count)
+            .sum();
+        assert_eq!(stored_sum, 50_000);
+
+        for i in 0..20usize {
+            let controller_support = if i % 2 == 0 {
+                Some("full".to_string())
+            } else if i == 5 {
+                Some("   ".to_string())
+            } else {
+                None
+            };
+            store
+                .upsert_cached_metadata(&CachedGameMetadata {
+                    normalized_title: format!("valkyrie nebula {i:02}"),
+                    steam_app_id: Some(900_000 + i as u64),
+                    resolved_title: format!("Valkyrie Nebula {i:02}"),
+                    fetched_at: now,
+                    controller_support,
+                    protondb_tier: Some("platinum".to_string()),
+                    ..CachedGameMetadata::default()
+                })
+                .unwrap();
+        }
+
+        let min_bytes = 5_000_000_000u64;
+        let max_bytes = 15_000_000_000u64;
+
+        let fts_start = std::time::Instant::now();
+        let (fts_items, fts_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                query: Some("Valkyrie Nebula".to_string()),
+                source_id: None,
+                genre: None,
+                sort: "title".to_string(),
+                min_size_bytes: Some(min_bytes),
+                max_size_bytes: Some(max_bytes),
+                controller_only: true,
+                limit: 20,
+                offset: 0,
+            })
+            .unwrap();
+        let fts_elapsed = fts_start.elapsed();
+
+        assert!(
+            fts_elapsed < std::time::Duration::from_secs(1),
+            "50k filtered FTS search took {fts_elapsed:?}"
+        );
+        assert_eq!(fts_total, 6);
+        assert_eq!(fts_items.len(), 6);
+
+        let expected_indices = [4usize, 6, 8, 10, 12, 14];
+        for (item, expected_idx) in fts_items.iter().zip(expected_indices.iter()) {
+            assert_eq!(
+                item.normalized_title,
+                format!("valkyrie nebula {expected_idx:02}")
+            );
+            assert!(item.best_size_bytes >= min_bytes && item.best_size_bytes <= max_bytes);
+            if *expected_idx == 14 {
+                assert_eq!(item.option_count, 1);
+                assert_eq!(item.best_size_bytes, 15_000_000_000);
+            } else {
+                assert_eq!(item.option_count, 5);
+            }
+        }
+
+        let browse_start = std::time::Instant::now();
+        let (browse_items, browse_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                query: None,
+                source_id: None,
+                genre: None,
+                sort: "title".to_string(),
+                min_size_bytes: Some(min_bytes),
+                max_size_bytes: Some(max_bytes),
+                controller_only: true,
+                limit: 20,
+                offset: 0,
+            })
+            .unwrap();
+        let browse_elapsed = browse_start.elapsed();
+
+        assert!(
+            browse_elapsed < std::time::Duration::from_secs(1),
+            "50k filtered controller browse took {browse_elapsed:?}"
+        );
+        assert_eq!(browse_total, 6);
+        assert_eq!(browse_items, fts_items);
     }
 }

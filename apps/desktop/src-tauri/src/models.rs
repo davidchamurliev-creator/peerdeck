@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use opendepot_spec::TrustStatus;
 use serde::{Deserialize, Serialize};
 
@@ -234,6 +236,8 @@ pub struct AddLocalGameRequest {
     pub cover_url: Option<String>,
     #[serde(default)]
     pub hero_url: Option<String>,
+    #[serde(default)]
+    pub steam_app_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,6 +549,8 @@ pub struct HydratedMetadataView {
     pub min_requirements: Option<String>,
     #[serde(default)]
     pub rec_requirements: Option<String>,
+    #[serde(default)]
+    pub protondb_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,4 +679,48 @@ pub struct DiscoveredPcGameView {
     pub executable: String,
     pub size_bytes: u64,
     pub launcher_hint: String,
+    #[serde(default)]
+    pub steam_app_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledModView {
+    pub source_id: String,
+    pub game_id: String,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub target_subdir: String,
+    pub enabled: bool,
+    pub install_path: String,
+    #[serde(default)]
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatGameCardView {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub share_code: String,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessageView {
+    pub message_id: String,
+    pub sender_node_id: String,
+    pub recipient_node_id: String,
+    pub sender_display_name: String,
+    pub body: String,
+    pub game_card: Option<ChatGameCardView>,
+    pub sent_at: String,
+    pub is_self: bool,
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnreadChatCountsView {
+    pub total: u32,
+    pub by_peer: HashMap<String, u32>,
 }

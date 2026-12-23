@@ -38,6 +38,7 @@ fn main() {
         .plugin(tauri_plugin_process::init())
         .manage(app_state)
         .setup(move |app| {
+            app.state::<AppState>().set_app_handle(app.handle().clone());
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
             tray::setup_tray(app.handle())?;
@@ -184,6 +185,11 @@ fn main() {
             commands_storage::set_bandwidth_limits,
             commands_storage::get_autostart_enabled,
             commands_storage::set_autostart_enabled,
+            commands_storage::list_installed_mods,
+            commands_storage::install_local_mod,
+            commands_storage::set_local_mod_enabled,
+            commands_storage::uninstall_local_mod,
+            commands_storage::pick_mod_file_or_folder,
             commands_social_saves::list_save_backups,
             commands_social_saves::sync_game_saves,
             commands_social_saves::resolve_save_conflict,
@@ -206,6 +212,10 @@ fn main() {
             commands_social_saves::join_circle,
             commands_social_saves::leave_circle,
             commands_social_saves::create_circle_invite,
+            commands_social_saves::list_friend_chat_messages,
+            commands_social_saves::send_friend_chat_message,
+            commands_social_saves::mark_friend_chat_read,
+            commands_social_saves::get_unread_chat_counts,
             gamepad::get_gamepad_status,
         ])
         .build(tauri::generate_context!())
