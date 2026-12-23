@@ -1332,6 +1332,21 @@ pub async fn launch_game(
     });
 
     tauri::async_runtime::spawn(async move {
+        {
+            let st_pre = app_handle.state::<AppState>();
+            if tokio::time::timeout(
+                Duration::from_secs(5),
+                auto_backup_game_saves(&st_pre, &src_for_task, &game_for_task, "pre-launch"),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    game_id = %game_for_task,
+                    "pre-launch save snapshot timed out, continuing game launch"
+                );
+            }
+        }
         let outcome = launch_and_track_with_overrides(
             &install_path,
             &manifest,
@@ -1413,7 +1428,7 @@ pub async fn launch_game(
                     elapsed_secs,
                     "game session ended and playtime recorded"
                 );
-                auto_backup_game_saves(&st, &src_for_task, &game_for_task).await;
+                auto_backup_game_saves(&st, &src_for_task, &game_for_task, "post-gameplay").await;
             }
             Err(err) => {
                 if unlocked_on_exit && let Ok(views) = st.build_installed_views() {
@@ -1736,6 +1751,41 @@ pub async fn cancel_download(
 }
 
 #[tauri::command]
+pub async fn cancel_and_remove_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<(), String> {
+    let removed = {
+        let mut guard = state.downloads.write().await;
+        guard.remove(&download_id)
+    };
+
+    if let Some(tracked) = removed {
+        if tracked.record.infohash.starts_with("iroh:")
+            || tracked.record.infohash.starts_with("http:")
+        {
+            let mut cancels = state.iroh_cancels.write().await;
+            if let Some(flag) = cancels.remove(&download_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        } else if let Some(engine) = state.engine.lock().await.clone() {
+            let _ = engine.pause(&tracked.record.infohash).await;
+            let _ = engine.remove(&tracked.record.infohash, false).await;
+        }
+    }
+
+    state
+        .store
+        .remove_download(&download_id)
+        .map_err(|e| e.to_string())?;
+
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     Ok(state.settings.read().await.clone())
 }
@@ -1918,7 +1968,15 @@ async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
     emit_if_window_exists(app, "downloads-updated", views);
 }
 
-async fn auto_backup_game_saves(state: &AppState, source_id: &str, game_id: &str) {
+fn dir_has_regular_file(dir: &Path) -> bool {
+    walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .any(|e| !e.path_is_symlink() && e.file_type().is_file())
+}
+
+async fn auto_backup_game_saves(state: &AppState, source_id: &str, game_id: &str, phase: &str) {
     let Some(save_dir) = resolve_save_dir_for_game(&state.store, source_id, game_id) else {
         return;
     };
@@ -1937,6 +1995,9 @@ async fn auto_backup_game_saves(state: &AppState, source_id: &str, game_id: &str
     let gid = game_id.to_string();
 
     let res = tokio::task::spawn_blocking(move || {
+        if !dir_has_regular_file(&save_dir) {
+            return Ok::<(), opendepot_saves::SavesError>(());
+        }
         let snap = create_save_snapshot(&gid, &save_dir, &device_id, &device_name)?;
         if snap.meta.file_count > 0 {
             let _ = store_rolling_backup(&backup_root, &gid, &snap, DEFAULT_MAX_BACKUPS)?;
@@ -1945,8 +2006,14 @@ async fn auto_backup_game_saves(state: &AppState, source_id: &str, game_id: &str
     })
     .await;
 
-    if let Ok(Err(err)) = res {
-        warn!(game_id = %game_id, error = %err, "auto save snapshot after gameplay skipped");
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(game_id = %game_id, phase, error = %err, "auto save snapshot skipped");
+        }
+        Err(err) => {
+            warn!(game_id = %game_id, phase, error = %err, "auto save snapshot task failed");
+        }
     }
 }
 

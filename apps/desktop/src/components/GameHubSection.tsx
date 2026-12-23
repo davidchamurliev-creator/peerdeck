@@ -49,6 +49,7 @@ import {
   formatTrophyRarity,
   getCoverGradient
 } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playConfirmChime, playFocusTick } from "../utils/sound";
 import type {
   LocalOverlayHandlers,
@@ -66,6 +67,7 @@ interface GameHubSectionProps {
   pinnedNotesGameId: string | null;
   hubRefreshVersion: number;
   scrollRef: React.RefObject<HTMLDivElement | null>;
+  lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onRegisterHubNav?: (handlers: NavigationHandlers | null) => void;
   onExpand: () => void;
@@ -94,28 +96,6 @@ interface HubContextMenuItem {
   onSelect: () => void;
 }
 
-function formatTrustLabel(status: string | undefined, revoked: boolean): string {
-  if (revoked || status === "revoked") {
-    return "Revoked";
-  }
-  if (status === "external") {
-    return "External Source";
-  }
-  if (status === "verified") {
-    return "Verified";
-  }
-  if (status === "insufficient_quorum") {
-    return "Pending Quorum";
-  }
-  if (status === "expired") {
-    return "Expired";
-  }
-  if (status === "rollback_detected") {
-    return "Rollback Warning";
-  }
-  return "Verified";
-}
-
 function tierClassName(tier: TrophyTier): string {
   switch (tier) {
     case "platinum":
@@ -138,6 +118,7 @@ export function GameHubSection({
   pinnedNotesGameId,
   hubRefreshVersion,
   scrollRef,
+  lang = "en",
   onRegisterLocalOverlay,
   onRegisterHubNav,
   onExpand,
@@ -156,6 +137,7 @@ export function GameHubSection({
   onTogglePinNotes,
   onNotify
 }: GameHubSectionProps) {
+  const t = createTranslator(lang);
   const [loading, setLoading] = useState(true);
   const [detail, setDetail] = useState<GameDetailView | null>(null);
   const [properties, setProperties] = useState<GameProperties | null>(null);
@@ -325,50 +307,50 @@ export function GameHubSection({
       return [
         {
           id: "properties",
-          label: "Properties",
+          label: t("menu.properties"),
           icon: Settings2,
           onSelect: () => onOpenProperties(record, "general")
         },
         {
           id: "saves",
-          label: "Saves",
+          label: t("menu.saves"),
           icon: CloudUpload,
           onSelect: () => onOpenProperties(record, "saves")
         },
         {
           id: "trophies",
-          label: "Trophies",
+          label: t("menu.trophies"),
           icon: Award,
           onSelect: () => onOpenProperties(record, "trophies")
         },
         {
           id: "screenshots",
-          label: "Screenshots",
+          label: t("menu.screenshots"),
           icon: Camera,
           onSelect: () => onOpenProperties(record, "screenshots")
         },
         {
           id: "notes",
-          label: "Notes",
+          label: t("menu.notes"),
           icon: FileText,
           onSelect: () => onOpenProperties(record, "notes")
         },
         {
           id: "mods",
-          label: "Mods",
+          label: t("menu.mods"),
           icon: Puzzle,
           onSelect: () => onOpenProperties(record, "mods")
         },
         {
           id: "storage",
-          label: "Storage and Move",
+          label: t("menu.storageAndMove"),
           icon: HardDrive,
           dividerBefore: true,
           onSelect: () => onOpenStorageSettings()
         },
         {
           id: "verify",
-          label: "Verify Files",
+          label: t("menu.verifyFiles"),
           icon: CheckCircle2,
           onSelect: () => {
             onVerifyGame(record).catch(() => {});
@@ -376,7 +358,7 @@ export function GameHubSection({
         },
         {
           id: "trust",
-          label: "Trust and Security",
+          label: t("menu.trustAndSecurity"),
           icon: ShieldCheck,
           onSelect: () => {
             onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
@@ -384,7 +366,7 @@ export function GameHubSection({
         },
         {
           id: "uninstall",
-          label: "Uninstall",
+          label: t("menu.uninstall"),
           icon: Trash2,
           danger: true,
           dividerBefore: true,
@@ -398,7 +380,7 @@ export function GameHubSection({
     const items: HubContextMenuItem[] = [
       {
         id: "trust",
-        label: "Trust and Security",
+        label: t("menu.trustAndSecurity"),
         icon: ShieldCheck,
         onSelect: () => {
           onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
@@ -408,7 +390,10 @@ export function GameHubSection({
     if (!game.revoked && activeDownload) {
       items.push({
         id: "transfer-toggle",
-        label: activeDownload.state === "paused" ? "Resume Download" : "Pause Download",
+        label:
+          activeDownload.state === "paused"
+            ? t("menu.resumeDownload")
+            : t("menu.pauseDownload"),
         icon: activeDownload.state === "paused" ? Play : Pause,
         onSelect: () => {
           if (activeDownload.state === "paused") {
@@ -421,7 +406,7 @@ export function GameHubSection({
     } else if (!game.revoked) {
       items.push({
         id: "download",
-        label: "Download",
+        label: t("home.download"),
         icon: ArrowDownToLine,
         onSelect: () => {
           onDownloadGame(game).catch(() => {});
@@ -430,6 +415,7 @@ export function GameHubSection({
     }
     return items;
   }, [
+    lang,
     game,
     activeDownload,
     onOpenProperties,
@@ -1030,12 +1016,31 @@ export function GameHubSection({
       return list.join(", ");
     }
     if (effectiveTrustStatus === "external") {
-      return "External Source";
+      return t("hub.trust.external");
     }
-    return game.installedRecord?.is_local_share ? "Local Owner" : "Peerdeck Source";
-  }, [detail, game.catalogRecord, game.installedRecord, effectiveTrustStatus]);
+    return game.installedRecord?.is_local_share
+      ? t("hub.localOwner")
+      : t("hub.peerdeckSource");
+  }, [lang, detail, game.catalogRecord, game.installedRecord, effectiveTrustStatus]);
 
-  const trustStatusLabel = formatTrustLabel(effectiveTrustStatus, game.revoked);
+  const trustStatusLabel = (() => {
+    if (game.revoked || effectiveTrustStatus === "revoked") {
+      return t("hub.trust.revoked");
+    }
+    if (effectiveTrustStatus === "external") {
+      return t("hub.trust.external");
+    }
+    if (effectiveTrustStatus === "insufficient_quorum") {
+      return t("hub.trust.pendingQuorum");
+    }
+    if (effectiveTrustStatus === "expired") {
+      return t("hub.trust.expired");
+    }
+    if (effectiveTrustStatus === "rollback_detected") {
+      return t("hub.trust.rollback");
+    }
+    return t("hub.trust.verified");
+  })();
 
   const gradient = getCoverGradient(game.title);
   const activeShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
@@ -1077,7 +1082,7 @@ export function GameHubSection({
           <div className="ps-hub-sticky-right" ref={menuContainerRef}>
             {game.revoked ? (
               <button type="button" className="ps-cta-unavailable ps-hub-cta" disabled>
-                Unavailable
+                {t("home.unavailable")}
               </button>
             ) : activeDownload ? (
               <button
@@ -1105,7 +1110,7 @@ export function GameHubSection({
                   )}
                   <span>
                     {activeDownload.state === "paused"
-                      ? `Paused ${Math.round(activeDownload.progress_percent)}%`
+                      ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
                       : `${Math.round(activeDownload.progress_percent)}%`}
                   </span>
                 </span>
@@ -1116,7 +1121,7 @@ export function GameHubSection({
                 className="ps-cta-primary ps-hub-cta"
                 onClick={() => onLaunchGame(game.sourceId, game.gameId)}
               >
-                Play
+                {t("home.play")}
               </button>
             ) : (
               <button
@@ -1124,7 +1129,7 @@ export function GameHubSection({
                 className="ps-cta-primary ps-hub-cta"
                 onClick={() => onDownloadGame(game)}
               >
-                Download
+                {t("home.download")}
               </button>
             )}
 
@@ -1132,7 +1137,7 @@ export function GameHubSection({
               type="button"
               className="ps-circle-btn ps-hub-circle"
               onClick={() => setMenuOpen((prev) => !prev)}
-              aria-label="More options"
+              aria-label={t("home.moreOptions")}
               aria-expanded={menuOpen}
             >
               <MoreHorizontal size={18} strokeWidth={1.8} />
@@ -1142,11 +1147,11 @@ export function GameHubSection({
               type="button"
               className="ps-hub-back-pill"
               onClick={onCollapse}
-              aria-label="Back to Home"
-              title="Back to Home (Esc or Up)"
+              aria-label={t("common.back")}
+              title={t("common.back")}
             >
               <ChevronUp size={15} strokeWidth={1.8} />
-              <span>Back</span>
+              <span>{t("common.back")}</span>
             </button>
 
             {menuOpen && (
@@ -1183,7 +1188,9 @@ export function GameHubSection({
 
       <div className={`ps-hub-content ${expanded ? "" : "peeking"}`}>
         <section className="ps-hub-section">
-          {expanded && <h2 className="ps-hub-section-title">Overview and Playtime</h2>}
+          {expanded && (
+            <h2 className="ps-hub-section-title">{t("hub.overviewAndPlaytime")}</h2>
+          )}
           <div className="ps-hub-row">
             <div
               ref={(el) => setCardRef(0, 0, el)}
@@ -1205,13 +1212,15 @@ export function GameHubSection({
             >
               <div className="ps-hub-card-kicker">
                 <Clock size={14} strokeWidth={1.7} />
-                <span>Playtime</span>
+                <span>{t("hub.playtime")}</span>
               </div>
               <div className="ps-hub-card-value">
                 {formatHubPlaytime(game.playtimeSeconds)}
               </div>
               <div className="ps-hub-card-sub">
-                {game.installed ? "Total session time" : "Install to track playtime"}
+                {game.installed
+                  ? t("hub.totalSessionTime")
+                  : t("hub.installToTrackPlaytime")}
               </div>
             </div>
 
@@ -1234,13 +1243,15 @@ export function GameHubSection({
               }}
             >
               <div className="ps-hub-card-kicker">
-                <span>Last Played</span>
+                <span>{t("hub.lastPlayed")}</span>
               </div>
               <div className="ps-hub-card-value">
                 {formatRelativeDate(game.lastPlayedAt)}
               </div>
               <div className="ps-hub-card-sub">
-                {game.lastPlayedAt ? formatDateOnly(game.lastPlayedAt) : "No sessions yet"}
+                {game.lastPlayedAt
+                  ? formatDateOnly(game.lastPlayedAt)
+                  : t("hub.noSessionsYet")}
               </div>
             </div>
 
@@ -1263,9 +1274,9 @@ export function GameHubSection({
               }}
             >
               <div className="ps-hub-card-kicker">
-                <span>14-Day Activity</span>
+                <span>{t("hub.activity14d")}</span>
               </div>
-              <div className="ps-hub-spark-bars" aria-label="14 day playtime sparkbar">
+              <div className="ps-hub-spark-bars" aria-label={t("hub.activity14d")}>
                 {(() => {
                   const rawDays = playtimeAnalytics?.daily ?? [];
                   const points =
@@ -1307,12 +1318,12 @@ export function GameHubSection({
                 <span className="ps-hub-card-value-sm">
                   {playtimeAnalytics && playtimeAnalytics.last_14_days_seconds > 0
                     ? formatHubPlaytime(playtimeAnalytics.last_14_days_seconds)
-                    : "No recent play"}
+                    : t("hub.noRecentPlay")}
                 </span>
                 <span className="ps-hub-card-sub">
                   {playtimeAnalytics
-                    ? `${playtimeAnalytics.session_count} ${playtimeAnalytics.session_count === 1 ? "session" : "sessions"}`
-                    : "Last 14 days"}
+                    ? `${playtimeAnalytics.session_count} ${playtimeAnalytics.session_count === 1 ? t("hub.session") : t("hub.sessions")}`
+                    : t("hub.last14Days")}
                 </span>
               </div>
             </div>
@@ -1334,18 +1345,18 @@ export function GameHubSection({
               }}
             >
               <div className="ps-hub-card-kicker">
-                <span>Version and Status</span>
+                <span>{t("hub.versionAndStatus")}</span>
               </div>
               <div className="ps-hub-card-value-sm">
                 {game.installed
-                  ? `Installed v${game.version}`
-                  : `Available in Store, v${game.version}`}
+                  ? `${t("hub.installedVersion")} v${game.version}`
+                  : `${t("hub.availableInStore")}, v${game.version}`}
               </div>
               <div className="ps-hub-card-sub ps-hub-clamp-2">
                 {detail?.summary ||
                   game.catalogRecord?.summary ||
                   properties?.summary ||
-                  "Ready in Peerdeck library"}
+                  t("hub.readyInLibrary")}
               </div>
             </div>
 
@@ -1381,22 +1392,22 @@ export function GameHubSection({
             >
               <div className="ps-hub-card-kicker">
                 <CloudUpload size={14} strokeWidth={1.7} />
-                <span>Cloud P2P Saves</span>
+                <span>{t("hub.cloudSaves")}</span>
               </div>
               <div className="ps-hub-card-value-sm">
                 {!game.installed
-                  ? "Available after install"
+                  ? t("hub.availableAfterInstall")
                   : backups.length > 0
-                    ? `${backups.length} ${backups.length === 1 ? "backup" : "backups"}`
+                    ? `${backups.length} ${backups.length === 1 ? t("hub.backup") : t("hub.backups")}`
                     : loading
-                      ? "Loading saves..."
-                      : "No backups yet"}
+                      ? t("hub.loadingSaves")
+                      : t("hub.noBackupsYet")}
               </div>
               <div className="ps-hub-card-footer-row">
                 <span className="ps-hub-card-sub">
                   {backups[0]
-                    ? `Latest ${formatRelativeDate(backups[0].created_at)}`
-                    : "Encrypted peer snapshots"}
+                    ? `${t("hub.latest")} ${formatRelativeDate(backups[0].created_at)}`
+                    : t("hub.encryptedSnapshots")}
                 </span>
                 {game.installed && (
                   <button
@@ -1412,7 +1423,7 @@ export function GameHubSection({
                     }}
                   >
                     <RefreshCw size={13} strokeWidth={1.8} />
-                    <span>{syncingSaves ? "Syncing..." : "Sync Saves"}</span>
+                    <span>{syncingSaves ? t("hub.syncing") : t("hub.syncSaves")}</span>
                   </button>
                 )}
               </div>
@@ -1422,14 +1433,14 @@ export function GameHubSection({
 
         <section className="ps-hub-section">
           <div className="ps-hub-section-head">
-            <h2 className="ps-hub-section-title">Trophies</h2>
+            <h2 className="ps-hub-section-title">{t("hub.trophies")}</h2>
             {expanded && onOpenTrophiesShowcase && (
               <button
                 type="button"
                 className="ps-hub-section-link"
                 onClick={onOpenTrophiesShowcase}
               >
-                All Trophies
+                {t("hub.allTrophies")}
               </button>
             )}
           </div>
@@ -1460,7 +1471,7 @@ export function GameHubSection({
               >
                 <div className="ps-hub-card-kicker">
                   <Award size={14} strokeWidth={1.7} />
-                  <span>Progress</span>
+                  <span>{t("hub.progress")}</span>
                 </div>
                 <div className="ps-hub-card-value">
                   {trophySummary.unlocked} / {trophySummary.total}
@@ -1479,7 +1490,7 @@ export function GameHubSection({
                 </div>
                 <div className="ps-hub-card-footer-row">
                   <span className="ps-hub-card-sub">
-                    {trophySummary.percent}% complete
+                    {trophySummary.percent}% {t("hub.complete")}
                   </span>
                   <button
                     type="button"
@@ -1494,7 +1505,9 @@ export function GameHubSection({
                     }}
                   >
                     <RefreshCw size={13} strokeWidth={1.8} />
-                    <span>{syncingTrophies ? "Syncing..." : "Sync Trophies"}</span>
+                    <span>
+                      {syncingTrophies ? t("hub.syncing") : t("hub.syncTrophies")}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1511,7 +1524,7 @@ export function GameHubSection({
               >
                 <div className="ps-hub-card-kicker">
                   <Award size={14} strokeWidth={1.7} />
-                  <span>Progress</span>
+                  <span>{t("hub.progress")}</span>
                 </div>
                 <div className="ps-hub-card-value">
                   {trophySummary.unlocked} / {trophySummary.total}
@@ -1572,8 +1585,8 @@ export function GameHubSection({
                       <span className="ps-hub-trophy-title">{trophy.title}</span>
                       <span className="ps-hub-card-sub">
                         {trophy.unlocked
-                          ? `Unlocked ${formatDateOnly(trophy.unlocked_at)}`
-                          : `Progress ${trophy.progress_current} / ${trophy.progress_target}`}
+                          ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at)}`
+                          : `${t("hub.progress")} ${trophy.progress_current} / ${trophy.progress_target}`}
                       </span>
                     </div>
                   </div>
@@ -1597,18 +1610,18 @@ export function GameHubSection({
                 }}
               >
                 <div className="ps-hub-card-value-sm">
-                  {game.installed ? "No trophies recorded yet" : "Install to earn trophies"}
+                  {game.installed
+                    ? t("hub.noTrophiesYet")
+                    : t("hub.installToEarnTrophies")}
                 </div>
-                <div className="ps-hub-card-sub">
-                  Play through Peerdeck to track milestones and unlocks.
-                </div>
+                <div className="ps-hub-card-sub">{t("hub.trophiesTrackHint")}</div>
               </div>
             )}
           </div>
         </section>
 
         <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">Screenshots</h2>
+          <h2 className="ps-hub-section-title">{t("hub.screenshots")}</h2>
           <div className="ps-hub-row">
             {screenshots.map((shot, idx) => (
               <button
@@ -1633,7 +1646,7 @@ export function GameHubSection({
                 </div>
                 <div className="ps-hub-media-caption">
                   <span className="ps-hub-media-title">
-                    {shot.caption || `${game.title} Capture`}
+                    {shot.caption || `${game.title} ${t("hub.capture")}`}
                   </span>
                   <span className="ps-hub-media-sub">
                     {formatDateTime(shot.captured_at)}
@@ -1657,9 +1670,11 @@ export function GameHubSection({
               >
                 <Plus size={24} strokeWidth={1.6} />
                 <span className="ps-hub-action-title">
-                  {screenshots.length > 0 ? "Import or Manage" : "Import Screenshot"}
+                  {screenshots.length > 0
+                    ? t("hub.importOrManage")
+                    : t("hub.importScreenshot")}
                 </span>
-                <span className="ps-hub-card-sub">Open gallery tools</span>
+                <span className="ps-hub-card-sub">{t("hub.openGalleryTools")}</span>
               </button>
             ) : (
               <div
@@ -1672,17 +1687,15 @@ export function GameHubSection({
                   }
                 }}
               >
-                <div className="ps-hub-card-value-sm">No screenshots yet</div>
-                <div className="ps-hub-card-sub">
-                  Captures for this title appear here after installation.
-                </div>
+                <div className="ps-hub-card-value-sm">{t("hub.noScreenshotsYet")}</div>
+                <div className="ps-hub-card-sub">{t("hub.capturesAfterInstall")}</div>
               </div>
             )}
           </div>
         </section>
 
         <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">Mods and Add-ons</h2>
+          <h2 className="ps-hub-section-title">{t("hub.modsAndAddons")}</h2>
           <div className="ps-hub-row">
             {mods.map((mod, idx) => {
               const modGrad = getCoverGradient(mod.name);
@@ -1709,13 +1722,15 @@ export function GameHubSection({
                   <div className="ps-hub-addon-caption">
                     <div className="ps-hub-addon-text">
                       <span className="ps-hub-media-title">{mod.name}</span>
-                      <span className="ps-hub-media-sub">By {mod.author}</span>
+                      <span className="ps-hub-media-sub">
+                        {t("hub.byAuthor")} {mod.author}
+                      </span>
                     </div>
                     <button
                       type="button"
                       role="switch"
                       aria-checked={mod.enabled}
-                      aria-label={`Toggle ${mod.name}`}
+                      aria-label={mod.name}
                       className={`ps-switch ${mod.enabled ? "on" : ""}`}
                       disabled={togglingModId === mod.mod_id}
                       onClick={(event) => {
@@ -1742,9 +1757,11 @@ export function GameHubSection({
                 onClick={() => onOpenProperties(game.installedRecord!, "mods")}
               >
                 <Puzzle size={24} strokeWidth={1.6} />
-                <span className="ps-hub-action-title">Manage Mods</span>
+                <span className="ps-hub-action-title">{t("hub.manageMods")}</span>
                 <span className="ps-hub-card-sub">
-                  {mods.length > 0 ? `${mods.length} installed` : "Add or configure"}
+                  {mods.length > 0
+                    ? `${mods.length} ${t("hub.installedCount")}`
+                    : t("hub.addOrConfigure")}
                 </span>
               </button>
             ) : (
@@ -1758,17 +1775,15 @@ export function GameHubSection({
                   }
                 }}
               >
-                <div className="ps-hub-card-value-sm">Mods available after install</div>
-                <div className="ps-hub-card-sub">
-                  Enable community packs and load orders once installed.
-                </div>
+                <div className="ps-hub-card-value-sm">{t("hub.modsAfterInstall")}</div>
+                <div className="ps-hub-card-sub">{t("hub.modsAfterInstallDesc")}</div>
               </div>
             )}
           </div>
         </section>
 
         <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">Friends</h2>
+          <h2 className="ps-hub-section-title">{t("hub.friends")}</h2>
           <div className="ps-hub-row">
             {friendsPlayingThis.length > 0 ? (
               matchingFriends.map((friend, idx) => (
@@ -1792,10 +1807,10 @@ export function GameHubSection({
                     <span className="ps-hub-media-title">{friend.displayName}</span>
                     <span className="ps-hub-media-sub">
                       {friend.isPlayingThis
-                        ? "Playing now"
+                        ? t("hub.playingNow")
                         : friend.currentGame
-                          ? `Playing ${friend.currentGame}`
-                          : "Online"}
+                          ? `${t("common.playing")} ${friend.currentGame}`
+                          : t("common.online")}
                     </span>
                   </div>
                 </button>
@@ -1819,14 +1834,14 @@ export function GameHubSection({
                 >
                   <div className="ps-hub-card-kicker">
                     <Users size={14} strokeWidth={1.7} />
-                    <span>Activity</span>
+                    <span>{t("hub.activity")}</span>
                   </div>
-                  <div className="ps-hub-card-value-sm">No friends playing right now</div>
+                  <div className="ps-hub-card-value-sm">{t("hub.noFriendsPlaying")}</div>
                   <div className="ps-hub-card-footer-row">
                     <span className="ps-hub-card-sub">
                       {matchingFriends.length > 0
-                        ? `${matchingFriends.length} online in Peerdeck`
-                        : "Connect with friends or join a Circle"}
+                        ? `${matchingFriends.length} ${t("hub.onlineInPeerdeck")}`
+                        : t("hub.connectFriendsHint")}
                     </span>
                     <button
                       type="button"
@@ -1836,7 +1851,7 @@ export function GameHubSection({
                         onOpenFriends();
                       }}
                     >
-                      Open Friends
+                      {t("hub.openFriends")}
                     </button>
                   </div>
                 </div>
@@ -1860,7 +1875,9 @@ export function GameHubSection({
                     <div className="ps-hub-friend-body">
                       <span className="ps-hub-media-title">{friend.displayName}</span>
                       <span className="ps-hub-media-sub">
-                        {friend.currentGame ? `Playing ${friend.currentGame}` : "Online"}
+                        {friend.currentGame
+                          ? `${t("common.playing")} ${friend.currentGame}`
+                          : t("common.online")}
                       </span>
                     </div>
                   </button>
@@ -1871,7 +1888,7 @@ export function GameHubSection({
         </section>
 
         <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">Notes and Verification</h2>
+          <h2 className="ps-hub-section-title">{t("hub.notesAndVerification")}</h2>
           <div className="ps-hub-row">
             <div
               ref={(el) => setCardRef(5, 0, el)}
@@ -1885,7 +1902,7 @@ export function GameHubSection({
             >
               <div className="ps-hub-card-kicker">
                 <FileText size={14} strokeWidth={1.7} />
-                <span>Pinned Game Note</span>
+                <span>{t("hub.pinnedNote")}</span>
               </div>
               {notePreviewLines.length > 0 ? (
                 <div className="ps-hub-note-lines">
@@ -1897,9 +1914,7 @@ export function GameHubSection({
                 </div>
               ) : (
                 <div className="ps-hub-card-sub">
-                  {game.installed
-                    ? "Keep checklists, keybinds, or build notes pinned while playing."
-                    : "Install this game to keep personal notes."}
+                  {game.installed ? t("hub.notesEmptyHint") : t("hub.installForNotes")}
                 </div>
               )}
               {game.installedRecord && (
@@ -1912,14 +1927,14 @@ export function GameHubSection({
                     }
                   >
                     <Pin size={13} strokeWidth={1.7} />
-                    <span>{isPinned ? "Unpin Note" : "Pin Overlay"}</span>
+                    <span>{isPinned ? t("hub.unpinNote") : t("hub.pinOverlay")}</span>
                   </button>
                   <button
                     type="button"
                     className="ps-btn ps-btn-ghost ps-btn-sm"
                     onClick={() => onOpenProperties(game.installedRecord!, "notes")}
                   >
-                    Edit Notes
+                    {t("hub.editNotes")}
                   </button>
                 </div>
               )}
@@ -1941,15 +1956,15 @@ export function GameHubSection({
                 ) : (
                   <ShieldCheck size={14} strokeWidth={1.7} />
                 )}
-                <span>Trust and Files</span>
+                <span>{t("hub.trustAndFiles")}</span>
               </div>
               <div className="ps-hub-card-value-sm">{trustStatusLabel}</div>
               <div className="ps-hub-card-sub">
-                Curators: {curatorsList}
+                {t("hub.curators")}: {curatorsList}
                 {swarmStatus && swarmStatus.swarm_peers_count > 0
-                  ? `, Swarm: ${swarmStatus.swarm_peers_count} ${swarmStatus.swarm_peers_count === 1 ? "peer" : "peers"}`
+                  ? `, ${t("hub.swarm")}: ${swarmStatus.swarm_peers_count} ${swarmStatus.swarm_peers_count === 1 ? t("common.peer") : t("common.peers")}`
                   : ""}
-                {swarmStatus?.self_seeding ? ", Reseeding active" : ""}
+                {swarmStatus?.self_seeding ? `, ${t("hub.reseedingActive")}` : ""}
               </div>
               <div className="ps-hub-card-actions">
                 {game.installedRecord && (
@@ -1959,7 +1974,7 @@ export function GameHubSection({
                     onClick={() => onVerifyGame(game.installedRecord!)}
                   >
                     <CheckCircle2 size={13} strokeWidth={1.7} />
-                    <span>Verify Files</span>
+                    <span>{t("menu.verifyFiles")}</span>
                   </button>
                 )}
                 <button
@@ -1967,7 +1982,7 @@ export function GameHubSection({
                   className="ps-btn ps-btn-ghost ps-btn-sm"
                   onClick={() => onOpenTrustDetail(game.sourceId, game.gameId)}
                 >
-                  Trust Info
+                  {t("hub.trustInfo")}
                 </button>
               </div>
             </div>

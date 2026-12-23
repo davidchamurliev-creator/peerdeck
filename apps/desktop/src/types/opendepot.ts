@@ -234,6 +234,7 @@ export interface AppSettings {
   smart_repack_filter?: boolean;
   preferred_repack_languages?: string[];
   ui_language?: string;
+  auto_sync_external_sources?: boolean;
 }
 
 export interface SyncResult {
@@ -314,6 +315,14 @@ export interface BulkScanGameCandidate {
 export interface BulkScanResult {
   root_path: string;
   games: BulkScanGameCandidate[];
+}
+
+export interface DiscoveredPcGameView {
+  title: string;
+  folder_path: string;
+  executable: string;
+  size_bytes: number;
+  launcher_hint: string;
 }
 
 export interface ShareInfo {

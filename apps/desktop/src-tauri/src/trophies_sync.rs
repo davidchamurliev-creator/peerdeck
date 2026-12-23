@@ -720,6 +720,17 @@ fn clean_title_folder_candidates(title: &str) -> Vec<String> {
 
 fn os_user_save_candidates(clean_title: &str) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
+    let compact: String = clean_title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+
+    if let Some(local_appdata) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        candidates.push(local_appdata.join(clean_title).join("Saved").join("SaveGames"));
+        if !compact.is_empty() && compact != clean_title {
+            candidates.push(local_appdata.join(&compact).join("Saved").join("SaveGames"));
+        }
+    }
 
     for home_key in ["HOME", "USERPROFILE"] {
         if let Some(home) = env::var_os(home_key).map(PathBuf::from) {

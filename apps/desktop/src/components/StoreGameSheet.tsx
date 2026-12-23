@@ -5,8 +5,10 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   Download,
   Film,
+  FolderOpen,
   FolderTree,
   Gamepad2,
   Globe,
@@ -32,6 +34,7 @@ import {
   formatReviewCount,
   getCoverGradient
 } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
@@ -42,6 +45,7 @@ interface StoreGameSheetProps {
   installedGames: InstalledGameView[];
   smartRepackFilter?: boolean;
   preferredRepackLanguages?: string[];
+  lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
@@ -62,17 +66,7 @@ interface StoreGameSheetProps {
   onResumeDownload: (downloadId: string) => Promise<void>;
   onOpenTrustDetail?: (sourceId: string, gameId: string) => void;
   onGroupHydrated?: (updated: StoreGameGroupView) => void;
-}
-
-function protocolLabel(protocol: DownloadOptionView["protocol"]): string {
-  switch (protocol) {
-    case "peerdeck_swarm":
-      return "Verified Swarm";
-    case "magnet":
-      return "Magnet";
-    case "http":
-      return "Direct";
-  }
+  onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
 export function StoreGameSheet({
@@ -82,6 +76,7 @@ export function StoreGameSheet({
   installedGames,
   smartRepackFilter = true,
   preferredRepackLanguages,
+  lang = "en",
   onRegisterModalNav,
   onRegisterLocalOverlay,
   onClose,
@@ -92,13 +87,16 @@ export function StoreGameSheet({
   onPauseDownload,
   onResumeDownload,
   onOpenTrustDetail,
-  onGroupHydrated
+  onGroupHydrated,
+  onNotify
 }: StoreGameSheetProps) {
+  const t = createTranslator(lang);
   const [options, setOptions] = useState<DownloadOptionView[]>([]);
   const [loadingOptions, setLoadingOptions] = useState(false);
   const [optionsError, setOptionsError] = useState<string | null>(null);
   const [focusedRow, setFocusedRow] = useState<number>(-1);
   const [installingOptionId, setInstallingOptionId] = useState<string | null>(null);
+  const [copiedMagnetOptionId, setCopiedMagnetOptionId] = useState<string | null>(null);
   const [hydratedPatch, setHydratedPatch] = useState<{
     normalized_title: string;
     cover_url: string | null;
@@ -810,6 +808,45 @@ export function StoreGameSheet({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [navActive, effectiveGroup, lightboxIdx, trailerOpen, closeLightbox, closeTrailer]);
 
+  const protocolLabel = (protocol: DownloadOptionView["protocol"]): string => {
+    switch (protocol) {
+      case "peerdeck_swarm":
+        return t("sheet.protocol.swarm");
+      case "magnet":
+        return t("sheet.protocol.magnet");
+      case "http":
+        return t("sheet.protocol.http");
+    }
+  };
+
+  const handleCopyMagnet = async (optionId: string, uri: string) => {
+    try {
+      await navigator.clipboard.writeText(uri);
+      setCopiedMagnetOptionId(optionId);
+      onNotify?.("success", t("sheet.magnetCopied"));
+      window.setTimeout(() => {
+        setCopiedMagnetOptionId((prev) => (prev === optionId ? null : prev));
+      }, 1800);
+    } catch {
+      onNotify?.("error", "Unable to copy magnet link.");
+    }
+  };
+
+  const handleOpenInstalledFolder = async () => {
+    if (!installedMatch) {
+      return;
+    }
+    try {
+      await api.openGameFolder(installedMatch.source_id, installedMatch.game_id);
+      onNotify?.("info", installedMatch.install_path);
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Unable to open folder."
+      );
+    }
+  };
+
   if (!effectiveGroup) {
     return null;
   }
@@ -830,7 +867,7 @@ export function StoreGameSheet({
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label={`${effectiveGroup.title} download options`}
+        aria-label={effectiveGroup.title}
       >
         <div
           className="ps-store-sheet-hero"
@@ -846,7 +883,7 @@ export function StoreGameSheet({
             type="button"
             className="ps-icon-btn ps-store-sheet-close"
             onClick={onClose}
-            aria-label="Close game sheet"
+            aria-label={t("common.close")}
           >
             <X size={17} />
           </button>
@@ -861,7 +898,9 @@ export function StoreGameSheet({
                 ) : (
                   <Globe size={14} strokeWidth={1.8} />
                 )}
-                <span>{isVerified ? "Verified Peerdeck" : "External Source"}</span>
+                <span>
+                  {isVerified ? t("sheet.verifiedPeerdeck") : t("sheet.externalSource")}
+                </span>
               </span>
               {effectiveGroup.genres.length > 0 && (
                 <span>{effectiveGroup.genres.slice(0, 3).join(", ")}</span>
@@ -885,10 +924,10 @@ export function StoreGameSheet({
                     {typeof richDetails.review_score_percent === "number"
                       ? `${richDetails.review_score_percent}% `
                       : ""}
-                    {richDetails.review_summary ?? "Positive"}
+                    {richDetails.review_summary ?? t("sheet.positive")}
                     {typeof richDetails.review_count === "number" &&
                     richDetails.review_count > 0
-                      ? `, ${formatReviewCount(richDetails.review_count)} reviews`
+                      ? `, ${formatReviewCount(richDetails.review_count)} ${t("sheet.reviews")}`
                       : ""}
                   </span>
                 )}
@@ -923,7 +962,17 @@ export function StoreGameSheet({
                     onClick={handlePrimaryCta}
                   >
                     <Play size={16} />
-                    <span>Play</span>
+                    <span>{t("home.play")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-ghost"
+                    onClick={() => {
+                      handleOpenInstalledFolder().catch(() => {});
+                    }}
+                  >
+                    <FolderOpen size={15} />
+                    <span>{t("common.openFolder")}</span>
                   </button>
                   {onJumpToHomeGame && (
                     <button
@@ -937,7 +986,7 @@ export function StoreGameSheet({
                         );
                       }}
                     >
-                      <span>View on Home</span>
+                      <span>{t("sheet.viewOnHome")}</span>
                     </button>
                   )}
                 </>
@@ -962,8 +1011,8 @@ export function StoreGameSheet({
                     )}
                     <span>
                       {activeDownload.state === "paused"
-                        ? `Paused ${Math.round(activeDownload.progress_percent)}%`
-                        : `Downloading ${Math.round(activeDownload.progress_percent)}%`}
+                        ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
+                        : `${t("home.downloading")} ${Math.round(activeDownload.progress_percent)}%`}
                     </span>
                   </span>
                 </button>
@@ -978,7 +1027,7 @@ export function StoreGameSheet({
                   }}
                 >
                   <Download size={16} />
-                  <span>{isInstalling ? "Installing..." : "Install"}</span>
+                  <span>{isInstalling ? t("sheet.installing") : t("sheet.install")}</span>
                 </button>
               )}
 
@@ -989,7 +1038,7 @@ export function StoreGameSheet({
                   onClick={() => setTrailerOpen(true)}
                 >
                   <Film size={15} />
-                  <span>Watch Trailer</span>
+                  <span>{t("sheet.watchTrailer")}</span>
                 </button>
               )}
 
@@ -1005,7 +1054,7 @@ export function StoreGameSheet({
                   }
                 >
                   <ShieldCheck size={15} />
-                  <span>Trust details</span>
+                  <span>{t("sheet.trustDetails")}</span>
                 </button>
               )}
             </div>
@@ -1016,10 +1065,12 @@ export function StoreGameSheet({
           {screenshots.length > 0 && (
             <div className="ps-store-media-section">
               <div className="ps-store-options-head">
-                <h3 className="ps-store-options-heading">Official Screenshots</h3>
+                <h3 className="ps-store-options-heading">
+                  {t("sheet.officialScreenshots")}
+                </h3>
                 <span className="ps-store-options-count">
                   {screenshots.length}{" "}
-                  {screenshots.length === 1 ? "capture" : "captures"}
+                  {screenshots.length === 1 ? t("sheet.capture") : t("sheet.captures")}
                 </span>
               </div>
               <div className="ps-store-screenshots-rail" role="list">
@@ -1030,11 +1081,11 @@ export function StoreGameSheet({
                     role="listitem"
                     className="ps-store-screenshot-thumb"
                     onClick={() => setLightboxIdx(idx)}
-                    aria-label={`Preview screenshot ${idx + 1} of ${screenshots.length}`}
+                    aria-label={`${t("sheet.screenshot")} ${idx + 1} ${t("sheet.of")} ${screenshots.length}`}
                   >
                     <SafeImage
                       src={shotUrl}
-                      alt={`${effectiveGroup.title} screenshot ${idx + 1}`}
+                      alt={`${effectiveGroup.title} ${t("sheet.screenshot")} ${idx + 1}`}
                       className="ps-tile-art"
                     />
                   </button>
@@ -1044,22 +1095,20 @@ export function StoreGameSheet({
           )}
 
           <div className="ps-store-options-head">
-            <h3 className="ps-store-options-heading">Download Options</h3>
+            <h3 className="ps-store-options-heading">{t("sheet.downloadOptions")}</h3>
             <span className="ps-store-options-count">
               {loadingOptions
-                ? "Loading..."
-                : `${rankedOptions.length} ${rankedOptions.length === 1 ? "source" : "sources"}`}
+                ? t("common.loading")
+                : `${rankedOptions.length} ${rankedOptions.length === 1 ? t("common.source") : t("common.sources")}`}
             </span>
           </div>
 
           {loadingOptions ? (
-            <div className="ps-store-options-empty">Loading download options...</div>
+            <div className="ps-store-options-empty">{t("sheet.loadingOptions")}</div>
           ) : optionsError ? (
             <div className="ps-alert-danger">{optionsError}</div>
           ) : rankedOptions.length === 0 ? (
-            <div className="ps-store-options-empty">
-              No download options available for this title.
-            </div>
+            <div className="ps-store-options-empty">{t("sheet.noOptions")}</div>
           ) : (
             <div className="ps-store-options-list" role="list">
               {rankedOptions.map((opt, idx) => {
@@ -1086,6 +1135,7 @@ export function StoreGameSheet({
                   opt.protocol === "magnet" &&
                   Boolean(opt.download_key) &&
                   !activeDownload;
+                const canCopyMagnet = opt.protocol === "magnet" && Boolean(opt.uri);
                 const filesExpanded = expandedFilesOptionId === opt.option_id;
                 const fileEntries = filesByOptionId[opt.option_id] ?? [];
                 const loadingFiles = loadingFilesOptionId === opt.option_id;
@@ -1127,7 +1177,7 @@ export function StoreGameSheet({
                               className={`ps-store-seeds ${health.seeders > 0 ? "live" : "dead"}`}
                             >
                               {health.seeders}{" "}
-                              {health.seeders === 1 ? "seed" : "seeds"}
+                              {health.seeders === 1 ? t("sheet.seed") : t("sheet.seeds")}
                             </span>
                           )}
                         </div>
@@ -1141,10 +1191,32 @@ export function StoreGameSheet({
                             onClick={() => {
                               handleToggleInspectFiles(opt).catch(() => {});
                             }}
-                            title="Select files to download"
+                            title={t("sheet.selectFiles")}
                           >
                             <FolderTree size={13} />
-                            <span>Files</span>
+                            <span>{t("sheet.files")}</span>
+                          </button>
+                        )}
+
+                        {canCopyMagnet && opt.uri && (
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-sm"
+                            onClick={() => {
+                              handleCopyMagnet(opt.option_id, opt.uri!).catch(() => {});
+                            }}
+                            title={t("sheet.copyMagnet")}
+                          >
+                            {copiedMagnetOptionId === opt.option_id ? (
+                              <Check size={13} />
+                            ) : (
+                              <Copy size={13} />
+                            )}
+                            <span>
+                              {copiedMagnetOptionId === opt.option_id
+                                ? t("common.copied")
+                                : t("sheet.copyMagnet")}
+                            </span>
                           </button>
                         )}
 
@@ -1171,8 +1243,8 @@ export function StoreGameSheet({
                             )}
                             <span>
                               {activeDownload.state === "paused"
-                                ? `Paused ${Math.round(activeDownload.progress_percent)}%`
-                                : `Downloading ${Math.round(activeDownload.progress_percent)}%`}
+                                ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
+                                : `${t("home.downloading")} ${Math.round(activeDownload.progress_percent)}%`}
                             </span>
                           </button>
                         ) : isOtherActiveDownload ? (
@@ -1181,7 +1253,7 @@ export function StoreGameSheet({
                             className="ps-btn ps-btn-sm"
                             disabled
                           >
-                            <span>Active</span>
+                            <span>{t("sheet.active")}</span>
                           </button>
                         ) : (
                           <button
@@ -1195,8 +1267,8 @@ export function StoreGameSheet({
                             <Download size={13} />
                             <span>
                               {installingOptionId === opt.option_id
-                                ? "Installing..."
-                                : "Install"}
+                                ? t("sheet.installing")
+                                : t("sheet.install")}
                             </span>
                           </button>
                         )}
@@ -1207,7 +1279,7 @@ export function StoreGameSheet({
                       <div className="ps-repack-picker">
                         <div className="ps-repack-picker-head">
                           <span className="ps-repack-picker-title">
-                            Select files to download
+                            {t("sheet.selectFiles")}
                           </span>
                           <button
                             type="button"
@@ -1216,19 +1288,19 @@ export function StoreGameSheet({
                             onClick={() => handleToggleSmartFilter(opt.option_id)}
                           >
                             <SlidersHorizontal size={13} />
-                            <span>Smart Filter (Skip extra voices)</span>
+                            <span>{t("sheet.smartFilter")}</span>
                           </button>
                         </div>
 
                         {loadingFiles ? (
                           <div className="ps-repack-picker-empty">
-                            Inspecting torrent file list...
+                            {t("sheet.inspectingFiles")}
                           </div>
                         ) : filesError ? (
                           <div className="ps-alert-danger">{filesError}</div>
                         ) : fileEntries.length === 0 ? (
                           <div className="ps-repack-picker-empty">
-                            No individual files reported for this magnet.
+                            {t("sheet.noFilesReported")}
                           </div>
                         ) : (
                           <>
@@ -1257,8 +1329,8 @@ export function StoreGameSheet({
                                     {file.is_optional_repack && (
                                       <span className="ps-repack-opt-tag">
                                         {file.detected_language
-                                          ? `Optional, ${file.detected_language}`
-                                          : "Optional"}
+                                          ? `${t("sheet.optional")}, ${file.detected_language}`
+                                          : t("sheet.optional")}
                                       </span>
                                     )}
                                     <span className="ps-repack-file-size">
@@ -1271,9 +1343,9 @@ export function StoreGameSheet({
 
                             <div className="ps-repack-picker-foot">
                               <span className="ps-repack-summary">
-                                {formatBytes(selectedBytes)} selected
+                                {formatBytes(selectedBytes)} {t("sheet.selected")}
                                 {skippedBytes > 0
-                                  ? `, ${formatBytes(skippedBytes)} skipped`
+                                  ? `, ${formatBytes(skippedBytes)} ${t("sheet.skipped")}`
                                   : ""}
                               </span>
                               <button
@@ -1289,7 +1361,7 @@ export function StoreGameSheet({
                                 }}
                               >
                                 <Download size={13} />
-                                <span>Install Selected</span>
+                                <span>{t("sheet.installSelected")}</span>
                               </button>
                             </div>
                           </>
@@ -1310,14 +1382,14 @@ export function StoreGameSheet({
                 onClick={() => setReqsExpanded((prev) => !prev)}
                 aria-expanded={reqsExpanded}
               >
-                <span>System Requirements</span>
+                <span>{t("sheet.systemRequirements")}</span>
                 {reqsExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               </button>
               {reqsExpanded && (
                 <div className="ps-store-reqs-grid">
                   {richDetails.min_requirements && (
                     <div className="ps-store-req-card">
-                      <div className="ps-store-req-label">Minimum</div>
+                      <div className="ps-store-req-label">{t("sheet.minimum")}</div>
                       <pre className="ps-store-req-body">
                         {richDetails.min_requirements}
                       </pre>
@@ -1325,7 +1397,7 @@ export function StoreGameSheet({
                   )}
                   {richDetails.rec_requirements && (
                     <div className="ps-store-req-card">
-                      <div className="ps-store-req-label">Recommended</div>
+                      <div className="ps-store-req-label">{t("sheet.recommended")}</div>
                       <pre className="ps-store-req-body">
                         {richDetails.rec_requirements}
                       </pre>
@@ -1343,7 +1415,7 @@ export function StoreGameSheet({
           className="ps-lightbox"
           role="dialog"
           aria-modal="true"
-          aria-label={`${effectiveGroup.title} trailer`}
+          aria-label={effectiveGroup.title}
           onClick={(event) => {
             event.stopPropagation();
             closeTrailer();
@@ -1364,13 +1436,13 @@ export function StoreGameSheet({
           >
             <div className="ps-lightbox-meta">
               <strong>{effectiveGroup.title}</strong>
-              <span>Official Trailer</span>
+              <span>{t("sheet.officialTrailer")}</span>
             </div>
             <button
               type="button"
               className="ps-icon-btn"
               onClick={closeTrailer}
-              aria-label="Close trailer"
+              aria-label={t("common.close")}
             >
               <X size={16} />
             </button>
@@ -1383,7 +1455,7 @@ export function StoreGameSheet({
           className="ps-lightbox"
           role="dialog"
           aria-modal="true"
-          aria-label="Official screenshot preview"
+          aria-label={t("sheet.officialScreenshots")}
           onClick={(event) => {
             event.stopPropagation();
             closeLightbox();
@@ -1391,7 +1463,7 @@ export function StoreGameSheet({
         >
           <img
             src={screenshots[lightboxIdx]}
-            alt={`${effectiveGroup.title} screenshot ${lightboxIdx + 1}`}
+            alt={`${effectiveGroup.title} ${t("sheet.screenshot")} ${lightboxIdx + 1}`}
             onClick={(event) => event.stopPropagation()}
           />
           <div
@@ -1401,7 +1473,7 @@ export function StoreGameSheet({
             <div className="ps-lightbox-meta">
               <strong>{effectiveGroup.title}</strong>
               <span>
-                Screenshot {lightboxIdx + 1} of {screenshots.length}
+                {t("sheet.screenshot")} {lightboxIdx + 1} {t("sheet.of")} {screenshots.length}
               </span>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1416,7 +1488,7 @@ export function StoreGameSheet({
                         prev === null ? null : Math.max(0, prev - 1)
                       )
                     }
-                    aria-label="Previous screenshot"
+                    aria-label={t("common.back")}
                   >
                     <ChevronLeft size={16} />
                   </button>
@@ -1431,7 +1503,7 @@ export function StoreGameSheet({
                           : Math.min(screenshots.length - 1, prev + 1)
                       )
                     }
-                    aria-label="Next screenshot"
+                    aria-label="Next"
                   >
                     <ChevronRight size={16} />
                   </button>
@@ -1441,7 +1513,7 @@ export function StoreGameSheet({
                 type="button"
                 className="ps-icon-btn"
                 onClick={closeLightbox}
-                aria-label="Close preview"
+                aria-label={t("common.close")}
               >
                 <X size={16} />
               </button>

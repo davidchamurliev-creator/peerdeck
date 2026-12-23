@@ -24,7 +24,11 @@ import type {
   SettingsSection
 } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
-import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import {
+  createTranslator,
+  resolveUiLanguage,
+  type ResolvedUiLanguage
+} from "../utils/i18n";
 import {
   getSoundPrefs,
   playConfirmChime,
@@ -46,6 +50,7 @@ interface SettingsModalProps {
   lang?: ResolvedUiLanguage;
   onClose: () => void;
   onSaveSettings: (next: AppSettings, autostart: boolean) => Promise<void>;
+  onChangeUiLanguage?: (nextLang: string) => Promise<void>;
   onPickFolder: () => Promise<string | null>;
   onAddFolder: (label: string, path: string) => Promise<void>;
   onRemoveFolder: (folderId: string) => Promise<void>;
@@ -62,12 +67,7 @@ interface SettingsModalProps {
   onImportBackup: (backupJson: string) => Promise<void>;
 }
 
-const SPEED_PRESETS = [
-  { label: "Unlimited", kbps: 0 },
-  { label: "10 MB/s", kbps: 10 * 1024 },
-  { label: "25 MB/s", kbps: 25 * 1024 },
-  { label: "50 MB/s", kbps: 50 * 1024 }
-];
+const SPEED_PRESET_KBPS = [0, 10 * 1024, 25 * 1024, 50 * 1024] as const;
 
 export function SettingsModal({
   open,
@@ -81,6 +81,7 @@ export function SettingsModal({
   lang = "en",
   onClose,
   onSaveSettings,
+  onChangeUiLanguage,
   onPickFolder,
   onAddFolder,
   onRemoveFolder,
@@ -92,7 +93,6 @@ export function SettingsModal({
   onExportBackup,
   onImportBackup
 }: SettingsModalProps) {
-  const t = createTranslator(lang);
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [autoDraft, setAutoDraft] = useState(autostartEnabled);
@@ -108,6 +108,9 @@ export function SettingsModal({
   );
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
+
+  const effectiveLang = resolveUiLanguage(draft.ui_language ?? lang);
+  const t = createTranslator(effectiveLang);
 
   useEffect(() => {
     return subscribeSoundPrefs(setLocalSoundPrefs);
@@ -198,14 +201,14 @@ export function SettingsModal({
             type="button"
             className="ps-icon-btn"
             onClick={onClose}
-            aria-label="Close settings"
+            aria-label={t("common.close")}
           >
             <X size={17} />
           </button>
         </div>
 
         <div className="ps-settings-layout">
-          <nav className="ps-settings-nav" aria-label="Settings categories">
+          <nav className="ps-settings-nav" aria-label={t("settings.title")}>
             {navItems.map((item) => {
               const Icon = item.icon;
               return (
@@ -227,9 +230,11 @@ export function SettingsModal({
               <>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                   <div>
-                    <div style={{ fontSize: 18, fontWeight: 400 }}>Library Drives</div>
+                    <div style={{ fontSize: 18, fontWeight: 400 }}>
+                      {t("settings.libraryDrives")}
+                    </div>
                     <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                      Manage installation folders and move games between drives.
+                      {t("settings.libraryDrivesDesc")}
                     </div>
                   </div>
                   <button
@@ -238,7 +243,7 @@ export function SettingsModal({
                     onClick={() => setAddingFolder((prev) => !prev)}
                   >
                     <Plus size={14} />
-                    <span>Add Folder</span>
+                    <span>{t("settings.addFolder")}</span>
                   </button>
                 </div>
 
@@ -253,7 +258,7 @@ export function SettingsModal({
                         className="ps-input"
                         value={newFolderLabel}
                         onChange={(event) => setNewFolderLabel(event.target.value)}
-                        placeholder="Drive label"
+                        placeholder={t("settings.driveLabelPlaceholder")}
                       />
                       <input
                         className="ps-input ps-mono"
@@ -266,7 +271,7 @@ export function SettingsModal({
                         className="ps-btn"
                         onClick={handlePickNewFolder}
                       >
-                        Browse
+                        {t("common.browse")}
                       </button>
                     </div>
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -275,14 +280,14 @@ export function SettingsModal({
                         className="ps-btn ps-btn-ghost ps-btn-sm"
                         onClick={() => setAddingFolder(false)}
                       >
-                        Cancel
+                        {t("common.cancel")}
                       </button>
                       <button
                         type="submit"
                         className="ps-btn ps-btn-primary ps-btn-sm"
                         disabled={busyKey === "add-folder" || !newFolderPath.trim()}
                       >
-                        Add Drive
+                        {t("settings.addDrive")}
                       </button>
                     </div>
                   </form>
@@ -291,7 +296,7 @@ export function SettingsModal({
                 <div className="ps-row-list">
                   {folders.length === 0 ? (
                     <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
-                      Default folder: {settings.install_dir}
+                      {t("settings.defaultFolder")}: {settings.install_dir}
                     </div>
                   ) : (
                     folders.map((folder) => {
@@ -318,7 +323,7 @@ export function SettingsModal({
                                 <span>{folder.label}</span>
                                 {folder.is_default && (
                                   <span style={{ fontSize: 11.5, color: "var(--ps-text-secondary)", fontWeight: 400 }}>
-                                    Default
+                                    {t("settings.defaultBadge")}
                                   </span>
                                 )}
                               </div>
@@ -334,7 +339,7 @@ export function SettingsModal({
                                   className="ps-btn ps-btn-sm"
                                   onClick={() => onSetDefaultFolder(folder.folder_id)}
                                 >
-                                  Set Default
+                                  {t("settings.setDefault")}
                                 </button>
                               )}
                               {!folder.is_default && folder.game_count === 0 && (
@@ -342,7 +347,7 @@ export function SettingsModal({
                                   type="button"
                                   className="ps-btn ps-btn-ghost ps-btn-sm"
                                   onClick={() => onRemoveFolder(folder.folder_id)}
-                                  aria-label={`Remove ${folder.label}`}
+                                  aria-label={folder.label}
                                 >
                                   <Trash2 size={14} />
                                 </button>
@@ -363,9 +368,12 @@ export function SettingsModal({
 
                           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--ps-text-secondary)" }}>
                             <span>
-                              Peerdeck {formatBytes(folder.peerdeck_bytes)}, {folder.game_count} {folder.game_count === 1 ? "game" : "games"}
+                              Peerdeck {formatBytes(folder.peerdeck_bytes)}, {folder.game_count}{" "}
+                              {folder.game_count === 1 ? t("common.game") : t("common.games")}
                             </span>
-                            <span>{formatBytes(folder.free_bytes)} free</span>
+                            <span>
+                              {formatBytes(folder.free_bytes)} {t("welcome.free")}
+                            </span>
                           </div>
                         </div>
                       );
@@ -375,11 +383,11 @@ export function SettingsModal({
 
                 <div>
                   <div style={{ fontSize: 16, fontWeight: 400, marginBottom: 8 }}>
-                    Installed Games ({installedGames.length})
+                    {t("settings.installedGames")} ({installedGames.length})
                   </div>
                   {installedGames.length === 0 ? (
                     <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)" }}>
-                      No games installed locally.
+                      {t("settings.noInstalledLocal")}
                     </div>
                   ) : (
                     <div className="ps-row-list">
@@ -417,9 +425,9 @@ export function SettingsModal({
                                       setBusyKey(null);
                                     }
                                   }}
-                                  aria-label={`Move ${game.title} to another drive`}
+                                  aria-label={t("settings.moveTo")}
                                 >
-                                  <option value="">Move to...</option>
+                                  <option value="">{t("settings.moveTo")}</option>
                                   {otherFolders.map((folder) => (
                                     <option key={folder.folder_id} value={folder.folder_id}>
                                       {folder.label}
@@ -431,16 +439,16 @@ export function SettingsModal({
                                 type="button"
                                 className="ps-btn ps-btn-ghost ps-btn-sm"
                                 onClick={() => onVerifyGame(game)}
-                                title="Verify files"
+                                title={t("menu.verifyFiles")}
                               >
                                 <CheckCircle2 size={14} />
-                                <span>Verify</span>
+                                <span>{t("settings.verify")}</span>
                               </button>
                               <button
                                 type="button"
                                 className="ps-btn ps-btn-ghost ps-btn-sm"
                                 onClick={() => onOpenFolder(game)}
-                                title="Open folder"
+                                title={t("common.openFolder")}
                               >
                                 <FolderOpen size={14} />
                               </button>
@@ -448,7 +456,7 @@ export function SettingsModal({
                                 type="button"
                                 className="ps-btn ps-btn-danger ps-btn-sm"
                                 onClick={() => onUninstallGame(game.source_id, game.game_id)}
-                                title="Uninstall"
+                                title={t("menu.uninstall")}
                               >
                                 <Trash2 size={14} />
                               </button>
@@ -465,27 +473,33 @@ export function SettingsModal({
             {section === "downloads" && (
               <>
                 <div>
-                  <div style={{ fontSize: 18, fontWeight: 400 }}>Downloads and Bandwidth</div>
+                  <div style={{ fontSize: 18, fontWeight: 400 }}>
+                    {t("settings.downloadsBandwidth")}
+                  </div>
                   <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                    Control transfer speeds and background seeding behavior.
+                    {t("settings.downloadsBandwidthDesc")}
                   </div>
                 </div>
 
                 <div className="ps-field">
                   <label className="ps-label">{t("settings.downloadLimit")}</label>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-                    {SPEED_PRESETS.map((preset) => {
-                      const active = (draft.download_limit_kbps ?? 0) === preset.kbps;
+                    {SPEED_PRESET_KBPS.map((kbps) => {
+                      const active = (draft.download_limit_kbps ?? 0) === kbps;
+                      const label =
+                        kbps === 0
+                          ? t("settings.unlimited")
+                          : `${Math.round(kbps / 1024)} MB/s`;
                       return (
                         <button
-                          key={preset.label}
+                          key={kbps}
                           type="button"
                           className={`ps-btn ps-btn-sm ${active ? "ps-btn-primary" : ""}`}
                           onClick={() =>
-                            setDraft({ ...draft, download_limit_kbps: preset.kbps })
+                            setDraft({ ...draft, download_limit_kbps: kbps })
                           }
                         >
-                          {preset.label}
+                          {label}
                         </button>
                       );
                     })}
@@ -506,7 +520,7 @@ export function SettingsModal({
                         download_limit_kbps: Math.max(0, Number(event.target.value) || 0)
                       })
                     }
-                    placeholder="KB/s (0 = Unlimited)"
+                    placeholder="0"
                   />
                 </div>
 
@@ -546,17 +560,17 @@ export function SettingsModal({
                           smart_repack_filter: !(draft.smart_repack_filter ?? true)
                         })
                       }
-                      aria-label="Toggle auto-skip optional foreign voice packs in repacks"
+                      aria-label={t("settings.smartRepackTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        Pause downloads while playing
+                        {t("settings.pauseWhilePlayingTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Preserve disk and network bandwidth during active game sessions.
+                        {t("settings.pauseWhilePlayingDesc")}
                       </div>
                     </div>
                     <button
@@ -568,17 +582,17 @@ export function SettingsModal({
                           pause_downloads_while_playing: !draft.pause_downloads_while_playing
                         })
                       }
-                      aria-label="Toggle pause downloads while playing"
+                      aria-label={t("settings.pauseWhilePlayingTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        Seed after download
+                        {t("settings.seedAfterDownloadTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Help peers download verified releases faster in the background.
+                        {t("settings.seedAfterDownloadDesc")}
                       </div>
                     </div>
                     <button
@@ -590,17 +604,17 @@ export function SettingsModal({
                           seed_after_download: !draft.seed_after_download
                         })
                       }
-                      aria-label="Toggle seed after download"
+                      aria-label={t("settings.seedAfterDownloadTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        Prefer DHT fallback
+                        {t("settings.preferDhtTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Automatically query BitTorrent Mainline DHT if HTTPS mirrors are unreachable.
+                        {t("settings.preferDhtDesc")}
                       </div>
                     </div>
                     <button
@@ -612,7 +626,7 @@ export function SettingsModal({
                           prefer_dht_fallback: !draft.prefer_dht_fallback
                         })
                       }
-                      aria-label="Toggle prefer DHT fallback"
+                      aria-label={t("settings.preferDhtTitle")}
                     />
                   </div>
                 </div>
@@ -639,14 +653,14 @@ export function SettingsModal({
                   </div>
                   <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", marginTop: 4 }}>
                     {updater.status === "available" && updater.availableVersion
-                      ? `Version ${updater.availableVersion} is ready to install.`
+                      ? `v${updater.availableVersion} ${t("settings.updateReady")}`
                       : updater.status === "downloading"
-                      ? `Downloading update ${updater.progressPercent ?? 0}%`
+                      ? `${t("settings.downloadingUpdate")} ${updater.progressPercent ?? 0}%`
                       : updater.status === "up_to_date"
-                      ? "You are running the latest version."
+                      ? t("settings.upToDate")
                       : updater.status === "checking"
-                      ? "Checking for updates..."
-                      : "Keep Peerdeck updated with the latest protocol and performance improvements."}
+                      ? t("settings.checkingUpdates")
+                      : t("settings.updatesDesc")}
                   </div>
                 </div>
 
@@ -677,7 +691,7 @@ export function SettingsModal({
                       onClick={() => updater.installUpdate()}
                     >
                       <Download size={15} />
-                      <span>Update and Restart</span>
+                      <span>{t("settings.updateAndRestart")}</span>
                     </button>
                   ) : (
                     <button
@@ -696,10 +710,10 @@ export function SettingsModal({
                       )}
                       <span>
                         {updater.status === "checking"
-                          ? "Checking..."
+                          ? t("settings.checking")
                           : updater.status === "downloading"
-                          ? "Installing..."
-                          : "Check for Updates"}
+                          ? t("sheet.installing")
+                          : t("settings.checkForUpdates")}
                       </span>
                     </button>
                   )}
@@ -710,9 +724,11 @@ export function SettingsModal({
             {section === "system" && (
               <>
                 <div>
-                  <div style={{ fontSize: 18, fontWeight: 400 }}>System</div>
+                  <div style={{ fontSize: 18, fontWeight: 400 }}>
+                    {t("settings.system")}
+                  </div>
                   <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                    Tray daemon lifecycle, startup preferences, and optional artwork provider keys.
+                    {t("settings.systemDesc")}
                   </div>
                 </div>
 
@@ -730,9 +746,11 @@ export function SettingsModal({
                       className="ps-select"
                       style={{ width: 176 }}
                       value={draft.ui_language ?? "auto"}
-                      onChange={(event) =>
-                        setDraft({ ...draft, ui_language: event.target.value })
-                      }
+                      onChange={(event) => {
+                        const nextLang = event.target.value;
+                        setDraft({ ...draft, ui_language: nextLang });
+                        onChangeUiLanguage?.(nextLang).catch(() => {});
+                      }}
                       aria-label={t("settings.languageTitle")}
                     >
                       <option value="auto">{t("settings.languageAuto")}</option>
@@ -744,27 +762,49 @@ export function SettingsModal({
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        Autostart minimized
+                        {t("settings.autoSyncExternalTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Launch Peerdeck quietly in the system tray at login.
+                        {t("settings.autoSyncExternalDesc")}
                       </div>
                     </div>
                     <button
                       type="button"
-                      className={`ps-switch ${autoDraft ? "on" : ""}`}
-                      onClick={() => setAutoDraft((prev) => !prev)}
-                      aria-label="Toggle autostart minimized"
+                      className={`ps-switch ${(draft.auto_sync_external_sources ?? true) ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          auto_sync_external_sources: !(draft.auto_sync_external_sources ?? true)
+                        })
+                      }
+                      aria-label={t("settings.autoSyncExternalTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        Unload WebView in tray
+                        {t("settings.autostartTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Destroy the UI window when closed so Peerdeck uses minimal memory while seeding.
+                        {t("settings.autostartDesc")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${autoDraft ? "on" : ""}`}
+                      onClick={() => setAutoDraft((prev) => !prev)}
+                      aria-label={t("settings.autostartTitle")}
+                    />
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("settings.unloadWebviewTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.unloadWebviewDesc")}
                       </div>
                     </div>
                     <button
@@ -776,17 +816,17 @@ export function SettingsModal({
                           unload_webview_on_close: !draft.unload_webview_on_close
                         })
                       }
-                      aria-label="Toggle unload WebView in tray"
+                      aria-label={t("settings.unloadWebviewTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        Auto-Capture Trophy Souvenirs
+                        {t("settings.souvenirsTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Automatically save a screenshot moment whenever you unlock a trophy.
+                        {t("settings.souvenirsDesc")}
                       </div>
                     </div>
                     <button
@@ -798,17 +838,17 @@ export function SettingsModal({
                           auto_capture_souvenirs: !(draft.auto_capture_souvenirs ?? true)
                         })
                       }
-                      aria-label="Toggle auto-capture trophy souvenirs"
+                      aria-label={t("settings.souvenirsTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        UI Sound Effects
+                        {t("settings.soundEffectsTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Subtle procedural navigation clicks and trophy unlock chimes.
+                        {t("settings.soundEffectsDesc")}
                       </div>
                     </div>
                     <button
@@ -822,17 +862,17 @@ export function SettingsModal({
                           playConfirmChime();
                         }
                       }}
-                      aria-label="Toggle UI sound effects"
+                      aria-label={t("settings.soundEffectsTitle")}
                     />
                   </div>
 
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
-                        UI Sound Volume
+                        {t("settings.soundVolumeTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                        Adjust feedback level for menu clicks and notifications.
+                        {t("settings.soundVolumeDesc")}
                       </div>
                     </div>
                     <div className="ps-volume-control">
@@ -852,7 +892,7 @@ export function SettingsModal({
                         onMouseUp={() => playFocusTick()}
                         onTouchEnd={() => playFocusTick()}
                         onKeyUp={() => playFocusTick()}
-                        aria-label="UI sound volume"
+                        aria-label={t("settings.soundVolumeTitle")}
                       />
                       <span className="ps-volume-value">
                         {Math.round(soundPrefs.volume * 100)}%
@@ -862,7 +902,7 @@ export function SettingsModal({
                 </div>
 
                 <div className="ps-field">
-                  <label className="ps-label">SteamGridDB API Key (optional)</label>
+                  <label className="ps-label">{t("settings.steamgriddbLabel")}</label>
                   <input
                     type="password"
                     className="ps-input ps-mono"
@@ -873,15 +913,17 @@ export function SettingsModal({
                         steamgriddb_api_key: event.target.value
                       })
                     }
-                    placeholder="Optional key for community artwork search"
+                    placeholder={t("settings.steamgriddbPlaceholder")}
                   />
                 </div>
 
                 <div className="ps-backup-block">
                   <div>
-                    <div style={{ fontSize: 15, fontWeight: 500 }}>Portable Backup</div>
+                    <div style={{ fontSize: 15, fontWeight: 500 }}>
+                      {t("settings.portableBackupTitle")}
+                    </div>
                     <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                      Export or restore settings, sources (Peerdeck and external JSON), and game profiles (launch options, favorites, collections, and notes).
+                      {t("settings.portableBackupDesc")}
                     </div>
                   </div>
                   <div className="ps-backup-actions">
@@ -914,7 +956,9 @@ export function SettingsModal({
                     >
                       <Download size={14} />
                       <span>
-                        {busyKey === "export-backup" ? "Exporting..." : "Export Backup"}
+                        {busyKey === "export-backup"
+                          ? t("settings.exporting")
+                          : t("settings.exportBackup")}
                       </span>
                     </button>
 
@@ -937,7 +981,9 @@ export function SettingsModal({
                       }}
                     >
                       {backupCopied ? <Check size={14} /> : <Copy size={14} />}
-                      <span>{backupCopied ? "Copied" : "Copy JSON"}</span>
+                      <span>
+                        {backupCopied ? t("common.copied") : t("settings.copyJson")}
+                      </span>
                     </button>
 
                     <input
@@ -969,14 +1015,20 @@ export function SettingsModal({
                     >
                       <Upload size={14} />
                       <span>
-                        {busyKey === "import-backup" ? "Importing..." : "Import Backup"}
+                        {busyKey === "import-backup"
+                          ? t("common.importing")
+                          : t("settings.importBackup")}
                       </span>
                     </button>
                   </div>
                 </div>
 
                 <div style={{ fontSize: 12.5, color: "var(--ps-text-muted)" }}>
-                  Background daemon: {daemonStatus.running ? "Running" : "Stopped"}, DHT nodes: {daemonStatus.dht_nodes}
+                  {t("settings.daemonPrefix")}:{" "}
+                  {daemonStatus.running
+                    ? t("settings.daemonRunning")
+                    : t("settings.daemonStopped")}
+                  , {daemonStatus.dht_nodes} {t("settings.dhtNodes")}
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>

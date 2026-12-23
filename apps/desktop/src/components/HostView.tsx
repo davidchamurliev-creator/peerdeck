@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, FolderSearch, Image, PauseCircle, Plus, Radio, Trash2 } from "lucide-react";
+import {
+  Check,
+  Copy,
+  FolderSearch,
+  HardDrive,
+  Image,
+  PauseCircle,
+  Plus,
+  Radio,
+  Trash2
+} from "lucide-react";
 import * as api from "../api/client";
 import type {
   GameSwarmStatusView,
@@ -14,14 +24,16 @@ import {
   formatSpeed,
   getCoverGradient
 } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { SafeImage } from "./SafeImage";
 
 interface HostViewProps {
   shareInfo: ShareInfo | null;
   installedGames: InstalledGameView[];
   uploadPeers: UploadPeerView[];
+  lang?: ResolvedUiLanguage;
   onStartSharing: () => Promise<void>;
-  onOpenAddGame: (mode: "single" | "bulk") => void;
+  onOpenAddGame: (mode: "single" | "bulk" | "autodiscover") => void;
   onEditGame: (game: InstalledGameView, tab: PropertiesTab) => void;
   onStopLocalSeed: (game: InstalledGameView) => Promise<void>;
   onUnshareGame: (game: InstalledGameView) => Promise<void>;
@@ -31,12 +43,14 @@ export function HostView({
   shareInfo,
   installedGames,
   uploadPeers,
+  lang = "en",
   onStartSharing,
   onOpenAddGame,
   onEditGame,
   onStopLocalSeed,
   onUnshareGame
 }: HostViewProps) {
+  const t = createTranslator(lang);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [swarmMap, setSwarmMap] = useState<Record<string, GameSwarmStatusView>>({});
 
@@ -87,24 +101,33 @@ export function HostView({
   };
 
   return (
-    <section className="ps-host-view" aria-label="Host Studio">
+    <section className="ps-host-view" aria-label={t("host.title")}>
       <div className="ps-host-inner">
         <div className="ps-host-block">
           <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
             <div>
-              <h1 className="ps-hero-title">Host</h1>
+              <h1 className="ps-hero-title">{t("host.title")}</h1>
               <p className="ps-hero-subtitle" style={{ marginTop: 6 }}>
-                Share games directly from this PC with friends over P2P or LAN.
+                {t("host.subtitle")}
               </p>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="ps-cta-primary"
+                onClick={() => onOpenAddGame("autodiscover")}
+              >
+                <HardDrive size={16} />
+                <span>{t("host.autoDetect")}</span>
+              </button>
+              <button
+                type="button"
+                className="ps-btn"
+                style={{ height: 48, padding: "0 22px" }}
                 onClick={() => onOpenAddGame("single")}
               >
                 <Plus size={16} />
-                <span>Add Game</span>
+                <span>{t("host.addGame")}</span>
               </button>
               <button
                 type="button"
@@ -113,7 +136,7 @@ export function HostView({
                 onClick={() => onOpenAddGame("bulk")}
               >
                 <FolderSearch size={16} />
-                <span>Scan Folder</span>
+                <span>{t("host.scanFolder")}</span>
               </button>
             </div>
           </div>
@@ -122,9 +145,9 @@ export function HostView({
         <div className="ps-host-block">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <div>
-              <div style={{ fontSize: 18, fontWeight: 400 }}>Your Share Code</div>
+              <div style={{ fontSize: 18, fontWeight: 400 }}>{t("host.shareCodeTitle")}</div>
               <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", marginTop: 3 }}>
-                Friends paste this code into Store to browse and download your shared games.
+                {t("host.shareCodeDesc")}
               </div>
             </div>
             {shareInfo && !shareInfo.active && (
@@ -134,14 +157,14 @@ export function HostView({
                 onClick={onStartSharing}
               >
                 <Radio size={14} />
-                <span>Start Sharing</span>
+                <span>{t("host.startSharing")}</span>
               </button>
             )}
           </div>
 
           <div className="ps-code-line">
             <span className="ps-code-value">
-              {primaryShareCode || "Starting P2P endpoint..."}
+              {primaryShareCode || t("host.startingEndpoint")}
             </span>
             <button
               type="button"
@@ -150,14 +173,14 @@ export function HostView({
               onClick={() => copyText("iroh", primaryShareCode)}
             >
               {copiedKey === "iroh" ? <Check size={14} /> : <Copy size={14} />}
-              <span>{copiedKey === "iroh" ? "Copied" : "Copy Swarm Link"}</span>
+              <span>{copiedKey === "iroh" ? t("common.copied") : t("host.copySwarmLink")}</span>
             </button>
           </div>
 
           {shareInfo?.share_url && (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <span className="ps-mono" style={{ fontSize: 12.5, color: "var(--ps-text-muted)" }}>
-                LAN link: {shareInfo.share_url}
+                {t("host.lanLink")}: {shareInfo.share_url}
               </span>
               <button
                 type="button"
@@ -165,7 +188,9 @@ export function HostView({
                 onClick={() => copyText("lan", shareInfo.share_url)}
               >
                 {copiedKey === "lan" ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedKey === "lan" ? "Copied LAN Link" : "Copy LAN Link"}</span>
+                <span>
+                  {copiedKey === "lan" ? t("host.copiedLanLink") : t("host.copyLanLink")}
+                </span>
               </button>
             </div>
           )}
@@ -174,13 +199,13 @@ export function HostView({
         <div className="ps-host-block">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <div style={{ fontSize: 18, fontWeight: 400 }}>
-              Shared Games ({sharedGames.length})
+              {t("host.sharedGames")} ({sharedGames.length})
             </div>
           </div>
 
           {sharedGames.length === 0 ? (
             <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "12px 0" }}>
-              No local games shared yet. Add a game folder or scan your Games directory.
+              {t("host.noSharedGames")}
             </div>
           ) : (
             <div className="ps-row-list">
@@ -223,9 +248,9 @@ export function HostView({
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                           v{game.version}, {formatBytes(game.size_bytes)}
                           {remoteSeeders > 0
-                            ? `, ${remoteSeeders} swarm ${remoteSeeders === 1 ? "peer" : "peers"}`
+                            ? `, ${remoteSeeders} ${remoteSeeders === 1 ? t("host.swarmPeer") : t("host.swarmPeers")}`
                             : ""}
-                          {!localSeeding ? ", Swarm hosted only" : ""}
+                          {!localSeeding ? `, ${t("host.swarmHostedOnly")}` : ""}
                         </div>
                       </div>
                     </div>
@@ -237,7 +262,7 @@ export function HostView({
                         onClick={() => onEditGame(game, "artwork")}
                       >
                         <Image size={14} />
-                        <span>Artwork</span>
+                        <span>{t("host.artwork")}</span>
                       </button>
                       {localSeeding && remoteSeeders > 0 && (
                         <button
@@ -255,20 +280,20 @@ export function HostView({
                               }));
                             }
                           }}
-                          title="Stop seeding from this PC while keeping the game alive on swarm peers"
+                          title={t("host.stopLocalSeed")}
                         >
                           <PauseCircle size={14} />
-                          <span>Stop Local Seed</span>
+                          <span>{t("host.stopLocalSeed")}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         className="ps-btn ps-btn-ghost ps-btn-sm"
                         onClick={() => onUnshareGame(game)}
-                        title="Remove from catalog without deleting local files"
+                        title={t("host.unshare")}
                       >
                         <Trash2 size={14} />
-                        <span>Unshare</span>
+                        <span>{t("host.unshare")}</span>
                       </button>
                     </div>
                   </div>
@@ -280,11 +305,11 @@ export function HostView({
 
         <div className="ps-host-block">
           <div style={{ fontSize: 18, fontWeight: 400 }}>
-            Active Upload Peers ({uploadPeers.length})
+            {t("host.activeUploadPeers")} ({uploadPeers.length})
           </div>
           {uploadPeers.length === 0 ? (
             <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
-              No active uploads right now.
+              {t("host.noActiveUploads")}
             </div>
           ) : (
             <div className="ps-row-list">
@@ -301,7 +326,7 @@ export function HostView({
                       {formatSpeed(peer.upload_speed_bps)}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--ps-text-muted)", marginTop: 2 }}>
-                      {formatBytes(peer.uploaded_bytes)} sent
+                      {formatBytes(peer.uploaded_bytes)} {t("host.sent")}
                     </div>
                   </div>
                 </div>

@@ -137,21 +137,11 @@ const ALL_WIDGET_IDS: WelcomeWidgetId[] = [
   "store"
 ];
 
-const WIDGET_LABELS: Record<WelcomeWidgetId, string> = {
-  storage: "Storage",
-  friends: "Friends Online",
-  trophies: "Trophies",
-  downloads: "Downloads and Network",
-  media: "Media Gallery",
-  controller: "Controller and System",
-  store: "Quick Store and Sources"
-};
-
-const BACKDROP_OPTIONS: ReadonlyArray<{ id: WelcomeBackdropMode; label: string }> = [
-  { id: "obsidian", label: "PS5 Midnight" },
-  { id: "latest_game", label: "Latest Game Art" },
-  { id: "minimal_mist", label: "Minimal Mist" },
-  { id: "custom", label: "Custom Image" }
+const BACKDROP_OPTIONS: ReadonlyArray<{ id: WelcomeBackdropMode }> = [
+  { id: "obsidian" },
+  { id: "latest_game" },
+  { id: "minimal_mist" },
+  { id: "custom" }
 ];
 
 export function createDefaultWelcomeHubConfig(sourcesCount: number): WelcomeHubConfig {
@@ -861,7 +851,9 @@ export function WelcomeHubPanel({
             <span>{t("welcome.widget.storage")}</span>
           </div>
           <div className="ps-welcome-metric">
-            {libraryFolders.length > 0 ? `${formatBytes(storageSummary.totalFree)} free` : "No drives"}
+            {libraryFolders.length > 0
+              ? `${formatBytes(storageSummary.totalFree)} ${t("welcome.free")}`
+              : t("welcome.noDrives")}
           </div>
           <div className="ps-welcome-bars">
             {libraryFolders.slice(0, 2).map((folder) => {
@@ -872,7 +864,9 @@ export function WelcomeHubPanel({
                 <div key={folder.folder_id} className="ps-welcome-bar-item">
                   <div className="ps-welcome-bar-meta">
                     <span>{folder.label}</span>
-                    <span>{formatBytes(folder.free_bytes)} free</span>
+                    <span>
+                      {formatBytes(folder.free_bytes)} {t("welcome.free")}
+                    </span>
                   </div>
                   <div className="ps-capacity-track" style={{ margin: "6px 0 0" }}>
                     <span className="ps-capacity-peerdeck" style={{ width: `${peerPct}%` }} />
@@ -918,10 +912,13 @@ export function WelcomeHubPanel({
             <span>{t("welcome.widget.friends")}</span>
           </div>
           <div className="ps-welcome-metric">
-            {onlineFriends.length} {onlineFriends.length === 1 ? "friend" : "friends"} online
+            {onlineFriends.length}{" "}
+            {onlineFriends.length === 1
+              ? t("welcome.friendOnline")
+              : t("welcome.friendsOnline")}
           </div>
           {onlineFriends.length === 0 ? (
-            <div className="ps-welcome-sub">No friends online right now</div>
+            <div className="ps-welcome-sub">{t("welcome.noFriendsOnline")}</div>
           ) : (
             <div className="ps-welcome-list">
               {onlineFriends.slice(0, 3).map((friend) => (
@@ -932,7 +929,9 @@ export function WelcomeHubPanel({
                   <div className="ps-welcome-friend-text">
                     <span className="ps-welcome-friend-name">{friend.display_name}</span>
                     <span className="ps-welcome-friend-status">
-                      {friend.current_game ? `Playing ${friend.current_game}` : "Online"}
+                      {friend.current_game
+                        ? `${t("common.playing")} ${friend.current_game}`
+                        : t("common.online")}
                     </span>
                   </div>
                 </div>
@@ -1043,16 +1042,17 @@ export function WelcomeHubPanel({
             </>
           ) : (
             <>
-              <div className="ps-welcome-metric">All clear</div>
+              <div className="ps-welcome-metric">{t("welcome.allClear")}</div>
               <div className="ps-welcome-sub">
-                {seedingCount} seeding, {uploadPeers.length}{" "}
-                {uploadPeers.length === 1 ? "peer" : "peers"} connected
+                {seedingCount} {t("welcome.seeding")}, {uploadPeers.length}{" "}
+                {uploadPeers.length === 1 ? t("common.peer") : t("common.peers")}{" "}
+                {t("welcome.connected")}
               </div>
             </>
           )}
           {updater.status === "available" && (
             <div className="ps-welcome-update-note">
-              Update {updater.availableVersion ?? "ready"} available
+              {t("welcome.updateAvailable")} {updater.availableVersion ?? ""}
             </div>
           )}
         </div>
@@ -1100,7 +1100,7 @@ export function WelcomeHubPanel({
             <span>{t("welcome.widget.media")}</span>
           </div>
           {recentShots.length === 0 ? (
-            <div className="ps-welcome-sub">No captures yet</div>
+            <div className="ps-welcome-sub">{t("welcome.noCaptures")}</div>
           ) : (
             <div className="ps-welcome-media-strip">
               {recentShots.map((shot, shotIdx) => (
@@ -1148,11 +1148,13 @@ export function WelcomeHubPanel({
           <div className="ps-welcome-metric-sm">
             {gamepadStatus.connected
               ? cleanControllerName(gamepadStatus.name)
-              : "Keyboard and Mouse"}
+              : t("cc.keyboardMouse")}
           </div>
           <div className="ps-welcome-system-row">
             <span className="ps-welcome-sub">
-              {gamepadStatus.connected ? "Controller ready" : "Connect DualSense or Xbox pad"}
+              {gamepadStatus.connected
+                ? t("welcome.controllerReady")
+                : t("welcome.connectController")}
             </span>
             {battery && (
               <span className="ps-welcome-battery">
@@ -1200,9 +1202,9 @@ export function WelcomeHubPanel({
           <span>{t("welcome.widget.store")}</span>
         </div>
         <div className="ps-welcome-sub">
-          {catalogCount} {catalogCount === 1 ? "game" : "games"}, {sources.length}{" "}
-          {sources.length === 1 ? "source" : "sources"}
-          {catalog[0] ? `, latest ${catalog[0].title}` : ""}
+          {catalogCount} {catalogCount === 1 ? t("common.game") : t("common.games")},{" "}
+          {sources.length} {sources.length === 1 ? t("common.source") : t("common.sources")}
+          {catalog[0] ? `, ${t("welcome.latest")} ${catalog[0].title}` : ""}
         </div>
         <form
           className="ps-welcome-connect-form"
@@ -1214,15 +1216,15 @@ export function WelcomeHubPanel({
             className="ps-welcome-connect-input"
             value={quickLink}
             onChange={(e) => setQuickLink(e.target.value)}
-            placeholder="Paste link or friend code..."
-            aria-label="Paste source link or friend code"
+            placeholder={t("home.connectPlaceholder")}
+            aria-label={t("home.connectPlaceholder")}
           />
           <button
             type="submit"
             className="ps-btn ps-btn-primary ps-btn-sm"
             disabled={connecting || !quickLink.trim()}
           >
-            {connecting ? "..." : "Add"}
+            {connecting ? "..." : t("common.add")}
           </button>
         </form>
       </div>
@@ -1232,6 +1234,38 @@ export function WelcomeHubPanel({
   const lightboxShot =
     lightboxIndex !== null ? recentShots[lightboxIndex] ?? null : null;
   const editBtnFocused = isFocused && focusIdx === visibleWidgets.length;
+
+  const localizedWidgetLabel = (id: WelcomeWidgetId): string => {
+    switch (id) {
+      case "storage":
+        return t("welcome.widget.storage");
+      case "friends":
+        return t("welcome.widget.friends");
+      case "trophies":
+        return t("welcome.widget.trophies");
+      case "downloads":
+        return t("welcome.widget.downloads");
+      case "media":
+        return t("welcome.widget.media");
+      case "controller":
+        return t("welcome.widget.controller");
+      case "store":
+        return t("welcome.widget.store");
+    }
+  };
+
+  const localizedBackdropLabel = (mode: WelcomeBackdropMode): string => {
+    switch (mode) {
+      case "obsidian":
+        return t("welcome.backdrop.obsidian");
+      case "latest_game":
+        return t("welcome.backdrop.latest_game");
+      case "minimal_mist":
+        return t("welcome.backdrop.minimal_mist");
+      case "custom":
+        return t("welcome.backdrop.custom");
+    }
+  };
 
   return (
     <div className="ps-welcome-hub">
@@ -1272,7 +1306,7 @@ export function WelcomeHubPanel({
                     }
                   }}
                 >
-                  {option.label}
+                  {localizedBackdropLabel(option.id)}
                 </button>
               ))}
               <input
@@ -1315,7 +1349,7 @@ export function WelcomeHubPanel({
                 onClick={() => wallpaperInputRef.current?.click()}
               >
                 <ImagePlus size={13} strokeWidth={1.8} />
-                <span>Choose Image</span>
+                <span>{t("welcome.chooseImage")}</span>
               </button>
               {customWallpaper && (
                 <button
@@ -1330,7 +1364,7 @@ export function WelcomeHubPanel({
                     onNotify("info", "Custom wallpaper cleared.");
                   }}
                 >
-                  Clear
+                  {t("common.clear")}
                 </button>
               )}
             </div>
@@ -1345,7 +1379,7 @@ export function WelcomeHubPanel({
               }}
             >
               <RotateCcw size={14} strokeWidth={1.7} />
-              <span>Reset</span>
+              <span>{t("welcome.reset")}</span>
             </button>
           </div>
 
@@ -1357,17 +1391,19 @@ export function WelcomeHubPanel({
                   className="ps-welcome-order-btn"
                   disabled={idx === 0}
                   onClick={() => moveWidget(id, -1)}
-                  aria-label={`Move ${WIDGET_LABELS[id]} left`}
+                  aria-label={localizedWidgetLabel(id)}
                 >
                   <ChevronLeft size={14} />
                 </button>
-                <span className="ps-welcome-editor-name">{WIDGET_LABELS[id]}</span>
+                <span className="ps-welcome-editor-name">
+                  {localizedWidgetLabel(id)}
+                </span>
                 <button
                   type="button"
                   className={`ps-switch ${config.enabled[id] ? "on" : ""}`}
                   role="switch"
                   aria-checked={config.enabled[id]}
-                  aria-label={`Toggle ${WIDGET_LABELS[id]}`}
+                  aria-label={localizedWidgetLabel(id)}
                   onClick={() => toggleWidget(id)}
                 />
                 <button
@@ -1375,7 +1411,7 @@ export function WelcomeHubPanel({
                   className="ps-welcome-order-btn"
                   disabled={idx === config.order.length - 1}
                   onClick={() => moveWidget(id, 1)}
-                  aria-label={`Move ${WIDGET_LABELS[id]} right`}
+                  aria-label={localizedWidgetLabel(id)}
                 >
                   <ChevronRight size={14} />
                 </button>
@@ -1387,7 +1423,7 @@ export function WelcomeHubPanel({
 
       {visibleWidgets.length === 0 ? (
         <div className="ps-welcome-empty">
-          <span>All widgets hidden. Select Edit Widgets to add cards back.</span>
+          <span>{t("welcome.allHidden")}</span>
         </div>
       ) : (
         <div ref={gridRef} className="ps-welcome-grid">
@@ -1400,7 +1436,7 @@ export function WelcomeHubPanel({
           className="ps-lightbox"
           role="dialog"
           aria-modal="true"
-          aria-label="Screenshot preview"
+          aria-label={t("welcome.widget.media")}
           onClick={() => setLightboxIndex(null)}
         >
           <img
@@ -1427,7 +1463,7 @@ export function WelcomeHubPanel({
                         prev === null ? null : Math.max(0, prev - 1)
                       )
                     }
-                    aria-label="Previous screenshot"
+                    aria-label={t("common.back")}
                   >
                     <ChevronLeft size={16} />
                   </button>
@@ -1442,7 +1478,7 @@ export function WelcomeHubPanel({
                           : Math.min(recentShots.length - 1, prev + 1)
                       )
                     }
-                    aria-label="Next screenshot"
+                    aria-label="Next"
                   >
                     <ChevronRight size={16} />
                   </button>
@@ -1457,13 +1493,13 @@ export function WelcomeHubPanel({
                   onOpenProperties(target, "screenshots");
                 }}
               >
-                Open Gallery
+                {t("welcome.openGallery")}
               </button>
               <button
                 type="button"
                 className="ps-icon-btn"
                 onClick={() => setLightboxIndex(null)}
-                aria-label="Close preview"
+                aria-label={t("common.close")}
               >
                 <X size={16} />
               </button>

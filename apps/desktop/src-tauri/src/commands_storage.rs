@@ -1,23 +1,29 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use opendepot_runner::{
     RunnerError, inspect_drive_space, move_game_installation, open_in_file_manager,
     verify_all_files,
 };
-use opendepot_store::{GamePropertiesRecord, LibraryFolderRecord};
+use opendepot_store::{GamePropertiesRecord, LibraryFolderRecord, clean_release_title};
 use tauri::{AppHandle, State};
+use walkdir::WalkDir;
 
 use crate::autostart;
+use crate::installer::detect_best_game_executable;
 use crate::models::{
-    AppSettings, DiskSpaceCheckView, GameProperties, InstalledGameView, LibraryFolderView,
-    UploadPeerView, VerifyResult,
+    AppSettings, DiscoveredPcGameView, DiskSpaceCheckView, GameProperties, InstalledGameView,
+    LibraryFolderView, UploadPeerView, VerifyResult,
 };
 use crate::state::{
     AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
     validate_safe_id_segment,
 };
+use crate::trophies_sync::resolve_local_steam_app_id;
+
+const MAX_DISCOVERED_PC_GAMES: usize = 150;
+const MAX_DISCOVERY_SIZE_FILES: usize = 5_000;
 
 #[tauri::command]
 pub async fn list_library_folders(
@@ -352,8 +358,15 @@ pub async fn get_game_properties(
             })
         })
         .or_else(|| {
-            opendepot_saves::detect_known_save_dir(&game_id, &title, crate::state::current_os_name())
-                .map(|p| p.to_string_lossy().to_string())
+            let steam_app_id =
+                resolve_local_steam_app_id(&state.store, &source_id, &game_id, &title);
+            opendepot_saves::auto_detect_save_folder(
+                &game_id,
+                &title,
+                crate::state::current_os_name(),
+                steam_app_id,
+            )
+            .map(|p| p.to_string_lossy().to_string())
         })
         .unwrap_or_default();
 
@@ -703,4 +716,349 @@ pub fn resolve_target_install_root(
     }
     let _ = Path::new(default_install_dir);
     expand_tilde_path(default_install_dir)
+}
+
+fn add_existing_discovery_root(
+    roots: &mut Vec<(PathBuf, String)>,
+    seen: &mut HashSet<PathBuf>,
+    path: PathBuf,
+    hint: &str,
+) {
+    let is_real_dir = std::fs::symlink_metadata(&path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_real_dir {
+        return;
+    }
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(canonical) {
+        roots.push((path, hint.to_string()));
+    }
+}
+
+fn collect_pc_game_library_roots(library_folders: &[LibraryFolderRecord]) -> Vec<(PathBuf, String)> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for drive in 'C'..='Z' {
+            let drive_root = PathBuf::from(format!("{drive}:\\"));
+            if !drive_root.exists() {
+                continue;
+            }
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("Games"),
+                "Games Folder",
+            );
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("PC Games"),
+                "Games Folder",
+            );
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root
+                    .join("SteamLibrary")
+                    .join("steamapps")
+                    .join("common"),
+                "Steam",
+            );
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root
+                    .join("Program Files (x86)")
+                    .join("Steam")
+                    .join("steamapps")
+                    .join("common"),
+                "Steam",
+            );
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("GOG Games"),
+                "GOG",
+            );
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("Program Files").join("Epic Games"),
+                "Epic",
+            );
+            add_existing_discovery_root(
+                &mut roots,
+                &mut seen,
+                drive_root.join("Epic Games"),
+                "Epic",
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        add_existing_discovery_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/Games"),
+            "Games Folder",
+        );
+        add_existing_discovery_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/Library/Application Support/Steam/steamapps/common"),
+            "Steam",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        add_existing_discovery_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/Games"),
+            "Games Folder",
+        );
+        add_existing_discovery_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/.steam/steam/steamapps/common"),
+            "Steam",
+        );
+        add_existing_discovery_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path("~/.local/share/Steam/steamapps/common"),
+            "Steam",
+        );
+    }
+
+    for folder in library_folders {
+        add_existing_discovery_root(
+            &mut roots,
+            &mut seen,
+            expand_tilde_path(&folder.path),
+            "Games Folder",
+        );
+    }
+
+    roots
+}
+
+fn is_skipped_discovery_folder(dir_name: &str) -> bool {
+    let trimmed = dir_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "steamworks shared"
+            | "_commonredist"
+            | "commonredist"
+            | "directx"
+            | "vcredist"
+            | "redist"
+            | "steam controller configs"
+    ) || lower.starts_with("proton")
+        || lower.starts_with("steamlinuxruntime")
+        || lower.starts_with("steam linux runtime")
+}
+
+fn compute_bounded_dir_size(dir: &Path, max_files: usize) -> u64 {
+    let mut total_bytes = 0u64;
+    let mut file_count = 0usize;
+    for entry in WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+        file_count += 1;
+        if file_count >= max_files {
+            break;
+        }
+    }
+    total_bytes
+}
+
+fn discover_pc_game_folders_in_roots(
+    roots: Vec<(PathBuf, String)>,
+    installed_canonical_paths: &HashSet<PathBuf>,
+) -> Vec<DiscoveredPcGameView> {
+    let mut seen_game_dirs: HashSet<PathBuf> = installed_canonical_paths.clone();
+    let mut discovered = Vec::new();
+
+    for (root, launcher_hint) in roots {
+        if discovered.len() >= MAX_DISCOVERED_PC_GAMES {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = read_dir
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            })
+            .collect();
+        subdirs.sort();
+
+        for subdir in subdirs {
+            if discovered.len() >= MAX_DISCOVERED_PC_GAMES {
+                break;
+            }
+            let Some(dir_name) = subdir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if is_skipped_discovery_folder(&dir_name) {
+                continue;
+            }
+            let canonical_subdir =
+                std::fs::canonicalize(&subdir).unwrap_or_else(|_| subdir.clone());
+            if !seen_game_dirs.insert(canonical_subdir) {
+                continue;
+            }
+            let detected = detect_best_game_executable(&subdir, &dir_name);
+            let Some(executable) = detected.relative_path.filter(|_| !detected.is_installer) else {
+                continue;
+            };
+            let size_bytes = compute_bounded_dir_size(&subdir, MAX_DISCOVERY_SIZE_FILES);
+            let cleaned = clean_release_title(&dir_name);
+            let title = if cleaned.is_empty() {
+                dir_name
+            } else {
+                cleaned
+            };
+            discovered.push(DiscoveredPcGameView {
+                title,
+                folder_path: subdir.to_string_lossy().to_string(),
+                executable,
+                size_bytes,
+                launcher_hint: launcher_hint.clone(),
+            });
+        }
+    }
+
+    discovered.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+            .then_with(|| a.folder_path.cmp(&b.folder_path))
+    });
+    discovered
+}
+
+#[tauri::command]
+pub async fn auto_discover_pc_game_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredPcGameView>, String> {
+    let library_folders = state
+        .store
+        .list_library_folders()
+        .map_err(|e| e.to_string())?;
+    let installed_games = state
+        .store
+        .list_installed_games()
+        .map_err(|e| e.to_string())?;
+
+    let installed_paths: HashSet<PathBuf> = installed_games
+        .into_iter()
+        .map(|g| {
+            let expanded = expand_tilde_path(&g.install_path);
+            std::fs::canonicalize(&expanded).unwrap_or(expanded)
+        })
+        .collect();
+
+    tokio::task::spawn_blocking(move || {
+        let roots = collect_pc_game_library_roots(&library_folders);
+        discover_pc_game_folders_in_roots(roots, &installed_paths)
+    })
+    .await
+    .map_err(|e| format!("pc game auto-discovery task failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DISCOVERY_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let seq = DISCOVERY_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "peerdeck-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discover_pc_game_folders_finds_games_and_skips_system_and_installed() {
+        let root = unique_test_dir("pc-discover");
+        let games_root = root.join("Games");
+
+        let hollywood_dir = games_root.join("Hollywood Animal");
+        std::fs::create_dir_all(&hollywood_dir).unwrap();
+        std::fs::write(hollywood_dir.join("HollywoodAnimal.exe"), vec![0u8; 2048]).unwrap();
+        std::fs::write(hollywood_dir.join("data.pak"), vec![1u8; 4096]).unwrap();
+
+        let steamworks_dir = games_root.join("Steamworks Shared");
+        std::fs::create_dir_all(&steamworks_dir).unwrap();
+        std::fs::write(steamworks_dir.join("helper.exe"), vec![0u8; 512]).unwrap();
+
+        let proton_dir = games_root.join("Proton 9.0");
+        std::fs::create_dir_all(&proton_dir).unwrap();
+        std::fs::write(proton_dir.join("proton.exe"), vec![0u8; 512]).unwrap();
+
+        let already_installed_dir = games_root.join("Already Installed");
+        std::fs::create_dir_all(&already_installed_dir).unwrap();
+        std::fs::write(
+            already_installed_dir.join("AlreadyInstalled.exe"),
+            vec![0u8; 1024],
+        )
+        .unwrap();
+
+        let mut installed_set = HashSet::new();
+        installed_set.insert(
+            std::fs::canonicalize(&already_installed_dir)
+                .unwrap_or_else(|_| already_installed_dir.clone()),
+        );
+
+        let discovered = discover_pc_game_folders_in_roots(
+            vec![(games_root.clone(), "Games Folder".to_string())],
+            &installed_set,
+        );
+
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].title, "Hollywood Animal");
+        assert_eq!(discovered[0].executable, "HollywoodAnimal.exe");
+        assert_eq!(discovered[0].size_bytes, 6144);
+        assert_eq!(discovered[0].launcher_hint, "Games Folder");
+        assert_eq!(
+            PathBuf::from(&discovered[0].folder_path),
+            hollywood_dir
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

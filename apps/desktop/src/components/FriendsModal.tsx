@@ -14,10 +14,12 @@ import {
 import * as api from "../api/client";
 import type { FriendTrophySummaryView, SocialStateView } from "../types/opendepot";
 import { formatDateTime } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 
 interface FriendsModalProps {
   open: boolean;
   social: SocialStateView | null;
+  lang?: ResolvedUiLanguage;
   onClose: () => void;
   onSetDisplayName: (name: string) => Promise<void>;
   onAddFriend: (code: string, displayName?: string) => Promise<void>;
@@ -32,6 +34,7 @@ interface FriendsModalProps {
 export function FriendsModal({
   open,
   social,
+  lang = "en",
   onClose,
   onSetDisplayName,
   onAddFriend,
@@ -42,6 +45,7 @@ export function FriendsModal({
   onLeaveCircle,
   onRegenerateCircleInvite
 }: FriendsModalProps) {
+  const t = createTranslator(lang);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(social?.display_name ?? "Player");
   const [friendCodeInput, setFriendCodeInput] = useState("");
@@ -114,17 +118,17 @@ export function FriendsModal({
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label="Friends"
+        aria-label={t("friends.title")}
       >
         <div className="ps-modal-header">
           <div>
-            <h2 className="ps-modal-title">Friends</h2>
+            <h2 className="ps-modal-title">{t("friends.title")}</h2>
           </div>
           <button
             type="button"
             className="ps-icon-btn"
             onClick={onClose}
-            aria-label="Close friends"
+            aria-label={t("common.close")}
           >
             <X size={17} />
           </button>
@@ -133,7 +137,7 @@ export function FriendsModal({
         <div className="ps-modal-body ps-friends-body" style={{ display: "flex", flexDirection: "column", gap: 28 }}>
           {!social ? (
             <div style={{ padding: 36, textAlign: "center", color: "var(--ps-text-secondary)" }}>
-              Loading profile...
+              {t("friends.loadingProfile")}
             </div>
           ) : (
             <>
@@ -160,14 +164,14 @@ export function FriendsModal({
                           autoFocus
                         />
                         <button type="submit" className="ps-btn ps-btn-primary ps-btn-sm">
-                          Save
+                          {t("common.save")}
                         </button>
                         <button
                           type="button"
                           className="ps-btn ps-btn-ghost ps-btn-sm"
                           onClick={() => setEditingName(false)}
                         >
-                          Cancel
+                          {t("common.cancel")}
                         </button>
                       </form>
                     ) : (
@@ -178,7 +182,7 @@ export function FriendsModal({
                           className="ps-icon-btn"
                           style={{ width: 30, height: 30 }}
                           onClick={() => setEditingName(true)}
-                          aria-label="Edit display name"
+                          aria-label={social.display_name}
                         >
                           <Edit3 size={13} />
                         </button>
@@ -195,7 +199,11 @@ export function FriendsModal({
                     onClick={() => copyValue("self-code", social.friend_code)}
                   >
                     {copiedId === "self-code" ? <Check size={13} /> : <Copy size={13} />}
-                    <span>{copiedId === "self-code" ? "Copied" : "Copy Friend Code"}</span>
+                    <span>
+                      {copiedId === "self-code"
+                        ? t("common.copied")
+                        : t("friends.copyFriendCode")}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -204,12 +212,12 @@ export function FriendsModal({
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                   <div>
                     <div style={{ fontSize: 17, fontWeight: 400 }}>
-                      {circle ? circle.name : "Peerdeck Circle (1-6)"}
+                      {circle ? circle.name : t("friends.circleDefault")}
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                       {circle
-                        ? `${circle.members.length} of ${circle.max_members} members`
-                        : "Create a private group for automatic library sharing or join with an invite."}
+                        ? `${circle.members.length} / ${circle.max_members} ${t("friends.circleMembers")}`
+                        : t("friends.circleDesc")}
                     </div>
                   </div>
                   {circle && (
@@ -220,7 +228,11 @@ export function FriendsModal({
                         onClick={() => copyValue("circle-invite", circle.invite_code)}
                       >
                         {copiedId === "circle-invite" ? <Check size={13} /> : <Copy size={13} />}
-                        <span>{copiedId === "circle-invite" ? "Copied" : "Copy Invite"}</span>
+                        <span>
+                          {copiedId === "circle-invite"
+                            ? t("common.copied")
+                            : t("friends.copyInvite")}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -233,7 +245,7 @@ export function FriendsModal({
                         }}
                       >
                         <RefreshCw size={13} />
-                        <span>Rotate</span>
+                        <span>{t("friends.rotate")}</span>
                       </button>
                       <button
                         type="button"
@@ -241,7 +253,7 @@ export function FriendsModal({
                         onClick={() => onLeaveCircle(circle.circle_id)}
                       >
                         <LogOut size={13} />
-                        <span>Leave</span>
+                        <span>{t("friends.leave")}</span>
                       </button>
                     </div>
                   )}
@@ -261,10 +273,10 @@ export function FriendsModal({
                             </div>
                             <div style={{ fontSize: 12, color: "var(--ps-text-secondary)" }}>
                               {member.current_game
-                                ? `Playing ${member.current_game}`
+                                ? `${t("common.playing")} ${member.current_game}`
                                 : member.status === "online"
-                                ? "Online"
-                                : "Offline"}
+                                ? t("common.online")
+                                : t("common.offline")}
                             </div>
                           </div>
                         </div>
@@ -272,7 +284,7 @@ export function FriendsModal({
                     ))}
                     {Array.from({ length: emptySlotsCount }).map((_, idx) => (
                       <div key={`open-${idx}`} className="ps-circle-slot empty">
-                        <span>Open Slot</span>
+                        <span>{t("friends.openSlot")}</span>
                       </div>
                     ))}
                   </div>
@@ -293,11 +305,11 @@ export function FriendsModal({
                         className="ps-input"
                         value={circleNameInput}
                         onChange={(event) => setCircleNameInput(event.target.value)}
-                        placeholder="New circle name"
+                        placeholder={t("friends.newCirclePlaceholder")}
                       />
                       <button type="submit" className="ps-btn ps-btn-primary">
                         <Plus size={15} />
-                        <span>Create</span>
+                        <span>{t("friends.create")}</span>
                       </button>
                     </form>
 
@@ -316,10 +328,10 @@ export function FriendsModal({
                         className="ps-input ps-mono"
                         value={joinInviteInput}
                         onChange={(event) => setJoinInviteInput(event.target.value)}
-                        placeholder="Invite code"
+                        placeholder={t("friends.inviteCodePlaceholder")}
                       />
                       <button type="submit" className="ps-btn">
-                        Join
+                        {t("friends.join")}
                       </button>
                     </form>
                   </div>
@@ -328,7 +340,7 @@ export function FriendsModal({
 
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div style={{ fontSize: 17, fontWeight: 400 }}>
-                  Friends ({social.friends.length})
+                  {t("friends.title")} ({social.friends.length})
                 </div>
 
                 <form
@@ -356,14 +368,14 @@ export function FriendsModal({
                     style={{ flex: 2, minWidth: 220 }}
                     value={friendCodeInput}
                     onChange={(event) => setFriendCodeInput(event.target.value)}
-                    placeholder="Paste friend code (iroh:...)"
+                    placeholder={t("friends.pasteFriendCode")}
                   />
                   <input
                     className="ps-input"
                     style={{ flex: 1, minWidth: 140 }}
                     value={friendNameInput}
                     onChange={(event) => setFriendNameInput(event.target.value)}
-                    placeholder="Nickname (optional)"
+                    placeholder={t("friends.nicknamePlaceholder")}
                   />
                   <button
                     type="submit"
@@ -371,13 +383,13 @@ export function FriendsModal({
                     disabled={busy === "add-friend" || !friendCodeInput.trim()}
                   >
                     <UserPlus size={15} />
-                    <span>Add</span>
+                    <span>{t("common.add")}</span>
                   </button>
                 </form>
 
                 {social.friends.length === 0 ? (
                   <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)", padding: "12px 0" }}>
-                    No friends added yet.
+                    {t("friends.noFriendsYet")}
                   </div>
                 ) : (
                   <div className="ps-row-list">
@@ -395,20 +407,20 @@ export function FriendsModal({
                               </div>
                               <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                                 {friend.status === "playing" && friend.current_game
-                                  ? `Playing ${friend.current_game}`
+                                  ? `${t("common.playing")} ${friend.current_game}`
                                   : friend.status === "online"
-                                  ? "Online"
+                                  ? t("common.online")
                                   : friend.status === "away"
-                                  ? "Away"
-                                  : `Last seen ${formatDateTime(friend.last_seen_at)}`}
+                                  ? t("common.away")
+                                  : `${t("friends.lastSeen")} ${formatDateTime(friend.last_seen_at)}`}
                               </div>
                               {trophyEntry && (
                                 <div className="ps-friend-trophy-line">
                                   {trophyEntry === "loading"
-                                    ? "Loading trophies..."
+                                    ? t("friends.loadingTrophies")
                                     : trophyEntry === "offline"
-                                    ? "Offline"
-                                    : `Level ${trophyEntry.level}, ${trophyEntry.platinum_count} ${trophyEntry.platinum_count === 1 ? "Platinum" : "Platinums"}, ${trophyEntry.total_unlocked} ${trophyEntry.total_unlocked === 1 ? "Trophy" : "Trophies"}`}
+                                    ? t("common.offline")
+                                    : `${t("friends.level")} ${trophyEntry.level}, ${trophyEntry.platinum_count} ${trophyEntry.platinum_count === 1 ? t("friends.platinum") : t("friends.platinums")}, ${trophyEntry.total_unlocked} ${trophyEntry.total_unlocked === 1 ? t("friends.trophy") : t("friends.trophies")}`}
                                 </div>
                               )}
                             </div>
@@ -424,7 +436,7 @@ export function FriendsModal({
                               }}
                             >
                               <Award size={13} />
-                              <span>Trophies</span>
+                              <span>{t("trophies.title")}</span>
                             </button>
                             <button
                               type="button"
@@ -440,13 +452,13 @@ export function FriendsModal({
                               }}
                             >
                               <RefreshCw size={13} />
-                              <span>Sync Games</span>
+                              <span>{t("friends.syncGames")}</span>
                             </button>
                             <button
                               type="button"
                               className="ps-btn ps-btn-ghost ps-btn-sm"
                               onClick={() => onRemoveFriend(friend.node_id)}
-                              aria-label={`Remove ${friend.display_name}`}
+                              aria-label={friend.display_name}
                             >
                               <Trash2 size={14} />
                             </button>

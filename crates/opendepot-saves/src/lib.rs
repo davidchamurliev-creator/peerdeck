@@ -4,9 +4,9 @@ pub mod trophies;
 
 pub use saves::{
     BackupEntry, DEFAULT_MAX_BACKUPS, MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
-    SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, SavesError, compare_snapshots,
-    create_save_snapshot, detect_known_save_dir, list_backups, restore_save_snapshot,
-    store_rolling_backup,
+    SaveSearchRoots, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, SavesError,
+    auto_detect_save_folder, auto_detect_save_folder_in, compare_snapshots, create_save_snapshot,
+    detect_known_save_dir, list_backups, restore_save_snapshot, store_rolling_backup,
 };
 pub use screenshots::{
     ScreenshotEntry, delete_screenshot, import_screenshot, list_screenshots,

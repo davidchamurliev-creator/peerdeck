@@ -1,5 +1,6 @@
 import type { GamepadStatus } from "../hooks/useGamepad";
 import type { NavSection } from "../types/opendepot";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import type { HomeFocusZone } from "./HomeView";
 
 type PromptDevice = "playstation" | "xbox" | "keyboard";
@@ -20,6 +21,7 @@ interface PSPromptBarProps {
   controlCenterOpen: boolean;
   searchOpen: boolean;
   hidden?: boolean;
+  lang?: ResolvedUiLanguage;
 }
 
 const PLAYSTATION_PATTERN = /dualsense|dualshock|054c|sony|playstation/i;
@@ -73,11 +75,13 @@ export function PSPromptBar({
   anyOverlayOpen,
   controlCenterOpen,
   searchOpen,
-  hidden = false
+  hidden = false,
+  lang = "en"
 }: PSPromptBarProps) {
   if (hidden) {
     return null;
   }
+  const t = createTranslator(lang);
   const device = detectPromptDevice(gamepadStatus);
   const glyphs = getGlyphs(device);
 
@@ -85,54 +89,54 @@ export function PSPromptBar({
 
   if (controlCenterOpen) {
     hints.push(
-      { key: "confirm", glyph: glyphs.confirm, label: "Select" },
-      { key: "back", glyph: glyphs.back, label: "Close" }
+      { key: "confirm", glyph: glyphs.confirm, label: t("prompt.select") },
+      { key: "back", glyph: glyphs.back, label: t("prompt.close") }
     );
   } else if (anyOverlayOpen) {
     hints.push(
-      { key: "confirm", glyph: glyphs.confirm, label: "Select" },
-      { key: "back", glyph: glyphs.back, label: "Back" }
+      { key: "confirm", glyph: glyphs.confirm, label: t("prompt.select") },
+      { key: "back", glyph: glyphs.back, label: t("prompt.back") }
     );
   } else if (searchOpen) {
     hints.push(
-      { key: "confirm", glyph: glyphs.confirm, label: "Apply" },
-      { key: "back", glyph: glyphs.back, label: "Close" }
+      { key: "confirm", glyph: glyphs.confirm, label: t("prompt.apply") },
+      { key: "back", glyph: glyphs.back, label: t("prompt.close") }
     );
   } else if (section === "host") {
     hints.push(
-      { key: "back", glyph: glyphs.back, label: "Games" },
-      { key: "menu", glyph: glyphs.menu, label: "Control Center" }
+      { key: "back", glyph: glyphs.back, label: t("nav.games") },
+      { key: "menu", glyph: glyphs.menu, label: t("nav.controlCenter") }
     );
   } else if (hubExpanded) {
     hints.push(
-      { key: "confirm", glyph: glyphs.confirm, label: "Select" },
-      { key: "back", glyph: glyphs.back, label: "Back" }
+      { key: "confirm", glyph: glyphs.confirm, label: t("prompt.select") },
+      { key: "back", glyph: glyphs.back, label: t("prompt.back") }
     );
   } else if (focusZone === "topbar") {
     hints.push(
-      { key: "confirm", glyph: glyphs.confirm, label: "Select" },
-      { key: "back", glyph: glyphs.back, label: "Back" }
+      { key: "confirm", glyph: glyphs.confirm, label: t("prompt.select") },
+      { key: "back", glyph: glyphs.back, label: t("prompt.back") }
     );
   } else if (focusZone === "welcome") {
     hints.push(
-      { key: "confirm", glyph: glyphs.confirm, label: "Open" },
-      { key: "back", glyph: glyphs.back, label: "Back" },
-      { key: "menu", glyph: glyphs.menu, label: "Control Center" }
+      { key: "confirm", glyph: glyphs.confirm, label: t("prompt.open") },
+      { key: "back", glyph: glyphs.back, label: t("prompt.back") },
+      { key: "menu", glyph: glyphs.menu, label: t("nav.controlCenter") }
     );
   } else if (focusZone === "actions") {
-    hints.push({ key: "confirm", glyph: glyphs.confirm, label: "Select" });
+    hints.push({ key: "confirm", glyph: glyphs.confirm, label: t("prompt.select") });
     if (activeTileKind === "game") {
-      hints.push({ key: "down", glyph: glyphs.down, label: "Game Hub" });
+      hints.push({ key: "down", glyph: glyphs.down, label: t("prompt.gameHub") });
     }
-    hints.push({ key: "back", glyph: glyphs.back, label: "Back" });
+    hints.push({ key: "back", glyph: glyphs.back, label: t("prompt.back") });
   } else {
-    hints.push({ key: "confirm", glyph: glyphs.confirm, label: "Select" });
+    hints.push({ key: "confirm", glyph: glyphs.confirm, label: t("prompt.select") });
     if (activeTileKind === "welcome") {
-      hints.push({ key: "down", glyph: glyphs.down, label: "Widgets" });
+      hints.push({ key: "down", glyph: glyphs.down, label: t("prompt.widgets") });
     } else if (activeTileKind) {
-      hints.push({ key: "down", glyph: glyphs.down, label: "Actions" });
+      hints.push({ key: "down", glyph: glyphs.down, label: t("prompt.actions") });
     }
-    hints.push({ key: "menu", glyph: glyphs.menu, label: "Control Center" });
+    hints.push({ key: "menu", glyph: glyphs.menu, label: t("nav.controlCenter") });
   }
 
   return (

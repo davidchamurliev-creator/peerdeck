@@ -714,7 +714,7 @@ export function StoreView({
       className="ps-fullscreen-overlay"
       role="dialog"
       aria-modal="true"
-      aria-label="Store"
+      aria-label={t("store.title")}
     >
       <div className="ps-overlay-header">
         <div className="ps-store-header-left">
@@ -725,7 +725,8 @@ export function StoreView({
           <h1 className="ps-section-title">{t("store.title")}</h1>
           {totalCount > 0 && (
             <span className="ps-store-meta-count">
-              {totalCount.toLocaleString()} {totalCount === 1 ? "game" : "games"}
+              {totalCount.toLocaleString()}{" "}
+              {totalCount === 1 ? t("common.game") : t("common.games")}
             </span>
           )}
         </div>
@@ -767,8 +768,8 @@ export function StoreView({
                 }
               }
             }}
-            placeholder="Paste Peerdeck swarm link, iroh code, or one or more Hydra JSON URLs"
-            aria-label="Source link or share code"
+            placeholder={t("store.connectPlaceholder")}
+            aria-label={t("store.connectPlaceholder")}
           />
           <button
             type="submit"
@@ -793,16 +794,16 @@ export function StoreView({
             className="ps-btn ps-store-json-btn"
             disabled={importingJson}
             onClick={() => jsonFileInputRef.current?.click()}
-            title="Import a local Hydra JSON catalog file"
+            title={t("store.importJson")}
           >
             <FileJson size={15} />
-            <span>{importingJson ? "Importing..." : t("store.importJson")}</span>
+            <span>{importingJson ? t("common.importing") : t("store.importJson")}</span>
           </button>
         </form>
 
         <div className="ps-store-toolbar">
           {sources.length > 0 && (
-            <div className="ps-sources-strip" aria-label="Connected sources">
+            <div className="ps-sources-strip" aria-label={t("store.allSources")}>
               <div
                 className={`ps-source-chip ${effectiveSourceId === null ? "active" : ""}`}
               >
@@ -811,7 +812,7 @@ export function StoreView({
                   className="ps-source-chip-btn"
                   onClick={() => setActiveSourceId(null)}
                 >
-                  <span>All Sources</span>
+                  <span>{t("store.allSources")}</span>
                 </button>
               </div>
               {sources.map((source) => {
@@ -839,8 +840,8 @@ export function StoreView({
                         type="button"
                         className="ps-source-chip-action"
                         onClick={() => handleCopySwarmLink(source)}
-                        aria-label={`Copy swarm link for ${source.name}`}
-                        title="Copy swarm link for friends"
+                        aria-label={source.name}
+                        title={t("host.copySwarmLink")}
                       >
                         {copiedSourceId === source.source_id ? (
                           <Check size={12} />
@@ -853,8 +854,8 @@ export function StoreView({
                       type="button"
                       className="ps-source-chip-action"
                       onClick={() => onSyncSource(source.source_id)}
-                      aria-label={`Refresh ${source.name}`}
-                      title="Refresh source"
+                      aria-label={source.name}
+                      title={t("store.refreshAll")}
                     >
                       <RefreshCw size={12} />
                     </button>
@@ -867,8 +868,8 @@ export function StoreView({
                         }
                         onRemoveSource(source.source_id);
                       }}
-                      aria-label={`Remove ${source.name}`}
-                      title="Remove source"
+                      aria-label={source.name}
+                      title={t("common.close")}
                     >
                       <X size={13} />
                     </button>
@@ -886,9 +887,9 @@ export function StoreView({
                 onChange={(event) =>
                   setActiveGenre(event.target.value ? event.target.value : null)
                 }
-                aria-label="Filter by genre"
+                aria-label={t("store.allGenres")}
               >
-                <option value="">All Genres</option>
+                <option value="">{t("store.allGenres")}</option>
                 {knownGenres.map((genre) => (
                   <option key={genre} value={genre}>
                     {genre}
@@ -901,12 +902,12 @@ export function StoreView({
               className="ps-store-select"
               value={sortBy}
               onChange={(event) => setSortBy(event.target.value as StoreSortMode)}
-              aria-label="Sort games"
+              aria-label={t("store.sortRecent")}
             >
-              <option value="recent">Recent</option>
-              <option value="title">A-Z</option>
-              <option value="sources">Most Sources</option>
-              <option value="size">Largest</option>
+              <option value="recent">{t("store.sortRecent")}</option>
+              <option value="title">{t("store.sortTitle")}</option>
+              <option value="sources">{t("store.sortSources")}</option>
+              <option value="size">{t("store.sortSize")}</option>
             </select>
           </div>
         </div>
@@ -915,12 +916,12 @@ export function StoreView({
       <div ref={scrollRef} className="ps-overlay-body ps-store-virtual-scroll">
         <div ref={gridMeasureRef} className="ps-store-grid-stage">
           {loadingInitial && items.length === 0 ? (
-            <div className="ps-store-empty">Loading catalog...</div>
+            <div className="ps-store-empty">{t("store.loadingCatalog")}</div>
           ) : items.length === 0 ? (
             <div className="ps-store-empty">
               {sources.length === 0
-                ? "Paste a Peerdeck swarm link, iroh code, or Hydra JSON URL above to browse games."
-                : "No games match your current filter."}
+                ? t("store.emptyNoSources")
+                : t("store.emptyNoMatch")}
             </div>
           ) : (
             <>
@@ -945,9 +946,9 @@ export function StoreView({
                         const gradient = getCoverGradient(group.title);
                         const isFocused = navActive && idx === focusedIdx;
                         const subText = group.installed
-                          ? "Installed"
+                          ? t("store.installed")
                           : group.option_count > 1
-                            ? `${group.option_count} sources`
+                            ? `${group.option_count} ${t("common.sources")}`
                             : group.primary_source_name;
 
                         return (
@@ -995,7 +996,7 @@ export function StoreView({
               </div>
 
               {loadingMore && (
-                <div className="ps-store-loading-more">Loading more games...</div>
+                <div className="ps-store-loading-more">{t("store.loadingMore")}</div>
               )}
             </>
           )}

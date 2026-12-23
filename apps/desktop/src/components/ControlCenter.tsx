@@ -394,8 +394,8 @@ export function ControlCenter({
 
   const focusedItemId = DOCK_ORDER[focusedIdx] ?? "home";
   const controllerLabel = gamepadStatus.connected
-    ? gamepadStatus.name || "Controller Connected"
-    : "Keyboard and Mouse";
+    ? gamepadStatus.name || t("cc.controllerConnected")
+    : t("cc.keyboardMouse");
 
   const captionTitle = (() => {
     switch (focusedItemId) {
@@ -430,7 +430,7 @@ export function ControlCenter({
       onClick={closeDock}
       role="dialog"
       aria-modal="true"
-      aria-label="Control Center"
+      aria-label={t("nav.controlCenter")}
     >
       <div
         className="ps-dock-anchor"
@@ -440,18 +440,16 @@ export function ControlCenter({
           <div
             className="ps-dock-popover ps-dock-switcher"
             role="region"
-            aria-label="Recent games switcher"
+            aria-label={t("cc.switcher")}
           >
             <div className="ps-dock-popover-head">
-              <span className="ps-dock-popover-title">Switcher</span>
+              <span className="ps-dock-popover-title">{t("cc.switcher")}</span>
               <span className="ps-dock-popover-sub">
-                {recentGames.length > 0 ? "Recent games" : "No installed games"}
+                {recentGames.length > 0 ? t("cc.recentGames") : t("cc.noInstalled")}
               </span>
             </div>
             {recentGames.length === 0 ? (
-              <div className="ps-dock-switcher-empty">
-                Install a game to switch and launch from Control Center.
-              </div>
+              <div className="ps-dock-switcher-empty">{t("cc.switcherEmpty")}</div>
             ) : (
               <div className="ps-dock-switcher-strip">
                 {recentGames.map((game, idx) => {
@@ -507,7 +505,7 @@ export function ControlCenter({
           <div
             className="ps-dock-popover ps-dock-controller-card"
             role="status"
-            aria-label="Controller status"
+            aria-label={t("cc.controller")}
           >
             <div className="ps-dock-controller-row">
               {gamepadStatus.connected ? (
@@ -519,15 +517,15 @@ export function ControlCenter({
                 <span className="ps-dock-controller-name">{controllerLabel}</span>
                 <span className="ps-dock-controller-sub">
                   {gamepadStatus.connected
-                    ? "Active input device"
-                    : "Arrow keys, Enter, Escape, and Tab ready"}
+                    ? t("cc.activeInput")
+                    : t("cc.keyboardHint")}
                 </span>
               </div>
             </div>
           </div>
         )}
 
-        <div className="ps-dock-pill" role="toolbar" aria-label="Control Center actions">
+        <div className="ps-dock-pill" role="toolbar" aria-label={t("nav.controlCenter")}>
           <button
             type="button"
             className={`ps-dock-item ${!inSwitcher && focusedIdx === 0 ? "focused" : ""}`}
@@ -536,8 +534,8 @@ export function ControlCenter({
               setFocusedIdx(0);
             }}
             onClick={() => activateDockItem("home")}
-            aria-label="Home"
-            title="Home"
+            aria-label={t("cc.home")}
+            title={t("cc.home")}
           >
             <Home size={20} strokeWidth={1.75} />
           </button>
@@ -550,9 +548,9 @@ export function ControlCenter({
               setFocusedIdx(1);
             }}
             onClick={() => activateDockItem("switcher")}
-            aria-label="Switcher"
+            aria-label={t("cc.switcher")}
             aria-expanded={switcherOpen}
-            title="Switcher"
+            title={t("cc.switcher")}
           >
             <Layers size={20} strokeWidth={1.75} />
           </button>
@@ -565,8 +563,8 @@ export function ControlCenter({
               setFocusedIdx(2);
             }}
             onClick={() => activateDockItem("downloads")}
-            aria-label="Downloads"
-            title="Downloads"
+            aria-label={t("cc.downloads")}
+            title={t("cc.downloads")}
           >
             <ArrowDownToLine size={20} strokeWidth={1.75} />
             {hasDownloadsIndicator && (
@@ -582,8 +580,8 @@ export function ControlCenter({
               setFocusedIdx(3);
             }}
             onClick={() => activateDockItem("friends")}
-            aria-label="Friends"
-            title="Friends"
+            aria-label={t("cc.friends")}
+            title={t("cc.friends")}
           >
             <Users size={20} strokeWidth={1.75} />
             {onlineFriendsCount > 0 && (
@@ -601,8 +599,8 @@ export function ControlCenter({
               setFocusedIdx(4);
             }}
             onClick={() => activateDockItem("trophies")}
-            aria-label="Trophies"
-            title="Trophies"
+            aria-label={t("cc.trophies")}
+            title={t("cc.trophies")}
           >
             <Award size={20} strokeWidth={1.75} />
           </button>

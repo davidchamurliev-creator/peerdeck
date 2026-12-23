@@ -253,7 +253,7 @@ export function TrophiesShowcaseModal({
             type="button"
             className="ps-icon-btn"
             onClick={onClose}
-            aria-label="Close trophies showcase"
+            aria-label={t("common.close")}
           >
             <X size={17} />
           </button>
@@ -261,7 +261,7 @@ export function TrophiesShowcaseModal({
 
         <div className="ps-modal-body ps-trophies-body">
           {loading && !showcase ? (
-            <div className="ps-trophies-empty">Loading trophy profile...</div>
+            <div className="ps-trophies-empty">{t("trophies.loading")}</div>
           ) : error ? (
             <div className="ps-alert-danger">{error}</div>
           ) : showcase ? (
@@ -282,19 +282,19 @@ export function TrophiesShowcaseModal({
                   </div>
                   <div className="ps-trophy-level-meta">
                     <span>
-                      {Math.round(showcase.level_progress_percent)}% to Level{" "}
+                      {Math.round(showcase.level_progress_percent)}% {t("trophies.toLevel")}{" "}
                       {showcase.level + 1}
                     </span>
                     <span>
-                      {showcase.total_unlocked} unlocked
+                      {showcase.total_unlocked} {t("trophies.unlocked")}
                       {showcase.total_available > 0
-                        ? ` of ${showcase.total_available}`
+                        ? ` ${t("trophies.of")} ${showcase.total_available}`
                         : ""}
                     </span>
                   </div>
                 </div>
 
-                <div className="ps-trophy-tier-totals" aria-label="Trophy counts by tier">
+                <div className="ps-trophy-tier-totals" aria-label={t("trophies.title")}>
                   <div className="ps-trophy-tier-stat">
                     <span className="ps-trophy-platinum ps-trophy-tier-icon">
                       <Award size={18} strokeWidth={1.6} />
@@ -302,33 +302,33 @@ export function TrophiesShowcaseModal({
                     <span className="ps-trophy-tier-count">
                       {showcase.platinum_count}
                     </span>
-                    <span className="ps-trophy-tier-name">Platinum</span>
+                    <span className="ps-trophy-tier-name">{t("trophies.platinum")}</span>
                   </div>
                   <div className="ps-trophy-tier-stat">
                     <span className="ps-trophy-gold ps-trophy-tier-icon">
                       <Award size={18} strokeWidth={1.6} />
                     </span>
                     <span className="ps-trophy-tier-count">{showcase.gold_count}</span>
-                    <span className="ps-trophy-tier-name">Gold</span>
+                    <span className="ps-trophy-tier-name">{t("trophies.gold")}</span>
                   </div>
                   <div className="ps-trophy-tier-stat">
                     <span className="ps-trophy-silver ps-trophy-tier-icon">
                       <Award size={18} strokeWidth={1.6} />
                     </span>
                     <span className="ps-trophy-tier-count">{showcase.silver_count}</span>
-                    <span className="ps-trophy-tier-name">Silver</span>
+                    <span className="ps-trophy-tier-name">{t("trophies.silver")}</span>
                   </div>
                   <div className="ps-trophy-tier-stat">
                     <span className="ps-trophy-bronze ps-trophy-tier-icon">
                       <Award size={18} strokeWidth={1.6} />
                     </span>
                     <span className="ps-trophy-tier-count">{showcase.bronze_count}</span>
-                    <span className="ps-trophy-tier-name">Bronze</span>
+                    <span className="ps-trophy-tier-name">{t("trophies.bronze")}</span>
                   </div>
                 </div>
               </div>
 
-              <div className="ps-trophy-tabs" role="tablist" aria-label="Trophy views">
+              <div className="ps-trophy-tabs" role="tablist" aria-label={t("trophies.title")}>
                 {tabs.map((item) => {
                   const count =
                     item.id === "games"
@@ -358,9 +358,7 @@ export function TrophiesShowcaseModal({
 
               {tab === "games" && (
                 showcase.games.length === 0 ? (
-                  <div className="ps-trophies-empty">
-                    Install and play games to start building your trophy list.
-                  </div>
+                  <div className="ps-trophies-empty">{t("trophies.emptyGames")}</div>
                 ) : (
                   <div className="ps-trophy-game-list" role="list">
                     {showcase.games.map((row, idx) => {
@@ -418,7 +416,8 @@ export function TrophiesShowcaseModal({
                             </div>
                             <div className="ps-trophy-game-meta">
                               <span>
-                                {row.unlocked_count} / {row.total_count} trophies
+                                {row.unlocked_count} / {row.total_count}{" "}
+                                {t("library.trophiesWord")}
                               </span>
                               <span className="ps-trophy-game-tiers">
                                 <span className="ps-trophy-platinum">
@@ -451,9 +450,7 @@ export function TrophiesShowcaseModal({
 
               {tab === "platinum" && (
                 platinumGames.length === 0 ? (
-                  <div className="ps-trophies-empty">
-                    No Platinum completions yet. Reach 100% in any game to feature it in the Platinum Hall.
-                  </div>
+                  <div className="ps-trophies-empty">{t("trophies.emptyPlatinum")}</div>
                 ) : (
                   <div className="ps-platinum-grid" role="list">
                     {platinumGames.map((row, idx) => {
@@ -493,11 +490,12 @@ export function TrophiesShowcaseModal({
                           <div className="ps-platinum-info">
                             <span className="ps-trophy-platinum ps-platinum-kicker">
                               <Award size={14} strokeWidth={1.7} />
-                              <span>100% Platinum</span>
+                              <span>{t("trophies.platinum100")}</span>
                             </span>
                             <span className="ps-platinum-title">{row.title}</span>
                             <span className="ps-platinum-sub">
-                              {row.unlocked_count} / {row.total_count} trophies
+                              {row.unlocked_count} / {row.total_count}{" "}
+                              {t("library.trophiesWord")}
                             </span>
                           </div>
                         </button>
@@ -509,9 +507,7 @@ export function TrophiesShowcaseModal({
 
               {tab === "recent" && (
                 showcase.recent_unlocks.length === 0 ? (
-                  <div className="ps-trophies-empty">
-                    No recent trophy unlocks recorded yet.
-                  </div>
+                  <div className="ps-trophies-empty">{t("trophies.emptyRecent")}</div>
                 ) : (
                   <div className="ps-trophy-recent-list" role="list">
                     {showcase.recent_unlocks.map((item, idx) => {

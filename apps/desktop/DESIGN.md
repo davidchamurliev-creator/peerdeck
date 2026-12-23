@@ -145,3 +145,15 @@
 - **Fullscreen Big Picture Mode & EN/RU Localization (`App.tsx`, `ControlCenter.tsx`, `SettingsModal.tsx`, `utils/i18n.ts`):**
   - Press `F11` or trigger the `Fullscreen` dock button in `ControlCenter` to toggle native Tauri or browser fullscreen mode.
   - Supports `auto`, `en`, and `ru` interface languages in `Settings -> System` and persists the `smart_repack_filter` repack preference in `Settings -> Downloads`.
+
+## 10. Wave 14 Full Localization, 1-Click Auto-Detect, and Transfer Polish
+- **100% EN / RU PlayStation 5 Localization (`utils/i18n.ts` and all primary screens):**
+  - Covers every primary heading, navigation tab, empty state, filter, button, and setting across `TopNavBar`, `HomeView`, `WelcomeHubPanel`, `GameHubSection`, `AllGamesView`, `StoreView`, `StoreGameSheet`, `DownloadsDrawer`, `HostView`, `AddGameModal`, `FriendsModal`, `TrophiesShowcaseModal`, `SettingsModal`, `ControlCenter`, and `PSPromptBar`.
+  - Uses authentic PlayStation 5 Russian terminology (`Призы`, `Библиотека игр`, `Загрузки`, `Центр управления`, `Хранилище`, `Хост-студия`, `Портативный бэкап`, `Снимки призов`, `Умный фильтр репаков`, `Режим полного экрана`) with immediate live re-render when switching language in `Settings -> System`.
+- **1-Click Auto-Detect Installed Games (`AddGameModal.tsx`, `HostView.tsx`, `api/client.ts`):**
+  - Adds a prominent monochrome `Auto-Detect Installed Games` tab in `AddGameModal` plus a direct `Auto-Detect Games` button in `HostView` that opens directly into discovery mode.
+  - Queries `auto_discover_pc_game_folders` to list detected titles across local drives (`E:\Games`, Steam, GOG, Epic) with checkboxes, detected `.exe`, size, launcher tag, `Select All`, and batch `Add Selected (N)` import via `add_local_game`.
+- **Enhanced Downloads Drawer, Store Sheet, and Background Sync (`DownloadsDrawer.tsx`, `StoreGameSheet.tsx`, `SettingsModal.tsx`):**
+  - `DownloadsDrawer` provides a quiet monochrome Cancel/Remove (`X`) button per row backed by `cancel_and_remove_download`, an `Open Folder` action on completed transfers, and a `Sound on Queue Complete` footer toggle (stored in `localStorage`) that plays `playTrophyUnlock()` and displays a localized completion toast when active downloads transition from `> 0` to `0`.
+  - `StoreGameSheet` adds a quiet `Copy Magnet` pill next to `Files` on magnet options and an `Open Folder` pill next to `Play` when a game is already installed.
+  - `Settings -> System` adds the `Auto-Sync External JSON Sources (every 6h)` toggle bound to `auto_sync_external_sources` in `AppSettings`.

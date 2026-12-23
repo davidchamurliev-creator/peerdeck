@@ -16,6 +16,7 @@ pub const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SNAPSHOT_FILES: usize = 10_000;
 const MAX_GAME_ID_LEN: usize = 128;
 const MAX_ZSTD_WINDOW_LOG: u32 = 27;
+const MAX_LOCALLOW_DEV_FOLDERS: usize = 150;
 
 static BACKUP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -832,6 +833,13 @@ fn sanitize_title_folder(title: &str) -> String {
         .to_string()
 }
 
+fn compact_sanitized_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
 fn candidate_names(game_id: &str, title: &str) -> Vec<String> {
     let mut names = Vec::new();
     let trimmed_title = title.trim();
@@ -842,130 +850,304 @@ fn candidate_names(game_id: &str, title: &str) -> Vec<String> {
     if is_safe_single_filename(&sanitized) && !names.iter().any(|n| n == &sanitized) {
         names.push(sanitized);
     }
+    let compact = compact_sanitized_title(title);
+    if is_safe_single_filename(&compact) && !names.iter().any(|n| n == &compact) {
+        names.push(compact);
+    }
     if validate_game_id(game_id).is_ok() && !names.iter().any(|n| n == game_id) {
         names.push(game_id.to_string());
     }
     names
 }
 
-struct OsBaseDirs {
-    home: Option<PathBuf>,
-    appdata: Option<PathBuf>,
-    local_appdata: Option<PathBuf>,
-    xdg_data_home: Option<PathBuf>,
-    xdg_config_home: Option<PathBuf>,
+#[derive(Debug, Clone, Default)]
+pub struct SaveSearchRoots {
+    pub home: Option<PathBuf>,
+    pub appdata: Option<PathBuf>,
+    pub local_appdata: Option<PathBuf>,
+    pub public_dir: Option<PathBuf>,
+    pub xdg_data_home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
 }
 
-fn detect_known_save_dir_in(
+fn push_emulator_app_candidates(candidates: &mut Vec<PathBuf>, base: PathBuf, app_str: &str) {
+    let app_dir = base.join(app_str);
+    candidates.push(app_dir.join("remote"));
+    candidates.push(app_dir);
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.iter().any(|p| p == &candidate) {
+        paths.push(candidate);
+    }
+}
+
+pub fn auto_detect_save_folder_in(
     game_id: &str,
     title: &str,
     current_os: &str,
-    bases: &OsBaseDirs,
+    steam_app_id: Option<u64>,
+    roots: &SaveSearchRoots,
 ) -> Option<PathBuf> {
     let names = candidate_names(game_id, title);
-    if names.is_empty() {
+    let valid_app_id = steam_app_id.filter(|id| *id > 0);
+    if names.is_empty() && valid_app_id.is_none() {
         return None;
     }
 
     let os = current_os.to_ascii_lowercase();
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    match os.as_str() {
-        "windows" => {
-            if let Some(appdata) = &bases.appdata {
-                for name in &names {
-                    candidates.push(appdata.join(name));
+    if let Some(app_id) = valid_app_id {
+        let app_str = app_id.to_string();
+        match os.as_str() {
+            "windows" => {
+                let mut roaming_dirs = Vec::new();
+                if let Some(appdata) = &roots.appdata {
+                    push_unique_path(&mut roaming_dirs, appdata.clone());
+                }
+                if let Some(home) = &roots.home {
+                    push_unique_path(&mut roaming_dirs, home.join("AppData").join("Roaming"));
+                }
+                for roaming in &roaming_dirs {
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        roaming.join("Goldberg SteamEmu Saves"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        roaming.join("GSE Saves"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        roaming.join("Steam").join("CODEX"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        roaming.join("Steam").join("RUNE"),
+                        &app_str,
+                    );
+                }
+                if let Some(public_dir) = &roots.public_dir {
+                    let public_steam = public_dir.join("Documents").join("Steam");
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        public_steam.join("CODEX"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        public_steam.join("RUNE"),
+                        &app_str,
+                    );
+                }
+                if let Some(home) = &roots.home {
+                    let user_steam = home.join("Documents").join("Steam");
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        user_steam.join("RUNE"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        user_steam.join("CODEX"),
+                        &app_str,
+                    );
                 }
             }
-            if let Some(local_appdata) = &bases.local_appdata {
-                for name in &names {
-                    candidates.push(local_appdata.join(name));
+            "macos" | "darwin" => {
+                if let Some(home) = &roots.home {
+                    let app_support = home.join("Library").join("Application Support");
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        app_support.join("Goldberg SteamEmu Saves"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        app_support.join("GSE Saves"),
+                        &app_str,
+                    );
+                    let local_share = home.join(".local").join("share");
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        local_share.join("Goldberg SteamEmu Saves"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        local_share.join("GSE Saves"),
+                        &app_str,
+                    );
                 }
             }
-            if let Some(home) = &bases.home {
-                let roaming = home.join("AppData").join("Roaming");
-                for name in &names {
-                    candidates.push(roaming.join(name));
+            "linux" => {
+                if let Some(xdg_data) = &roots.xdg_data_home {
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        xdg_data.join("Goldberg SteamEmu Saves"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        xdg_data.join("GSE Saves"),
+                        &app_str,
+                    );
                 }
-                let local_low = home.join("AppData").join("LocalLow");
-                for name in &names {
-                    candidates.push(local_low.join(name));
+                if let Some(home) = &roots.home {
+                    let local_share = home.join(".local").join("share");
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        local_share.join("Goldberg SteamEmu Saves"),
+                        &app_str,
+                    );
+                    push_emulator_app_candidates(
+                        &mut candidates,
+                        local_share.join("GSE Saves"),
+                        &app_str,
+                    );
                 }
-                if let Ok(read_dir) = fs::read_dir(&local_low) {
-                    let mut publishers: Vec<PathBuf> = read_dir
-                        .filter_map(|e| e.ok())
-                        .filter(|de| {
-                            de.file_type()
-                                .map(|ft| ft.is_dir() && !ft.is_symlink())
-                                .unwrap_or(false)
-                        })
-                        .map(|de| de.path())
-                        .collect();
-                    publishers.sort();
-                    for pub_dir in publishers {
-                        for name in &names {
-                            candidates.push(pub_dir.join(name));
+            }
+            _ => {}
+        }
+    }
+
+    if !names.is_empty() {
+        match os.as_str() {
+            "windows" => {
+                let mut local_dirs = Vec::new();
+                if let Some(local_appdata) = &roots.local_appdata {
+                    push_unique_path(&mut local_dirs, local_appdata.clone());
+                }
+                if let Some(home) = &roots.home {
+                    push_unique_path(&mut local_dirs, home.join("AppData").join("Local"));
+                }
+
+                for local_appdata in &local_dirs {
+                    for name in &names {
+                        candidates.push(local_appdata.join(name).join("Saved").join("SaveGames"));
+                    }
+                }
+
+                let mut local_low_dirs = Vec::new();
+                if let Some(home) = &roots.home {
+                    push_unique_path(&mut local_low_dirs, home.join("AppData").join("LocalLow"));
+                }
+                if let Some(local_appdata) = &roots.local_appdata
+                    && let Some(appdata_parent) = local_appdata.parent()
+                {
+                    push_unique_path(&mut local_low_dirs, appdata_parent.join("LocalLow"));
+                }
+
+                for local_low in &local_low_dirs {
+                    for name in &names {
+                        candidates.push(local_low.join(name));
+                    }
+                    if let Ok(read_dir) = fs::read_dir(local_low) {
+                        let mut publishers: Vec<PathBuf> = read_dir
+                            .filter_map(|e| e.ok())
+                            .filter(|de| {
+                                de.file_type()
+                                    .map(|ft| ft.is_dir() && !ft.is_symlink())
+                                    .unwrap_or(false)
+                            })
+                            .take(MAX_LOCALLOW_DEV_FOLDERS)
+                            .map(|de| de.path())
+                            .collect();
+                        publishers.sort();
+                        for pub_dir in publishers {
+                            for name in &names {
+                                candidates.push(pub_dir.join(name));
+                            }
                         }
                     }
                 }
-                let docs = home.join("Documents");
-                for name in &names {
-                    candidates.push(docs.join(name));
-                    candidates.push(docs.join("My Games").join(name));
+
+                if let Some(home) = &roots.home {
+                    let docs = home.join("Documents");
+                    for name in &names {
+                        candidates.push(docs.join("My Games").join(name));
+                        candidates.push(docs.join(name));
+                    }
+                    let saved_games = home.join("Saved Games");
+                    for name in &names {
+                        candidates.push(saved_games.join(name));
+                    }
                 }
-                let saved_games = home.join("Saved Games");
-                for name in &names {
-                    candidates.push(saved_games.join(name));
+
+                let mut roaming_dirs = Vec::new();
+                if let Some(appdata) = &roots.appdata {
+                    push_unique_path(&mut roaming_dirs, appdata.clone());
                 }
-            }
-        }
-        "macos" | "darwin" => {
-            if let Some(home) = &bases.home {
-                let app_support = home.join("Library").join("Application Support");
-                for name in &names {
-                    candidates.push(app_support.join(name));
+                if let Some(home) = &roots.home {
+                    push_unique_path(&mut roaming_dirs, home.join("AppData").join("Roaming"));
                 }
-                let docs = home.join("Documents");
-                for name in &names {
-                    candidates.push(docs.join(name));
+                for roaming in &roaming_dirs {
+                    for name in &names {
+                        candidates.push(roaming.join(name));
+                    }
                 }
-                let local_share = home.join(".local").join("share");
-                for name in &names {
-                    candidates.push(local_share.join(name));
-                }
-            }
-        }
-        "linux" => {
-            if let Some(xdg_data) = &bases.xdg_data_home {
-                for name in &names {
-                    candidates.push(xdg_data.join(name));
-                }
-            }
-            if let Some(xdg_config) = &bases.xdg_config_home {
-                for name in &names {
-                    candidates.push(xdg_config.join(name));
+
+                for local_appdata in &local_dirs {
+                    for name in &names {
+                        candidates.push(local_appdata.join(name));
+                    }
                 }
             }
-            if let Some(home) = &bases.home {
-                let local_share = home.join(".local").join("share");
-                for name in &names {
-                    candidates.push(local_share.join(name));
-                }
-                let config = home.join(".config");
-                for name in &names {
-                    candidates.push(config.join(name));
-                }
-                let docs = home.join("Documents");
-                for name in &names {
-                    candidates.push(docs.join(name));
+            "macos" | "darwin" => {
+                if let Some(home) = &roots.home {
+                    let app_support = home.join("Library").join("Application Support");
+                    for name in &names {
+                        candidates.push(app_support.join(name).join("Saved").join("SaveGames"));
+                    }
+                    for name in &names {
+                        candidates.push(app_support.join(name));
+                    }
+                    let docs = home.join("Documents");
+                    for name in &names {
+                        candidates.push(docs.join(name));
+                    }
+                    let local_share = home.join(".local").join("share");
+                    for name in &names {
+                        candidates.push(local_share.join(name));
+                    }
                 }
             }
-        }
-        _ => {
-            if let Some(home) = &bases.home {
-                let docs = home.join("Documents");
-                for name in &names {
-                    candidates.push(docs.join(name));
+            "linux" => {
+                if let Some(xdg_data) = &roots.xdg_data_home {
+                    for name in &names {
+                        candidates.push(xdg_data.join(name));
+                    }
+                }
+                if let Some(xdg_config) = &roots.xdg_config_home {
+                    for name in &names {
+                        candidates.push(xdg_config.join(name));
+                    }
+                }
+                if let Some(home) = &roots.home {
+                    let local_share = home.join(".local").join("share");
+                    for name in &names {
+                        candidates.push(local_share.join(name));
+                    }
+                    let config = home.join(".config");
+                    for name in &names {
+                        candidates.push(config.join(name));
+                    }
+                    let docs = home.join("Documents");
+                    for name in &names {
+                        candidates.push(docs.join(name));
+                    }
+                }
+            }
+            _ => {
+                if let Some(home) = &roots.home {
+                    let docs = home.join("Documents");
+                    for name in &names {
+                        candidates.push(docs.join(name));
+                    }
                 }
             }
         }
@@ -978,17 +1160,34 @@ fn detect_known_save_dir_in(
     })
 }
 
-pub fn detect_known_save_dir(game_id: &str, title: &str, current_os: &str) -> Option<PathBuf> {
-    let bases = OsBaseDirs {
-        home: env::var_os("HOME")
+pub fn auto_detect_save_folder(
+    game_id: &str,
+    title: &str,
+    current_os: &str,
+    steam_app_id: Option<u64>,
+) -> Option<PathBuf> {
+    let home = if current_os.eq_ignore_ascii_case("windows") {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+    } else {
+        env::var_os("HOME")
             .or_else(|| env::var_os("USERPROFILE"))
-            .map(PathBuf::from),
+            .map(PathBuf::from)
+    };
+    let roots = SaveSearchRoots {
+        home,
         appdata: env::var_os("APPDATA").map(PathBuf::from),
         local_appdata: env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        public_dir: env::var_os("PUBLIC").map(PathBuf::from),
         xdg_data_home: env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         xdg_config_home: env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
     };
-    detect_known_save_dir_in(game_id, title, current_os, &bases)
+    auto_detect_save_folder_in(game_id, title, current_os, steam_app_id, &roots)
+}
+
+pub fn detect_known_save_dir(game_id: &str, title: &str, current_os: &str) -> Option<PathBuf> {
+    auto_detect_save_folder(game_id, title, current_os, None)
 }
 
 #[cfg(test)]
@@ -1282,28 +1481,159 @@ mod tests {
             .join("Hollow Knight");
         fs::create_dir_all(&win_low).unwrap();
 
-        let bases = OsBaseDirs {
+        let roots = SaveSearchRoots {
             home: Some(fake_home.clone()),
             appdata: Some(fake_home.join("AppData").join("Roaming")),
             local_appdata: Some(fake_home.join("AppData").join("Local")),
+            public_dir: Some(dir.path().join("public")),
             xdg_data_home: None,
             xdg_config_home: None,
         };
 
-        let found_win =
-            detect_known_save_dir_in("hollow-knight", "Hollow Knight", "windows", &bases);
+        let found_win = auto_detect_save_folder_in(
+            "hollow-knight",
+            "Hollow Knight",
+            "windows",
+            None,
+            &roots,
+        );
         assert_eq!(found_win, Some(win_low));
 
         let mac_docs = fake_home.join("Documents").join("Celeste");
         fs::create_dir_all(&mac_docs).unwrap();
-        let found_mac = detect_known_save_dir_in("celeste", "Celeste", "macos", &bases);
+        let found_mac =
+            auto_detect_save_folder_in("celeste", "Celeste", "macos", None, &roots);
         assert_eq!(found_mac, Some(mac_docs));
 
         let linux_share = fake_home.join(".local").join("share").join("stardew");
         fs::create_dir_all(&linux_share).unwrap();
-        let found_linux =
-            detect_known_save_dir_in("stardew", "Stardew Valley", "linux", &bases);
+        let found_linux = auto_detect_save_folder_in(
+            "stardew",
+            "Stardew Valley",
+            "linux",
+            None,
+            &roots,
+        );
         assert_eq!(found_linux, Some(linux_share));
+    }
+
+    #[test]
+    fn auto_detect_save_folder_discovers_unreal_engine_saved_savegames() {
+        let dir = tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let local_appdata = fake_home.join("AppData").join("Local");
+        let ue_saves = local_appdata
+            .join("HollywoodAnimal")
+            .join("Saved")
+            .join("SaveGames");
+        fs::create_dir_all(&ue_saves).unwrap();
+
+        let roots = SaveSearchRoots {
+            home: Some(fake_home),
+            appdata: None,
+            local_appdata: Some(local_appdata),
+            public_dir: None,
+            xdg_data_home: None,
+            xdg_config_home: None,
+        };
+
+        let found = auto_detect_save_folder_in(
+            "hollywood-animal",
+            "Hollywood Animal",
+            "windows",
+            None,
+            &roots,
+        );
+        assert_eq!(found, Some(ue_saves));
+    }
+
+    #[test]
+    fn auto_detect_save_folder_discovers_unity_locallow_dev_game() {
+        let dir = tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let unity_saves = fake_home
+            .join("AppData")
+            .join("LocalLow")
+            .join("Weappy")
+            .join("Hollywood Animal");
+        fs::create_dir_all(&unity_saves).unwrap();
+
+        let roots = SaveSearchRoots {
+            home: Some(fake_home.clone()),
+            appdata: Some(fake_home.join("AppData").join("Roaming")),
+            local_appdata: Some(fake_home.join("AppData").join("Local")),
+            public_dir: None,
+            xdg_data_home: None,
+            xdg_config_home: None,
+        };
+
+        let found = auto_detect_save_folder_in(
+            "hollywood-animal",
+            "Hollywood Animal",
+            "windows",
+            None,
+            &roots,
+        );
+        assert_eq!(found, Some(unity_saves));
+    }
+
+    #[test]
+    fn auto_detect_save_folder_discovers_emulator_app_id_dirs() {
+        let dir = tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let appdata = fake_home.join("AppData").join("Roaming");
+        let public_dir = dir.path().join("public");
+
+        let gse_dir = appdata.join("GSE Saves").join("2680550");
+        fs::create_dir_all(&gse_dir).unwrap();
+
+        let roots = SaveSearchRoots {
+            home: Some(fake_home.clone()),
+            appdata: Some(appdata.clone()),
+            local_appdata: Some(fake_home.join("AppData").join("Local")),
+            public_dir: Some(public_dir.clone()),
+            xdg_data_home: None,
+            xdg_config_home: None,
+        };
+
+        let found_gse = auto_detect_save_folder_in(
+            "hollywood-animal",
+            "Hollywood Animal",
+            "windows",
+            Some(2680550),
+            &roots,
+        );
+        assert_eq!(found_gse, Some(gse_dir));
+
+        let codex_public = public_dir
+            .join("Documents")
+            .join("Steam")
+            .join("CODEX")
+            .join("1091500");
+        fs::create_dir_all(&codex_public).unwrap();
+        let found_codex = auto_detect_save_folder_in(
+            "cyberpunk-2077",
+            "Cyberpunk 2077",
+            "windows",
+            Some(1091500),
+            &roots,
+        );
+        assert_eq!(found_codex, Some(codex_public));
+
+        let rune_user = fake_home
+            .join("Documents")
+            .join("Steam")
+            .join("RUNE")
+            .join("1245620");
+        fs::create_dir_all(&rune_user).unwrap();
+        let found_rune = auto_detect_save_folder_in(
+            "elden-ring",
+            "Elden Ring",
+            "windows",
+            Some(1245620),
+            &roots,
+        );
+        assert_eq!(found_rune, Some(rune_user));
     }
 
     #[test]

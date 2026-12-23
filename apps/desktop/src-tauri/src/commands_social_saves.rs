@@ -7,8 +7,9 @@ use chrono::Utc;
 use opendepot_p2p::{AppChannelHandler, IrohNode};
 use opendepot_saves::{
     DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision,
-    compare_snapshots, create_save_snapshot, delete_screenshot as saves_delete_screenshot,
-    detect_known_save_dir, import_screenshot as saves_import_screenshot, list_backups,
+    auto_detect_save_folder as detect_engine_save_folder, compare_snapshots, create_save_snapshot,
+    delete_screenshot as saves_delete_screenshot, detect_known_save_dir,
+    import_screenshot as saves_import_screenshot, list_backups,
     list_screenshots as saves_list_screenshots, load_game_trophies, restore_save_snapshot,
     save_cached_trophy_definitions, store_rolling_backup, sync_local_emulator_trophies,
 };
@@ -269,7 +270,7 @@ pub fn resolve_save_dir_for_game(
         return Some(manifest_path);
     }
 
-    detect_known_save_dir(game_id, &title, current_os)
+    detect_engine_save_folder(game_id, &title, current_os, steam_app_id)
 }
 
 fn resolve_save_dir_by_game_id(store: &Store, game_id: &str) -> Option<PathBuf> {
@@ -798,8 +799,11 @@ pub async fn auto_detect_save_folder(
         .unwrap_or_else(|| game_id.clone());
     let steam_app_id = resolve_local_steam_app_id(&state.store, &source_id, &game_id, &title);
 
+    let gid = game_id.clone();
     let detected = tokio::task::spawn_blocking(move || {
-        auto_detect_save_dir_blocking(&install_dir, &title, steam_app_id)
+        auto_detect_save_dir_blocking(&install_dir, &title, steam_app_id).or_else(|| {
+            detect_engine_save_folder(&gid, &title, current_os_name(), steam_app_id)
+        })
     })
     .await
     .map_err(|e| format!("auto-detect save folder task failed: {e}"))?;

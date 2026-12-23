@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Download, Pause, Play, Trash2, X } from "lucide-react";
+import { Download, FolderOpen, Pause, Play, X } from "lucide-react";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type { AppSettings, DownloadView } from "../types/opendepot";
 import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
@@ -17,30 +17,14 @@ interface DownloadsDrawerProps {
   settings: AppSettings;
   updater: UpdaterController;
   lang?: ResolvedUiLanguage;
+  soundOnQueueComplete: boolean;
+  onToggleSoundOnQueueComplete: (enabled: boolean) => void;
+  onOpenDownloadFolder?: (item: DownloadView) => Promise<void>;
   onClose: () => void;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
   onCancelDownload: (downloadId: string) => Promise<void>;
   onTogglePauseWhilePlaying: (enabled: boolean) => Promise<void>;
-}
-
-function formatTransferState(state: DownloadView["state"]): string {
-  switch (state) {
-    case "downloading":
-      return "Downloading";
-    case "queued":
-      return "Queued";
-    case "verifying":
-      return "Verifying";
-    case "seeding":
-      return "Seeding";
-    case "paused":
-      return "Paused";
-    case "completed":
-      return "Completed";
-    case "error":
-      return "Error";
-  }
 }
 
 export function DownloadsDrawer({
@@ -50,6 +34,9 @@ export function DownloadsDrawer({
   settings,
   updater,
   lang = "en",
+  soundOnQueueComplete,
+  onToggleSoundOnQueueComplete,
+  onOpenDownloadFolder,
   onClose,
   onPauseDownload,
   onResumeDownload,
@@ -57,6 +44,25 @@ export function DownloadsDrawer({
   onTogglePauseWhilePlaying
 }: DownloadsDrawerProps) {
   const t = createTranslator(lang);
+
+  const formatTransferState = (state: DownloadView["state"]): string => {
+    switch (state) {
+      case "downloading":
+        return t("downloads.state.downloading");
+      case "queued":
+        return t("downloads.state.queued");
+      case "verifying":
+        return t("downloads.state.verifying");
+      case "seeding":
+        return t("downloads.state.seeding");
+      case "paused":
+        return t("downloads.state.paused");
+      case "completed":
+        return t("downloads.state.completed");
+      case "error":
+        return t("downloads.state.error");
+    }
+  };
 
   const networkStats = useMemo(() => {
     let currentDown = 0;
@@ -71,10 +77,7 @@ export function DownloadsDrawer({
         currentDown += Math.max(0, item.download_speed_bps);
         remainingBytes += Math.max(0, item.total_bytes - item.downloaded_bytes);
       }
-      if (
-        item.state === "downloading" ||
-        item.state === "seeding"
-      ) {
+      if (item.state === "downloading" || item.state === "seeding") {
         currentUp += Math.max(0, item.upload_speed_bps);
       }
     }
@@ -156,14 +159,14 @@ export function DownloadsDrawer({
             type="button"
             className="ps-icon-btn"
             onClick={onClose}
-            aria-label="Close downloads"
+            aria-label={t("common.close")}
           >
             <X size={17} />
           </button>
         </div>
 
         <div className="ps-drawer-body">
-          <div className="ps-net-graph-card" aria-label="Network activity">
+          <div className="ps-net-graph-card" aria-label={t("downloads.title")}>
             <div className="ps-net-graph-metrics">
               <div className="ps-net-metric">
                 <span className="ps-net-metric-label">
@@ -240,7 +243,7 @@ export function DownloadsDrawer({
                 {t("downloads.eta")}:{" "}
                 {networkStats.etaSeconds !== null
                   ? formatEtaSeconds(networkStats.etaSeconds)
-                  : "Idle"}
+                  : t("downloads.idle")}
               </span>
             </div>
           </div>
@@ -254,8 +257,8 @@ export function DownloadsDrawer({
                   </div>
                   <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                     {updater.status === "downloading"
-                      ? `Installing update ${updater.progressPercent ?? 0}%`
-                      : "App update ready"}
+                      ? `${t("downloads.installingUpdate")} ${updater.progressPercent ?? 0}%`
+                      : t("downloads.appUpdateReady")}
                   </div>
                 </div>
                 {updater.status === "available" && (
@@ -265,7 +268,7 @@ export function DownloadsDrawer({
                     onClick={() => updater.installUpdate()}
                   >
                     <Download size={13} />
-                    <span>Update</span>
+                    <span>{t("downloads.update")}</span>
                   </button>
                 )}
               </div>
@@ -297,6 +300,9 @@ export function DownloadsDrawer({
                   item.state === "downloading" ||
                   item.state === "queued" ||
                   item.state === "verifying";
+                const isCompleted =
+                  item.state === "completed" ||
+                  (item.state === "seeding" && item.progress_percent >= 100);
 
                 return (
                   <div
@@ -325,13 +331,28 @@ export function DownloadsDrawer({
                       </div>
 
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        {isCompleted && onOpenDownloadFolder && (
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-ghost ps-btn-sm"
+                            style={{ height: 32, padding: "0 10px", fontSize: 12 }}
+                            onClick={() => {
+                              onOpenDownloadFolder(item).catch(() => {});
+                            }}
+                            title={t("common.openFolder")}
+                          >
+                            <FolderOpen size={13} />
+                            <span>{t("common.openFolder")}</span>
+                          </button>
+                        )}
                         {isPaused ? (
                           <button
                             type="button"
                             className="ps-icon-btn"
                             style={{ width: 32, height: 32 }}
                             onClick={() => onResumeDownload(item.download_id)}
-                            aria-label={`Resume ${item.title}`}
+                            aria-label={`${t("menu.resumeDownload")} ${item.title}`}
+                            title={t("menu.resumeDownload")}
                           >
                             <Play size={14} />
                           </button>
@@ -341,7 +362,8 @@ export function DownloadsDrawer({
                             className="ps-icon-btn"
                             style={{ width: 32, height: 32 }}
                             onClick={() => onPauseDownload(item.download_id)}
-                            aria-label={`Pause ${item.title}`}
+                            aria-label={`${t("menu.pauseDownload")} ${item.title}`}
+                            title={t("menu.pauseDownload")}
                           >
                             <Pause size={14} />
                           </button>
@@ -351,9 +373,10 @@ export function DownloadsDrawer({
                           className="ps-icon-btn"
                           style={{ width: 32, height: 32 }}
                           onClick={() => onCancelDownload(item.download_id)}
-                          aria-label={`Cancel ${item.title}`}
+                          aria-label={`${t("common.cancel")} ${item.title}`}
+                          title={t("common.cancel")}
                         >
-                          <Trash2 size={14} />
+                          <X size={14} />
                         </button>
                       </div>
                     </div>
@@ -386,7 +409,10 @@ export function DownloadsDrawer({
           )}
         </div>
 
-        <div className="ps-drawer-footer">
+        <div
+          className="ps-drawer-footer"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <span style={{ fontSize: 13.5, color: "var(--ps-text-secondary)" }}>
               {t("downloads.pauseWhilePlaying")}
@@ -397,7 +423,19 @@ export function DownloadsDrawer({
               onClick={() =>
                 onTogglePauseWhilePlaying(!settings.pause_downloads_while_playing)
               }
-              aria-label="Toggle pause downloads while playing"
+              aria-label={t("downloads.pauseWhilePlaying")}
+            />
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <span style={{ fontSize: 13.5, color: "var(--ps-text-secondary)" }}>
+              {t("downloads.soundOnComplete")}
+            </span>
+            <button
+              type="button"
+              className={`ps-switch ${soundOnQueueComplete ? "on" : ""}`}
+              onClick={() => onToggleSoundOnQueueComplete(!soundOnQueueComplete)}
+              aria-label={t("downloads.soundOnComplete")}
             />
           </div>
         </div>

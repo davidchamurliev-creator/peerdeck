@@ -403,50 +403,50 @@ export function HomeView({
       return [
         {
           id: "properties",
-          label: "Properties",
+          label: t("menu.properties"),
           icon: Settings2,
           onSelect: () => onOpenProperties(record, "general")
         },
         {
           id: "saves",
-          label: "Saves",
+          label: t("menu.saves"),
           icon: CloudUpload,
           onSelect: () => onOpenProperties(record, "saves")
         },
         {
           id: "trophies",
-          label: "Trophies",
+          label: t("menu.trophies"),
           icon: Award,
           onSelect: () => onOpenProperties(record, "trophies")
         },
         {
           id: "screenshots",
-          label: "Screenshots",
+          label: t("menu.screenshots"),
           icon: Camera,
           onSelect: () => onOpenProperties(record, "screenshots")
         },
         {
           id: "notes",
-          label: "Notes",
+          label: t("menu.notes"),
           icon: FileText,
           onSelect: () => onOpenProperties(record, "notes")
         },
         {
           id: "mods",
-          label: "Mods",
+          label: t("menu.mods"),
           icon: Puzzle,
           onSelect: () => onOpenProperties(record, "mods")
         },
         {
           id: "storage",
-          label: "Storage and Move",
+          label: t("menu.storageAndMove"),
           icon: HardDrive,
           dividerBefore: true,
           onSelect: () => onOpenStorageSettings()
         },
         {
           id: "verify",
-          label: "Verify Files",
+          label: t("menu.verifyFiles"),
           icon: CheckCircle2,
           onSelect: () => {
             onVerifyGame(record).catch(() => {});
@@ -454,7 +454,7 @@ export function HomeView({
         },
         {
           id: "trust",
-          label: "Trust and Security",
+          label: t("menu.trustAndSecurity"),
           icon: ShieldCheck,
           onSelect: () => {
             onOpenTrustDetail(activeGame.sourceId, activeGame.gameId).catch(() => {});
@@ -462,7 +462,7 @@ export function HomeView({
         },
         {
           id: "uninstall",
-          label: "Uninstall",
+          label: t("menu.uninstall"),
           icon: Trash2,
           danger: true,
           dividerBefore: true,
@@ -476,7 +476,7 @@ export function HomeView({
     const items: HomeContextMenuItem[] = [
       {
         id: "trust",
-        label: "Trust and Security",
+        label: t("menu.trustAndSecurity"),
         icon: ShieldCheck,
         onSelect: () => {
           onOpenTrustDetail(activeGame.sourceId, activeGame.gameId).catch(() => {});
@@ -487,7 +487,9 @@ export function HomeView({
       items.push({
         id: "transfer-toggle",
         label:
-          activeGameDownload.state === "paused" ? "Resume Download" : "Pause Download",
+          activeGameDownload.state === "paused"
+            ? t("menu.resumeDownload")
+            : t("menu.pauseDownload"),
         icon: activeGameDownload.state === "paused" ? Play : Pause,
         onSelect: () => {
           if (activeGameDownload.state === "paused") {
@@ -500,7 +502,7 @@ export function HomeView({
     } else if (!activeGame.revoked) {
       items.push({
         id: "download",
-        label: "Download",
+        label: t("home.download"),
         icon: ArrowDownToLine,
         onSelect: () => {
           onDownloadGame(activeGame).catch(() => {});
@@ -509,6 +511,7 @@ export function HomeView({
     }
     return items;
   }, [
+    lang,
     activeGame,
     activeGameDownload,
     onOpenProperties,
@@ -1167,8 +1170,8 @@ export function HomeView({
                           className="ps-inline-input"
                           value={connectInput}
                           onChange={(event) => setConnectInput(event.target.value)}
-                          placeholder="Paste a link or friend code..."
-                          aria-label="Source link or share code"
+                          placeholder={t("home.connectPlaceholder")}
+                          aria-label={t("home.connectPlaceholder")}
                         />
                         <button
                           type="submit"
@@ -1182,8 +1185,9 @@ export function HomeView({
                       <>
                         <p className="ps-hero-subtitle">
                           {catalogCount.toLocaleString()}{" "}
-                          {catalogCount === 1 ? "game" : "games"} ready from{" "}
-                          {sources.length} {sources.length === 1 ? "source" : "sources"}
+                          {catalogCount === 1 ? t("common.game") : t("common.games")}{" "}
+                          {t("home.readyFrom")} {sources.length}{" "}
+                          {sources.length === 1 ? t("common.source") : t("common.sources")}
                         </p>
                         {quickConnectOpen ? (
                           <form className="ps-inline-connect" onSubmit={handleQuickConnect}>
@@ -1198,8 +1202,8 @@ export function HomeView({
                                   setQuickConnectOpen(false);
                                 }
                               }}
-                              placeholder="Paste a link or friend code..."
-                              aria-label="Source link or share code"
+                              placeholder={t("home.connectPlaceholder")}
+                              aria-label={t("home.connectPlaceholder")}
                               autoFocus
                             />
                             <button
@@ -1213,7 +1217,7 @@ export function HomeView({
                               type="button"
                               className="ps-circle-btn"
                               onClick={() => setQuickConnectOpen(false)}
-                              aria-label="Cancel"
+                              aria-label={t("common.cancel")}
                             >
                               <X size={18} />
                             </button>
@@ -1241,8 +1245,8 @@ export function HomeView({
                                 }
                               }}
                               onClick={() => setQuickConnectOpen(true)}
-                              aria-label="Connect another source"
-                              title="Connect source"
+                              aria-label={t("home.connectAnother")}
+                              title={t("home.connectAnother")}
                             >
                               <Plus size={20} strokeWidth={1.8} />
                             </button>
@@ -1480,6 +1484,7 @@ export function HomeView({
             pinnedNotesGameId={pinnedNotesGameId}
             hubRefreshVersion={hubRefreshVersion}
             scrollRef={hubScrollRef}
+            lang={lang}
             onRegisterLocalOverlay={onRegisterLocalOverlay}
             onRegisterHubNav={registerHubNav}
             onExpand={() => onSetHubExpanded(true)}

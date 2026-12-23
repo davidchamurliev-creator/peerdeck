@@ -93,13 +93,16 @@ import type {
   UploadPeerView
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
+import type { AddGameModalTab } from "./components/AddGameModal";
 import { getCoverGradient } from "./utils/format";
-import { resolveUiLanguage } from "./utils/i18n";
+import { resolveUiLanguage, setUiLanguage, translate } from "./utils/i18n";
 import {
+  loadQueueCompleteSoundPref,
   playBackTick,
   playConfirmChime,
   playFocusTick,
-  playTrophyUnlock
+  playTrophyUnlock,
+  saveQueueCompleteSoundPref
 } from "./utils/sound";
 
 interface ToastItem {
@@ -128,7 +131,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_capture_souvenirs: true,
   smart_repack_filter: true,
   preferred_repack_languages: ["english", "russian"],
-  ui_language: "auto"
+  ui_language: "auto",
+  auto_sync_external_sources: true
 };
 
 const DEFAULT_DAEMON: DaemonStatus = {
@@ -230,7 +234,11 @@ export function App() {
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSection>("storage");
   const [addGameOpen, setAddGameOpen] = useState(false);
-  const [addGameInitialTab, setAddGameInitialTab] = useState<"single" | "bulk">("single");
+  const [addGameInitialTab, setAddGameInitialTab] =
+    useState<AddGameModalTab>("single");
+  const [soundOnQueueComplete, setSoundOnQueueComplete] = useState<boolean>(() =>
+    loadQueueCompleteSoundPref()
+  );
   const [detailGame, setDetailGame] = useState<GameDetailView | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [installTarget, setInstallTarget] = useState<InstallDialogTarget | null>(null);
@@ -690,7 +698,7 @@ export function App() {
   const handleCancelDownload = useCallback(
     async (downloadId: string) => {
       try {
-        await api.cancelDownload(downloadId);
+        await api.cancelAndRemoveDownload(downloadId);
         setDownloads(await api.listDownloads());
         pushToast("info", "Transfer removed.");
       } catch (error) {
@@ -702,6 +710,26 @@ export function App() {
     },
     [pushToast]
   );
+
+  const handleOpenDownloadFolder = useCallback(
+    async (item: DownloadView) => {
+      try {
+        await api.openGameFolder(item.source_id, item.game_id);
+        pushToast("info", item.title);
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Unable to open folder."
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleToggleSoundOnQueueComplete = useCallback((enabled: boolean) => {
+    setSoundOnQueueComplete(enabled);
+    saveQueueCompleteSoundPref(enabled);
+  }, []);
 
   const handleVerifyAll = useCallback(
     async (game: InstalledGameView) => {
@@ -958,6 +986,20 @@ export function App() {
       }
     },
     [settings, pushToast]
+  );
+
+  const handleChangeUiLanguage = useCallback(
+    async (nextLang: string) => {
+      const nextSettings: AppSettings = { ...settings, ui_language: nextLang };
+      setSettings(nextSettings);
+      try {
+        const saved = await api.updateSettings(nextSettings);
+        setSettings(saved);
+      } catch {
+        return;
+      }
+    },
+    [settings]
   );
 
   const handleExportBackup = useCallback(async (): Promise<string | null> => {
@@ -1596,6 +1638,37 @@ export function App() {
     [settings.ui_language]
   );
 
+  useEffect(() => {
+    setUiLanguage(uiLang);
+  }, [uiLang]);
+
+  const prevActiveDownloadIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const currentActiveIds = new Set(
+      downloads
+        .filter(
+          (item) =>
+            item.state === "downloading" ||
+            item.state === "queued" ||
+            item.state === "verifying"
+        )
+        .map((item) => item.download_id)
+    );
+    const prevIds = prevActiveDownloadIdsRef.current;
+    prevActiveDownloadIdsRef.current = currentActiveIds;
+    if (prevIds.size > 0 && currentActiveIds.size === 0 && soundOnQueueComplete) {
+      const anyFinished = downloads.some(
+        (item) =>
+          prevIds.has(item.download_id) &&
+          (item.state === "completed" || item.state === "seeding")
+      );
+      if (anyFinished) {
+        playTrophyUnlock();
+        pushToast("success", translate(uiLang, "downloads.allCompleted"));
+      }
+    }
+  }, [downloads, soundOnQueueComplete, uiLang, pushToast]);
+
   const isWelcomeTile = section === "games" && activeTile?.kind === "welcome";
   const isStoreTile = section === "games" && activeTile?.kind === "store";
   const latestPlayedGame = allUnifiedGames[0] ?? null;
@@ -1790,6 +1863,7 @@ export function App() {
               shareInfo={shareInfo}
               installedGames={installedGames}
               uploadPeers={uploadPeers}
+              lang={uiLang}
               onStartSharing={handleStartSharing}
               onOpenAddGame={(mode) => {
                 setAddGameInitialTab(mode);
@@ -1877,6 +1951,7 @@ export function App() {
             installedGames={installedGames}
             smartRepackFilter={settings.smart_repack_filter ?? true}
             preferredRepackLanguages={settings.preferred_repack_languages}
+            lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setStoreSheetGame(null)}
@@ -1905,6 +1980,7 @@ export function App() {
                   : prev
               );
             }}
+            onNotify={pushToast}
           />
         )}
 
@@ -1927,6 +2003,7 @@ export function App() {
             }
             games={allUnifiedGames}
             downloads={downloads}
+            lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onClose={() => setAllGamesOpen(false)}
             onSelectGame={(game) => {
@@ -1949,6 +2026,9 @@ export function App() {
             settings={settings}
             updater={updater}
             lang={uiLang}
+            soundOnQueueComplete={soundOnQueueComplete}
+            onToggleSoundOnQueueComplete={handleToggleSoundOnQueueComplete}
+            onOpenDownloadFolder={handleOpenDownloadFolder}
             onClose={() => setDownloadsOpen(false)}
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
@@ -1961,6 +2041,7 @@ export function App() {
           <FriendsModal
             open={friendsOpen}
             social={social}
+            lang={uiLang}
             onClose={() => setFriendsOpen(false)}
             onSetDisplayName={async (name) => {
               try {
@@ -2092,6 +2173,7 @@ export function App() {
             lang={uiLang}
             onClose={() => setSettingsOpen(false)}
             onSaveSettings={handleSaveSettings}
+            onChangeUiLanguage={handleChangeUiLanguage}
             onPickFolder={api.pickFolder}
             onAddFolder={async (label, path) => {
               try {
@@ -2152,6 +2234,7 @@ export function App() {
           <AddGameModal
             open={addGameOpen}
             initialTab={addGameInitialTab}
+            lang={uiLang}
             onClose={() => setAddGameOpen(false)}
             onAdded={handleGamesAdded}
           />
@@ -2268,6 +2351,7 @@ export function App() {
         controlCenterOpen={controlCenterOpen && !anyOverlayOpen}
         searchOpen={searchOpen}
         hidden={downloadsOpen}
+        lang={uiLang}
       />
 
       <TrophyToast

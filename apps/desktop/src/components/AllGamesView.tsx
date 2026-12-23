@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, ChevronLeft, Star } from "lucide-react";
 import type { DownloadView, InstalledGameView } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import { getGameKey, type NavigationHandlers, type UnifiedGameItem } from "./HomeView";
 import { SafeImage } from "./SafeImage";
@@ -15,6 +16,7 @@ interface AllGamesViewProps {
   navActive?: boolean;
   games: UnifiedGameItem[];
   downloads: DownloadView[];
+  lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onClose: () => void;
   onSelectGame: (game: UnifiedGameItem) => void;
@@ -34,11 +36,13 @@ export function AllGamesView({
   navActive = open,
   games,
   downloads,
+  lang = "en",
   onRegisterModalNav,
   onClose,
   onSelectGame,
   onToggleFavorite
 }: AllGamesViewProps) {
+  const t = createTranslator(lang);
   const [filter, setFilter] = useState<LibraryFilter>("all");
   const [sort, setSort] = useState<LibrarySort>("recent");
   const [query, setQuery] = useState("");
@@ -330,7 +334,7 @@ export function AllGamesView({
       className="ps-fullscreen-overlay"
       role="dialog"
       aria-modal="true"
-      aria-label="Game Library"
+      aria-label={t("library.title")}
     >
       <div className="ps-overlay-header">
         <div className="ps-store-header-left">
@@ -343,11 +347,12 @@ export function AllGamesView({
             }}
           >
             <ChevronLeft size={20} strokeWidth={1.8} />
-            <span>Games</span>
+            <span>{t("nav.games")}</span>
           </button>
-          <h1 className="ps-section-title">Game Library</h1>
+          <h1 className="ps-section-title">{t("library.title")}</h1>
           <span className="ps-store-meta-count">
-            {filtered.length} {filtered.length === 1 ? "game" : "games"}
+            {filtered.length}{" "}
+            {filtered.length === 1 ? t("common.game") : t("common.games")}
           </span>
         </div>
 
@@ -356,21 +361,21 @@ export function AllGamesView({
             className="ps-inline-input ps-store-search-input"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search library..."
-            aria-label="Search library"
+            placeholder={t("library.searchPlaceholder")}
+            aria-label={t("library.searchPlaceholder")}
           />
         </div>
       </div>
 
       <div className="ps-overlay-body">
         <div className="ps-library-toolbar">
-          <div className="ps-sources-strip" role="tablist" aria-label="Library filters">
+          <div className="ps-sources-strip" role="tablist" aria-label={t("library.title")}>
             {(
               [
-                { id: "all", label: "All" },
-                { id: "installed", label: "Installed" },
-                { id: "favorites", label: "Favorites" },
-                { id: "seeding", label: "Seeding" }
+                { id: "all", label: t("library.filterAll") },
+                { id: "installed", label: t("library.filterInstalled") },
+                { id: "favorites", label: t("library.filterFavorites") },
+                { id: "seeding", label: t("library.filterSeeding") }
               ] as const
             ).map((item) => (
               <div
@@ -428,20 +433,18 @@ export function AllGamesView({
                 playFocusTick();
                 setSort(event.target.value as LibrarySort);
               }}
-              aria-label="Sort library"
+              aria-label={t("library.sortRecent")}
             >
-              <option value="recent">Recently Played</option>
-              <option value="playtime">Playtime</option>
-              <option value="az">A-Z</option>
-              <option value="trophies">Trophies</option>
+              <option value="recent">{t("library.sortRecent")}</option>
+              <option value="playtime">{t("library.sortPlaytime")}</option>
+              <option value="az">{t("library.sortAz")}</option>
+              <option value="trophies">{t("library.sortTrophies")}</option>
             </select>
           </div>
         </div>
 
         {filtered.length === 0 ? (
-          <div className="ps-store-empty">
-            No games found in this view.
-          </div>
+          <div className="ps-store-empty">{t("library.empty")}</div>
         ) : (
           <div ref={gridRef} className="ps-poster-grid">
             {filtered.map((game, idx) => {
@@ -454,11 +457,11 @@ export function AllGamesView({
 
               let quietSub = "";
               if (sort === "trophies" && trophiesTotal > 0) {
-                quietSub = `${trophiesUnlocked} / ${trophiesTotal} trophies`;
+                quietSub = `${trophiesUnlocked} / ${trophiesTotal} ${t("library.trophiesWord")}`;
               } else if (game.playtimeSeconds > 0) {
                 quietSub = formatHubPlaytime(game.playtimeSeconds);
               } else if (filter === "seeding") {
-                quietSub = "Seeding";
+                quietSub = t("library.seeding");
               }
 
               return (
@@ -513,11 +516,15 @@ export function AllGamesView({
                         }}
                         aria-label={
                           isFavorite
-                            ? `Remove ${game.title} from favorites`
-                            : `Add ${game.title} to favorites`
+                            ? t("library.removeFavorite")
+                            : t("library.addFavorite")
                         }
                         aria-pressed={isFavorite}
-                        title={isFavorite ? "Remove from Favorites" : "Add to Favorites"}
+                        title={
+                          isFavorite
+                            ? t("library.removeFavorite")
+                            : t("library.addFavorite")
+                        }
                       >
                         <Star
                           size={13}

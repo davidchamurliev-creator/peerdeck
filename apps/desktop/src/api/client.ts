@@ -11,6 +11,7 @@ import type {
   CompatRunnerInfo,
   DaemonStatus,
   DailyPlaytimePointView,
+  DiscoveredPcGameView,
   DiskSpaceCheckView,
   DownloadOptionView,
   DownloadView,
@@ -1500,7 +1501,8 @@ function createInitialDemoStore(): DemoStore {
     auto_capture_souvenirs: true,
     smart_repack_filter: true,
     preferred_repack_languages: ["english", "russian"],
-    ui_language: "auto"
+    ui_language: "auto",
+    auto_sync_external_sources: true
   };
 
   const shareInfo: ShareInfo = {
@@ -2088,6 +2090,14 @@ export async function resumeDownload(downloadId: string): Promise<DownloadView> 
 export async function cancelDownload(downloadId: string): Promise<void> {
   if (isTauriRuntime()) {
     return invoke<void>("cancel_download", { downloadId });
+  }
+  const store = getDemoStore();
+  store.downloads = store.downloads.filter((item) => item.download_id !== downloadId);
+}
+
+export async function cancelAndRemoveDownload(downloadId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("cancel_and_remove_download", { downloadId });
   }
   const store = getDemoStore();
   store.downloads = store.downloads.filter((item) => item.download_id !== downloadId);
@@ -4705,4 +4715,33 @@ export async function checkInstallDiskSpace(
     has_enough_space: hasEnough,
     warning_message: warningMessage
   };
+}
+
+export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DiscoveredPcGameView[]>("auto_discover_pc_game_folders");
+  }
+  return [
+    {
+      title: "Hollywood Animal",
+      folder_path: "E:\\Games\\Hollywood Animal",
+      executable: "HollywoodAnimal.exe",
+      size_bytes: 8_420_000_000,
+      launcher_hint: "Games Folder"
+    },
+    {
+      title: "Balatro",
+      folder_path: "D:\\SteamLibrary\\steamapps\\common\\Balatro",
+      executable: "Balatro.exe",
+      size_bytes: 165_000_000,
+      launcher_hint: "Steam"
+    },
+    {
+      title: "Cyberpunk 2077",
+      folder_path: "D:\\GOG Games\\Cyberpunk 2077",
+      executable: "bin/x64/Cyberpunk2077.exe",
+      size_bytes: 74_200_000_000,
+      launcher_hint: "GOG"
+    }
+  ];
 }

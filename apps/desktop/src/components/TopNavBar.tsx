@@ -143,8 +143,8 @@ export function TopNavBar({
                 type="button"
                 className="ps-search-chip-clear"
                 onClick={() => onChangeSearch("")}
-                aria-label="Clear search filter"
-                title="Clear search"
+                aria-label={t("nav.clearSearch")}
+                title={t("nav.clearSearch")}
               >
                 <X size={13} strokeWidth={2} />
               </button>
@@ -249,7 +249,7 @@ export function TopNavBar({
                 className="ps-topbar-icon-btn"
                 style={{ width: 28, height: 28 }}
                 onClick={() => onChangeSearch("")}
-                aria-label="Clear search"
+                aria-label={t("nav.clearSearch")}
               >
                 <X size={15} />
               </button>

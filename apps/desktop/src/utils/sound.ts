@@ -4,10 +4,37 @@ export interface SoundPrefs {
 }
 
 const STORAGE_KEY = "peerdeck.sound.v1";
+const QUEUE_COMPLETE_SOUND_KEY = "peerdeck.queueCompleteSound.v1";
 const DEFAULT_PREFS: SoundPrefs = {
   enabled: true,
   volume: 0.35
 };
+
+export function loadQueueCompleteSoundPref(): boolean {
+  if (typeof window === "undefined") {
+    return true;
+  }
+  try {
+    const raw = window.localStorage.getItem(QUEUE_COMPLETE_SOUND_KEY);
+    if (raw === null) {
+      return true;
+    }
+    return raw === "true";
+  } catch {
+    return true;
+  }
+}
+
+export function saveQueueCompleteSoundPref(enabled: boolean): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(QUEUE_COMPLETE_SOUND_KEY, enabled ? "true" : "false");
+  } catch {
+    return;
+  }
+}
 
 type SoundPrefsListener = (prefs: SoundPrefs) => void;
 

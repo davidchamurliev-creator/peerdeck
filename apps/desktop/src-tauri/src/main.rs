@@ -19,12 +19,13 @@ mod tray;
 mod trophies_sync;
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tauri::{Manager, RunEvent, WindowEvent};
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
-use crate::state::{AppState, spawn_download_poller};
+use crate::state::{AppState, emit_if_window_exists, spawn_download_poller};
 
 fn main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -60,6 +61,47 @@ fn main() {
                 let state = resume_handle.state::<AppState>();
                 if let Err(err) = state.resume_local_sharing(&resume_handle).await {
                     warn!(error = %err, "startup local sharing resume skipped");
+                }
+            });
+            let auto_sync_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let interval = Duration::from_secs(6 * 3600);
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let state = auto_sync_handle.state::<AppState>();
+                    let enabled = state.settings.read().await.auto_sync_external_sources;
+                    if !enabled {
+                        continue;
+                    }
+                    let ext_sources = match state.store.list_external_sources() {
+                        Ok(list) => list,
+                        Err(err) => {
+                            warn!(error = %err, "background external source listing failed");
+                            continue;
+                        }
+                    };
+                    let mut refreshed_any = false;
+                    for ext in ext_sources {
+                        if ext.url.starts_with("local://") {
+                            continue;
+                        }
+                        match state.sync_external_source_record(&ext).await {
+                            Ok(res) if res.updated => {
+                                refreshed_any = true;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(
+                                    source_id = %ext.source_id,
+                                    error = %err,
+                                    "background external source sync failed"
+                                );
+                            }
+                        }
+                    }
+                    if refreshed_any && let Ok(views) = state.build_source_views() {
+                        emit_if_window_exists(&auto_sync_handle, "sources-updated", views);
+                    }
                 }
             });
             Ok(())
@@ -107,6 +149,7 @@ fn main() {
             commands::pause_download,
             commands::resume_download,
             commands::cancel_download,
+            commands::cancel_and_remove_download,
             commands::get_settings,
             commands::update_settings,
             commands::get_daemon_status,
@@ -127,6 +170,7 @@ fn main() {
             commands::add_external_sources_bulk,
             commands::import_local_json_source,
             commands_storage::check_install_disk_space,
+            commands_storage::auto_discover_pc_game_folders,
             commands_storage::list_library_folders,
             commands_storage::add_library_folder,
             commands_storage::remove_library_folder,

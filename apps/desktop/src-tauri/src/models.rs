@@ -146,6 +146,8 @@ pub struct AppSettings {
     pub preferred_repack_languages: Vec<String>,
     #[serde(default = "default_ui_language")]
     pub ui_language: String,
+    #[serde(default = "default_true")]
+    pub auto_sync_external_sources: bool,
 }
 
 impl Default for AppSettings {
@@ -164,6 +166,7 @@ impl Default for AppSettings {
             smart_repack_filter: true,
             preferred_repack_languages: default_repack_languages(),
             ui_language: default_ui_language(),
+            auto_sync_external_sources: true,
         }
     }
 }
@@ -661,4 +664,13 @@ pub struct DiskSpaceCheckView {
     pub recommended_bytes: u64,
     pub has_enough_space: bool,
     pub warning_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredPcGameView {
+    pub title: String,
+    pub folder_path: String,
+    pub executable: String,
+    pub size_bytes: u64,
+    pub launcher_hint: String,
 }
