@@ -57,15 +57,16 @@ use crate::models::{
     GamingActivitySummaryView, HydratedMetadataView, InstalledGameView, LaunchResult,
     LocalTorrentInspectView, MagnetHealthView, NetworkDiagnosticsView, NetworkProbeResultView,
     PlaySessionView, PlaytimeAnalyticsView, SourceReputationView, SourceView, StoreGameGroupView,
-    StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
+    StoreReleaseOptionView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView,
+    VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
     AppState, PendingGameUpdate, TrackedDownload, build_dht_config, catalog_entry_to_view,
     current_os_name, emit_game_update_progress, emit_if_window_exists, expand_tilde_path,
     external_source_to_view, find_revocation_reason, is_external_like_source_id,
-    is_iroh_transport_label, map_connection_type, normalize_dht_public_key, source_to_view,
-    trust_status_to_string, validate_safe_id_segment,
+    is_iroh_transport_label, map_connection_type, normalize_dht_public_key,
+    sanitize_max_seeding_ratio, source_to_view, trust_status_to_string, validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 use crate::trophies_sync::{
@@ -82,6 +83,7 @@ pub const MAX_TORRENT_FILE_BYTES: usize = 10 * 1024 * 1024;
 const LOCAL_TORRENT_SOURCE_ID: &str = "local-torrent";
 const MAX_WISHLIST_TEXT_CHARS: usize = 256;
 const MAX_WISHLIST_URL_BYTES: usize = 2048;
+const MAX_ALTERNATIVE_MIRRORS: usize = 12;
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -1560,6 +1562,34 @@ pub async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadVi
     Ok(state.build_download_views().await)
 }
 
+pub fn parse_download_priority_level(raw: &str) -> Result<i32, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => Ok(10),
+        "normal" => Ok(0),
+        other => Err(format!(
+            "invalid download priority '{other}': expected 'high' or 'normal'"
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn set_download_priority(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+    priority: String,
+) -> Result<Vec<DownloadView>, String> {
+    let level = parse_download_priority_level(&priority)?;
+    let exists = state.downloads.read().await.contains_key(&download_id);
+    if !exists {
+        return Err(format!("download not found: {download_id}"));
+    }
+    state.set_download_priority_value(&download_id, level);
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views.clone());
+    Ok(all_views)
+}
+
 #[tauri::command]
 pub async fn pause_download(
     app: AppHandle,
@@ -1595,7 +1625,7 @@ pub async fn pause_download(
         tracked.peers = 0;
         tracked.record.updated_at = Utc::now();
         let _ = state.store.upsert_download(&tracked.record);
-        tracked.to_view()
+        tracked.to_view_with_priority(state.get_download_priority(&download_id))
     };
 
     let all_views = state.build_download_views().await;
@@ -1634,7 +1664,10 @@ pub async fn resume_download(
             tracked.connection_type = Some("http_seed".to_string());
             tracked.record.updated_at = Utc::now();
             let _ = state.store.upsert_download(&tracked.record);
-            (tracked.record.clone(), tracked.to_view())
+            (
+                tracked.record.clone(),
+                tracked.to_view_with_priority(state.get_download_priority(&download_id)),
+            )
         };
         spawn_http_external_download(app.clone(), url, updated_record, ext_meta).await;
         let all_views = state.build_download_views().await;
@@ -1684,7 +1717,10 @@ pub async fn resume_download(
             tracked.peers = candidate_peers.len().max(1);
             tracked.record.updated_at = Utc::now();
             let _ = state.store.upsert_download(&tracked.record);
-            (tracked.record.clone(), tracked.to_view())
+            (
+                tracked.record.clone(),
+                tracked.to_view_with_priority(state.get_download_priority(&download_id)),
+            )
         };
 
         spawn_iroh_download(
@@ -1795,7 +1831,7 @@ pub async fn resume_download(
         tracked.record.error_message = None;
         tracked.record.updated_at = Utc::now();
         let _ = state.store.upsert_download(&tracked.record);
-        tracked.to_view()
+        tracked.to_view_with_priority(state.get_download_priority(&download_id))
     };
 
     let all_views = state.build_download_views().await;
@@ -1880,6 +1916,7 @@ pub async fn cancel_download(
     download_id: String,
 ) -> Result<(), String> {
     let pending_update = state.take_pending_game_update(&download_id);
+    state.remove_download_priority(&download_id);
     let removed = {
         let mut guard = state.downloads.write().await;
         guard.remove(&download_id)
@@ -1927,6 +1964,7 @@ pub async fn cancel_and_remove_download(
     download_id: String,
 ) -> Result<(), String> {
     let pending_update = state.take_pending_game_update(&download_id);
+    state.remove_download_priority(&download_id);
     let removed = {
         let mut guard = state.downloads.write().await;
         guard.remove(&download_id)
@@ -1975,6 +2013,7 @@ pub async fn update_settings(
     let prev = state.settings.read().await.clone();
     settings.download_schedule = prev.download_schedule;
     settings.default_moonlight_host = prev.default_moonlight_host;
+    settings.max_seeding_ratio = sanitize_max_seeding_ratio(settings.max_seeding_ratio)?;
     if settings.autostart_minimized != prev.autostart_minimized
         && let Err(err) = autostart::set_autostart_enabled(settings.autostart_minimized, true)
     {
@@ -2832,7 +2871,9 @@ fn sort_store_game_groups(list: &mut [StoreGameGroupView], sort_key: &str) {
     }
 }
 
-fn build_peerdeck_store_groups(
+type StoreGroupSourceSets = HashMap<String, HashSet<String>>;
+
+fn build_peerdeck_store_groups_with_sources(
     state: &AppState,
     query: &str,
     source_id: Option<&str>,
@@ -2840,13 +2881,13 @@ fn build_peerdeck_store_groups(
     sort_key: &str,
     installed_keys: &HashSet<(String, String)>,
     installed_norm_titles: &HashSet<String>,
-) -> Result<Vec<StoreGameGroupView>, String> {
+) -> Result<(Vec<StoreGameGroupView>, StoreGroupSourceSets), String> {
     let entries = state
         .store
         .search_catalog(query, source_id, genre)
         .map_err(|e| e.to_string())?;
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
 
     let sources = state.store.list_sources().map_err(|e| e.to_string())?;
@@ -2857,6 +2898,7 @@ fn build_peerdeck_store_groups(
 
     let mut rev_cache = HashMap::new();
     let mut grouped: HashMap<String, StoreGameGroupView> = HashMap::new();
+    let mut source_sets: HashMap<String, HashSet<String>> = HashMap::new();
 
     for stored_entry in entries {
         let Some(stored_source) = source_map.get(&stored_entry.source_id) else {
@@ -2902,9 +2944,18 @@ fn build_peerdeck_store_groups(
             .and_then(|m| m.payload.metadata.external_ids.steam);
         let is_installed = view.installed || installed_norm_titles.contains(&norm);
 
+        source_sets
+            .entry(norm.clone())
+            .or_default()
+            .insert(stored_entry.source_id.clone());
+        let distinct_count = u32::try_from(source_sets.get(&norm).map_or(1, HashSet::len))
+            .unwrap_or(u32::MAX)
+            .max(1);
+
         match grouped.get_mut(&norm) {
             Some(existing) => {
                 existing.option_count += 1;
+                existing.source_count = distinct_count;
                 existing.installed = existing.installed || is_installed;
                 if existing.cover_url.is_none() && view.cover_url.is_some() {
                     existing.cover_url = view.cover_url;
@@ -2942,6 +2993,7 @@ fn build_peerdeck_store_groups(
                         installed: is_installed,
                         best_trust_status: trust_str,
                         option_count: 1,
+                        source_count: distinct_count,
                         best_size_bytes: view.total_size_bytes,
                         latest_upload_date: upload_date,
                         primary_source_id: view.source_id,
@@ -2956,7 +3008,70 @@ fn build_peerdeck_store_groups(
 
     let mut list: Vec<StoreGameGroupView> = grouped.into_values().collect();
     sort_store_game_groups(&mut list, sort_key);
-    Ok(list)
+    Ok((list, source_sets))
+}
+
+fn merge_external_options_into_peerdeck_groups(
+    store: &Store,
+    peerdeck_groups: &mut [StoreGameGroupView],
+    peerdeck_source_sets: &mut HashMap<String, HashSet<String>>,
+    genre_filter: Option<&str>,
+    min_size_bytes: Option<u64>,
+    max_size_bytes: Option<u64>,
+) -> (HashSet<String>, usize) {
+    let mut peerdeck_titles = HashSet::with_capacity(peerdeck_groups.len());
+    let mut overlap_count = 0usize;
+    for group in peerdeck_groups {
+        peerdeck_titles.insert(group.normalized_title.clone());
+        let src_set = peerdeck_source_sets
+            .entry(group.normalized_title.clone())
+            .or_default();
+        if src_set.is_empty() && !group.primary_source_id.trim().is_empty() {
+            src_set.insert(group.primary_source_id.clone());
+        }
+        if let Ok(ext_opts) = store.list_external_options_for_title(&group.normalized_title) {
+            let matching_opts: Vec<_> = ext_opts
+                .into_iter()
+                .filter(|opt| {
+                    if let Some(target_genre) = genre_filter
+                        && !opt
+                            .genres
+                            .iter()
+                            .any(|g| g.eq_ignore_ascii_case(target_genre))
+                    {
+                        return false;
+                    }
+                    if let Some(min_b) = min_size_bytes
+                        && opt.file_size_bytes < min_b
+                    {
+                        return false;
+                    }
+                    if let Some(max_b) = max_size_bytes
+                        && opt.file_size_bytes > max_b
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            if !matching_opts.is_empty() {
+                overlap_count += 1;
+                group.option_count = group.option_count.saturating_add(matching_opts.len());
+                if group.primary_download_key.is_none() {
+                    group.primary_download_key = Some(matching_opts[0].download_key.clone());
+                }
+                for opt in &matching_opts {
+                    src_set.insert(opt.source_id.clone());
+                }
+            }
+        }
+        group.source_count = if group.option_count > 0 {
+            u32::try_from(src_set.len()).unwrap_or(u32::MAX).max(1)
+        } else {
+            0
+        };
+    }
+    (peerdeck_titles, overlap_count)
 }
 
 fn filter_peerdeck_store_groups(
@@ -3101,17 +3216,18 @@ pub async fn search_store_catalog(
                 items: Vec::new(),
             });
         }
+        let (raw_peerdeck_groups, _) = build_peerdeck_store_groups_with_sources(
+            &state,
+            q,
+            Some(sid),
+            genre_filter,
+            sort_key,
+            &installed_keys,
+            &installed_norm_titles,
+        )?;
         let peerdeck_groups = filter_peerdeck_store_groups(
             &state.store,
-            build_peerdeck_store_groups(
-                &state,
-                q,
-                Some(sid),
-                genre_filter,
-                sort_key,
-                &installed_keys,
-                &installed_norm_titles,
-            )?,
+            raw_peerdeck_groups,
             min_size_bytes,
             max_size_bytes,
             ctrl_only,
@@ -3138,17 +3254,18 @@ pub async fn search_store_catalog(
         return Ok(StoreSearchPageView { total_count, items });
     }
 
+    let (raw_peerdeck_groups, mut peerdeck_source_sets) = build_peerdeck_store_groups_with_sources(
+        &state,
+        q,
+        None,
+        genre_filter,
+        sort_key,
+        &installed_keys,
+        &installed_norm_titles,
+    )?;
     let mut peerdeck_groups = filter_peerdeck_store_groups(
         &state.store,
-        build_peerdeck_store_groups(
-            &state,
-            q,
-            None,
-            genre_filter,
-            sort_key,
-            &installed_keys,
-            &installed_norm_titles,
-        )?,
+        raw_peerdeck_groups,
         min_size_bytes,
         max_size_bytes,
         ctrl_only,
@@ -3177,47 +3294,14 @@ pub async fn search_store_catalog(
         return Ok(StoreSearchPageView { total_count, items });
     }
 
-    let mut peerdeck_titles = HashSet::with_capacity(peerdeck_groups.len());
-    let mut overlap_count = 0usize;
-    for group in &mut peerdeck_groups {
-        peerdeck_titles.insert(group.normalized_title.clone());
-        if let Ok(ext_opts) = state
-            .store
-            .list_external_options_for_title(&group.normalized_title)
-        {
-            let matching_opts: Vec<_> = ext_opts
-                .into_iter()
-                .filter(|opt| {
-                    if let Some(target_genre) = genre_filter
-                        && !opt
-                            .genres
-                            .iter()
-                            .any(|g| g.eq_ignore_ascii_case(target_genre))
-                    {
-                        return false;
-                    }
-                    if let Some(min_b) = min_size_bytes
-                        && opt.file_size_bytes < min_b
-                    {
-                        return false;
-                    }
-                    if let Some(max_b) = max_size_bytes
-                        && opt.file_size_bytes > max_b
-                    {
-                        return false;
-                    }
-                    true
-                })
-                .collect();
-            if !matching_opts.is_empty() {
-                overlap_count += 1;
-                group.option_count += matching_opts.len();
-                if group.primary_download_key.is_none() {
-                    group.primary_download_key = Some(matching_opts[0].download_key.clone());
-                }
-            }
-        }
-    }
+    let (peerdeck_titles, overlap_count) = merge_external_options_into_peerdeck_groups(
+        &state.store,
+        &mut peerdeck_groups,
+        &mut peerdeck_source_sets,
+        genre_filter,
+        min_size_bytes,
+        max_size_bytes,
+    );
     sort_store_game_groups(&mut peerdeck_groups, sort_key);
 
     let pd_len = peerdeck_groups.len();
@@ -3293,6 +3377,11 @@ fn external_group_to_view(
     installed_norm_titles: &HashSet<String>,
 ) -> StoreGameGroupView {
     let installed = installed_norm_titles.contains(&group.normalized_title);
+    let source_count = if group.option_count > 0 {
+        group.source_count.max(1)
+    } else {
+        0
+    };
     StoreGameGroupView {
         normalized_title: group.normalized_title,
         title: group.title,
@@ -3304,6 +3393,7 @@ fn external_group_to_view(
         installed,
         best_trust_status: "external".to_string(),
         option_count: group.option_count,
+        source_count,
         best_size_bytes: group.best_size_bytes,
         latest_upload_date: group.latest_upload_date,
         primary_source_id: group.primary_source_id,
@@ -3434,6 +3524,792 @@ pub async fn get_store_game_options(
     }
 
     Ok(options)
+}
+
+pub fn validate_mirror_download_uri(raw_uri: &str) -> Result<String, String> {
+    let clean_uri = raw_uri.trim();
+    if clean_uri.is_empty() {
+        return Err("mirror download URI cannot be empty".to_string());
+    }
+    if clean_uri.len() > 8192 || clean_uri.chars().any(|c| c.is_control()) {
+        return Err("mirror download URI is invalid or too long".to_string());
+    }
+
+    if let Some(rest) = clean_uri.strip_prefix("magnet:?") {
+        if rest.trim().is_empty() {
+            return Err("magnet URI is missing query parameters".to_string());
+        }
+        return Ok(clean_uri.to_string());
+    }
+
+    if clean_uri.starts_with("https://") || clean_uri.starts_with("http://") {
+        validate_artwork_url(clean_uri)?;
+        return Ok(clean_uri.to_string());
+    }
+
+    if let Some(raw_node) = clean_uri.strip_prefix("iroh:") {
+        let node_id = IrohNode::parse_node_id(raw_node)
+            .map_err(|e| format!("invalid iroh mirror URI: {e}"))?;
+        return Ok(format!("iroh:{node_id}"));
+    }
+
+    Err(
+        "unsupported mirror URI: expected magnet:?, https://, http://, or iroh:"
+            .to_string(),
+    )
+}
+
+fn extract_magnet_btih(uri: &str) -> Option<String> {
+    let query = uri.trim().strip_prefix("magnet:?")?;
+    for part in query.split('&') {
+        if let Some((key, value)) = part.split_once('=')
+            && key.eq_ignore_ascii_case("xt")
+        {
+            let trimmed = value.trim();
+            if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("urn:btih:") {
+                let hash = trimmed[9..].trim().to_ascii_lowercase();
+                if !hash.is_empty() {
+                    return Some(hash);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mirror_trust_rank(trust_status: &str) -> u8 {
+    if trust_status.eq_ignore_ascii_case("verified") {
+        0
+    } else if trust_status.eq_ignore_ascii_case("external") {
+        2
+    } else if trust_status.eq_ignore_ascii_case("revoked") {
+        4
+    } else {
+        1
+    }
+}
+
+fn mirror_protocol_rank(protocol: &str) -> u8 {
+    if protocol.eq_ignore_ascii_case("peerdeck_swarm") {
+        0
+    } else if protocol.eq_ignore_ascii_case("magnet") {
+        1
+    } else if protocol.eq_ignore_ascii_case("http") {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn filter_and_rank_alternative_mirrors(
+    options: Vec<StoreReleaseOptionView>,
+    current_uri: Option<&str>,
+    current_infohash: Option<&str>,
+    max_results: usize,
+) -> Vec<StoreReleaseOptionView> {
+    let current_uri_trimmed = current_uri.map(str::trim).filter(|s| !s.is_empty());
+    let current_iroh_norm = current_uri_trimmed
+        .and_then(|u| u.strip_prefix("iroh:"))
+        .map(|id| id.trim().to_ascii_lowercase());
+    let current_btih = current_infohash
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && !h.starts_with("http:") && !h.starts_with("iroh:"))
+        .or_else(|| current_uri_trimmed.and_then(extract_magnet_btih));
+
+    let mut candidates: Vec<(StoreReleaseOptionView, String, Option<String>)> = Vec::new();
+    for mut opt in options {
+        if opt.trust_status.eq_ignore_ascii_case("revoked") {
+            continue;
+        }
+        let Some(raw_uri) = opt.uri.as_deref() else {
+            continue;
+        };
+        let Ok(validated_uri) = validate_mirror_download_uri(raw_uri) else {
+            continue;
+        };
+        if let Some(cur) = current_uri_trimmed
+            && validated_uri == cur
+        {
+            continue;
+        }
+        if let Some(ref cur_iroh) = current_iroh_norm
+            && let Some(cand_iroh) = validated_uri.strip_prefix("iroh:")
+            && cand_iroh.trim().eq_ignore_ascii_case(cur_iroh)
+        {
+            continue;
+        }
+        let cand_btih = extract_magnet_btih(&validated_uri);
+        if let (Some(cur_h), Some(cand_h)) = (current_btih.as_deref(), cand_btih.as_deref())
+            && cur_h == cand_h
+        {
+            continue;
+        }
+        opt.uri = Some(validated_uri.clone());
+        candidates.push((opt, validated_uri, cand_btih));
+    }
+
+    candidates.sort_by(|(a, _, _), (b, _, _)| {
+        mirror_trust_rank(&a.trust_status)
+            .cmp(&mirror_trust_rank(&b.trust_status))
+            .then_with(|| mirror_protocol_rank(&a.protocol).cmp(&mirror_protocol_rank(&b.protocol)))
+            .then_with(|| b.upload_date.cmp(&a.upload_date))
+            .then_with(|| b.file_size_bytes.cmp(&a.file_size_bytes))
+            .then_with(|| a.source_name.to_lowercase().cmp(&b.source_name.to_lowercase()))
+            .then_with(|| a.option_id.cmp(&b.option_id))
+    });
+
+    let mut seen_uris: HashSet<String> = HashSet::new();
+    let mut seen_btih: HashSet<String> = HashSet::new();
+    let mut result = Vec::with_capacity(max_results.min(candidates.len()));
+
+    for (opt, uri_key, btih) in candidates {
+        if let Some(ref hash) = btih
+            && !seen_btih.insert(hash.clone())
+        {
+            continue;
+        }
+        if !seen_uris.insert(uri_key) {
+            continue;
+        }
+        result.push(opt);
+        if result.len() >= max_results {
+            break;
+        }
+    }
+
+    result
+}
+
+fn collect_store_game_options_for_mirrors(
+    store: &Store,
+    normalized_title: &str,
+) -> Result<Vec<StoreReleaseOptionView>, String> {
+    let target_norm = normalize_game_title(normalized_title);
+    if target_norm.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now = Utc::now();
+    let mut options = Vec::new();
+    let sources = store.list_sources().map_err(|e| e.to_string())?;
+    let source_map: HashMap<String, _> = sources
+        .into_iter()
+        .map(|s| (s.source_id.clone(), s))
+        .collect();
+    let catalog_entries = store
+        .search_catalog("", None, None)
+        .map_err(|e| e.to_string())?;
+    let mut rev_cache = HashMap::new();
+
+    for stored_entry in catalog_entries {
+        if normalize_game_title(&stored_entry.entry.title) != target_norm {
+            continue;
+        }
+        let Some(stored_source) = source_map.get(&stored_entry.source_id) else {
+            continue;
+        };
+        if !rev_cache.contains_key(&stored_entry.source_id) {
+            let rev = store
+                .get_revocations(&stored_entry.source_id)
+                .map_err(|e| e.to_string())?;
+            rev_cache.insert(stored_entry.source_id.clone(), rev);
+        }
+        let revocations = rev_cache
+            .get(&stored_entry.source_id)
+            .and_then(|opt| opt.as_ref());
+        let manifest = store
+            .get_manifest(
+                &stored_entry.source_id,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let trust_status = if let Some(doc) = manifest.as_ref() {
+            evaluate_manifest(&stored_source.document, doc, revocations, now).status
+        } else {
+            let rev_reason = find_revocation_reason(
+                revocations,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            );
+            if rev_reason.is_some() || stored_entry.entry.trust_summary.revoked {
+                TrustStatus::Revoked
+            } else if stored_source.document.payload.expires_at <= now {
+                TrustStatus::Expired
+            } else if stored_entry.entry.trust_summary.quorum_met {
+                TrustStatus::Verified
+            } else {
+                TrustStatus::InsufficientQuorum
+            }
+        };
+
+        if trust_status == TrustStatus::Revoked {
+            continue;
+        }
+
+        let mirror_uri = manifest
+            .as_ref()
+            .and_then(|m| m.payload.distribution.iroh_node_id.as_deref())
+            .or(stored_source.document.payload.transports.iroh_node_id.as_deref())
+            .and_then(|raw| IrohNode::parse_node_id(raw).ok())
+            .map(|id| format!("iroh:{id}"))
+            .or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.payload.distribution.magnet_uri.clone())
+                    .filter(|u| validate_mirror_download_uri(u).is_ok())
+            })
+            .or_else(|| {
+                manifest
+                    .as_ref()
+                    .and_then(|m| m.payload.distribution.infohash_v1.as_deref())
+                    .filter(|h| is_valid_btih_infohash(h))
+                    .map(|h| format!("magnet:?xt=urn:btih:{}", h.trim()))
+            });
+
+        let Some(uri) = mirror_uri else {
+            continue;
+        };
+
+        let protocol = if uri.starts_with("iroh:") {
+            "peerdeck_swarm"
+        } else if uri.starts_with("magnet:?") {
+            "magnet"
+        } else {
+            "http"
+        };
+
+        options.push(StoreReleaseOptionView {
+            option_id: format!(
+                "pd:{}:{}:{}",
+                stored_entry.source_id, stored_entry.entry.game_id, stored_entry.entry.version
+            ),
+            source_id: stored_entry.source_id,
+            source_name: stored_source.name.clone(),
+            game_id: Some(stored_entry.entry.game_id),
+            download_key: None,
+            uri_index: 0,
+            raw_title: format!(
+                "{} ({})",
+                stored_entry.entry.title, stored_entry.entry.version
+            ),
+            trust_status: trust_status_to_string(trust_status),
+            protocol: protocol.to_string(),
+            uri: Some(uri),
+            file_size_text: format_human_bytes(stored_entry.entry.total_size_bytes),
+            file_size_bytes: stored_entry.entry.total_size_bytes,
+            upload_date: manifest
+                .as_ref()
+                .map(|m| m.payload.release_date.to_rfc3339()),
+        });
+    }
+
+    let ext_records = store
+        .list_external_options_for_title(&target_norm)
+        .map_err(|e| e.to_string())?;
+    for ext in ext_records {
+        for (idx, uri) in ext.uris.iter().enumerate() {
+            let protocol = if uri.starts_with("magnet:?") {
+                "magnet"
+            } else if uri.starts_with("https://") || uri.starts_with("http://") {
+                "http"
+            } else if uri.starts_with("iroh:") {
+                "peerdeck_swarm"
+            } else {
+                continue;
+            };
+            options.push(StoreReleaseOptionView {
+                option_id: format!("ext:{}:{idx}", ext.download_key),
+                source_id: ext.source_id.clone(),
+                source_name: ext.source_name.clone(),
+                game_id: None,
+                download_key: Some(ext.download_key.clone()),
+                uri_index: idx,
+                raw_title: ext.raw_title.clone(),
+                trust_status: "external".to_string(),
+                protocol: protocol.to_string(),
+                uri: Some(uri.clone()),
+                file_size_text: if ext.file_size_text.is_empty() && ext.file_size_bytes > 0 {
+                    format_human_bytes(ext.file_size_bytes)
+                } else {
+                    ext.file_size_text.clone()
+                },
+                file_size_bytes: ext.file_size_bytes,
+                upload_date: ext.upload_date.clone(),
+            });
+        }
+    }
+
+    Ok(options)
+}
+
+fn extract_current_uri_and_infohash(
+    store: &Store,
+    record: &DownloadRecord,
+    ext_download_key: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if let Some(http_url) = record.infohash.strip_prefix("http:") {
+        return (Some(http_url.to_string()), None);
+    }
+    if record.infohash.starts_with("iroh:") {
+        return (Some(record.infohash.clone()), None);
+    }
+    let infohash = if record.infohash.trim().is_empty() {
+        None
+    } else {
+        Some(record.infohash.trim().to_ascii_lowercase())
+    };
+    let uri = recover_magnet_uri_for_download(store, record, ext_download_key);
+    (uri, infohash)
+}
+
+#[tauri::command]
+pub async fn get_alternative_mirrors(
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<Vec<StoreReleaseOptionView>, String> {
+    let found = {
+        let guard = state.downloads.read().await;
+        guard
+            .get(&download_id)
+            .map(|d| (d.record.clone(), d.external_download_key.clone()))
+    };
+    let (record, ext_key) = match found {
+        Some(pair) => pair,
+        None => {
+            let stored = state
+                .store
+                .list_downloads()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|d| d.download_id == download_id)
+                .ok_or_else(|| format!("download not found: {download_id}"))?;
+            (stored, None)
+        }
+    };
+
+    let normalized_title = normalize_game_title(&record.title);
+    if normalized_title.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (current_uri, current_infohash) =
+        extract_current_uri_and_infohash(&state.store, &record, ext_key.as_deref());
+    let options = collect_store_game_options_for_mirrors(&state.store, &normalized_title)?;
+
+    Ok(filter_and_rank_alternative_mirrors(
+        options,
+        current_uri.as_deref(),
+        current_infohash.as_deref(),
+        MAX_ALTERNATIVE_MIRRORS,
+    ))
+}
+
+#[tauri::command]
+pub async fn switch_download_mirror(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+    new_uri: String,
+    new_source_id: Option<String>,
+    new_source_name: Option<String>,
+) -> Result<DownloadView, String> {
+    let validated_uri = validate_mirror_download_uri(&new_uri)?;
+
+    let (old_record, old_target_folder_id, old_ext_key) = {
+        let guard = state.downloads.read().await;
+        guard
+            .get(&download_id)
+            .map(|d| {
+                (
+                    d.record.clone(),
+                    d.target_folder_id.clone(),
+                    d.external_download_key.clone(),
+                )
+            })
+            .ok_or_else(|| format!("download not found: {download_id}"))?
+    };
+    let old_priority = state.get_download_priority(&download_id);
+
+    let target_dir = if old_record.install_path.trim().is_empty() {
+        let default_install_dir = state.settings.read().await.install_dir.clone();
+        resolve_target_install_root(&state, &default_install_dir, old_target_folder_id.as_deref())
+            .join(&old_record.game_id)
+    } else {
+        expand_tilde_path(&old_record.install_path)
+    };
+
+    let effective_source_id = new_source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| old_record.source_id.clone());
+    let source_label = new_source_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(effective_source_id.as_str())
+        .to_string();
+
+    let norm_title = normalize_game_title(&old_record.title);
+    let matched_ext = if !norm_title.is_empty() {
+        state
+            .store
+            .list_external_options_for_title(&norm_title)
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|e| {
+                        e.source_id == effective_source_id
+                            && e.uris.iter().any(|u| u.trim() == validated_uri)
+                    })
+                    .or_else(|| {
+                        list.iter()
+                            .find(|e| e.uris.iter().any(|u| u.trim() == validated_uri))
+                    })
+                    .cloned()
+            })
+    } else {
+        None
+    };
+
+    let pending_update = state.take_pending_game_update(&download_id);
+    state.remove_download_priority(&download_id);
+    {
+        let mut guard = state.downloads.write().await;
+        guard.remove(&download_id);
+    }
+
+    let delete_partial = pending_update.is_none()
+        && old_record.state != "seeding"
+        && old_record.state != "completed";
+    if old_record.infohash.starts_with("iroh:") || old_record.infohash.starts_with("http:") {
+        let mut cancels = state.iroh_cancels.write().await;
+        if let Some(flag) = cancels.remove(&download_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if delete_partial {
+            let _ = uninstall_game_dir(&target_dir);
+        }
+    } else if let Some(engine) = state.engine.lock().await.clone() {
+        let _ = engine.pause(&old_record.infohash).await;
+        let _ = engine.remove(&old_record.infohash, delete_partial).await;
+    }
+
+    state
+        .store
+        .remove_download(&download_id)
+        .map_err(|e| e.to_string())?;
+
+    let mut new_download_id = format!(
+        "dl-mir-{}-{}",
+        old_record.game_id,
+        Utc::now().timestamp_millis()
+    );
+    if new_download_id == download_id {
+        new_download_id.push_str("-2");
+    }
+
+    if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+        let msg = format!("failed to prepare mirror download directory: {err}");
+        if let Some(pending) = pending_update {
+            state.restore_mods_and_emit_failed(&app, &pending, &msg).await;
+        }
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(&app, "downloads-updated", all_views);
+        return Err(msg);
+    }
+
+    let expected_total_bytes = matched_ext
+        .as_ref()
+        .map(|e| e.file_size_bytes)
+        .filter(|&b| b > 0)
+        .unwrap_or(old_record.total_bytes);
+    let new_ext_key = matched_ext
+        .as_ref()
+        .map(|e| e.download_key.clone())
+        .or(old_ext_key);
+
+    let start_result: Result<DownloadView, String> = if validated_uri.starts_with("magnet:?") {
+        match state.ensure_engine().await {
+            Ok(engine) => {
+                let smart_filter = state.settings.read().await.smart_repack_filter;
+                let selected_files = if smart_filter {
+                    let languages = resolve_repack_languages(&state, None).await;
+                    let lang_refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+                    match engine
+                        .inspect_magnet_files(&validated_uri, &lang_refs, Duration::from_secs(5))
+                        .await
+                    {
+                        Ok(files) if files.iter().any(|f| f.is_optional_repack) => {
+                            let chosen = select_smart_repack_indices(&files, &lang_refs);
+                            if chosen.is_empty() {
+                                None
+                            } else {
+                                Some(chosen)
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                match engine
+                    .add_magnet_with_files(
+                        &validated_uri,
+                        target_dir.clone(),
+                        Vec::new(),
+                        selected_files,
+                    )
+                    .await
+                {
+                    Ok(progress) => {
+                        let total_bytes = if progress.total_bytes > 0 {
+                            progress.total_bytes
+                        } else {
+                            expected_total_bytes
+                        };
+                        let record = DownloadRecord {
+                            download_id: new_download_id.clone(),
+                            source_id: effective_source_id.clone(),
+                            game_id: old_record.game_id.clone(),
+                            title: old_record.title.clone(),
+                            version: old_record.version.clone(),
+                            platform: old_record.platform.clone(),
+                            infohash: progress.infohash,
+                            state: "downloading".to_string(),
+                            progress_percent: progress.progress_percent,
+                            downloaded_bytes: progress.downloaded_bytes,
+                            total_bytes,
+                            install_path: target_dir.to_string_lossy().to_string(),
+                            error_message: None,
+                            updated_at: Utc::now(),
+                        };
+                        state
+                            .store
+                            .upsert_download(&record)
+                            .map_err(|e| e.to_string())?;
+                        let tracked = TrackedDownload {
+                            record,
+                            download_speed_bps: progress.download_speed_bps,
+                            upload_speed_bps: progress.upload_speed_bps,
+                            peers: progress.peers,
+                            connection_type: Some("internet_direct".to_string()),
+                            target_folder_id: old_target_folder_id,
+                            external_download_key: new_ext_key,
+                            finalizing: false,
+                        };
+                        let view = tracked.to_view_with_priority(old_priority);
+                        {
+                            let mut guard = state.downloads.write().await;
+                            guard.insert(new_download_id.clone(), tracked);
+                        }
+                        Ok(view)
+                    }
+                    Err(e) => Err(format!("failed to start mirror magnet download: {e}")),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else if validated_uri.starts_with("https://") || validated_uri.starts_with("http://") {
+        let record = DownloadRecord {
+            download_id: new_download_id.clone(),
+            source_id: effective_source_id.clone(),
+            game_id: old_record.game_id.clone(),
+            title: old_record.title.clone(),
+            version: old_record.version.clone(),
+            platform: old_record.platform.clone(),
+            infohash: format!("http:{validated_uri}"),
+            state: "downloading".to_string(),
+            progress_percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: expected_total_bytes,
+            install_path: target_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+        let tracked = TrackedDownload {
+            record: record.clone(),
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            peers: 1,
+            connection_type: Some("http_seed".to_string()),
+            target_folder_id: old_target_folder_id,
+            external_download_key: new_ext_key,
+            finalizing: false,
+        };
+        let view = tracked.to_view_with_priority(old_priority);
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(new_download_id.clone(), tracked);
+        }
+        spawn_http_external_download(app.clone(), validated_uri, record, matched_ext).await;
+        Ok(view)
+    } else if let Some(raw_node_id) = validated_uri.strip_prefix("iroh:") {
+        let node_id = raw_node_id.to_string();
+        match state.ensure_iroh_node().await {
+            Ok(iroh_node) => {
+                let manifest = state
+                    .store
+                    .get_manifest(
+                        &effective_source_id,
+                        &old_record.game_id,
+                        &old_record.version,
+                        &old_record.platform,
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| ManifestDocument {
+                        payload: ManifestPayload {
+                            schema_version: SCHEMA_VERSION,
+                            source_id: effective_source_id.clone(),
+                            game_id: old_record.game_id.clone(),
+                            title: old_record.title.clone(),
+                            version: old_record.version.clone(),
+                            platform: old_record.platform.clone(),
+                            release_date: Utc::now(),
+                            metadata: GameMetadata {
+                                summary: String::new(),
+                                genres: Vec::new(),
+                                license: "External".to_string(),
+                                external_ids: ExternalIds {
+                                    igdb: None,
+                                    steam: None,
+                                },
+                                cover_url: None,
+                                hero_url: None,
+                                logo_url: None,
+                            },
+                            distribution: DistributionInfo {
+                                protocol: "iroh".to_string(),
+                                infohash_v1: None,
+                                infohash_v2: None,
+                                torrent_url: None,
+                                magnet_uri: None,
+                                iroh_node_id: Some(node_id.clone()),
+                                web_seeds: Vec::new(),
+                                total_size_bytes: expected_total_bytes,
+                                critical_files: Vec::new(),
+                                files_manifest: Vec::new(),
+                            },
+                            launch: LaunchConfig {
+                                executable: "game.exe".to_string(),
+                                args: Vec::new(),
+                                working_dir: ".".to_string(),
+                                env: BTreeMap::new(),
+                                prerequisites: Vec::new(),
+                                linux_compat: None,
+                                save_paths: Vec::new(),
+                            },
+                            mods: Vec::new(),
+                        },
+                        attestations: Vec::new(),
+                    });
+                let revocations = state
+                    .store
+                    .get_revocations(&effective_source_id)
+                    .ok()
+                    .flatten();
+                let mirrors = state
+                    .store
+                    .get_source(&effective_source_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.document.payload.transports.https_mirrors)
+                    .unwrap_or_default();
+                let record = DownloadRecord {
+                    download_id: new_download_id.clone(),
+                    source_id: effective_source_id.clone(),
+                    game_id: old_record.game_id.clone(),
+                    title: old_record.title.clone(),
+                    version: old_record.version.clone(),
+                    platform: old_record.platform.clone(),
+                    infohash: format!("iroh:{node_id}"),
+                    state: "downloading".to_string(),
+                    progress_percent: 0.0,
+                    downloaded_bytes: 0,
+                    total_bytes: manifest.payload.distribution.total_size_bytes,
+                    install_path: target_dir.to_string_lossy().to_string(),
+                    error_message: None,
+                    updated_at: Utc::now(),
+                };
+                state
+                    .store
+                    .upsert_download(&record)
+                    .map_err(|e| e.to_string())?;
+                let initial_conn = Some(map_connection_type(
+                    &iroh_node.connection_kind_for_peer(&node_id),
+                ));
+                let tracked = TrackedDownload {
+                    record: record.clone(),
+                    download_speed_bps: 0,
+                    upload_speed_bps: 0,
+                    peers: 1,
+                    connection_type: initial_conn,
+                    target_folder_id: old_target_folder_id,
+                    external_download_key: new_ext_key,
+                    finalizing: false,
+                };
+                let view = tracked.to_view_with_priority(old_priority);
+                {
+                    let mut guard = state.downloads.write().await;
+                    guard.insert(new_download_id.clone(), tracked);
+                }
+                let is_update = pending_update.is_some();
+                spawn_iroh_download(
+                    app.clone(),
+                    iroh_node,
+                    vec![node_id],
+                    record,
+                    manifest,
+                    revocations,
+                    mirrors,
+                    is_update,
+                )
+                .await;
+                Ok(view)
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        Err("unsupported mirror download URI scheme".to_string())
+    };
+
+    match start_result {
+        Ok(view) => {
+            state.set_download_priority_value(&new_download_id, old_priority);
+            if let Some(pending) = pending_update {
+                state.insert_pending_game_update(new_download_id.clone(), pending);
+            }
+            info!(
+                old_download_id = %download_id,
+                new_download_id = %new_download_id,
+                mirror_source = %source_label,
+                priority = old_priority,
+                "switched download to alternative mirror"
+            );
+            let all_views = state.build_download_views().await;
+            emit_if_window_exists(&app, "downloads-updated", all_views);
+            Ok(view)
+        }
+        Err(err) => {
+            if let Some(pending) = pending_update {
+                state.restore_mods_and_emit_failed(&app, &pending, &err).await;
+            }
+            let all_views = state.build_download_views().await;
+            emit_if_window_exists(&app, "downloads-updated", all_views);
+            Err(err)
+        }
+    }
 }
 
 const DEFAULT_FEATURED_HIGHLIGHTS_LIMIT: u32 = 6;
@@ -3722,6 +4598,7 @@ where
                             installed: is_installed,
                             best_trust_status: trust_str,
                             option_count: 1,
+                            source_count: 1,
                             best_size_bytes: stored_entry.entry.total_size_bytes,
                             latest_upload_date: upload_date,
                             primary_source_id: stored_entry.source_id.clone(),
@@ -3798,7 +4675,13 @@ where
                 }
             }
         }
-        candidate.distinct_source_count = source_sets.get(norm).map_or(1, HashSet::len).max(1);
+        let distinct_sources = source_sets.get(norm).map_or(1, HashSet::len).max(1);
+        candidate.distinct_source_count = distinct_sources;
+        candidate.group.source_count = if candidate.group.option_count > 0 {
+            u32::try_from(distinct_sources).unwrap_or(u32::MAX).max(1)
+        } else {
+            0
+        };
     }
 
     let strictly_revoked_titles: HashSet<String> = revoked_titles
@@ -3815,11 +4698,16 @@ where
         if strictly_revoked_titles.contains(&norm) || candidates.contains_key(&norm) {
             continue;
         }
+        let distinct_sources = ext.distinct_source_count.max(1);
+        let mut group = external_group_to_view(ext.summary, &installed_norm_titles);
+        if group.option_count > 0 {
+            group.source_count = u32::try_from(distinct_sources).unwrap_or(u32::MAX).max(1);
+        }
         candidates.insert(
             norm,
             FeaturedHighlightCandidate {
-                group: external_group_to_view(ext.summary, &installed_norm_titles),
-                distinct_source_count: ext.distinct_source_count.max(1),
+                group,
+                distinct_source_count: distinct_sources,
                 swarm_peer_count: 0,
             },
         );
@@ -6716,6 +7604,7 @@ mod tests {
                 installed: false,
                 best_trust_status: trust.to_string(),
                 option_count: options,
+                source_count: u32::try_from(sources.max(1)).unwrap_or(u32::MAX),
                 best_size_bytes: 10_000_000_000,
                 latest_upload_date: date.map(str::to_string),
                 primary_source_id: "src".to_string(),
@@ -7047,9 +7936,12 @@ mod tests {
         assert_eq!(default_res[0].normalized_title, "hades ii");
         assert_eq!(default_res[0].best_trust_status, "verified");
         assert_eq!(default_res[0].option_count, 2);
+        assert_eq!(default_res[0].source_count, 2);
         assert_eq!(default_res[1].normalized_title, "cyber runner");
         assert_eq!(default_res[1].option_count, 2);
+        assert_eq!(default_res[1].source_count, 2);
         assert_eq!(default_res[2].normalized_title, "old classic");
+        assert_eq!(default_res[2].source_count, 1);
         assert!(default_res.iter().all(|g| g.normalized_title != "bad release"));
 
         let clamped_min = build_store_featured_highlights_from_store(
@@ -7061,6 +7953,7 @@ mod tests {
         .unwrap();
         assert_eq!(clamped_min.len(), 1);
         assert_eq!(clamped_min[0].normalized_title, "hades ii");
+        assert_eq!(clamped_min[0].source_count, 2);
 
         let clamped_max = build_store_featured_highlights_from_store(
             &store,
@@ -7071,5 +7964,319 @@ mod tests {
         .unwrap();
         assert_eq!(clamped_max.len(), 12);
         assert!(clamped_max.iter().all(|g| g.normalized_title != "bad release"));
+    }
+
+    #[test]
+    fn multi_source_merge_counts_distinct_native_and_external_sources() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        for (sid, name) in [("ext-fitgirl", "FitGirl"), ("ext-dodi", "DODI")] {
+            store
+                .upsert_external_source(&ExternalSourceRecord {
+                    source_id: sid.to_string(),
+                    name: name.to_string(),
+                    url: format!("https://example.org/{sid}.json"),
+                    entry_count: 0,
+                    last_synced_at: now,
+                })
+                .unwrap();
+        }
+
+        let make_ext = |key: &str, sid: &str, sname: &str, title: &str| {
+            opendepot_store::ExternalDownloadRecord {
+                download_key: key.to_string(),
+                source_id: sid.to_string(),
+                source_name: sname.to_string(),
+                raw_title: title.to_string(),
+                clean_title: title.to_string(),
+                normalized_title: normalize_game_title(title),
+                file_size_text: "40 GB".to_string(),
+                file_size_bytes: 40_000_000_000,
+                uris: vec![
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+                ],
+                upload_date: Some("2026-12-20".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["RPG".to_string()],
+            }
+        };
+
+        store
+            .replace_external_downloads(
+                "ext-fitgirl",
+                &[
+                    make_ext("k-fg-1", "ext-fitgirl", "FitGirl", "Elden Ring"),
+                    make_ext("k-fg-2", "ext-fitgirl", "FitGirl", "Elden Ring"),
+                ],
+            )
+            .unwrap();
+        store
+            .replace_external_downloads(
+                "ext-dodi",
+                &[make_ext("k-dodi-1", "ext-dodi", "DODI", "Elden Ring")],
+            )
+            .unwrap();
+
+        let mut peerdeck_groups = vec![StoreGameGroupView {
+            normalized_title: "elden ring".to_string(),
+            title: "Elden Ring".to_string(),
+            cover_url: None,
+            hero_url: None,
+            summary: None,
+            genres: vec!["RPG".to_string()],
+            steam_app_id: Some(1245620),
+            installed: false,
+            best_trust_status: "verified".to_string(),
+            option_count: 2,
+            source_count: 2,
+            best_size_bytes: 50_000_000_000,
+            latest_upload_date: Some("2026-12-19".to_string()),
+            primary_source_id: "pd-src-1".to_string(),
+            primary_game_id: Some("elden-ring".to_string()),
+            primary_download_key: None,
+            primary_source_name: "Peerdeck Alpha".to_string(),
+        }];
+        let mut source_sets: HashMap<String, HashSet<String>> = HashMap::new();
+        source_sets.insert(
+            "elden ring".to_string(),
+            HashSet::from(["pd-src-1".to_string(), "pd-src-2".to_string()]),
+        );
+
+        let (titles, overlaps) = merge_external_options_into_peerdeck_groups(
+            &store,
+            &mut peerdeck_groups,
+            &mut source_sets,
+            None,
+            None,
+            None,
+        );
+        assert!(titles.contains("elden ring"));
+        assert_eq!(overlaps, 1);
+        assert_eq!(peerdeck_groups[0].option_count, 5);
+        assert_eq!(peerdeck_groups[0].source_count, 4);
+    }
+
+    #[test]
+    fn download_priority_parsing_and_queue_sorting_orders_high_before_normal() {
+        assert_eq!(parse_download_priority_level("high").unwrap(), 10);
+        assert_eq!(parse_download_priority_level("HIGH").unwrap(), 10);
+        assert_eq!(parse_download_priority_level("normal").unwrap(), 0);
+        assert_eq!(parse_download_priority_level(" Normal ").unwrap(), 0);
+        assert!(parse_download_priority_level("urgent").is_err());
+
+        let base = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let make_view = |id: &str, state: &str, priority: i32, offset_secs: i64| {
+            let ts = base + chrono::Duration::seconds(offset_secs);
+            (
+                ts,
+                DownloadView {
+                    download_id: id.to_string(),
+                    source_id: "src-a".to_string(),
+                    game_id: id.to_string(),
+                    title: id.to_string(),
+                    version: "1.0".to_string(),
+                    state: state.to_string(),
+                    progress_percent: 25.0,
+                    downloaded_bytes: 250,
+                    total_bytes: 1000,
+                    download_speed_bps: 100,
+                    upload_speed_bps: 0,
+                    peers: 2,
+                    error_message: None,
+                    connection_type: None,
+                    target_folder_id: None,
+                    priority,
+                },
+            )
+        };
+
+        let mut items = vec![
+            make_view("dl-completed-newest", "completed", 0, 100),
+            make_view("dl-normal-active", "downloading", 0, 80),
+            make_view("dl-high-queued-older", "queued", 10, 10),
+            make_view("dl-high-active-newer", "downloading", 10, 50),
+            make_view("dl-paused-high", "paused", 10, 90),
+        ];
+
+        crate::state::sort_download_views(&mut items);
+        let ordered_ids: Vec<&str> = items
+            .iter()
+            .map(|(_, v)| v.download_id.as_str())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "dl-high-active-newer",
+                "dl-high-queued-older",
+                "dl-normal-active",
+                "dl-paused-high",
+                "dl-completed-newest",
+            ]
+        );
+    }
+
+    #[test]
+    fn max_seeding_ratio_clamping_rejection_threshold_and_legacy_json() {
+        assert_eq!(sanitize_max_seeding_ratio(0.0).unwrap(), 0.0);
+        assert_eq!(sanitize_max_seeding_ratio(-5.5).unwrap(), 0.0);
+        assert_eq!(sanitize_max_seeding_ratio(2.5).unwrap(), 2.5);
+        assert_eq!(sanitize_max_seeding_ratio(150.0).unwrap(), 100.0);
+        assert!(sanitize_max_seeding_ratio(f64::NAN).is_err());
+        assert!(sanitize_max_seeding_ratio(f64::INFINITY).is_err());
+        assert!(sanitize_max_seeding_ratio(f64::NEG_INFINITY).is_err());
+
+        assert!(!crate::state::exceeds_seeding_ratio(5000, 1000, 0.0));
+        assert!(!crate::state::exceeds_seeding_ratio(5000, 0, 1.5));
+        assert!(!crate::state::exceeds_seeding_ratio(1499, 1000, 1.5));
+        assert!(crate::state::exceeds_seeding_ratio(1500, 1000, 1.5));
+        assert!(crate::state::exceeds_seeding_ratio(2500, 1000, 2.0));
+
+        let legacy_json = r#"{
+            "install_dir": "/games",
+            "seed_after_download": true,
+            "upload_limit_kbps": 4096,
+            "unload_webview_on_close": true,
+            "prefer_dht_fallback": true
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.max_seeding_ratio, 0.0);
+    }
+
+    #[test]
+    fn alternative_mirror_filtering_excludes_current_revoked_invalid_and_sorts_by_quality() {
+        let current_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let current_magnet = format!("magnet:?xt=urn:btih:{current_hash}&dn=Game");
+        let alt_magnet_1 =
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=GameAlt1";
+        let alt_magnet_2 =
+            "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc&dn=GameAlt2";
+        let alt_https = "https://cdn.example.org/releases/game.zip";
+        let ssrf_http = "http://127.0.0.1:8080/internal.zip";
+
+        assert!(validate_mirror_download_uri(alt_magnet_1).is_ok());
+        assert!(validate_mirror_download_uri(alt_https).is_ok());
+        assert!(validate_mirror_download_uri(ssrf_http).is_err());
+        assert!(validate_mirror_download_uri("ftp://example.org/game.zip").is_err());
+        assert!(validate_mirror_download_uri("magnet:?").is_err());
+        assert!(validate_mirror_download_uri("iroh:invalid-node").is_err());
+
+        let make_opt = |id: &str,
+                        src: &str,
+                        trust: &str,
+                        protocol: &str,
+                        uri: Option<&str>,
+                        date: Option<&str>| StoreReleaseOptionView {
+            option_id: id.to_string(),
+            source_id: src.to_string(),
+            source_name: src.to_string(),
+            game_id: None,
+            download_key: Some(id.to_string()),
+            uri_index: 0,
+            raw_title: "Test Game".to_string(),
+            trust_status: trust.to_string(),
+            protocol: protocol.to_string(),
+            uri: uri.map(str::to_string),
+            file_size_text: "10 GB".to_string(),
+            file_size_bytes: 10_000_000_000,
+            upload_date: date.map(str::to_string),
+        };
+
+        let options = vec![
+            make_opt(
+                "cur-same-uri",
+                "SourceA",
+                "external",
+                "magnet",
+                Some(&current_magnet),
+                Some("2026-12-21"),
+            ),
+            make_opt(
+                "cur-same-hash-diff-trackers",
+                "SourceB",
+                "external",
+                "magnet",
+                Some(&format!("magnet:?xt=urn:btih:{current_hash}&tr=udp://t.example.org:80")),
+                Some("2026-12-22"),
+            ),
+            make_opt(
+                "revoked-opt",
+                "SourceRev",
+                "revoked",
+                "magnet",
+                Some(alt_magnet_1),
+                Some("2026-12-23"),
+            ),
+            make_opt(
+                "ssrf-opt",
+                "SourceLocal",
+                "external",
+                "http",
+                Some(ssrf_http),
+                Some("2026-12-23"),
+            ),
+            make_opt(
+                "invalid-scheme",
+                "SourceBad",
+                "external",
+                "http",
+                Some("file:///etc/passwd"),
+                Some("2026-12-23"),
+            ),
+            make_opt(
+                "missing-uri",
+                "SourceNone",
+                "external",
+                "magnet",
+                None,
+                Some("2026-12-23"),
+            ),
+            make_opt(
+                "ext-http-newer",
+                "SourceHttp",
+                "external",
+                "http",
+                Some(alt_https),
+                Some("2026-12-22"),
+            ),
+            make_opt(
+                "ext-magnet-older",
+                "SourceOld",
+                "external",
+                "magnet",
+                Some(alt_magnet_2),
+                Some("2026-12-10"),
+            ),
+            make_opt(
+                "verified-magnet",
+                "PeerdeckVerified",
+                "verified",
+                "magnet",
+                Some(alt_magnet_1),
+                Some("2026-12-15"),
+            ),
+            make_opt(
+                "dup-magnet-1",
+                "SourceDup",
+                "external",
+                "magnet",
+                Some(alt_magnet_1),
+                Some("2026-12-20"),
+            ),
+        ];
+
+        let ranked = filter_and_rank_alternative_mirrors(
+            options,
+            Some(&current_magnet),
+            Some(current_hash),
+            12,
+        );
+        let ids: Vec<&str> = ranked.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(ids, vec!["verified-magnet", "ext-magnet-older", "ext-http-newer"]);
     }
 }

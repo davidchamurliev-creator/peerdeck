@@ -3785,6 +3785,7 @@ mod tests {
         assert_eq!(effective_download_limit_for_settings(&cfg, 3), (true, 20480));
         assert_eq!(effective_download_limit_for_settings(&cfg, 14), (false, 2000));
         assert_eq!(cfg.default_moonlight_host, "");
+        assert_eq!(cfg.max_seeding_ratio, 0.0);
     }
 
     #[test]

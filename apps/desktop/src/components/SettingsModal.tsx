@@ -108,6 +108,8 @@ interface SettingsModalProps {
 
 const SPEED_PRESET_KBPS = [0, 10 * 1024, 25 * 1024, 50 * 1024] as const;
 
+const SEEDING_RATIO_PRESETS = [0, 1.0, 1.5, 2.0, 3.0, 5.0] as const;
+
 const HOURS_0_TO_23 = Array.from({ length: 24 }, (_, idx) => idx);
 
 const DEFAULT_DOWNLOAD_SCHEDULE: DownloadScheduleSettings = {
@@ -1080,6 +1082,36 @@ export function SettingsModal({
                       })
                     }
                   />
+                </div>
+
+                <div className="ps-field">
+                  <label className="ps-label">{t("settings.maxSeedingRatio")}</label>
+                  <div className="ps-ratio-desc">
+                    {t("settings.maxSeedingRatioDesc")}
+                  </div>
+                  <div className="ps-segmented-pills ps-ratio-pills">
+                    {SEEDING_RATIO_PRESETS.map((ratio) => {
+                      const current = draft.max_seeding_ratio ?? 0;
+                      const active = Math.abs(current - ratio) < 0.01;
+                      const label =
+                        ratio === 0
+                          ? t("settings.ratioUnlimited")
+                          : `${ratio.toFixed(1)}x`;
+                      return (
+                        <button
+                          key={ratio}
+                          type="button"
+                          className={`ps-btn ps-btn-sm ${active ? "ps-btn-primary" : ""}`}
+                          aria-pressed={active}
+                          onClick={() =>
+                            setDraft({ ...draft, max_seeding_ratio: ratio })
+                          }
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div>

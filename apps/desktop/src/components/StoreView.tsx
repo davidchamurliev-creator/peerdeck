@@ -57,7 +57,7 @@ function resolveSizeBounds(sizeFilter: StoreSizeFilter): {
 const PAGE_SIZE = 120;
 const GRID_GAP = 20;
 const ROW_BOTTOM_PAD = 24;
-const CARD_META_HEIGHT = 46;
+const CARD_META_HEIGHT = 54;
 const HYDRATE_BATCH_SIZE = 12;
 const HYDRATE_LOOKAHEAD_COUNT = 12;
 const MAX_CONCURRENT_HYDRATION_BATCHES = 2;
@@ -243,6 +243,21 @@ export function StoreView({
       active = false;
     };
   }, [open, sources, catalogVersion]);
+
+  const formatSourcesCount = (count: number): string => {
+    if (lang === "ru") {
+      const mod100 = count % 100;
+      const mod10 = count % 10;
+      if (mod10 === 1 && mod100 !== 11) {
+        return `${count} ${t("common.source")}`;
+      }
+      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+        return `${count} ${t("store.sourcesCount")}`;
+      }
+      return `${count} ${t("store.sourcesCountMany")}`;
+    }
+    return `${count} ${count === 1 ? t("common.source") : t("store.sourcesCount")}`;
+  };
 
   const formatReputationBadge = (badge: SourceReputationBadge): string => {
     switch (badge) {
@@ -1668,6 +1683,11 @@ export function StoreView({
                       <span className="ps-store-spotlight-pill">
                         {activeSpotlight.option_count} {releaseWord}
                       </span>
+                      {(activeSpotlight.source_count ?? 1) > 1 && (
+                        <span className="ps-store-spotlight-pill ps-store-sources-pill">
+                          {formatSourcesCount(activeSpotlight.source_count ?? 1)}
+                        </span>
+                      )}
                       {activeSpotlight.best_size_bytes > 0 && (
                         <span className="ps-store-spotlight-stat">
                           {formatBytes(activeSpotlight.best_size_bytes)}
@@ -1755,10 +1775,15 @@ export function StoreView({
                         const idx = startIdx + colIdx;
                         const gradient = getCoverGradient(group.title);
                         const isFocused = navActive && idx === focusedIdx;
+                        const sourceCount = group.source_count ?? 1;
+                        const releaseWord =
+                          group.option_count === 1
+                            ? t("store.spotlightRelease")
+                            : t("store.spotlightReleases");
                         const subText = group.installed
                           ? t("store.installed")
                           : group.option_count > 1
-                            ? `${group.option_count} ${t("common.sources")}`
+                            ? `${group.option_count} ${releaseWord}`
                             : group.primary_source_name;
 
                         return (
@@ -1796,7 +1821,16 @@ export function StoreView({
                               )}
                             </div>
                             <span className="ps-poster-title">{group.title}</span>
-                            <span className="ps-poster-sub">{subText}</span>
+                            {sourceCount > 1 ? (
+                              <span className="ps-poster-meta-pills">
+                                <span className="ps-poster-pill">{subText}</span>
+                                <span className="ps-poster-pill ps-poster-sources-pill">
+                                  {formatSourcesCount(sourceCount)}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="ps-poster-sub">{subText}</span>
+                            )}
                           </button>
                         );
                       })}

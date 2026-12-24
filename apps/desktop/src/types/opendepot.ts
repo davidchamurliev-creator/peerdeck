@@ -50,6 +50,7 @@ export interface StoreGameGroupView {
   installed: boolean;
   best_trust_status: TrustStatus;
   option_count: number;
+  source_count?: number;
   best_size_bytes: number;
   latest_upload_date: string | null;
   primary_source_id: string;
@@ -91,6 +92,8 @@ export interface DownloadOptionView {
   file_size_bytes: number;
   upload_date: string | null;
 }
+
+export type StoreReleaseOptionView = DownloadOptionView;
 
 export interface HydratedMetadataView {
   normalized_title: string;
@@ -239,6 +242,7 @@ export interface DownloadView {
   error_message: string | null;
   connection_type?: ConnectionType;
   target_folder_id?: string | null;
+  priority?: number;
 }
 
 export interface AppSettings {
@@ -246,6 +250,7 @@ export interface AppSettings {
   seed_after_download: boolean;
   upload_limit_kbps: number;
   download_limit_kbps?: number;
+  max_seeding_ratio?: number;
   pause_downloads_while_playing?: boolean;
   steamgriddb_api_key?: string | null;
   autostart_minimized?: boolean;

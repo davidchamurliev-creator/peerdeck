@@ -69,6 +69,10 @@ pub struct TrackedDownload {
 
 impl TrackedDownload {
     pub fn to_view(&self) -> DownloadView {
+        self.to_view_with_priority(0)
+    }
+
+    pub fn to_view_with_priority(&self, priority: i32) -> DownloadView {
         DownloadView {
             download_id: self.record.download_id.clone(),
             source_id: self.record.source_id.clone(),
@@ -85,6 +89,7 @@ impl TrackedDownload {
             error_message: self.record.error_message.clone(),
             connection_type: self.connection_type.clone(),
             target_folder_id: self.target_folder_id.clone(),
+            priority,
         }
     }
 }
@@ -124,6 +129,7 @@ pub struct AppState {
     pub iroh_cancels: RwLock<HashMap<String, Arc<AtomicBool>>>,
     pub dht_client: StdMutex<Option<DhtBep44Client>>,
     pub downloads: RwLock<HashMap<String, TrackedDownload>>,
+    pub download_priorities: StdMutex<HashMap<String, i32>>,
     pub settings: RwLock<AppSettings>,
     pub social_store: Arc<AsyncMutex<SocialStore>>,
     pub social_signing_key: opendepot_social::SigningKey,
@@ -229,6 +235,7 @@ impl AppState {
             iroh_cancels: RwLock::new(HashMap::new()),
             dht_client: StdMutex::new(dht_client),
             downloads: RwLock::new(downloads_map),
+            download_priorities: StdMutex::new(HashMap::new()),
             settings: RwLock::new(settings),
             social_store: Arc::new(AsyncMutex::new(social_store)),
             social_signing_key,
@@ -1709,13 +1716,96 @@ impl AppState {
         Ok(views)
     }
 
+    pub fn get_download_priority(&self, download_id: &str) -> i32 {
+        self.download_priorities
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(download_id).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn set_download_priority_value(&self, download_id: &str, priority: i32) {
+        if let Ok(mut guard) = self.download_priorities.lock() {
+            if priority == 0 {
+                guard.remove(download_id);
+            } else {
+                guard.insert(download_id.to_string(), priority);
+            }
+        }
+    }
+
+    pub fn remove_download_priority(&self, download_id: &str) {
+        if let Ok(mut guard) = self.download_priorities.lock() {
+            guard.remove(download_id);
+        }
+    }
+
+    pub fn snapshot_download_priorities(&self) -> HashMap<String, i32> {
+        self.download_priorities
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
     pub async fn build_download_views(&self) -> Vec<DownloadView> {
+        let priorities = self.snapshot_download_priorities();
         let guard = self.downloads.read().await;
-        let mut items: Vec<(&TrackedDownload, DownloadView)> =
-            guard.values().map(|t| (t, t.to_view())).collect();
-        items.sort_by_key(|(b, _)| std::cmp::Reverse(b.record.updated_at));
+        let mut items: Vec<(chrono::DateTime<Utc>, DownloadView)> = guard
+            .values()
+            .map(|t| {
+                let prio = priorities.get(&t.record.download_id).copied().unwrap_or(0);
+                (t.record.updated_at, t.to_view_with_priority(prio))
+            })
+            .collect();
+        sort_download_views(&mut items);
         items.into_iter().map(|(_, v)| v).collect()
     }
+}
+
+pub fn sanitize_max_seeding_ratio(raw: f64) -> Result<f64, String> {
+    if !raw.is_finite() {
+        return Err("max_seeding_ratio must be a finite number".to_string());
+    }
+    let clamped = raw.clamp(0.0, 100.0);
+    Ok(if clamped == 0.0 { 0.0 } else { clamped })
+}
+
+pub fn exceeds_seeding_ratio(
+    uploaded_bytes: u64,
+    total_bytes: u64,
+    max_seeding_ratio: f64,
+) -> bool {
+    if !max_seeding_ratio.is_finite() || max_seeding_ratio <= 0.0 || total_bytes == 0 {
+        return false;
+    }
+    let threshold = (total_bytes as f64) * max_seeding_ratio;
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return false;
+    }
+    (uploaded_bytes as f64) >= threshold
+}
+
+fn download_sort_tier(view: &DownloadView) -> u8 {
+    let is_active_or_queued = matches!(
+        view.state.as_str(),
+        "downloading" | "queued" | "verifying"
+    );
+    match (is_active_or_queued, view.priority > 0) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+pub fn sort_download_views(items: &mut [(chrono::DateTime<Utc>, DownloadView)]) {
+    items.sort_by(|(updated_a, view_a), (updated_b, view_b)| {
+        download_sort_tier(view_a)
+            .cmp(&download_sort_tier(view_b))
+            .then_with(|| view_b.priority.cmp(&view_a.priority))
+            .then_with(|| updated_b.cmp(updated_a))
+            .then_with(|| view_a.download_id.cmp(&view_b.download_id))
+    });
 }
 
 pub fn map_connection_type(raw: &str) -> String {
@@ -2465,7 +2555,10 @@ pub fn spawn_download_poller(app: AppHandle) {
                     guard.clone()
                 };
                 if let Some(engine) = maybe_engine {
-                    let seed_after_download = state.settings.read().await.seed_after_download;
+                    let (seed_after_download, max_seeding_ratio) = {
+                        let cfg = state.settings.read().await;
+                        (cfg.seed_after_download, cfg.max_seeding_ratio)
+                    };
                     let mut downloads_changed = false;
                     let mut library_changed = false;
 
@@ -2481,6 +2574,7 @@ pub fn spawn_download_poller(app: AppHandle) {
 
                         let mut completion_candidate: Option<DownloadRecord> = None;
                         let mut engine_errored = false;
+                        let mut ratio_stop: Option<(String, u64, u64)> = None;
 
                         {
                             let mut guard = state.downloads.write().await;
@@ -2508,6 +2602,19 @@ pub fn spawn_download_poller(app: AppHandle) {
                                 tracked.record.state = "verifying".to_string();
                                 tracked.record.progress_percent = 100.0;
                                 completion_candidate = Some(tracked.record.clone());
+                            } else if status.finished
+                                && tracked.record.state == "seeding"
+                                && exceeds_seeding_ratio(
+                                    status.uploaded_bytes,
+                                    tracked.record.total_bytes,
+                                    max_seeding_ratio,
+                                )
+                            {
+                                ratio_stop = Some((
+                                    infohash.clone(),
+                                    status.uploaded_bytes,
+                                    tracked.record.total_bytes,
+                                ));
                             } else if !status.finished && !tracked.finalizing {
                                 let normalized = normalize_engine_state(&status.state);
                                 if normalized == "error" {
@@ -2520,6 +2627,41 @@ pub fn spawn_download_poller(app: AppHandle) {
                                 error!(error = %err, "failed to persist download progress");
                             }
                             downloads_changed = true;
+                        }
+
+                        if let Some((stop_hash, uploaded, total)) = ratio_stop {
+                            if let Err(err) = engine.pause(&stop_hash).await {
+                                warn!(
+                                    download_id = %download_id,
+                                    infohash = %stop_hash,
+                                    error = %err,
+                                    "failed to pause seeding torrent at max seeding ratio"
+                                );
+                            } else {
+                                info!(
+                                    download_id = %download_id,
+                                    uploaded_bytes = uploaded,
+                                    total_bytes = total,
+                                    max_seeding_ratio,
+                                    "paused seeding torrent after reaching max seeding ratio"
+                                );
+                            }
+                            let mut guard = state.downloads.write().await;
+                            if let Some(tracked) = guard.get_mut(&download_id) {
+                                tracked.record.state = "completed".to_string();
+                                tracked.download_speed_bps = 0;
+                                tracked.upload_speed_bps = 0;
+                                tracked.peers = 0;
+                                tracked.record.updated_at = Utc::now();
+                                if let Err(err) = state.store.upsert_download(&tracked.record) {
+                                    warn!(
+                                        download_id = %download_id,
+                                        error = %err,
+                                        "failed to persist completed state after seeding ratio stop"
+                                    );
+                                }
+                                downloads_changed = true;
+                            }
                         }
 
                         if engine_errored {
@@ -2695,6 +2837,59 @@ pub fn spawn_download_poller(app: AppHandle) {
                         .apply_bandwidth_limits_live(effective_dl, cfg.upload_limit_kbps)
                         .await;
                 }
+                if cfg.max_seeding_ratio > 0.0
+                    && let Some(node) = state.iroh.lock().await.clone()
+                {
+                    let uploads = node.active_upload_peers().await;
+                    if !uploads.is_empty() {
+                        let mut uploaded_by_game: HashMap<String, u64> = HashMap::new();
+                        for peer in uploads {
+                            let entry = uploaded_by_game.entry(peer.game_id).or_insert(0);
+                            *entry = entry.saturating_add(peer.bytes_sent);
+                        }
+                        let mut iroh_downloads_changed = false;
+                        if let Ok(installed_list) = state.store.list_installed_games() {
+                            for game in installed_list {
+                                let uploaded =
+                                    uploaded_by_game.get(&game.game_id).copied().unwrap_or(0);
+                                if exceeds_seeding_ratio(
+                                    uploaded,
+                                    game.size_bytes,
+                                    cfg.max_seeding_ratio,
+                                ) && node.has_shared_game(&game.game_id, &game.version).await
+                                {
+                                    node.unregister_shared_game(&game.game_id, &game.version)
+                                        .await;
+                                    info!(
+                                        game_id = %game.game_id,
+                                        version = %game.version,
+                                        uploaded_bytes = uploaded,
+                                        total_bytes = game.size_bytes,
+                                        max_seeding_ratio = cfg.max_seeding_ratio,
+                                        "stopped iroh game seeding after reaching max seeding ratio"
+                                    );
+                                    let mut guard = state.downloads.write().await;
+                                    for tracked in guard.values_mut() {
+                                        if tracked.record.game_id == game.game_id
+                                            && tracked.record.state == "seeding"
+                                        {
+                                            tracked.record.state = "completed".to_string();
+                                            tracked.upload_speed_bps = 0;
+                                            tracked.peers = 0;
+                                            tracked.record.updated_at = Utc::now();
+                                            let _ = state.store.upsert_download(&tracked.record);
+                                            iroh_downloads_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if iroh_downloads_changed {
+                            let views = state.build_download_views().await;
+                            emit_if_window_exists(&app, "downloads-updated", views);
+                        }
+                    }
+                }
             }
 
             if tick_count.is_multiple_of(10) {
@@ -2851,8 +3046,10 @@ fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettin
     if let Some(raw) = store
         .get_setting(SETTINGS_KEY)
         .map_err(|e| e.to_string())?
-        && let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw)
+        && let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw)
     {
+        parsed.max_seeding_ratio = sanitize_max_seeding_ratio(parsed.max_seeding_ratio)
+            .unwrap_or(0.0);
         return Ok(parsed);
     }
     Ok(AppSettings {

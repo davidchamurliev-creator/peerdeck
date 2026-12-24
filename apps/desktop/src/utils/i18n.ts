@@ -951,7 +951,24 @@ const EN_MESSAGES = {
   "hub.mediaRow": "Media and Captures",
   "hub.notesSavesMods": "Notes, Saves and Mods",
   "hub.friendsAndDetails": "Friends and Swarm",
-  "hub.backToTop": "Top"
+  "hub.backToTop": "Top",
+  "store.sourcesCount": "sources",
+  "store.sourcesCountMany": "sources",
+  "downloads.highPriority": "High",
+  "downloads.moveToTop": "Move to Top",
+  "downloads.normalPriority": "Normal Priority",
+  "downloads.priorityHighToast": "Moved to top of queue",
+  "downloads.priorityNormalToast": "Priority set to normal",
+  "downloads.switchMirror": "Switch Mirror",
+  "downloads.hideMirrors": "Hide Mirrors",
+  "downloads.loadingMirrors": "Finding alternative mirrors...",
+  "downloads.noAlternativeMirrors": "No alternative mirrors found for this title.",
+  "downloads.switchBtn": "Switch",
+  "downloads.switchingBtn": "Switching...",
+  "downloads.switchedMirror": "Switched download mirror",
+  "settings.maxSeedingRatio": "Max Seeding Ratio",
+  "settings.maxSeedingRatioDesc": "Automatically stop background seeding once the upload-to-download ratio reaches this target.",
+  "settings.ratioUnlimited": "Unlimited (0x)"
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;
@@ -1906,7 +1923,24 @@ const RU_MESSAGES: Record<I18nKey, string> = {
   "hub.mediaRow": "Медиа и снимки",
   "hub.notesSavesMods": "Заметки, сохранения и моды",
   "hub.friendsAndDetails": "Друзья и рой",
-  "hub.backToTop": "Наверх"
+  "hub.backToTop": "Наверх",
+  "store.sourcesCount": "источника",
+  "store.sourcesCountMany": "источников",
+  "downloads.highPriority": "Высокий",
+  "downloads.moveToTop": "Поднять в очереди",
+  "downloads.normalPriority": "Обычный приоритет",
+  "downloads.priorityHighToast": "Поднято в начало очереди",
+  "downloads.priorityNormalToast": "Установлен обычный приоритет",
+  "downloads.switchMirror": "Сменить зеркало",
+  "downloads.hideMirrors": "Скрыть зеркала",
+  "downloads.loadingMirrors": "Поиск альтернативных зеркал...",
+  "downloads.noAlternativeMirrors": "Альтернативные зеркала для этой игры не найдены.",
+  "downloads.switchBtn": "Выбрать",
+  "downloads.switchingBtn": "Переключение...",
+  "downloads.switchedMirror": "Зеркало загрузки переключено",
+  "settings.maxSeedingRatio": "Макс. рейтинг раздачи",
+  "settings.maxSeedingRatioDesc": "Автоматически останавливать фоновую раздачу при достижении указанного соотношения отдачи к загрузке.",
+  "settings.ratioUnlimited": "Без лимита (0x)"
 };
 
 let activeUiLanguage: ResolvedUiLanguage = resolveUiLanguage("auto");

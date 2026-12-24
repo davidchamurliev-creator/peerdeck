@@ -124,6 +124,8 @@ pub struct DownloadView {
     pub error_message: Option<String>,
     pub connection_type: Option<String>,
     pub target_folder_id: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +157,8 @@ pub struct AppSettings {
     pub download_schedule: DownloadScheduleSettings,
     #[serde(default)]
     pub default_moonlight_host: String,
+    #[serde(default)]
+    pub max_seeding_ratio: f64,
 }
 
 impl Default for AppSettings {
@@ -176,6 +180,7 @@ impl Default for AppSettings {
             auto_sync_external_sources: true,
             download_schedule: DownloadScheduleSettings::default(),
             default_moonlight_host: String::new(),
+            max_seeding_ratio: 0.0,
         }
     }
 }
@@ -524,6 +529,8 @@ pub struct StoreGameGroupView {
     pub installed: bool,
     pub best_trust_status: String,
     pub option_count: usize,
+    #[serde(default)]
+    pub source_count: u32,
     pub best_size_bytes: u64,
     pub latest_upload_date: Option<String>,
     pub primary_source_id: String,
@@ -554,6 +561,8 @@ pub struct DownloadOptionView {
     pub file_size_bytes: u64,
     pub upload_date: Option<String>,
 }
+
+pub type StoreReleaseOptionView = DownloadOptionView;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HydratedMetadataView {

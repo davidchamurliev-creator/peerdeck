@@ -1,5 +1,7 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeftRight,
+  ArrowUpToLine,
   Battery,
   Clock,
   Download,
@@ -10,12 +12,14 @@ import {
   Power,
   X
 } from "lucide-react";
+import * as api from "../api/client";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type {
   AfterQueueAction,
   AppSettings,
   DownloadScheduleSettings,
   DownloadView,
+  StoreReleaseOptionView,
   SystemPowerStatusView
 } from "../types/opendepot";
 import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
@@ -44,7 +48,18 @@ interface DownloadsDrawerProps {
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
   onCancelDownload: (downloadId: string) => Promise<void>;
+  onSetDownloadPriority?: (
+    downloadId: string,
+    priority: "high" | "normal"
+  ) => Promise<void>;
+  onSwitchDownloadMirror?: (
+    downloadId: string,
+    newUri: string,
+    newSourceId: string,
+    newSourceName: string
+  ) => Promise<void>;
   onTogglePauseWhilePlaying: (enabled: boolean) => Promise<void>;
+  onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
 export function DownloadsDrawer({
@@ -65,9 +80,146 @@ export function DownloadsDrawer({
   onPauseDownload,
   onResumeDownload,
   onCancelDownload,
-  onTogglePauseWhilePlaying
+  onSetDownloadPriority,
+  onSwitchDownloadMirror,
+  onTogglePauseWhilePlaying,
+  onNotify
 }: DownloadsDrawerProps) {
   const t = createTranslator(lang);
+  const [priorityBusyId, setPriorityBusyId] = useState<string | null>(null);
+  const [expandedMirrorId, setExpandedMirrorId] = useState<string | null>(null);
+  const [loadingMirrorsId, setLoadingMirrorsId] = useState<string | null>(null);
+  const [mirrorsByDownloadId, setMirrorsByDownloadId] = useState<
+    Record<string, StoreReleaseOptionView[]>
+  >({});
+  const [switchingMirrorKey, setSwitchingMirrorKey] = useState<string | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!open) {
+      setExpandedMirrorId(null);
+      setLoadingMirrorsId(null);
+      setSwitchingMirrorKey(null);
+    }
+  }, [open]);
+
+  const formatProtocolLabel = (
+    protocol: StoreReleaseOptionView["protocol"]
+  ): string => {
+    switch (protocol) {
+      case "peerdeck_swarm":
+        return t("sheet.protocol.swarm");
+      case "magnet":
+        return t("sheet.protocol.magnet");
+      case "http":
+        return t("sheet.protocol.http");
+    }
+  };
+
+  const handleTogglePriority = async (item: DownloadView) => {
+    if (priorityBusyId === item.download_id) {
+      return;
+    }
+    const nextPriority: "high" | "normal" =
+      (item.priority ?? 0) > 0 ? "normal" : "high";
+    setPriorityBusyId(item.download_id);
+    try {
+      if (onSetDownloadPriority) {
+        await onSetDownloadPriority(item.download_id, nextPriority);
+      } else {
+        await api.setDownloadPriority(item.download_id, nextPriority);
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Unable to update download priority."
+      );
+    } finally {
+      setPriorityBusyId(null);
+    }
+  };
+
+  const handleToggleMirrors = async (item: DownloadView) => {
+    if (expandedMirrorId === item.download_id) {
+      setExpandedMirrorId(null);
+      return;
+    }
+    setExpandedMirrorId(item.download_id);
+    setLoadingMirrorsId(item.download_id);
+    try {
+      const mirrors = await api.getAlternativeMirrors(item.download_id);
+      setMirrorsByDownloadId((prev) => ({
+        ...prev,
+        [item.download_id]: mirrors
+      }));
+    } catch (error) {
+      setMirrorsByDownloadId((prev) => ({
+        ...prev,
+        [item.download_id]: []
+      }));
+      onNotify?.(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Unable to load alternative mirrors."
+      );
+    } finally {
+      setLoadingMirrorsId((prev) => (prev === item.download_id ? null : prev));
+    }
+  };
+
+  const handleSelectMirror = async (
+    item: DownloadView,
+    mirror: StoreReleaseOptionView
+  ) => {
+    if (!mirror.uri) {
+      return;
+    }
+    const key = `${item.download_id}::${mirror.option_id}`;
+    if (switchingMirrorKey === key) {
+      return;
+    }
+    setSwitchingMirrorKey(key);
+    try {
+      if (onSwitchDownloadMirror) {
+        await onSwitchDownloadMirror(
+          item.download_id,
+          mirror.uri,
+          mirror.source_id,
+          mirror.source_name
+        );
+      } else {
+        await api.switchDownloadMirror(
+          item.download_id,
+          mirror.uri,
+          mirror.source_id,
+          mirror.source_name
+        );
+        onNotify?.(
+          "success",
+          `${t("downloads.switchedMirror")}: ${mirror.source_name}`
+        );
+      }
+      setExpandedMirrorId(null);
+      setMirrorsByDownloadId((prev) => {
+        const next = { ...prev };
+        delete next[item.download_id];
+        return next;
+      });
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Unable to switch download mirror."
+      );
+    } finally {
+      setSwitchingMirrorKey(null);
+    }
+  };
 
   const formatTransferState = (state: DownloadView["state"]): string => {
     switch (state) {
@@ -357,6 +509,23 @@ export function DownloadsDrawer({
                 const isCompleted =
                   item.state === "completed" ||
                   (item.state === "seeding" && item.progress_percent >= 100);
+                const canPrioritize =
+                  item.state === "downloading" ||
+                  item.state === "queued" ||
+                  item.state === "verifying" ||
+                  item.state === "paused";
+                const isHighPriority = (item.priority ?? 0) > 0;
+                const isStalledOrError =
+                  item.state === "error" ||
+                  (isDownloading && item.download_speed_bps === 0);
+                const canSwitchMirror =
+                  item.state === "error" ||
+                  item.state === "downloading" ||
+                  item.state === "queued" ||
+                  item.state === "paused";
+                const isMirrorExpanded = expandedMirrorId === item.download_id;
+                const isLoadingMirrors = loadingMirrorsId === item.download_id;
+                const mirrorOptions = mirrorsByDownloadId[item.download_id] ?? [];
 
                 return (
                   <div
@@ -371,8 +540,13 @@ export function DownloadsDrawer({
                   >
                     <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {item.title}
+                        <div className="ps-dl-title-row">
+                          <span className="ps-dl-title-text">{item.title}</span>
+                          {isHighPriority && (
+                            <span className="ps-dl-priority-badge">
+                              {t("downloads.highPriority")}
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                           {formatTransferState(item.state)}
@@ -397,6 +571,30 @@ export function DownloadsDrawer({
                           >
                             <FolderOpen size={13} />
                             <span>{t("common.openFolder")}</span>
+                          </button>
+                        )}
+                        {canPrioritize && (
+                          <button
+                            type="button"
+                            className={`ps-icon-btn ps-dl-priority-btn ${isHighPriority ? "active" : ""}`}
+                            style={{ width: 32, height: 32 }}
+                            disabled={priorityBusyId === item.download_id}
+                            onClick={() => {
+                              handleTogglePriority(item).catch(() => {});
+                            }}
+                            aria-pressed={isHighPriority}
+                            aria-label={
+                              isHighPriority
+                                ? `${t("downloads.normalPriority")} ${item.title}`
+                                : `${t("downloads.moveToTop")} ${item.title}`
+                            }
+                            title={
+                              isHighPriority
+                                ? t("downloads.normalPriority")
+                                : t("downloads.moveToTop")
+                            }
+                          >
+                            <ArrowUpToLine size={14} />
                           </button>
                         )}
                         {isPaused ? (
@@ -444,7 +642,7 @@ export function DownloadsDrawer({
                       />
                     </div>
 
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--ps-text-muted)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ps-text-muted)" }}>
                       <span>
                         {formatBytes(item.downloaded_bytes)} / {formatBytes(item.total_bytes)}
                       </span>
@@ -454,6 +652,85 @@ export function DownloadsDrawer({
                     {item.error_message && (
                       <div style={{ fontSize: 12, color: "var(--ps-danger-text)" }}>
                         {item.error_message}
+                      </div>
+                    )}
+
+                    {canSwitchMirror && (
+                      <div className="ps-dl-mirror-bar">
+                        <button
+                          type="button"
+                          className={`ps-dl-mirror-btn ${
+                            isStalledOrError ? "prominent" : ""
+                          } ${isMirrorExpanded ? "active" : ""}`}
+                          aria-expanded={isMirrorExpanded}
+                          onClick={() => {
+                            handleToggleMirrors(item).catch(() => {});
+                          }}
+                        >
+                          <ArrowLeftRight size={12} strokeWidth={1.9} />
+                          <span>
+                            {isMirrorExpanded
+                              ? t("downloads.hideMirrors")
+                              : t("downloads.switchMirror")}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
+                    {isMirrorExpanded && (
+                      <div className="ps-dl-mirror-panel">
+                        {isLoadingMirrors ? (
+                          <div className="ps-dl-mirror-empty">
+                            {t("downloads.loadingMirrors")}
+                          </div>
+                        ) : mirrorOptions.length === 0 ? (
+                          <div className="ps-dl-mirror-empty">
+                            {t("downloads.noAlternativeMirrors")}
+                          </div>
+                        ) : (
+                          <div className="ps-dl-mirror-list">
+                            {mirrorOptions.map((mirror) => {
+                              const rowKey = `${item.download_id}::${mirror.option_id}`;
+                              const isSwitching = switchingMirrorKey === rowKey;
+                              const sizeLabel =
+                                mirror.file_size_text ||
+                                (mirror.file_size_bytes > 0
+                                  ? formatBytes(mirror.file_size_bytes)
+                                  : "");
+                              return (
+                                <div key={mirror.option_id} className="ps-dl-mirror-row">
+                                  <div className="ps-dl-mirror-info">
+                                    <div className="ps-dl-mirror-source">
+                                      {mirror.source_name}
+                                    </div>
+                                    <div className="ps-dl-mirror-meta">
+                                      <span className="ps-dl-mirror-proto">
+                                        {formatProtocolLabel(mirror.protocol)}
+                                      </span>
+                                      {sizeLabel && (
+                                        <span className="ps-dl-mirror-size">
+                                          {sizeLabel}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="ps-btn ps-btn-primary ps-btn-sm ps-dl-mirror-switch-btn"
+                                    disabled={isSwitching || !mirror.uri}
+                                    onClick={() => {
+                                      handleSelectMirror(item, mirror).catch(() => {});
+                                    }}
+                                  >
+                                    {isSwitching
+                                      ? t("downloads.switchingBtn")
+                                      : t("downloads.switchBtn")}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

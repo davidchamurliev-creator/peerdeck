@@ -4650,7 +4650,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opendepot-cli"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4676,7 +4676,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-desktop"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "axum",
  "blake3",
@@ -4711,7 +4711,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-p2p"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4739,7 +4739,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-runner"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -4759,7 +4759,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-saves"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -4780,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-social"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-spec"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4808,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-store"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "chrono",
  "opendepot-spec",
@@ -4821,7 +4821,7 @@ dependencies = [
 
 [[package]]
 name = "opendepot-trust"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",

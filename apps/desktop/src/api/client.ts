@@ -77,6 +77,7 @@ import type {
   SourceView,
   StorageDiagnosticsView,
   StoreGameGroupView,
+  StoreReleaseOptionView,
   StoreSearchPageView,
   StoreSearchParams,
   SyncResult,
@@ -840,7 +841,8 @@ function createInitialDemoStore(): DemoStore {
       peers: 28,
       error_message: null,
       connection_type: "internet_direct",
-      target_folder_id: "folder-e-games"
+      target_folder_id: "folder-e-games",
+      priority: 0
     },
     {
       download_id: "dl-starlight-seed",
@@ -857,7 +859,8 @@ function createInitialDemoStore(): DemoStore {
       peers: 11,
       error_message: null,
       connection_type: "lan_direct",
-      target_folder_id: "folder-c-main"
+      target_folder_id: "folder-c-main",
+      priority: 0
     }
   ];
 
@@ -1554,6 +1557,7 @@ function createInitialDemoStore(): DemoStore {
     seed_after_download: true,
     upload_limit_kbps: 0,
     download_limit_kbps: 0,
+    max_seeding_ratio: 0,
     pause_downloads_while_playing: true,
     steamgriddb_api_key: "",
     autostart_minimized: true,
@@ -1602,12 +1606,12 @@ function createInitialDemoStore(): DemoStore {
       option_id: "ext-hollow-signal-direct",
       normalized_title: normalizeDemoTitle("Hollow Signal"),
       title: "Hollow Signal",
-      source_id: "src-hydra-community",
-      source_name: "Hydra Repack Index",
-      download_key: "ext:src-hydra-community:hollow-signal-direct",
+      source_id: "src-libre-arcade",
+      source_name: "Libre Arcade Guild",
+      download_key: "ext:src-libre-arcade:hollow-signal-direct",
       raw_title: "Hollow Signal v2.1.0 Direct Portable Mirror",
       protocol: "http",
-      uri: "https://cdn.hydralinks.example/releases/hollow-signal-2.1.0-portable.zip",
+      uri: "https://cdn.librearcade.example/releases/hollow-signal-2.1.0-portable.zip",
       file_size_text: "3.18 GB",
       file_size_bytes: 3_414_000_000,
       upload_date: "2026-12-12T15:20:00Z",
@@ -1637,15 +1641,32 @@ function createInitialDemoStore(): DemoStore {
       option_id: "ext-solstice-vanguard-2",
       normalized_title: normalizeDemoTitle("Solstice Vanguard"),
       title: "Solstice Vanguard",
-      source_id: "src-hydra-community",
-      source_name: "Hydra Repack Index",
-      download_key: "ext:src-hydra-community:solstice-vanguard-2",
+      source_id: "src-libre-arcade",
+      source_name: "Libre Arcade Guild",
+      download_key: "ext:src-libre-arcade:solstice-vanguard-2",
       raw_title: "Solstice Vanguard Direct Archive v1.08",
       protocol: "http",
       uri: "https://cdn.example/solstice-vanguard-1.08.zip",
       file_size_text: "48.1 GB",
       file_size_bytes: 51_646_000_000,
       upload_date: "2026-12-15T12:00:00Z",
+      genres: ["Action", "RPG"],
+      summary: "Open-world tactical action RPG across fractured orbital megastructures.",
+      steam_app_id: 2410200
+    },
+    {
+      option_id: "ext-solstice-vanguard-3",
+      normalized_title: normalizeDemoTitle("Solstice Vanguard"),
+      title: "Solstice Vanguard",
+      source_id: "src-indie-commons",
+      source_name: "Indie Commons Collective",
+      download_key: "ext:src-indie-commons:solstice-vanguard-3",
+      raw_title: "Solstice Vanguard Clean Portable v1.08",
+      protocol: "magnet",
+      uri: "magnet:?xt=urn:btih:aa9988bc5678de901234fa5678bc901234de5678",
+      file_size_text: "44.2 GB",
+      file_size_bytes: 47_459_000_000,
+      upload_date: "2026-12-16T21:10:00Z",
       genres: ["Action", "RPG"],
       summary: "Open-world tactical action RPG across fractured orbital megastructures.",
       steam_app_id: 2410200
@@ -2436,6 +2457,188 @@ export async function cancelAndRemoveDownload(downloadId: string): Promise<void>
   }
   const store = getDemoStore();
   store.downloads = store.downloads.filter((item) => item.download_id !== downloadId);
+}
+
+export async function setDownloadPriority(
+  downloadId: string,
+  priority: "high" | "normal"
+): Promise<DownloadView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView[]>("set_download_priority", {
+      downloadId,
+      priority
+    });
+  }
+  const store = getDemoStore();
+  const target = store.downloads.find((item) => item.download_id === downloadId);
+  if (!target) {
+    throw new Error("Download not found");
+  }
+  target.priority = priority === "high" ? 10 : 0;
+  store.downloads.sort((a, b) => {
+    const aActive =
+      a.state === "downloading" ||
+      a.state === "queued" ||
+      a.state === "verifying" ||
+      a.state === "paused" ||
+      a.state === "error"
+        ? 1
+        : 0;
+    const bActive =
+      b.state === "downloading" ||
+      b.state === "queued" ||
+      b.state === "verifying" ||
+      b.state === "paused" ||
+      b.state === "error"
+        ? 1
+        : 0;
+    if (bActive !== aActive) {
+      return bActive - aActive;
+    }
+    const prioDiff = (b.priority ?? 0) - (a.priority ?? 0);
+    if (prioDiff !== 0) {
+      return prioDiff;
+    }
+    return 0;
+  });
+  return store.downloads.map((item) => ({ ...item }));
+}
+
+export async function getAlternativeMirrors(
+  downloadId: string
+): Promise<StoreReleaseOptionView[]> {
+  if (isTauriRuntime()) {
+    return invoke<StoreReleaseOptionView[]>("get_alternative_mirrors", {
+      downloadId
+    });
+  }
+  const store = getDemoStore();
+  const dl = store.downloads.find((item) => item.download_id === downloadId);
+  if (!dl) {
+    return [];
+  }
+  const norm = normalizeDemoTitle(dl.title);
+  const mirrors: StoreReleaseOptionView[] = [];
+  const seen = new Set<string>();
+
+  for (const game of store.games) {
+    if (normalizeDemoTitle(game.title) !== norm || game.source_id === dl.source_id) {
+      continue;
+    }
+    const optionId = `pd:${game.source_id}:${game.game_id}`;
+    if (seen.has(optionId)) {
+      continue;
+    }
+    seen.add(optionId);
+    mirrors.push({
+      option_id: optionId,
+      source_id: game.source_id,
+      source_name: game.source_name,
+      game_id: game.game_id,
+      download_key: null,
+      raw_title: `${game.title} v${game.version}`,
+      trust_status: game.trust_status,
+      protocol: "peerdeck_swarm",
+      uri: game.infohash,
+      uri_index: 0,
+      file_size_text: formatBytes(game.total_size_bytes),
+      file_size_bytes: game.total_size_bytes,
+      upload_date: game.release_date
+    });
+  }
+
+  for (const ext of store.externalOptions) {
+    if (ext.normalized_title !== norm || ext.source_id === dl.source_id) {
+      continue;
+    }
+    if (seen.has(ext.option_id)) {
+      continue;
+    }
+    seen.add(ext.option_id);
+    mirrors.push({
+      option_id: ext.option_id,
+      source_id: ext.source_id,
+      source_name: ext.source_name,
+      game_id: null,
+      download_key: ext.download_key,
+      raw_title: ext.raw_title,
+      trust_status: "external",
+      protocol: ext.protocol,
+      uri: ext.uri,
+      uri_index: 0,
+      file_size_text: ext.file_size_text,
+      file_size_bytes: ext.file_size_bytes,
+      upload_date: ext.upload_date
+    });
+  }
+
+  if (mirrors.length === 0) {
+    const baseSize = dl.total_bytes > 0 ? dl.total_bytes : 3_200_000_000;
+    mirrors.push(
+      {
+        option_id: `mirror-magnet-${dl.download_id}`,
+        source_id: "src-hydra-community",
+        source_name: "Hydra Repack Index",
+        game_id: null,
+        download_key: `ext:src-hydra-community:${dl.game_id}-mirror`,
+        raw_title: `${dl.title} v${dl.version} Multi-Language Repack`,
+        trust_status: "external",
+        protocol: "magnet",
+        uri: "magnet:?xt=urn:btih:4c1f8b3a2e9d076c5b1a8e4f2d9c0a6e3b7d1f5a",
+        uri_index: 0,
+        file_size_text: formatBytes(Math.round(baseSize * 0.9)),
+        file_size_bytes: Math.round(baseSize * 0.9),
+        upload_date: "2026-12-16T10:00:00Z"
+      },
+      {
+        option_id: `mirror-http-${dl.download_id}`,
+        source_id: "src-libre-arcade",
+        source_name: "Libre Arcade Guild",
+        game_id: null,
+        download_key: `ext:src-libre-arcade:${dl.game_id}-direct`,
+        raw_title: `${dl.title} v${dl.version} Direct Mirror`,
+        trust_status: "external",
+        protocol: "http",
+        uri: `https://cdn.librearcade.example/releases/${dl.game_id}.zip`,
+        uri_index: 0,
+        file_size_text: formatBytes(baseSize),
+        file_size_bytes: baseSize,
+        upload_date: "2026-12-17T08:00:00Z"
+      }
+    );
+  }
+
+  return mirrors;
+}
+
+export async function switchDownloadMirror(
+  downloadId: string,
+  newUri: string,
+  newSourceId: string,
+  newSourceName: string
+): Promise<DownloadView> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView>("switch_download_mirror", {
+      downloadId,
+      newUri,
+      newSourceId,
+      newSourceName
+    });
+  }
+  const store = getDemoStore();
+  const dl = store.downloads.find((item) => item.download_id === downloadId);
+  if (!dl) {
+    throw new Error("Download not found");
+  }
+  dl.source_id = newSourceId;
+  dl.state = "downloading";
+  dl.error_message = null;
+  dl.download_speed_bps = 24_600_000;
+  dl.peers = Math.max(dl.peers, 34);
+  dl.connection_type = newUri.startsWith("http")
+    ? "http_seed"
+    : "internet_direct";
+  return { ...dl };
 }
 
 export async function getSettings(): Promise<AppSettings> {
@@ -3850,12 +4053,24 @@ export async function searchStoreCatalog(
     store.installed.map((item) => normalizeDemoTitle(item.title))
   );
   const groups = new Map<string, StoreGameGroupView>();
+  const sourceSets = new Map<string, Set<string>>();
+
+  const trackSource = (norm: string, sourceId: string): number => {
+    let set = sourceSets.get(norm);
+    if (!set) {
+      set = new Set<string>();
+      sourceSets.set(norm, set);
+    }
+    set.add(sourceId);
+    return set.size;
+  };
 
   for (const game of store.games) {
     if (sourceFilter && game.source_id !== sourceFilter) {
       continue;
     }
     const norm = normalizeDemoTitle(game.title);
+    const distinctSources = trackSource(norm, game.source_id);
     const hydrated = store.hydratedMeta[norm];
     const existing = groups.get(norm);
     const isInstalled = game.installed || installedSet.has(norm);
@@ -3871,6 +4086,7 @@ export async function searchStoreCatalog(
         installed: isInstalled,
         best_trust_status: "verified",
         option_count: 1,
+        source_count: distinctSources,
         best_size_bytes: game.total_size_bytes,
         latest_upload_date: game.release_date,
         primary_source_id: game.source_id,
@@ -3880,6 +4096,7 @@ export async function searchStoreCatalog(
       });
     } else {
       existing.option_count += 1;
+      existing.source_count = distinctSources;
       existing.installed = existing.installed || isInstalled;
       existing.best_size_bytes = Math.max(existing.best_size_bytes, game.total_size_bytes);
       if (game.release_date && (!existing.latest_upload_date || game.release_date > existing.latest_upload_date)) {
@@ -3893,6 +4110,7 @@ export async function searchStoreCatalog(
       continue;
     }
     const norm = ext.normalized_title;
+    const distinctSources = trackSource(norm, ext.source_id);
     const hydrated = store.hydratedMeta[norm];
     const existing = groups.get(norm);
     const isInstalled = installedSet.has(norm);
@@ -3908,6 +4126,7 @@ export async function searchStoreCatalog(
         installed: isInstalled,
         best_trust_status: "external",
         option_count: 1,
+        source_count: distinctSources,
         best_size_bytes: ext.file_size_bytes,
         latest_upload_date: ext.upload_date,
         primary_source_id: ext.source_id,
@@ -3917,6 +4136,7 @@ export async function searchStoreCatalog(
       });
     } else {
       existing.option_count += 1;
+      existing.source_count = distinctSources;
       existing.installed = existing.installed || isInstalled;
       if (ext.upload_date && (!existing.latest_upload_date || ext.upload_date > existing.latest_upload_date)) {
         existing.latest_upload_date = ext.upload_date;

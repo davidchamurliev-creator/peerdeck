@@ -177,6 +177,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   seed_after_download: true,
   upload_limit_kbps: 0,
   download_limit_kbps: 0,
+  max_seeding_ratio: 0,
   pause_downloads_while_playing: true,
   steamgriddb_api_key: "",
   autostart_minimized: false,
@@ -1165,6 +1166,65 @@ export function App() {
         pushToast(
           "error",
           error instanceof Error ? error.message : "Unable to cancel transfer."
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleSetDownloadPriority = useCallback(
+    async (downloadId: string, priority: "high" | "normal") => {
+      try {
+        const updated = await api.setDownloadPriority(downloadId, priority);
+        setDownloads(updated);
+        playFocusTick();
+        pushToast(
+          "info",
+          translate(
+            getUiLanguage(),
+            priority === "high"
+              ? "downloads.priorityHighToast"
+              : "downloads.priorityNormalToast"
+          )
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : "Unable to update download priority."
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleSwitchDownloadMirror = useCallback(
+    async (
+      downloadId: string,
+      newUri: string,
+      newSourceId: string,
+      newSourceName: string
+    ) => {
+      try {
+        await api.switchDownloadMirror(
+          downloadId,
+          newUri,
+          newSourceId,
+          newSourceName
+        );
+        setDownloads(await api.listDownloads());
+        playConfirmChime();
+        pushToast(
+          "success",
+          `${translate(getUiLanguage(), "downloads.switchedMirror")}: ${newSourceName}`
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : "Unable to switch download mirror."
         );
       }
     },
@@ -3301,7 +3361,10 @@ export function App() {
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
             onCancelDownload={handleCancelDownload}
+            onSetDownloadPriority={handleSetDownloadPriority}
+            onSwitchDownloadMirror={handleSwitchDownloadMirror}
             onTogglePauseWhilePlaying={handleTogglePauseWhilePlaying}
+            onNotify={pushToast}
           />
         )}
 

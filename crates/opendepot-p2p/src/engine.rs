@@ -166,6 +166,7 @@ fn progress_from_handle(handle: &ManagedTorrent) -> DownloadProgress {
         total_bytes: stats.total_bytes,
         download_speed_bps,
         upload_speed_bps,
+        uploaded_bytes: stats.uploaded_bytes,
         peers,
         finished: stats.finished,
     }

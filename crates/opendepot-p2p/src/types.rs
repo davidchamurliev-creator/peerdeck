@@ -19,6 +19,8 @@ pub struct DownloadProgress {
     pub total_bytes: u64,
     pub download_speed_bps: u64,
     pub upload_speed_bps: u64,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
     pub peers: usize,
     pub finished: bool,
 }

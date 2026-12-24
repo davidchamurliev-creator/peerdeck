@@ -238,6 +238,8 @@ pub struct StoreGroupSummary {
     pub genres: Vec<String>,
     pub steam_app_id: Option<u64>,
     pub option_count: usize,
+    #[serde(default)]
+    pub source_count: u32,
     pub best_size_bytes: u64,
     pub latest_upload_date: Option<String>,
     pub primary_download_key: String,
@@ -3891,6 +3893,13 @@ fn build_external_grouped_sql(
                 ) AS rn
             {from_where}
         ),
+        source_stats AS (
+            SELECT
+                normalized_title,
+                COUNT(DISTINCT source_id) AS distinct_source_count
+            FROM ranked
+            GROUP BY normalized_title
+        ),
         grouped AS (
             SELECT
                 r.normalized_title,
@@ -3906,6 +3915,7 @@ fn build_external_grouped_sql(
                 ) AS genres_json,
                 COALESCE(r.steam_app_id, r.any_steam_app_id, mc.steam_app_id) AS steam_app_id,
                 r.option_count,
+                COALESCE(ss.distinct_source_count, 1) AS source_count,
                 r.best_size_bytes,
                 r.latest_upload_date,
                 r.download_key AS primary_download_key,
@@ -3913,6 +3923,7 @@ fn build_external_grouped_sql(
                 r.source_name AS primary_source_name
             FROM ranked r
             LEFT JOIN metadata_cache mc ON mc.normalized_title = r.normalized_title
+            LEFT JOIN source_stats ss ON ss.normalized_title = r.normalized_title
             WHERE r.rn = 1
         )
         SELECT
@@ -3924,6 +3935,7 @@ fn build_external_grouped_sql(
             genres_json,
             steam_app_id,
             option_count,
+            source_count,
             best_size_bytes,
             latest_upload_date,
             primary_download_key,
@@ -4202,15 +4214,22 @@ fn map_store_group_summary_row(
     let genres_json: String = row.get(5)?;
     let steam_app_id: Option<i64> = row.get(6)?;
     let option_count: i64 = row.get(7)?;
-    let best_size_bytes: i64 = row.get(8)?;
-    let latest_upload_date: Option<String> = row.get(9)?;
-    let primary_download_key: String = row.get(10)?;
-    let primary_source_id: String = row.get(11)?;
-    let primary_source_name: String = row.get(12)?;
-    let total_count: i64 = row.get(13)?;
+    let source_count: i64 = row.get(8)?;
+    let best_size_bytes: i64 = row.get(9)?;
+    let latest_upload_date: Option<String> = row.get(10)?;
+    let primary_download_key: String = row.get(11)?;
+    let primary_source_id: String = row.get(12)?;
+    let primary_source_name: String = row.get(13)?;
+    let total_count: i64 = row.get(14)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        let parsed_option_count = usize::try_from(option_count).unwrap_or(0);
+        let parsed_source_count = if parsed_option_count > 0 {
+            u32::try_from(source_count).unwrap_or(1).max(1)
+        } else {
+            0
+        };
         Ok((
             StoreGroupSummary {
                 normalized_title,
@@ -4220,7 +4239,8 @@ fn map_store_group_summary_row(
                 summary,
                 genres,
                 steam_app_id: steam_app_id.map(i64_to_u64),
-                option_count: usize::try_from(option_count).unwrap_or(0),
+                option_count: parsed_option_count,
+                source_count: parsed_source_count,
                 best_size_bytes: i64_to_u64(best_size_bytes),
                 latest_upload_date,
                 primary_download_key,
@@ -4252,6 +4272,13 @@ fn map_featured_store_candidate_row(
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        let parsed_option_count = usize::try_from(option_count).unwrap_or(0);
+        let parsed_distinct = usize::try_from(distinct_source_count).unwrap_or(1).max(1);
+        let parsed_source_count = if parsed_option_count > 0 {
+            u32::try_from(parsed_distinct).unwrap_or(u32::MAX).max(1)
+        } else {
+            0
+        };
         Ok(FeaturedStoreCandidate {
             summary: StoreGroupSummary {
                 normalized_title,
@@ -4261,14 +4288,15 @@ fn map_featured_store_candidate_row(
                 summary,
                 genres,
                 steam_app_id: steam_app_id.map(i64_to_u64),
-                option_count: usize::try_from(option_count).unwrap_or(0),
+                option_count: parsed_option_count,
+                source_count: parsed_source_count,
                 best_size_bytes: i64_to_u64(best_size_bytes),
                 latest_upload_date,
                 primary_download_key,
                 primary_source_id,
                 primary_source_name,
             },
-            distinct_source_count: usize::try_from(distinct_source_count).unwrap_or(1).max(1),
+            distinct_source_count: parsed_distinct,
         })
     })())
 }
@@ -7112,5 +7140,112 @@ mod tests {
         let top_one = store.list_featured_external_candidates_at(1, now).unwrap();
         assert_eq!(top_one.len(), 1);
         assert_eq!(top_one[0].summary.normalized_title, "stellar odyssey");
+        assert_eq!(top_one[0].summary.source_count, 2);
+    }
+
+    #[test]
+    fn external_store_group_summary_counts_distinct_sources_accurately() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        for (sid, name) in [
+            ("ext-a", "Source A"),
+            ("ext-b", "Source B"),
+            ("ext-c", "Source C"),
+        ] {
+            store
+                .upsert_external_source(&ExternalSourceRecord {
+                    source_id: sid.to_string(),
+                    name: name.to_string(),
+                    url: format!("https://example.org/{sid}.json"),
+                    entry_count: 0,
+                    last_synced_at: now,
+                })
+                .unwrap();
+        }
+
+        let make_release = |key: &str, sid: &str, sname: &str, raw: &str, clean: &str| {
+            ExternalDownloadRecord {
+                download_key: key.to_string(),
+                source_id: sid.to_string(),
+                source_name: sname.to_string(),
+                raw_title: raw.to_string(),
+                clean_title: clean.to_string(),
+                normalized_title: normalize_game_title(clean),
+                file_size_text: "20 GB".to_string(),
+                file_size_bytes: 20_000_000_000,
+                uris: vec![
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+                ],
+                upload_date: Some("2026-12-20".to_string()),
+                steam_app_id: None,
+                cover_url: None,
+                hero_url: None,
+                summary: None,
+                genres: vec!["Action".to_string()],
+            }
+        };
+
+        store
+            .replace_external_downloads(
+                "ext-a",
+                &[
+                    make_release("k-a1", "ext-a", "Source A", "Cyber Quest v1.0", "Cyber Quest"),
+                    make_release("k-a2", "ext-a", "Source A", "Cyber Quest v1.1", "Cyber Quest"),
+                    make_release("k-a3", "ext-a", "Source A", "Solo Indie", "Solo Indie"),
+                ],
+            )
+            .unwrap();
+        store
+            .replace_external_downloads(
+                "ext-b",
+                &[make_release(
+                    "k-b1",
+                    "ext-b",
+                    "Source B",
+                    "Cyber Quest Repack",
+                    "Cyber Quest",
+                )],
+            )
+            .unwrap();
+        store
+            .replace_external_downloads(
+                "ext-c",
+                &[make_release(
+                    "k-c1",
+                    "ext-c",
+                    "Source C",
+                    "Cyber Quest Portable",
+                    "Cyber Quest",
+                )],
+            )
+            .unwrap();
+
+        let page = store
+            .search_external_grouped("", None, None, "title", 50, 0)
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+
+        let cyber = page
+            .items
+            .iter()
+            .find(|g| g.normalized_title == "cyber quest")
+            .unwrap();
+        assert_eq!(cyber.option_count, 4);
+        assert_eq!(cyber.source_count, 3);
+
+        let solo = page
+            .items
+            .iter()
+            .find(|g| g.normalized_title == "solo indie")
+            .unwrap();
+        assert_eq!(solo.option_count, 1);
+        assert_eq!(solo.source_count, 1);
+
+        let filtered_single = store
+            .search_external_grouped("Cyber", Some("ext-a"), None, "title", 50, 0)
+            .unwrap();
+        assert_eq!(filtered_single.items.len(), 1);
+        assert_eq!(filtered_single.items[0].option_count, 2);
+        assert_eq!(filtered_single.items[0].source_count, 1);
     }
 }
