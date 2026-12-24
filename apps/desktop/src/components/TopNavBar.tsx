@@ -26,6 +26,7 @@ interface TopNavBarProps {
   downloadsOpen: boolean;
   onToggleDownloads: () => void;
   hasDownloadsIndicator: boolean;
+  activeDownloadsCount?: number;
   friendsOpen: boolean;
   unreadChatTotal?: number;
   onOpenFriends: () => void;
@@ -62,6 +63,7 @@ export function TopNavBar({
   downloadsOpen,
   onToggleDownloads,
   hasDownloadsIndicator,
+  activeDownloadsCount = 0,
   friendsOpen,
   unreadChatTotal = 0,
   onOpenFriends,
@@ -295,11 +297,25 @@ export function TopNavBar({
             type="button"
             className={`ps-topbar-icon-btn ${downloadsOpen ? "active" : ""} ${focused && focusIndex === 3 ? "focused" : ""}`}
             onClick={onToggleDownloads}
-            aria-label={t("nav.downloads")}
-            title={t("nav.downloads")}
+            aria-label={
+              activeDownloadsCount > 0
+                ? `${t("nav.downloads")} (${activeDownloadsCount})`
+                : t("nav.downloads")
+            }
+            title={
+              activeDownloadsCount > 0
+                ? `${t("nav.downloads")} (${activeDownloadsCount})`
+                : t("nav.downloads")
+            }
           >
             <ArrowDownToLine size={19} strokeWidth={1.75} />
-            {hasDownloadsIndicator && <span className="ps-topbar-dot" aria-hidden="true" />}
+            {activeDownloadsCount > 0 ? (
+              <span className="ps-topbar-badge" aria-hidden="true">
+                {activeDownloadsCount > 99 ? "99+" : activeDownloadsCount}
+              </span>
+            ) : hasDownloadsIndicator ? (
+              <span className="ps-topbar-dot" aria-hidden="true" />
+            ) : null}
           </button>
 
           <button

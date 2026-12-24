@@ -2023,6 +2023,47 @@ select::-ms-expand {
   transition: width 260ms ease;
 }
 
+@keyframes ps-installing-pulse {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.ps-progress-installing {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.88) 50%,
+    rgba(255, 255, 255, 0.24) 100%
+  );
+  background-size: 200% 100%;
+  animation: ps-installing-pulse 1.6s ease-in-out infinite;
+}
+
+.ps-cta-progress.ps-cta-installing {
+  cursor: default;
+  opacity: 0.94;
+}
+
+.ps-cta-progress.ps-cta-installing:hover {
+  transform: none;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.ps-cta-progress-fill.ps-progress-installing {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.1) 0%,
+    rgba(255, 255, 255, 0.3) 50%,
+    rgba(255, 255, 255, 0.1) 100%
+  );
+  background-size: 200% 100%;
+  animation: ps-installing-pulse 1.6s ease-in-out infinite;
+}
+
 .ps-tabs-bar {
   display: flex;
   align-items: center;
@@ -4677,6 +4718,13 @@ button.ps-hub-card,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ps-repack-picker-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -8369,8 +8417,43 @@ button.ps-hub-card,
   color: var(--ps-text-secondary);
 }
 
+.ps-smart-pick-cta-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .ps-smart-pick-cta {
   flex-shrink: 0;
+}
+
+.ps-delivery-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ps-delivery-badge.instant {
+  border-color: rgba(255, 255, 255, 0.44);
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--ps-white);
+}
+
+.ps-delivery-badge.installer {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--ps-text-muted);
 }
 
 .ps-store-option-title-row {
@@ -9233,6 +9316,7 @@ button.ps-hub-card,
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -9319,12 +9403,14 @@ button.ps-hub-card,
 }
 
 .ps-dl-mirror-source {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
   font-size: 13px;
   font-weight: 500;
   color: var(--ps-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
 }
 
 .ps-dl-mirror-meta {
@@ -11624,6 +11710,11 @@ button.ps-hub-card,
   .ps-img-skeleton {
     animation: none;
     background: #151820;
+  }
+
+  .ps-progress-installing {
+    animation: none;
+    background: rgba(255, 255, 255, 0.42);
   }
 
   .ps-modal,

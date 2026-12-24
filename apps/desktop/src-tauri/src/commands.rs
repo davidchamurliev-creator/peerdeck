@@ -1182,9 +1182,10 @@ pub async fn launch_game(
             .unwrap_or_else(|| doc.payload.launch.executable.clone());
 
         let needs_rescan = custom_exec.is_none()
-            && resolve_safe_path(&install_path, &effective_exec)
-                .map(|p| !p.is_file())
-                .unwrap_or(true);
+            && (is_installer_executable(&effective_exec)
+                || resolve_safe_path(&install_path, &effective_exec)
+                    .map(|p| !p.is_file())
+                    .unwrap_or(true));
 
         if needs_rescan {
             let scan_dir = install_path.clone();
@@ -1220,6 +1221,15 @@ pub async fn launch_game(
                     message: format!("Launch blocked: executable path validation failed ({err})"),
                 });
             }
+        }
+
+        if custom_exec.is_none() && is_installer_executable(&effective_exec) {
+            return Ok(LaunchResult {
+                game_id,
+                launched: false,
+                pid: None,
+                message: "Only an installer executable was found instead of the game. Choose a Portable or Pre-installed release via Switch Mirror, or set the game executable in Properties.".to_string(),
+            });
         }
 
         doc.payload.launch.executable = effective_exec.clone();
@@ -3774,6 +3784,35 @@ fn mirror_protocol_rank(protocol: &str) -> u8 {
     }
 }
 
+fn mirror_delivery_rank(opt: &StoreReleaseOptionView) -> u8 {
+    if opt.protocol.eq_ignore_ascii_case("peerdeck_swarm") {
+        return 0;
+    }
+    let haystack = format!("{} {}", opt.source_name, opt.raw_title).to_ascii_lowercase();
+    if haystack.contains("portable")
+        || haystack.contains("pre-installed")
+        || haystack.contains("preinstalled")
+        || haystack.contains("pre installed")
+        || haystack.contains("steamrip")
+        || haystack.contains("unpacked")
+    {
+        return 0;
+    }
+    if haystack.contains("repack")
+        || haystack.contains("fitgirl")
+        || haystack.contains("dodi")
+        || haystack.contains("xatab")
+        || haystack.contains("elamigos")
+        || haystack.contains("installer")
+        || haystack
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| matches!(tok, "setup" | "iso"))
+    {
+        return 2;
+    }
+    1
+}
+
 pub fn filter_and_rank_alternative_mirrors(
     options: Vec<StoreReleaseOptionView>,
     current_uri: Option<&str>,
@@ -3824,6 +3863,7 @@ pub fn filter_and_rank_alternative_mirrors(
     candidates.sort_by(|(a, _, _), (b, _, _)| {
         mirror_trust_rank(&a.trust_status)
             .cmp(&mirror_trust_rank(&b.trust_status))
+            .then_with(|| mirror_delivery_rank(a).cmp(&mirror_delivery_rank(b)))
             .then_with(|| mirror_protocol_rank(&a.protocol).cmp(&mirror_protocol_rank(&b.protocol)))
             .then_with(|| b.upload_date.cmp(&a.upload_date))
             .then_with(|| b.file_size_bytes.cmp(&a.file_size_bytes))
@@ -7456,7 +7496,7 @@ pub async fn get_network_diagnostics(
             *entry = (*entry).max(tracked.record.downloaded_bytes);
             if matches!(
                 tracked.record.state.as_str(),
-                "downloading" | "seeding" | "verifying"
+                "downloading" | "seeding" | "verifying" | "installing"
             ) {
                 active_download_peers = active_download_peers.saturating_add(tracked.peers);
             }
@@ -9150,5 +9190,85 @@ mod tests {
         assert_eq!(merged_v1.controller_glyph_style, "playstation");
         assert!((merged_v1.gamepad_deadzone - 0.10).abs() < 1e-6);
         assert!(merged_v1.gamepad_swap_confirm_cancel);
+    }
+
+    #[test]
+    fn filter_and_rank_alternative_mirrors_ranks_portable_above_repack() {
+        let make_opt = |id: &str,
+                        src: &str,
+                        title: &str,
+                        protocol: &str,
+                        uri: &str,
+                        date: &str| StoreReleaseOptionView {
+            option_id: id.to_string(),
+            source_id: src.to_string(),
+            source_name: src.to_string(),
+            game_id: None,
+            download_key: Some(id.to_string()),
+            uri_index: 0,
+            raw_title: title.to_string(),
+            trust_status: "external".to_string(),
+            protocol: protocol.to_string(),
+            uri: Some(uri.to_string()),
+            file_size_text: "25 GB".to_string(),
+            file_size_bytes: 25_000_000_000,
+            upload_date: Some(date.to_string()),
+        };
+
+        let options = vec![
+            make_opt(
+                "repack-magnet",
+                "FitGirl Repacks",
+                "Hollow Knight [FitGirl Repack]",
+                "magnet",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "2026-12-24",
+            ),
+            make_opt(
+                "iso-magnet",
+                "SceneRelease",
+                "Hollow Knight [ISO]",
+                "magnet",
+                "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "2026-12-23",
+            ),
+            make_opt(
+                "neutral-magnet",
+                "Community",
+                "Hollow Knight v1.5",
+                "magnet",
+                "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc",
+                "2026-12-20",
+            ),
+            make_opt(
+                "portable-http",
+                "SteamRIP",
+                "Hollow Knight Pre-installed",
+                "http",
+                "https://cdn.example.org/hollow-knight-portable.zip",
+                "2026-12-18",
+            ),
+            make_opt(
+                "portable-magnet",
+                "PortableMirror",
+                "Hollow Knight [Portable]",
+                "magnet",
+                "magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd",
+                "2026-12-15",
+            ),
+        ];
+
+        let ranked = filter_and_rank_alternative_mirrors(options, None, None, 10);
+        let ids: Vec<&str> = ranked.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "portable-magnet",
+                "portable-http",
+                "neutral-magnet",
+                "repack-magnet",
+                "iso-magnet",
+            ]
+        );
     }
 }

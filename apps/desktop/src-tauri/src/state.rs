@@ -1858,7 +1858,7 @@ pub fn exceeds_seeding_ratio(
 fn download_sort_tier(view: &DownloadView) -> u8 {
     let is_active_or_queued = matches!(
         view.state.as_str(),
-        "downloading" | "queued" | "verifying"
+        "downloading" | "queued" | "verifying" | "installing"
     );
     match (is_active_or_queued, view.priority > 0) {
         (true, true) => 0,
@@ -2859,7 +2859,7 @@ pub fn spawn_download_poller(app: AppHandle) {
                 let mut active = 0usize;
                 for tracked in guard.values() {
                     match tracked.record.state.as_str() {
-                        "queued" | "downloading" | "verifying" => {
+                        "queued" | "downloading" | "verifying" | "installing" => {
                             active += 1;
                         }
                         "completed" | "seeding" => {
@@ -3144,7 +3144,7 @@ pub fn normalize_interrupted_downloads(
     for mut record in saved {
         let is_active = matches!(
             record.state.as_str(),
-            "downloading" | "queued" | "verifying"
+            "downloading" | "queued" | "verifying" | "installing"
         );
         if is_active {
             record.state = "paused".to_string();

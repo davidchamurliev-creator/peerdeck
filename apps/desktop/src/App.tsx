@@ -3091,7 +3091,8 @@ export function App() {
         (item) =>
           item.state === "downloading" ||
           item.state === "queued" ||
-          item.state === "verifying"
+          item.state === "verifying" ||
+          item.state === "installing"
       ).length,
     [downloads]
   );
@@ -3111,7 +3112,8 @@ export function App() {
         if (
           item.state === "downloading" ||
           item.state === "queued" ||
-          item.state === "verifying"
+          item.state === "verifying" ||
+          item.state === "installing"
         ) {
           downBps += Math.max(0, item.download_speed_bps);
         }
@@ -3213,7 +3215,8 @@ export function App() {
           (item) =>
             item.state === "downloading" ||
             item.state === "queued" ||
-            item.state === "verifying"
+            item.state === "verifying" ||
+            item.state === "installing"
         )
         .map((item) => item.download_id)
     );
@@ -3431,6 +3434,7 @@ export function App() {
           })
         }
         hasDownloadsIndicator={hasDownloadsIndicator}
+        activeDownloadsCount={activeDownloadsCount}
         friendsOpen={friendsOpen}
         unreadChatTotal={unreadChatCounts.total}
         onOpenFriends={() => {

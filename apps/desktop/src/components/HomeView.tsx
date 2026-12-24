@@ -15,6 +15,7 @@ import {
   FolderPlus,
   HardDrive,
   LayoutGrid,
+  Loader2,
   MoreHorizontal,
   Pause,
   Play,
@@ -633,6 +634,7 @@ export function HomeView({
           (dl.state === "downloading" ||
             dl.state === "queued" ||
             dl.state === "verifying" ||
+            dl.state === "installing" ||
             dl.state === "paused")
       ),
     [downloads]
@@ -900,21 +902,23 @@ export function HomeView({
       }
     });
     if (!activeGame.revoked && activeGameDownload) {
-      items.push({
-        id: "transfer-toggle",
-        label:
-          activeGameDownload.state === "paused"
-            ? t("menu.resumeDownload")
-            : t("menu.pauseDownload"),
-        icon: activeGameDownload.state === "paused" ? Play : Pause,
-        onSelect: () => {
-          if (activeGameDownload.state === "paused") {
-            onResumeDownload(activeGameDownload.download_id).catch(() => {});
-          } else {
-            onPauseDownload(activeGameDownload.download_id).catch(() => {});
+      if (activeGameDownload.state !== "installing") {
+        items.push({
+          id: "transfer-toggle",
+          label:
+            activeGameDownload.state === "paused"
+              ? t("menu.resumeDownload")
+              : t("menu.pauseDownload"),
+          icon: activeGameDownload.state === "paused" ? Play : Pause,
+          onSelect: () => {
+            if (activeGameDownload.state === "paused") {
+              onResumeDownload(activeGameDownload.download_id).catch(() => {});
+            } else {
+              onPauseDownload(activeGameDownload.download_id).catch(() => {});
+            }
           }
-        }
-      });
+        });
+      }
     } else if (!activeGame.revoked) {
       items.push({
         id: "download",
@@ -1177,6 +1181,9 @@ export function HomeView({
       }
       const activeDl = findActiveDownload(game.sourceId, game.gameId);
       if (activeDl) {
+        if (activeDl.state === "installing") {
+          return;
+        }
         playConfirmChime();
         if (activeDl.state === "paused") {
           onResumeDownload(activeDl.download_id).catch(() => {});
@@ -1900,8 +1907,14 @@ export function HomeView({
               <button
                 type="button"
                 tabIndex={miniBarVisible ? 0 : -1}
-                className="ps-cta-progress ps-hub-cta"
+                disabled={activeGameDownload.state === "installing"}
+                className={`ps-cta-progress ps-hub-cta ${
+                  activeGameDownload.state === "installing" ? "ps-cta-installing" : ""
+                }`}
                 onClick={() => {
+                  if (activeGameDownload.state === "installing") {
+                    return;
+                  }
                   if (activeGameDownload.state === "paused") {
                     onResumeDownload(activeGameDownload.download_id);
                   } else {
@@ -1910,19 +1923,28 @@ export function HomeView({
                 }}
               >
                 <span
-                  className="ps-cta-progress-fill"
+                  className={`ps-cta-progress-fill ${
+                    activeGameDownload.state === "installing" ? "ps-progress-installing" : ""
+                  }`}
                   style={{
-                    width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
+                    width:
+                      activeGameDownload.state === "installing"
+                        ? "100%"
+                        : `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
                   }}
                 />
                 <span className="ps-cta-progress-content">
-                  {activeGameDownload.state === "paused" ? (
+                  {activeGameDownload.state === "installing" ? (
+                    <Loader2 size={14} className="ps-spin" />
+                  ) : activeGameDownload.state === "paused" ? (
                     <Play size={14} />
                   ) : (
                     <Pause size={14} />
                   )}
                   <span>
-                    {activeGameDownload.state === "paused"
+                    {activeGameDownload.state === "installing"
+                      ? t("sheet.installing")
+                      : activeGameDownload.state === "paused"
                       ? `${t("home.paused")} ${Math.round(activeGameDownload.progress_percent)}%`
                       : `${Math.round(activeGameDownload.progress_percent)}%`}
                   </span>
@@ -2020,13 +2042,19 @@ export function HomeView({
                     ) : activeGameDownload ? (
                       <button
                         type="button"
-                        className={`ps-cta-progress ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                        disabled={activeGameDownload.state === "installing"}
+                        className={`ps-cta-progress ${
+                          activeGameDownload.state === "installing" ? "ps-cta-installing" : ""
+                        } ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
                         onMouseEnter={() => {
                           if (focusZone === "actions") {
                             setActionFocusIdx(0);
                           }
                         }}
                         onClick={() => {
+                          if (activeGameDownload.state === "installing") {
+                            return;
+                          }
                           if (activeGameDownload.state === "paused") {
                             onResumeDownload(activeGameDownload.download_id);
                           } else {
@@ -2035,19 +2063,28 @@ export function HomeView({
                         }}
                       >
                         <span
-                          className="ps-cta-progress-fill"
+                          className={`ps-cta-progress-fill ${
+                            activeGameDownload.state === "installing" ? "ps-progress-installing" : ""
+                          }`}
                           style={{
-                            width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
+                            width:
+                              activeGameDownload.state === "installing"
+                                ? "100%"
+                                : `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
                           }}
                         />
                         <span className="ps-cta-progress-content">
-                          {activeGameDownload.state === "paused" ? (
+                          {activeGameDownload.state === "installing" ? (
+                            <Loader2 size={16} className="ps-spin" />
+                          ) : activeGameDownload.state === "paused" ? (
                             <Play size={16} />
                           ) : (
                             <Pause size={16} />
                           )}
                           <span>
-                            {activeGameDownload.state === "paused"
+                            {activeGameDownload.state === "installing"
+                              ? t("sheet.installing")
+                              : activeGameDownload.state === "paused"
                               ? `${t("home.paused")} ${Math.round(activeGameDownload.progress_percent)}%`
                               : `${t("home.downloading")} ${Math.round(activeGameDownload.progress_percent)}%`}
                           </span>

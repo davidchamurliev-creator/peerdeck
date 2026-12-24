@@ -1,18 +1,131 @@
 import type {
   DownloadOptionView,
   MagnetHealthView,
-  SourceReputationView
+  SourceReputationView,
+  TorrentFileEntry
 } from "../types/opendepot";
 import { extractReleaseTags, formatCountLabel } from "./format";
 import { createTranslator, type ResolvedUiLanguage } from "./i18n";
 
 export type StoreOption = DownloadOptionView;
 
+export type ReleaseDeliveryKind = "instant" | "archive" | "installer";
+
 export interface RankedStoreReleases {
   recommended: StoreOption | null;
   reason: string;
   scoreByKey: Record<string, number>;
   ranked: StoreOption[];
+}
+
+const INSTANT_PLAY_EN_PATTERN =
+  /\b(portable|pre[\s-]?installed|preinstalled|steam[\s-]?rip|steamrip|insaneramzes|0xdeadc0de|unpacked|no[\s-]?install|folder|direct[\s-]?play)\b/i;
+
+const INSTANT_PLAY_RU_PATTERN =
+  /распакован|портатив|без\s+установк|папка\s+с\s+игр/i;
+
+const INSTALLER_EN_PATTERN =
+  /\b(repack|re-pack|fitgirl|dodi|xatab|chovka|decepticon|rg[\s.-]?mechanics|mechanics|elamigos|kaos|masquerade|iso|setup|installer|dvd[59]?)\b/i;
+
+const INSTALLER_RU_PATTERN = /репак|установщик|образ\s+диска/i;
+
+const REDIST_PATH_PATTERN =
+  /(^|\/)(_?commonredist|redist|directx|vcredist|dotnet|physx|openal|dxsetup|support|prerequisites)(\/|$)/i;
+
+const HELPER_EXE_PATTERN =
+  /^(setup|install|uninstall|unins\d*|dxsetup)\.exe$|vcredist|vc_redist|ndp\d+|dotnet|physx|crashhandler|crashreporter|unitycrashhandler|ue4prereq|ueprereq/i;
+
+const ARCHIVE_FILE_PATTERN = /\.(zip|7z|rar|iso|tar\.gz|tar\.zst|tgz)$/i;
+
+export function classifyReleaseDelivery(option: StoreOption): ReleaseDeliveryKind {
+  if (option.protocol === "peerdeck_swarm" || option.trust_status === "verified") {
+    return "instant";
+  }
+  const combined = `${option.raw_title} ${option.source_name}`;
+  if (
+    INSTANT_PLAY_EN_PATTERN.test(combined) ||
+    INSTANT_PLAY_RU_PATTERN.test(combined)
+  ) {
+    return "instant";
+  }
+  if (
+    INSTALLER_EN_PATTERN.test(combined) ||
+    INSTALLER_RU_PATTERN.test(combined)
+  ) {
+    return "installer";
+  }
+  return "archive";
+}
+
+function normalizeTorrentPath(path: string): string {
+  return path.replace(/\\/g, "/").trim().toLowerCase();
+}
+
+function isInstallerTorrentFile(lowerPath: string): boolean {
+  const base = lowerPath.split("/").pop() ?? lowerPath;
+  if (base === "setup.exe" || base === "install.exe" || base.endsWith(".msi")) {
+    return true;
+  }
+  if (/^setup-[^/]+\.bin$/.test(base) || /^fg-[^/]+\.bin$/.test(base)) {
+    return true;
+  }
+  return false;
+}
+
+function isDirectGameExecutable(lowerPath: string): boolean {
+  if (REDIST_PATH_PATTERN.test(lowerPath)) {
+    return false;
+  }
+  const base = lowerPath.split("/").pop() ?? lowerPath;
+  if (lowerPath.endsWith(".exe")) {
+    return !HELPER_EXE_PATTERN.test(base);
+  }
+  if (
+    lowerPath.endsWith(".app") ||
+    lowerPath.includes(".app/") ||
+    lowerPath.endsWith(".sh")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function classifyTorrentFilesDelivery(
+  files: TorrentFileEntry[]
+): ReleaseDeliveryKind {
+  if (files.length === 0) {
+    return "archive";
+  }
+  let hasInstaller = false;
+  let hasDirectGameExe = false;
+  let hasArchive = false;
+
+  for (const entry of files) {
+    const lowerPath = normalizeTorrentPath(entry.path);
+    if (!lowerPath) {
+      continue;
+    }
+    if (isInstallerTorrentFile(lowerPath)) {
+      hasInstaller = true;
+    }
+    if (isDirectGameExecutable(lowerPath)) {
+      hasDirectGameExe = true;
+    }
+    if (ARCHIVE_FILE_PATTERN.test(lowerPath)) {
+      hasArchive = true;
+    }
+  }
+
+  if (hasInstaller && !hasDirectGameExe) {
+    return "installer";
+  }
+  if (hasArchive && !hasDirectGameExe) {
+    return "archive";
+  }
+  if (hasDirectGameExe) {
+    return "instant";
+  }
+  return "archive";
 }
 
 export function getReleaseOptionKey(option: StoreOption): string {
@@ -84,16 +197,19 @@ function scoreReleaseOption(
 ): {
   score: number;
   installable: boolean;
+  deliveryKind: ReleaseDeliveryKind;
   seeders: number;
   tags: string[];
   trustScore: number | null;
   ageDays: number | null;
 } {
+  const deliveryKind = classifyReleaseDelivery(option);
   const installable = isInstallableReleaseOption(option);
   if (!installable) {
     return {
       score: -1000,
       installable: false,
+      deliveryKind,
       seeders: 0,
       tags: [],
       trustScore: null,
@@ -103,6 +219,14 @@ function scoreReleaseOption(
 
   let score = 100;
   let seeders = 0;
+
+  if (deliveryKind === "instant") {
+    score += 55;
+  } else if (deliveryKind === "archive") {
+    score += 10;
+  } else if (deliveryKind === "installer") {
+    score -= 35;
+  }
 
   if (option.protocol === "peerdeck_swarm" || option.trust_status === "verified") {
     score += 75;
@@ -155,8 +279,6 @@ function scoreReleaseOption(
       tagBonus += 5;
     } else if (tag === "All DLC") {
       tagBonus += 5;
-    } else if (tag === "Repack") {
-      tagBonus += 4;
     }
   }
   score += Math.min(16, tagBonus);
@@ -164,6 +286,7 @@ function scoreReleaseOption(
   return {
     score,
     installable: true,
+    deliveryKind,
     seeders,
     tags,
     trustScore,
@@ -253,6 +376,10 @@ export function rankStoreReleases(
   const topMeta = metaByKey.get(getReleaseOptionKey(recommended));
   const reasons: string[] = [];
 
+  if (topMeta?.deliveryKind === "instant") {
+    reasons.push(t("rank.instantPlay"));
+  }
+
   if (
     recommended.protocol === "peerdeck_swarm" ||
     recommended.trust_status === "verified"
@@ -274,13 +401,24 @@ export function rankStoreReleases(
     reasons.push(t("rank.directMirror"));
   }
 
-  if (topMeta && topMeta.trustScore !== null && topMeta.trustScore >= 70) {
+  if (
+    topMeta &&
+    topMeta.trustScore !== null &&
+    topMeta.trustScore >= 70 &&
+    reasons.length < 3
+  ) {
     reasons.push(`${t("rank.trustedSource")} (${topMeta.trustScore})`);
   }
 
-  const highlightTags = (topMeta?.tags ?? []).filter((tag) =>
-    tag === "GOG" || tag === "Portable" || tag === "Repack" || tag === "All DLC"
-  );
+  const highlightTags = (topMeta?.tags ?? []).filter((tag) => {
+    if (tag === "GOG" || tag === "All DLC") {
+      return true;
+    }
+    if (tag === "Portable" && topMeta?.deliveryKind !== "instant") {
+      return true;
+    }
+    return false;
+  });
   if (highlightTags.length > 0 && reasons.length < 3) {
     reasons.push(highlightTags.slice(0, 2).join(", "));
   }

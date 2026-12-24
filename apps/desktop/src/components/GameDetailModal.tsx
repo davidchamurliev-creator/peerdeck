@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Loader2,
   Lock,
   Play,
   ShieldCheck,
@@ -153,7 +154,51 @@ export function GameDetailModal({
                   {detail.revoked || detail.trust_status === "revoked" ? (
                     <button type="button" className="ps-cta-unavailable" disabled>
                       <Lock size={16} />
-                      <span>Unavailable</span>
+                      <span>{t("home.unavailable")}</span>
+                    </button>
+                  ) : activeDownload &&
+                    (activeDownload.state === "downloading" ||
+                      activeDownload.state === "queued" ||
+                      activeDownload.state === "verifying" ||
+                      activeDownload.state === "installing" ||
+                      activeDownload.state === "paused") ? (
+                    <button
+                      type="button"
+                      disabled={activeDownload.state === "installing"}
+                      className={`ps-cta-progress ${
+                        activeDownload.state === "installing" ? "ps-cta-installing" : ""
+                      }`}
+                      onClick={() => {
+                        if (activeDownload.state === "installing") {
+                          return;
+                        }
+                        onClose();
+                        onOpenDownloads();
+                      }}
+                    >
+                      <span
+                        className={`ps-cta-progress-fill ${
+                          activeDownload.state === "installing" ? "ps-progress-installing" : ""
+                        }`}
+                        style={{
+                          width:
+                            activeDownload.state === "installing"
+                              ? "100%"
+                              : `${Math.min(100, activeDownload.progress_percent)}%`
+                        }}
+                      />
+                      <span className="ps-cta-progress-content">
+                        {activeDownload.state === "installing" && (
+                          <Loader2 size={16} className="ps-spin" />
+                        )}
+                        <span>
+                          {activeDownload.state === "installing"
+                            ? t("sheet.installing")
+                            : activeDownload.state === "paused"
+                            ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
+                            : `${t("home.downloading")} ${Math.round(activeDownload.progress_percent)}%`}
+                        </span>
+                      </span>
                     </button>
                   ) : detail.installed ? (
                     <button
@@ -162,30 +207,7 @@ export function GameDetailModal({
                       onClick={() => onLaunch(detail.source_id, detail.game_id)}
                     >
                       <Play size={16} />
-                      <span>Play</span>
-                    </button>
-                  ) : activeDownload &&
-                    (activeDownload.state === "downloading" ||
-                      activeDownload.state === "queued" ||
-                      activeDownload.state === "verifying" ||
-                      activeDownload.state === "paused") ? (
-                    <button
-                      type="button"
-                      className="ps-cta-progress"
-                      onClick={() => {
-                        onClose();
-                        onOpenDownloads();
-                      }}
-                    >
-                      <span
-                        className="ps-cta-progress-fill"
-                        style={{ width: `${Math.min(100, activeDownload.progress_percent)}%` }}
-                      />
-                      <span className="ps-cta-progress-content">
-                        {activeDownload.state === "paused"
-                          ? `Paused ${Math.round(activeDownload.progress_percent)}%`
-                          : `Downloading ${Math.round(activeDownload.progress_percent)}%`}
-                      </span>
+                      <span>{t("home.play")}</span>
                     </button>
                   ) : (
                     <button
@@ -194,7 +216,7 @@ export function GameDetailModal({
                       onClick={() => onRequestInstall(detail)}
                     >
                       <Download size={16} />
-                      <span>Download</span>
+                      <span>{t("home.download")}</span>
                     </button>
                   )}
 

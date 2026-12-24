@@ -11,6 +11,7 @@ export type DownloadState =
   | "queued"
   | "downloading"
   | "verifying"
+  | "installing"
   | "seeding"
   | "paused"
   | "completed"

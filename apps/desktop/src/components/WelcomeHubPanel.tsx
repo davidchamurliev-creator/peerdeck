@@ -745,6 +745,7 @@ export function WelcomeHubPanel({
           d.state === "downloading" ||
           d.state === "queued" ||
           d.state === "verifying" ||
+          d.state === "installing" ||
           d.state === "paused"
       ),
     [downloads]
@@ -1316,12 +1317,21 @@ export function WelcomeHubPanel({
               <div className="ps-welcome-metric-sm">{lead.title}</div>
               <div className="ps-progress-track">
                 <div
-                  className="ps-progress-fill"
-                  style={{ width: `${Math.min(100, Math.max(2, lead.progress_percent))}%` }}
+                  className={`ps-progress-fill ${
+                    lead.state === "installing" ? "ps-progress-installing" : ""
+                  }`}
+                  style={{
+                    width:
+                      lead.state === "installing"
+                        ? "100%"
+                        : `${Math.min(100, Math.max(2, lead.progress_percent))}%`
+                  }}
                 />
               </div>
               <div className="ps-welcome-sub">
-                {Math.round(lead.progress_percent)}%, {formatSpeed(lead.download_speed_bps)}
+                {lead.state === "installing"
+                  ? t("downloads.state.installing")
+                  : `${Math.round(lead.progress_percent)}%, ${formatSpeed(lead.download_speed_bps)}`}
               </div>
             </>
           ) : (

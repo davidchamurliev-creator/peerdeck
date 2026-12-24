@@ -2538,7 +2538,7 @@ async fn collect_active_download_dirs(state: &AppState) -> Vec<PathBuf> {
             d.finalizing
                 || matches!(
                     d.record.state.as_str(),
-                    "downloading" | "queued" | "verifying" | "paused"
+                    "downloading" | "queued" | "verifying" | "installing" | "paused"
                 )
         })
         .map(|d| expand_tilde_path(&d.record.install_path))
@@ -3666,7 +3666,7 @@ pub async fn get_runtime_metrics(
                 d.finalizing
                     || matches!(
                         d.record.state.as_str(),
-                        "downloading" | "queued" | "verifying"
+                        "downloading" | "queued" | "verifying" | "installing"
                     )
             })
             .count() as u32

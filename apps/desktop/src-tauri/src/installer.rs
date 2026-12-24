@@ -38,10 +38,13 @@ const MAX_ARCHIVE_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_FILES: usize = 100_000;
 const EXTRACT_STAGING_DIR_NAME: &str = ".peerdeck-extract";
 const EXTERNAL_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const SFX_PROBE_BYTES: usize = 2 * 1024 * 1024;
+const SEVEN_ZIP_SFX_MAGIC: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+const WINRAR_SFX_MAGIC: &[u8] = &[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
 #[cfg(any(target_os = "windows", test))]
-const SILENT_PROBE_HEAD_BYTES: usize = 4 * 1024 * 1024;
+const SILENT_PROBE_HEAD_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(any(target_os = "windows", test))]
-const SILENT_PROBE_TAIL_BYTES: usize = 1024 * 1024;
+const SILENT_PROBE_TAIL_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const USER_AGENT: &str = "PeerDeck/0.1";
@@ -98,6 +101,9 @@ pub fn is_installer_executable(rel_path: &str) -> bool {
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if lower_name.ends_with(".msi") {
+        return true;
+    }
     let stem = Path::new(&lower_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -141,7 +147,7 @@ fn is_candidate_executable_file(path: &Path) -> bool {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if ext == "exe" {
+    if ext == "exe" || ext == "msi" {
         return true;
     }
 
@@ -1469,23 +1475,12 @@ pub fn extract_external_archives_in_dir(dir: &Path) -> Result<usize, String> {
     Ok(extracted_archives)
 }
 
-pub fn extract_all_archives_in_dir(dir: &Path, _title_hint: &str) -> Result<usize, String> {
-    let mut total = 0usize;
-    total += extract_zip_archives_in_dir(dir)?;
-    total += extract_tar_archives_in_dir(dir)?;
-    total += extract_external_archives_in_dir(dir)?;
-    Ok(total)
-}
-
-#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SilentInstallerKind {
-    InnoSetup,
-    Nsis,
-    Unknown,
+pub enum SfxArchiveKind {
+    SevenZip,
+    WinRar,
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -1502,21 +1497,6 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn detect_silent_marker_in_slice(slice: &[u8]) -> SilentInstallerKind {
-    if contains_subslice(slice, b"Inno Setup Setup Data")
-        || contains_subslice(slice, b"JR.Inno.Setup")
-        || contains_subslice(slice, b"Inno Setup Messages")
-    {
-        return SilentInstallerKind::InnoSetup;
-    }
-    if contains_subslice(slice, b"NullsoftInst") || contains_subslice(slice, b"Nullsoft.NSIS") {
-        return SilentInstallerKind::Nsis;
-    }
-    SilentInstallerKind::Unknown
-}
-
-#[cfg(any(target_os = "windows", test))]
 fn read_bounded(file: &mut File, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(limit.min(256 * 1024));
     let mut limited = file.take(limit as u64);
@@ -1524,8 +1504,238 @@ fn read_bounded(file: &mut File, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+pub fn detect_sfx_kind(exe_path: &Path) -> Option<SfxArchiveKind> {
+    if !exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    let mut file = File::open(exe_path).ok()?;
+    let meta = file.metadata().ok()?;
+    let file_len = meta.len();
+    if file_len == 0 {
+        return None;
+    }
+    let probe_len = file_len.min(SFX_PROBE_BYTES as u64) as usize;
+    let head = read_bounded(&mut file, probe_len).ok()?;
+    if contains_subslice(&head, SEVEN_ZIP_SFX_MAGIC) {
+        Some(SfxArchiveKind::SevenZip)
+    } else if contains_subslice(&head, WINRAR_SFX_MAGIC) {
+        Some(SfxArchiveKind::WinRar)
+    } else {
+        None
+    }
+}
+
+pub fn extract_sfx_executables_in_dir(dir: &Path, title_hint: &str) -> Result<usize, String> {
+    if !dir.is_dir() {
+        return Err(format!("install directory does not exist: {}", dir.display()));
+    }
+
+    let existing = detect_best_game_executable(dir, title_hint);
+    if existing.relative_path.is_some() && !existing.is_installer {
+        return Ok(0);
+    }
+
+    let mut sfx_candidates: Vec<(PathBuf, SfxArchiveKind)> = Vec::new();
+    for entry in WalkDir::new(dir)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.path_is_symlink() || entry.file_type().is_symlink() || !entry.file_type().is_file()
+        {
+            continue;
+        }
+        if is_inside_staging_dir(dir, entry.path()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(sfx_kind) = detect_sfx_kind(path) {
+            sfx_candidates.push((path.to_path_buf(), sfx_kind));
+        }
+    }
+
+    if sfx_candidates.is_empty() {
+        return Ok(0);
+    }
+    sfx_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let canonical_root = fs::canonicalize(dir)
+        .map_err(|e| format!("failed to resolve install directory {}: {e}", dir.display()))?;
+    let staging_dir = canonical_root.join(EXTRACT_STAGING_DIR_NAME);
+
+    let mut extracted_count = 0usize;
+
+    for (sfx_path, sfx_kind) in sfx_candidates {
+        let ext_kind = match sfx_kind {
+            SfxArchiveKind::SevenZip => ExternalArchiveKind::SevenZip,
+            SfxArchiveKind::WinRar => ExternalArchiveKind::Rar,
+        };
+        let extractors: Vec<ExternalExtractor> = discover_external_extractors(ext_kind)
+            .into_iter()
+            .filter(|e| !matches!(e, ExternalExtractor::Tar(_)))
+            .collect();
+        if extractors.is_empty() {
+            warn!(
+                sfx = %sfx_path.display(),
+                "skipping SFX extraction because no compatible extractor is installed"
+            );
+            continue;
+        }
+
+        let mut last_err = String::new();
+        let mut extracted_ok = false;
+        for extractor in &extractors {
+            let _ = fs::remove_dir_all(&staging_dir);
+            fs::create_dir_all(&staging_dir).map_err(|e| {
+                format!(
+                    "failed to create extraction staging directory {}: {e}",
+                    staging_dir.display()
+                )
+            })?;
+            match run_external_extractor(extractor, &sfx_path, &staging_dir) {
+                Ok(()) => {
+                    extracted_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                    let _ = fs::remove_dir_all(&staging_dir);
+                }
+            }
+        }
+
+        if !extracted_ok {
+            let _ = fs::remove_dir_all(&staging_dir);
+            warn!(
+                sfx = %sfx_path.display(),
+                error = %last_err,
+                "SFX executable extraction did not succeed"
+            );
+            continue;
+        }
+
+        audit_and_move_extracted_tree(&staging_dir, &canonical_root)?;
+        if sfx_path.is_file() {
+            fs::remove_file(&sfx_path).map_err(|e| {
+                format!(
+                    "failed to remove extracted SFX archive {}: {e}",
+                    sfx_path.display()
+                )
+            })?;
+        }
+        extracted_count += 1;
+    }
+
+    Ok(extracted_count)
+}
+
+pub fn extract_all_archives_in_dir(dir: &Path, title_hint: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    for _ in 0..2 {
+        let existing = detect_best_game_executable(dir, title_hint);
+        if existing.relative_path.is_some() && !existing.is_installer {
+            break;
+        }
+        let mut pass_extracted = 0usize;
+        pass_extracted += extract_zip_archives_in_dir(dir)?;
+        pass_extracted += extract_tar_archives_in_dir(dir)?;
+        pass_extracted += extract_external_archives_in_dir(dir)?;
+        pass_extracted += extract_sfx_executables_in_dir(dir, title_hint)?;
+        total += pass_extracted;
+        if pass_extracted == 0 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilentInstallerKind {
+    InnoSetup,
+    Nsis,
+    Msi,
+    InstallShield,
+    Unknown,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_silent_marker_in_slice(slice: &[u8]) -> SilentInstallerKind {
+    if contains_subslice(slice, b"Inno Setup Setup Data")
+        || contains_subslice(slice, b"JR.Inno.Setup")
+        || contains_subslice(slice, b"Inno Setup Messages")
+        || contains_subslice(slice, b"InnoSetupLdrWindow")
+    {
+        return SilentInstallerKind::InnoSetup;
+    }
+    if contains_subslice(slice, b"NullsoftInst") || contains_subslice(slice, b"Nullsoft.NSIS") {
+        return SilentInstallerKind::Nsis;
+    }
+    if contains_subslice(slice, b"InstallShield")
+        || contains_subslice(slice, b"ISSetup.dll")
+        || contains_subslice(slice, b"InstallShield Wizard")
+    {
+        return SilentInstallerKind::InstallShield;
+    }
+    SilentInstallerKind::Unknown
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn has_sibling_inno_repack_files(exe_path: &Path) -> bool {
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let exe_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_setup_exe = exe_name.starts_with("setup") && exe_name.ends_with(".exe");
+
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == exe_path || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "setup-1.bin" | "setup-1a.bin" | "fg-01.bin" | "data1.bin" | "data-1.bin"
+        ) || lower.starts_with("goggame-")
+        {
+            return true;
+        }
+        if is_setup_exe && lower.ends_with(".bin") {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub fn detect_silent_installer_kind(exe_path: &Path) -> SilentInstallerKind {
+    if !exe_path.is_file() {
+        return SilentInstallerKind::Unknown;
+    }
+    if exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+    {
+        return SilentInstallerKind::Msi;
+    }
+
     let Ok(mut file) = File::open(exe_path) else {
         return SilentInstallerKind::Unknown;
     };
@@ -1533,32 +1743,188 @@ pub fn detect_silent_installer_kind(exe_path: &Path) -> SilentInstallerKind {
         return SilentInstallerKind::Unknown;
     };
     let file_len = meta.len();
-    if file_len == 0 {
-        return SilentInstallerKind::Unknown;
-    }
+    if file_len > 0 {
+        let head_len = file_len.min(SILENT_PROBE_HEAD_BYTES as u64) as usize;
+        if let Ok(head) = read_bounded(&mut file, head_len) {
+            let head_kind = detect_silent_marker_in_slice(&head);
+            if head_kind != SilentInstallerKind::Unknown {
+                return head_kind;
+            }
+        }
 
-    let head_len = file_len.min(SILENT_PROBE_HEAD_BYTES as u64) as usize;
-    let Ok(head) = read_bounded(&mut file, head_len) else {
-        return SilentInstallerKind::Unknown;
-    };
-    let head_kind = detect_silent_marker_in_slice(&head);
-    if head_kind != SilentInstallerKind::Unknown {
-        return head_kind;
-    }
-
-    if file_len > head_len as u64 {
-        let overlap = 64u64;
-        let tail_start = file_len
-            .saturating_sub(SILENT_PROBE_TAIL_BYTES as u64)
-            .max((head_len as u64).saturating_sub(overlap));
-        if file.seek(SeekFrom::Start(tail_start)).is_ok()
-            && let Ok(tail) = read_bounded(&mut file, SILENT_PROBE_TAIL_BYTES + overlap as usize)
-        {
-            return detect_silent_marker_in_slice(&tail);
+        if file_len > head_len as u64 {
+            let overlap = 64u64;
+            let tail_start = file_len
+                .saturating_sub(SILENT_PROBE_TAIL_BYTES as u64)
+                .max((head_len as u64).saturating_sub(overlap));
+            if file.seek(SeekFrom::Start(tail_start)).is_ok()
+                && let Ok(tail) =
+                    read_bounded(&mut file, SILENT_PROBE_TAIL_BYTES + overlap as usize)
+            {
+                let tail_kind = detect_silent_marker_in_slice(&tail);
+                if tail_kind != SilentInstallerKind::Unknown {
+                    return tail_kind;
+                }
+            }
         }
     }
 
+    if has_sibling_inno_repack_files(exe_path) {
+        return SilentInstallerKind::InnoSetup;
+    }
+
     SilentInstallerKind::Unknown
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn cleanup_installer_files_after_silent_install(
+    install_dir: &Path,
+    target: &Path,
+    inner_rel_exe: &str,
+) -> Result<DetectedExecutable, String> {
+    let normalized_inner = inner_rel_exe.replace('\\', "/");
+    validate_safe_relative_path(&normalized_inner)
+        .map_err(|e| format!("unsafe inner executable path {normalized_inner}: {e}"))?;
+    if is_installer_executable(&normalized_inner) {
+        return Err(format!(
+            "refusing cleanup for installer executable {normalized_inner}"
+        ));
+    }
+
+    let canonical_install = fs::canonicalize(install_dir).map_err(|e| {
+        format!(
+            "failed to resolve install directory {}: {e}",
+            install_dir.display()
+        )
+    })?;
+    let canonical_target = fs::canonicalize(target).map_err(|e| {
+        format!(
+            "failed to resolve silent install target {}: {e}",
+            target.display()
+        )
+    })?;
+
+    if canonical_target.parent() != Some(canonical_install.as_path()) {
+        return Err("silent install target is not a direct child of install directory".to_string());
+    }
+    if !canonical_target.join(&normalized_inner).is_file() {
+        return Err(format!(
+            "verified game executable missing from silent install target: {normalized_inner}"
+        ));
+    }
+
+    let target_dir_name = canonical_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid silent install target directory name".to_string())?
+        .to_string();
+
+    let mut entries_to_remove: Vec<PathBuf> = Vec::new();
+    for entry_res in fs::read_dir(&canonical_install)
+        .map_err(|e| format!("failed listing install directory: {e}"))?
+    {
+        let entry = entry_res.map_err(|e| format!("failed reading install dir entry: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(&target_dir_name)
+            || name.to_ascii_lowercase().starts_with(".peerdeck-")
+        {
+            continue;
+        }
+        entries_to_remove.push(entry.path());
+    }
+
+    for path in entries_to_remove {
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "failed inspecting installer artifact {}: {e}",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || meta.is_file() {
+            fs::remove_file(&path).map_err(|e| {
+                format!(
+                    "failed removing installer artifact {}: {e}",
+                    path.display()
+                )
+            })?;
+        } else if meta.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| {
+                format!(
+                    "failed removing installer directory {}: {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+
+    let mut target_entries: Vec<(OsString, PathBuf)> = Vec::new();
+    for entry_res in fs::read_dir(&canonical_target)
+        .map_err(|e| format!("failed listing silent install target: {e}"))?
+    {
+        let entry = entry_res.map_err(|e| format!("failed reading target entry: {e}"))?;
+        target_entries.push((entry.file_name(), entry.path()));
+    }
+    target_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, src) in target_entries {
+        let dst = canonical_install.join(&name);
+        if let Ok(existing_meta) = fs::symlink_metadata(&dst) {
+            if existing_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite symlink destination {}",
+                    dst.display()
+                ));
+            }
+            if name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(".peerdeck-")
+            {
+                continue;
+            }
+            if existing_meta.is_file() {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+        if let Err(rename_err) = fs::rename(&src, &dst) {
+            let src_meta = fs::symlink_metadata(&src).map_err(|e| {
+                format!(
+                    "failed inspecting installed entry {} after rename error ({rename_err}): {e}",
+                    src.display()
+                )
+            })?;
+            if src_meta.is_file() {
+                fs::copy(&src, &dst).map_err(|e| {
+                    format!(
+                        "failed copying installed file {} to {}: {e}",
+                        src.display(),
+                        dst.display()
+                    )
+                })?;
+                let _ = fs::remove_file(&src);
+            } else {
+                return Err(format!(
+                    "failed moving installed entry {} to {}: {rename_err}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+        }
+    }
+
+    let _ = fs::remove_dir(&canonical_target);
+
+    let new_exe_path = canonical_install.join(&normalized_inner);
+    if new_exe_path.is_file() && validate_safe_relative_path(&normalized_inner).is_ok() {
+        Ok(DetectedExecutable {
+            relative_path: Some(normalized_inner),
+            is_installer: false,
+        })
+    } else {
+        Err(format!(
+            "game executable not found at root after cleanup: {normalized_inner}"
+        ))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1566,13 +1932,14 @@ fn maybe_run_silent_repack_installer(
     install_dir: &Path,
     rel_exe: &str,
     title_hint: &str,
+    cleanup_installer_files: bool,
 ) -> Option<DetectedExecutable> {
     let full_exe = install_dir.join(rel_exe);
     if !full_exe.is_file() {
         return None;
     }
     let kind = detect_silent_installer_kind(&full_exe);
-    if !matches!(kind, SilentInstallerKind::InnoSetup | SilentInstallerKind::Nsis) {
+    if kind == SilentInstallerKind::Unknown {
         return None;
     }
 
@@ -1583,22 +1950,22 @@ fn maybe_run_silent_repack_installer(
     }
 
     use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(&full_exe);
-    cmd.current_dir(full_exe.parent().unwrap_or(install_dir))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    match kind {
+    let mut cmd = match kind {
         SilentInstallerKind::InnoSetup => {
+            let mut c = Command::new(&full_exe);
             let mut dir_arg = OsString::from("/DIR=");
             dir_arg.push(target.as_os_str());
-            cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
-                .arg(dir_arg);
+            c.args([
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/SP-",
+                "/NOCANCEL",
+            ])
+            .arg(dir_arg);
+            c
         }
         SilentInstallerKind::Nsis => {
-            cmd.arg("/S");
             let target_str = target.to_string_lossy();
             if target_str.contains('"')
                 || target_str.contains('\r')
@@ -1607,10 +1974,39 @@ fn maybe_run_silent_repack_installer(
             {
                 return None;
             }
-            cmd.raw_arg(format!("/D={target_str}"));
+            let mut c = Command::new(&full_exe);
+            c.arg("/S");
+            c.raw_arg(format!("/D={target_str}"));
+            c
+        }
+        SilentInstallerKind::Msi => {
+            let mut c = Command::new("msiexec.exe");
+            let mut target_dir_arg = OsString::from("TARGETDIR=");
+            target_dir_arg.push(target.as_os_str());
+            let mut install_dir_arg = OsString::from("INSTALLDIR=");
+            install_dir_arg.push(target.as_os_str());
+            c.arg("/i")
+                .arg(&full_exe)
+                .arg("/qn")
+                .arg("/norestart")
+                .arg(target_dir_arg)
+                .arg(install_dir_arg);
+            c
+        }
+        SilentInstallerKind::InstallShield => {
+            let mut c = Command::new(&full_exe);
+            let v_arg = OsString::from("/v/qn /norestart");
+            c.arg("/s").arg(v_arg);
+            c
         }
         SilentInstallerKind::Unknown => return None,
-    }
+    };
+
+    cmd.current_dir(full_exe.parent().unwrap_or(install_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1626,19 +2022,51 @@ fn maybe_run_silent_repack_installer(
             if !installed_detected.is_installer
                 && let Some(inner_rel) = installed_detected.relative_path
             {
-                let combined = format!("installed/{}", inner_rel.replace('\\', "/"));
+                let normalized_inner = inner_rel.replace('\\', "/");
+                let combined = format!("installed/{normalized_inner}");
                 if validate_safe_relative_path(&combined).is_ok()
                     && install_dir.join(&combined).is_file()
                 {
+                    let final_detected = if cleanup_installer_files {
+                        match cleanup_installer_files_after_silent_install(
+                            install_dir,
+                            &target,
+                            &normalized_inner,
+                        ) {
+                            Ok(cleaned) => cleaned,
+                            Err(err) => {
+                                warn!(
+                                    installer = %rel_exe,
+                                    error = %err,
+                                    "installer bloat cleanup skipped; keeping available game executable path"
+                                );
+                                if install_dir.join(&normalized_inner).is_file()
+                                    && validate_safe_relative_path(&normalized_inner).is_ok()
+                                {
+                                    DetectedExecutable {
+                                        relative_path: Some(normalized_inner),
+                                        is_installer: false,
+                                    }
+                                } else {
+                                    DetectedExecutable {
+                                        relative_path: Some(combined),
+                                        is_installer: false,
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        DetectedExecutable {
+                            relative_path: Some(combined),
+                            is_installer: false,
+                        }
+                    };
                     info!(
                         installer = %rel_exe,
-                        executable = %combined,
+                        executable = ?final_detected.relative_path,
                         "silent repack installation completed"
                     );
-                    return Some(DetectedExecutable {
-                        relative_path: Some(combined),
-                        is_installer: false,
-                    });
+                    return Some(final_detected);
                 }
             }
             warn!(
@@ -1671,6 +2099,7 @@ fn maybe_run_silent_repack_installer(
     _install_dir: &Path,
     _rel_exe: &str,
     _title_hint: &str,
+    _cleanup_installer_files: bool,
 ) -> Option<DetectedExecutable> {
     None
 }
@@ -1718,15 +2147,24 @@ pub async fn finalize_external_download(
         let mut guard = state.downloads.write().await;
         if let Some(tracked) = guard.get_mut(download_id) {
             tracked.finalizing = true;
-            tracked.record.state = "verifying".to_string();
+            tracked.record.state = "installing".to_string();
             tracked.record.progress_percent = 100.0;
             tracked.download_speed_bps = 0;
             tracked.record.updated_at = Utc::now();
             let _ = state.store.upsert_download(&tracked.record);
         }
     }
-    let verifying_views = state.build_download_views().await;
-    emit_if_window_exists(app, "downloads-updated", verifying_views);
+    let installing_views = state.build_download_views().await;
+    emit_if_window_exists(app, "downloads-updated", installing_views);
+
+    let seed_after_download_initial = state.settings.read().await.seed_after_download;
+    let cleanup_installer_files = !is_bittorrent || !seed_after_download_initial;
+    if is_bittorrent
+        && !seed_after_download_initial
+        && let Some(engine) = state.engine.lock().await.clone()
+    {
+        let _ = engine.pause(&record.infohash).await;
+    }
 
     let install_dir = PathBuf::from(&record.install_path);
     let title_hint = record.title.clone();
@@ -1737,8 +2175,12 @@ pub async fn finalize_external_download(
         let mut detected = detect_best_game_executable(&prep_dir, &title_hint);
         if detected.is_installer
             && let Some(ref rel_exe) = detected.relative_path
-            && let Some(silent_detected) =
-                maybe_run_silent_repack_installer(&prep_dir, rel_exe, &title_hint)
+            && let Some(silent_detected) = maybe_run_silent_repack_installer(
+                &prep_dir,
+                rel_exe,
+                &title_hint,
+                cleanup_installer_files,
+            )
         {
             detected = silent_detected;
         }
@@ -1773,6 +2215,27 @@ pub async fn finalize_external_download(
         );
     }
 
+    if detected.is_installer || detected.relative_path.is_none() {
+        let err_msg = if detected.is_installer {
+            "Automatic setup could not complete for installer-only release (setup.exe). Use Switch Mirror to pick a Portable or Pre-installed build for 1-click play.".to_string()
+        } else {
+            "No playable game executable was found after extraction. Use Switch Mirror to choose another release.".to_string()
+        };
+        mark_download_error(app, state, download_id, err_msg).await;
+        return;
+    }
+
+    let Some(executable) = detected.relative_path else {
+        mark_download_error(
+            app,
+            state,
+            download_id,
+            "No playable game executable was found after extraction. Use Switch Mirror to choose another release.".to_string(),
+        )
+        .await;
+        return;
+    };
+
     let resolved_ext = match ext_meta {
         Some(meta) => Some(meta),
         None => {
@@ -1800,9 +2263,6 @@ pub async fn finalize_external_download(
         .ok()
         .flatten();
 
-    let executable = detected
-        .relative_path
-        .unwrap_or_else(|| "game.exe".to_string());
     let working_dir = compute_working_dir_for_executable(&executable);
     let final_size = if measured_size > 0 {
         measured_size
@@ -2763,6 +3223,163 @@ mod tests {
             assert!(!dir.join("escape_link").exists());
             assert!(!dir.join("legit.txt").exists());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_silent_installer_kind_supports_msi_installshield_and_repack_siblings() {
+        let dir = make_temp_dir("silent-expanded");
+
+        let msi_path = dir.join("game_setup.msi");
+        fs::write(&msi_path, b"MSI-package-bytes").unwrap();
+        assert_eq!(detect_silent_installer_kind(&msi_path), SilentInstallerKind::Msi);
+
+        let is_bin = dir.join("is_setup.exe");
+        fs::write(&is_bin, b"MZ...header...ISSetup.dll...payload").unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&is_bin),
+            SilentInstallerKind::InstallShield
+        );
+
+        let inno_ldr = dir.join("inno_ldr.exe");
+        fs::write(&inno_ldr, b"MZ...InnoSetupLdrWindow...").unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&inno_ldr),
+            SilentInstallerKind::InnoSetup
+        );
+
+        let fg_dir = make_temp_dir("silent-repack-fg");
+        let fg_setup = fg_dir.join("setup.exe");
+        fs::write(&fg_setup, b"MZ...UPX0...UPX1...packed").unwrap();
+        fs::write(fg_dir.join("fg-01.bin"), b"repack-bin-data").unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&fg_setup),
+            SilentInstallerKind::InnoSetup
+        );
+        let _ = fs::remove_dir_all(&fg_dir);
+
+        let inno_bin_dir = make_temp_dir("silent-repack-setup1");
+        let setup_exe = inno_bin_dir.join("setup_game.exe");
+        fs::write(&setup_exe, b"MZ...packed-stub").unwrap();
+        fs::write(inno_bin_dir.join("setup-1.bin"), b"inno-split-data").unwrap();
+        assert_eq!(
+            detect_silent_installer_kind(&setup_exe),
+            SilentInstallerKind::InnoSetup
+        );
+        let _ = fs::remove_dir_all(&inno_bin_dir);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_sfx_kind_identifies_7z_and_winrar_sfx_executables() {
+        let dir = make_temp_dir("sfx-detect");
+
+        let sfx_7z = dir.join("setup_7z.exe");
+        let mut bytes_7z = vec![0u8; 4096];
+        bytes_7z[0..2].copy_from_slice(b"MZ");
+        bytes_7z[1024..1030].copy_from_slice(SEVEN_ZIP_SFX_MAGIC);
+        fs::write(&sfx_7z, &bytes_7z).unwrap();
+        assert_eq!(detect_sfx_kind(&sfx_7z), Some(SfxArchiveKind::SevenZip));
+
+        let sfx_rar = dir.join("setup_rar.exe");
+        let mut bytes_rar = vec![0u8; 4096];
+        bytes_rar[0..2].copy_from_slice(b"MZ");
+        bytes_rar[2048..2054].copy_from_slice(WINRAR_SFX_MAGIC);
+        fs::write(&sfx_rar, &bytes_rar).unwrap();
+        assert_eq!(detect_sfx_kind(&sfx_rar), Some(SfxArchiveKind::WinRar));
+
+        let regular_exe = dir.join("normal.exe");
+        fs::write(&regular_exe, b"MZ-regular-pe-binary").unwrap();
+        assert_eq!(detect_sfx_kind(&regular_exe), None);
+
+        let non_exe = dir.join("archive.bin");
+        fs::write(&non_exe, SEVEN_ZIP_SFX_MAGIC).unwrap();
+        assert_eq!(detect_sfx_kind(&non_exe), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_installer_files_moves_game_to_root_and_preserves_peerdeck_metadata() {
+        let dir = make_temp_dir("cleanup-silent");
+        fs::write(dir.join("setup.exe"), b"MZ-setup-installer").unwrap();
+        fs::write(dir.join("fg-01.bin"), b"repack-archive-blob").unwrap();
+        fs::create_dir_all(dir.join("MD5")).unwrap();
+        fs::write(dir.join("MD5").join("check.md5"), b"abc123").unwrap();
+        fs::create_dir_all(dir.join(".peerdeck-mods")).unwrap();
+        fs::write(dir.join(".peerdeck-mods").join("mod.json"), b"{}").unwrap();
+
+        let target = dir.join("installed");
+        fs::create_dir_all(target.join("Data")).unwrap();
+        fs::write(target.join("Game.exe"), b"MZ-real-game").unwrap();
+        fs::write(target.join("Data").join("assets.pak"), b"pak-bytes").unwrap();
+
+        let cleaned =
+            cleanup_installer_files_after_silent_install(&dir, &target, "Game.exe").unwrap();
+        assert_eq!(cleaned.relative_path.as_deref(), Some("Game.exe"));
+        assert!(!cleaned.is_installer);
+
+        assert!(!dir.join("setup.exe").exists());
+        assert!(!dir.join("fg-01.bin").exists());
+        assert!(!dir.join("MD5").exists());
+        assert!(!target.exists());
+        assert!(dir.join("Game.exe").is_file());
+        assert_eq!(
+            fs::read(dir.join("Data").join("assets.pak")).unwrap(),
+            b"pak-bytes"
+        );
+        assert!(dir.join(".peerdeck-mods").join("mod.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_installer_executable_recognizes_msi_and_detect_routes_as_installer() {
+        assert!(is_installer_executable("GameSetup.msi"));
+        assert!(is_installer_executable("sub/installer_x64.MSI"));
+        assert!(!is_installer_executable("MyGame.exe"));
+
+        let dir = make_temp_dir("msi-detect");
+        fs::write(dir.join("Package.msi"), vec![0u8; 256_000]).unwrap();
+        let detected = detect_best_game_executable(&dir, "Package");
+        assert_eq!(detected.relative_path.as_deref(), Some("Package.msi"));
+        assert!(detected.is_installer);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_all_archives_performs_two_passes_for_nested_archives() {
+        let dir = make_temp_dir("nested-two-pass");
+        let inner_zip_path = dir.join("inner_tmp.zip");
+        {
+            let file = File::create(&inner_zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("NestedGame/Play.exe", opts).unwrap();
+            writer.write_all(b"MZ-nested-game").unwrap();
+            writer.finish().unwrap();
+        }
+        let inner_bytes = fs::read(&inner_zip_path).unwrap();
+        fs::remove_file(&inner_zip_path).unwrap();
+
+        let outer_zip_path = dir.join("outer.zip");
+        {
+            let file = File::create(&outer_zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("inner.zip", opts).unwrap();
+            writer.write_all(&inner_bytes).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let extracted = extract_all_archives_in_dir(&dir, "Nested Game").unwrap();
+        assert_eq!(extracted, 2);
+        assert!(!outer_zip_path.exists());
+        assert!(!dir.join("inner.zip").exists());
+        assert!(dir.join("NestedGame").join("Play.exe").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

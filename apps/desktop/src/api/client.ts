@@ -1667,7 +1667,7 @@ function createInitialDemoStore(): DemoStore {
       source_id: "src-hydra-community",
       source_name: "Hydra Repack Index",
       download_key: "ext:src-hydra-community:solstice-vanguard-1",
-      raw_title: "Solstice Vanguard Deluxe Edition v1.08",
+      raw_title: "Solstice Vanguard Deluxe Edition v1.08 Repack (Setup)",
       protocol: "magnet",
       uri: "magnet:?xt=urn:btih:aa1234bc5678de901234fa5678bc901234de5678",
       file_size_text: "42.6 GB",
@@ -2586,6 +2586,7 @@ export async function setDownloadPriority(
       a.state === "downloading" ||
       a.state === "queued" ||
       a.state === "verifying" ||
+      a.state === "installing" ||
       a.state === "paused" ||
       a.state === "error"
         ? 1
@@ -2594,6 +2595,7 @@ export async function setDownloadPriority(
       b.state === "downloading" ||
       b.state === "queued" ||
       b.state === "verifying" ||
+      b.state === "installing" ||
       b.state === "paused" ||
       b.state === "error"
         ? 1
@@ -2702,10 +2704,10 @@ export async function getAlternativeMirrors(
         source_name: "Libre Arcade Guild",
         game_id: null,
         download_key: `ext:src-libre-arcade:${dl.game_id}-direct`,
-        raw_title: `${dl.title} v${dl.version} Direct Mirror`,
+        raw_title: `${dl.title} v${dl.version} Clean Portable Build`,
         trust_status: "external",
         protocol: "http",
-        uri: `https://cdn.librearcade.example/releases/${dl.game_id}.zip`,
+        uri: `https://cdn.librearcade.example/releases/${dl.game_id}-portable.zip`,
         uri_index: 0,
         file_size_text: formatBytes(baseSize),
         file_size_bytes: baseSize,
@@ -5385,7 +5387,8 @@ function extractDemoInfohash(uri: string): string {
 function buildDemoTorrentFiles(
   downloadKey: string,
   totalBytes: number,
-  keepLanguages: string[]
+  keepLanguages: string[],
+  isPortable = false
 ): TorrentFileEntry[] {
   const keepSet = new Set(keepLanguages.map((lang) => lang.trim().toLowerCase()));
   const baseTotal = Math.max(2_000_000_000, totalBytes);
@@ -5394,6 +5397,79 @@ function buildDemoTorrentFiles(
   const voiceUnit = Math.round(baseTotal * 0.055);
   const videoUnit = Math.round(baseTotal * 0.08);
   const slug = downloadKey.split(":").pop() || "release";
+
+  if (isPortable) {
+    const exeName = slug
+      .replace(/[^a-zA-Z0-9]+/g, " ")
+      .trim()
+      .split(/\s+/)
+      .filter((part) => !/^\d+$/.test(part))
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join("") || "Game";
+    const portableEntries: Array<{
+      path: string;
+      size_bytes: number;
+      is_optional_repack: boolean;
+      detected_language: string | null;
+    }> = [
+      {
+        path: `${slug}/${exeName}.exe`,
+        size_bytes: 84_200_000,
+        is_optional_repack: false,
+        detected_language: null
+      },
+      {
+        path: `${slug}/Engine/Binaries/Win64/GameRuntime.dll`,
+        size_bytes: 42_600_000,
+        is_optional_repack: false,
+        detected_language: null
+      },
+      {
+        path: `${slug}/Content/Paks/pakchunk0-Windows.pak`,
+        size_bytes: coreMain,
+        is_optional_repack: false,
+        detected_language: null
+      },
+      {
+        path: `${slug}/Content/Paks/pakchunk1-Assets.pak`,
+        size_bytes: coreAssets,
+        is_optional_repack: false,
+        detected_language: null
+      },
+      {
+        path: `${slug}/Content/Audio/voice-english.pak`,
+        size_bytes: voiceUnit,
+        is_optional_repack: true,
+        detected_language: "english"
+      },
+      {
+        path: `${slug}/Content/Audio/voice-russian.pak`,
+        size_bytes: Math.round(voiceUnit * 0.94),
+        is_optional_repack: true,
+        detected_language: "russian"
+      },
+      {
+        path: `${slug}/_CommonRedist/vcredist_x64.exe`,
+        size_bytes: 25_400_000,
+        is_optional_repack: false,
+        detected_language: null
+      }
+    ];
+    return portableEntries.map((item, index) => {
+      const recommended =
+        !item.is_optional_repack ||
+        (item.detected_language !== null &&
+          (keepSet.size === 0 || keepSet.has(item.detected_language)));
+      return {
+        index,
+        path: item.path,
+        size_bytes: item.size_bytes,
+        is_optional_repack: item.is_optional_repack,
+        detected_language: item.detected_language,
+        recommended_selected: recommended
+      };
+    });
+  }
 
   const entries: Array<{
     path: string;
@@ -5519,10 +5595,17 @@ export async function inspectExternalTorrentFiles(
     keepLanguages ??
     store.settings.preferred_repack_languages ??
     ["english", "russian"];
+  const isPortable = Boolean(
+    option &&
+      /\b(portable|pre[\s-]?installed|preinstalled|steam[\s-]?rip|steamrip|unpacked|no[\s-]?install|direct[\s-]?play)\b/i.test(
+        `${option.raw_title} ${option.source_name}`
+      )
+  );
   return buildDemoTorrentFiles(
     downloadKey,
     option?.file_size_bytes ?? 24_000_000_000,
-    langs
+    langs,
+    isPortable
   );
 }
 
@@ -7350,7 +7433,8 @@ export async function getRuntimeMetrics(): Promise<RuntimeMetricsView> {
     (d) =>
       d.state === "downloading" ||
       d.state === "queued" ||
-      d.state === "verifying"
+      d.state === "verifying" ||
+      d.state === "installing"
   ).length;
   const uptimeSecs = Math.max(
     1,

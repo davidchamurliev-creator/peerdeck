@@ -17,6 +17,7 @@ import {
   FolderTree,
   Gamepad2,
   Globe,
+  Loader2,
   Minus,
   MonitorCheck,
   Pause,
@@ -49,7 +50,12 @@ import {
   getCoverGradient
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
-import { rankStoreReleases } from "../utils/releaseRanker";
+import {
+  classifyReleaseDelivery,
+  classifyTorrentFilesDelivery,
+  rankStoreReleases,
+  type ReleaseDeliveryKind
+} from "../utils/releaseRanker";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
@@ -462,6 +468,7 @@ export function StoreGameSheet({
       dl.state === "downloading" ||
       dl.state === "queued" ||
       dl.state === "verifying" ||
+      dl.state === "installing" ||
       dl.state === "paused";
 
     if (effectiveGroup.primary_game_id) {
@@ -670,18 +677,21 @@ export function StoreGameSheet({
     if (!effectiveGroup) {
       return;
     }
-    if (installedMatch) {
-      await onLaunchInstalled(installedMatch.source_id, installedMatch.game_id).catch(
-        () => {}
-      );
-      return;
-    }
     if (activeDownload) {
+      if (activeDownload.state === "installing") {
+        return;
+      }
       if (activeDownload.state === "paused") {
         await onResumeDownload(activeDownload.download_id).catch(() => {});
       } else {
         await onPauseDownload(activeDownload.download_id).catch(() => {});
       }
+      return;
+    }
+    if (installedMatch) {
+      await onLaunchInstalled(installedMatch.source_id, installedMatch.game_id).catch(
+        () => {}
+      );
       return;
     }
     if (primaryOption) {
@@ -954,6 +964,28 @@ export function StoreGameSheet({
     }
   };
 
+  const deliveryLabel = (kind: ReleaseDeliveryKind): string => {
+    switch (kind) {
+      case "instant":
+        return t("delivery.instant");
+      case "archive":
+        return t("delivery.archive");
+      case "installer":
+        return t("delivery.installer");
+    }
+  };
+
+  const inspectDeliveryLabel = (kind: ReleaseDeliveryKind): string => {
+    switch (kind) {
+      case "instant":
+        return t("delivery.inspect.instant");
+      case "archive":
+        return t("delivery.inspect.archive");
+      case "installer":
+        return t("delivery.inspect.installer");
+    }
+  };
+
   const handleCopyMagnet = async (optionId: string, uri: string) => {
     try {
       await navigator.clipboard.writeText(uri);
@@ -1128,7 +1160,45 @@ export function StoreGameSheet({
             )}
 
             <div className="ps-store-sheet-actions">
-              {installedMatch ? (
+              {activeDownload ? (
+                <button
+                  type="button"
+                  disabled={activeDownload.state === "installing"}
+                  className={`ps-cta-progress ${
+                    activeDownload.state === "installing" ? "ps-cta-installing" : ""
+                  } ${navActive && focusedRow === -1 ? "focused" : ""}`}
+                  onMouseEnter={() => setFocusedRow(-1)}
+                  onClick={handlePrimaryCta}
+                >
+                  <span
+                    className={`ps-cta-progress-fill ${
+                      activeDownload.state === "installing" ? "ps-progress-installing" : ""
+                    }`}
+                    style={{
+                      width:
+                        activeDownload.state === "installing"
+                          ? "100%"
+                          : `${Math.min(100, Math.max(4, activeDownload.progress_percent))}%`
+                    }}
+                  />
+                  <span className="ps-cta-progress-content">
+                    {activeDownload.state === "installing" ? (
+                      <Loader2 size={16} className="ps-spin" />
+                    ) : activeDownload.state === "paused" ? (
+                      <Play size={16} />
+                    ) : (
+                      <Pause size={16} />
+                    )}
+                    <span>
+                      {activeDownload.state === "installing"
+                        ? t("sheet.installing")
+                        : activeDownload.state === "paused"
+                        ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
+                        : `${t("home.downloading")} ${Math.round(activeDownload.progress_percent)}%`}
+                    </span>
+                  </span>
+                </button>
+              ) : installedMatch ? (
                 <>
                   <button
                     type="button"
@@ -1165,32 +1235,6 @@ export function StoreGameSheet({
                     </button>
                   )}
                 </>
-              ) : activeDownload ? (
-                <button
-                  type="button"
-                  className={`ps-cta-progress ${navActive && focusedRow === -1 ? "focused" : ""}`}
-                  onMouseEnter={() => setFocusedRow(-1)}
-                  onClick={handlePrimaryCta}
-                >
-                  <span
-                    className="ps-cta-progress-fill"
-                    style={{
-                      width: `${Math.min(100, Math.max(4, activeDownload.progress_percent))}%`
-                    }}
-                  />
-                  <span className="ps-cta-progress-content">
-                    {activeDownload.state === "paused" ? (
-                      <Play size={16} />
-                    ) : (
-                      <Pause size={16} />
-                    )}
-                    <span>
-                      {activeDownload.state === "paused"
-                        ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
-                        : `${t("home.downloading")} ${Math.round(activeDownload.progress_percent)}%`}
-                    </span>
-                  </span>
-                </button>
               ) : (
                 <button
                   type="button"
@@ -1201,7 +1245,11 @@ export function StoreGameSheet({
                     handlePrimaryCta().catch(() => {});
                   }}
                 >
-                  <Download size={16} />
+                  {isInstalling ? (
+                    <Loader2 size={16} className="ps-spin" />
+                  ) : (
+                    <Download size={16} />
+                  )}
                   <span>{isInstalling ? t("sheet.installing") : t("sheet.install")}</span>
                 </button>
               )}
@@ -1299,51 +1347,63 @@ export function StoreGameSheet({
             </div>
           )}
 
-          {!installedMatch && !activeDownload && recommendedOption && (
-            <div
-              className="ps-smart-pick-banner"
-              role="region"
-              aria-label={t("sheet.recommendedRelease")}
-            >
-              <div className="ps-smart-pick-main">
-                <div className="ps-smart-pick-kicker">
-                  <Sparkles size={13} strokeWidth={1.8} />
-                  <span>{t("sheet.recommendedRelease")}</span>
-                  <span className="ps-smart-pick-source">
-                    {recommendedOption.source_name}
-                  </span>
-                  {(recommendedOption.file_size_text.trim() ||
-                    recommendedOption.file_size_bytes > 0) && (
-                    <span className="ps-smart-pick-size">
-                      {recommendedOption.file_size_text.trim() ||
-                        formatBytes(recommendedOption.file_size_bytes)}
+          {!installedMatch && !activeDownload && recommendedOption && (() => {
+            const recommendedDelivery = classifyReleaseDelivery(recommendedOption);
+            return (
+              <div
+                className="ps-smart-pick-banner"
+                role="region"
+                aria-label={t("sheet.recommendedRelease")}
+              >
+                <div className="ps-smart-pick-main">
+                  <div className="ps-smart-pick-kicker">
+                    <Sparkles size={13} strokeWidth={1.8} />
+                    <span>{t("sheet.recommendedRelease")}</span>
+                    <span className="ps-smart-pick-source">
+                      {recommendedOption.source_name}
                     </span>
+                    {(recommendedOption.file_size_text.trim() ||
+                      recommendedOption.file_size_bytes > 0) && (
+                      <span className="ps-smart-pick-size">
+                        {recommendedOption.file_size_text.trim() ||
+                          formatBytes(recommendedOption.file_size_bytes)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="ps-smart-pick-title">
+                    {recommendedOption.raw_title}
+                  </div>
+                  {releaseRank.reason && (
+                    <div className="ps-smart-pick-reason">{releaseRank.reason}</div>
                   )}
                 </div>
-                <div className="ps-smart-pick-title">
-                  {recommendedOption.raw_title}
+                <div className="ps-smart-pick-cta-col">
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-primary ps-smart-pick-cta"
+                    disabled={isInstalling}
+                    onClick={() => {
+                      triggerOptionInstall(recommendedOption).catch(() => {});
+                    }}
+                  >
+                    {installingOptionId === recommendedOption.option_id ? (
+                      <Loader2 size={15} className="ps-spin" />
+                    ) : (
+                      <Download size={15} strokeWidth={2} />
+                    )}
+                    <span>
+                      {installingOptionId === recommendedOption.option_id
+                        ? t("sheet.installing")
+                        : t("sheet.smartInstall")}
+                    </span>
+                  </button>
+                  <span className={`ps-delivery-badge ${recommendedDelivery}`}>
+                    {deliveryLabel(recommendedDelivery)}
+                  </span>
                 </div>
-                {releaseRank.reason && (
-                  <div className="ps-smart-pick-reason">{releaseRank.reason}</div>
-                )}
               </div>
-              <button
-                type="button"
-                className="ps-btn ps-btn-primary ps-smart-pick-cta"
-                disabled={isInstalling}
-                onClick={() => {
-                  triggerOptionInstall(recommendedOption).catch(() => {});
-                }}
-              >
-                <Download size={15} strokeWidth={2} />
-                <span>
-                  {installingOptionId === recommendedOption.option_id
-                    ? t("sheet.installing")
-                    : t("sheet.smartInstall")}
-                </span>
-              </button>
-            </div>
-          )}
+            );
+          })()}
 
           {updateNotice && (
             <div className="ps-update-banner" role="status">
@@ -1625,6 +1685,7 @@ export function StoreGameSheet({
                 {visibleOptions.map((opt, idx) => {
                   const isRowFocused = navActive && focusedRow === idx;
                   const releaseTags = extractReleaseTags(opt.raw_title);
+                  const deliveryKind = classifyReleaseDelivery(opt);
                   const sizeDisplay =
                     opt.file_size_text.trim() ||
                     (opt.file_size_bytes > 0 ? formatBytes(opt.file_size_bytes) : "");
@@ -1652,6 +1713,10 @@ export function StoreGameSheet({
                   const fileEntries = filesByOptionId[opt.option_id] ?? [];
                   const loadingFiles = loadingFilesOptionId === opt.option_id;
                   const filesError = filesErrorByOptionId[opt.option_id] ?? null;
+                  const inspectedDelivery =
+                    fileEntries.length > 0
+                      ? classifyTorrentFilesDelivery(fileEntries)
+                      : null;
                   const selectedIndices = selectedFileIndicesByOption[opt.option_id] ?? [];
                   const selectedSet = new Set(selectedIndices);
                   const smartOn = smartFilterByOption[opt.option_id] ?? smartRepackFilter;
@@ -1678,6 +1743,9 @@ export function StoreGameSheet({
                         <div className="ps-store-option-main">
                           <div className="ps-store-option-title-row">
                             <span className="ps-store-option-title">{opt.raw_title}</span>
+                            <span className={`ps-delivery-badge ${deliveryKind}`}>
+                              {deliveryLabel(deliveryKind)}
+                            </span>
                             {recommendedOption &&
                               opt.option_id === recommendedOption.option_id && (
                                 <span className="ps-store-recommended-tag">
@@ -1756,7 +1824,11 @@ export function StoreGameSheet({
                           <button
                             type="button"
                             className="ps-btn ps-btn-primary ps-btn-sm"
+                            disabled={activeDownload.state === "installing"}
                             onClick={() => {
+                              if (activeDownload.state === "installing") {
+                                return;
+                              }
                               if (activeDownload.state === "paused") {
                                 onResumeDownload(activeDownload.download_id).catch(
                                   () => {}
@@ -1768,13 +1840,17 @@ export function StoreGameSheet({
                               }
                             }}
                           >
-                            {activeDownload.state === "paused" ? (
+                            {activeDownload.state === "installing" ? (
+                              <Loader2 size={13} className="ps-spin" />
+                            ) : activeDownload.state === "paused" ? (
                               <Play size={13} />
                             ) : (
                               <Pause size={13} />
                             )}
                             <span>
-                              {activeDownload.state === "paused"
+                              {activeDownload.state === "installing"
+                                ? t("sheet.installing")
+                                : activeDownload.state === "paused"
                                 ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
                                 : `${t("home.downloading")} ${Math.round(activeDownload.progress_percent)}%`}
                             </span>
@@ -1810,9 +1886,18 @@ export function StoreGameSheet({
                     {filesExpanded && (
                       <div className="ps-repack-picker">
                         <div className="ps-repack-picker-head">
-                          <span className="ps-repack-picker-title">
-                            {t("sheet.selectFiles")}
-                          </span>
+                          <div className="ps-repack-picker-title-wrap">
+                            <span className="ps-repack-picker-title">
+                              {t("sheet.selectFiles")}
+                            </span>
+                            {!loadingFiles && !filesError && inspectedDelivery && (
+                              <span
+                                className={`ps-delivery-badge ${inspectedDelivery}`}
+                              >
+                                {inspectDeliveryLabel(inspectedDelivery)}
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             className={`ps-btn ps-btn-sm ${smartOn ? "ps-btn-primary" : ""}`}

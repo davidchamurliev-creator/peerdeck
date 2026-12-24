@@ -7,9 +7,11 @@ import {
   Download,
   FileDown,
   FolderOpen,
+  Loader2,
   Pause,
   Play,
   Power,
+  RotateCcw,
   X
 } from "lucide-react";
 import * as api from "../api/client";
@@ -24,6 +26,10 @@ import type {
 } from "../types/opendepot";
 import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import {
+  classifyReleaseDelivery,
+  type ReleaseDeliveryKind
+} from "../utils/releaseRanker";
 
 export interface SpeedSample {
   downBps: number;
@@ -117,6 +123,28 @@ export function DownloadsDrawer({
     }
   };
 
+  const formatDeliveryLabel = (kind: ReleaseDeliveryKind): string => {
+    switch (kind) {
+      case "instant":
+        return t("delivery.instant");
+      case "archive":
+        return t("delivery.archive");
+      case "installer":
+        return t("delivery.installer");
+    }
+  };
+
+  const deliveryRank = (kind: ReleaseDeliveryKind): number => {
+    switch (kind) {
+      case "instant":
+        return 0;
+      case "archive":
+        return 1;
+      case "installer":
+        return 2;
+    }
+  };
+
   const handleTogglePriority = async (item: DownloadView) => {
     if (priorityBusyId === item.download_id) {
       return;
@@ -151,9 +179,18 @@ export function DownloadsDrawer({
     setLoadingMirrorsId(item.download_id);
     try {
       const mirrors = await api.getAlternativeMirrors(item.download_id);
+      const sortedMirrors = [...mirrors].sort((a, b) => {
+        const diff =
+          deliveryRank(classifyReleaseDelivery(a)) -
+          deliveryRank(classifyReleaseDelivery(b));
+        if (diff !== 0) {
+          return diff;
+        }
+        return a.source_name.localeCompare(b.source_name);
+      });
       setMirrorsByDownloadId((prev) => ({
         ...prev,
-        [item.download_id]: mirrors
+        [item.download_id]: sortedMirrors
       }));
     } catch (error) {
       setMirrorsByDownloadId((prev) => ({
@@ -229,6 +266,8 @@ export function DownloadsDrawer({
         return t("downloads.state.queued");
       case "verifying":
         return t("downloads.state.verifying");
+      case "installing":
+        return t("downloads.state.installing");
       case "seeding":
         return t("downloads.state.seeding");
       case "paused":
@@ -324,7 +363,8 @@ export function DownloadsDrawer({
     (item) =>
       item.state === "downloading" ||
       item.state === "queued" ||
-      item.state === "verifying"
+      item.state === "verifying" ||
+      item.state === "installing"
   );
   const batteryPauseActive = Boolean(
     powerStatus?.on_battery && downloadSchedule?.pause_on_battery
@@ -497,6 +537,8 @@ export function DownloadsDrawer({
             <div className="ps-row-list">
               {downloads.map((item) => {
                 const isPaused = item.state === "paused";
+                const isInstalling = item.state === "installing";
+                const isError = item.state === "error";
                 const canPause =
                   item.state === "downloading" ||
                   item.state === "queued" ||
@@ -516,10 +558,10 @@ export function DownloadsDrawer({
                   item.state === "paused";
                 const isHighPriority = (item.priority ?? 0) > 0;
                 const isStalledOrError =
-                  item.state === "error" ||
+                  isError ||
                   (isDownloading && item.download_speed_bps === 0);
                 const canSwitchMirror =
-                  item.state === "error" ||
+                  isError ||
                   item.state === "downloading" ||
                   item.state === "queued" ||
                   item.state === "paused";
@@ -548,13 +590,29 @@ export function DownloadsDrawer({
                             </span>
                           )}
                         </div>
-                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                          {formatTransferState(item.state)}
-                          {isDownloading && item.download_speed_bps > 0
-                            ? `, ${formatSpeed(item.download_speed_bps)}`
-                            : item.state === "seeding" && item.upload_speed_bps > 0
-                            ? `, ${formatSpeed(item.upload_speed_bps)}`
-                            : ""}
+                        <div
+                          style={{
+                            fontSize: 12.5,
+                            color: isInstalling
+                              ? "var(--ps-white)"
+                              : "var(--ps-text-secondary)",
+                            marginTop: 2,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6
+                          }}
+                        >
+                          {isInstalling && (
+                            <Loader2 size={12} className="ps-spin" aria-hidden="true" />
+                          )}
+                          <span>
+                            {formatTransferState(item.state)}
+                            {isDownloading && item.download_speed_bps > 0
+                              ? `, ${formatSpeed(item.download_speed_bps)}`
+                              : item.state === "seeding" && item.upload_speed_bps > 0
+                              ? `, ${formatSpeed(item.upload_speed_bps)}`
+                              : ""}
+                          </span>
                         </div>
                       </div>
 
@@ -620,33 +678,45 @@ export function DownloadsDrawer({
                             <Pause size={14} />
                           </button>
                         ) : null}
-                        <button
-                          type="button"
-                          className="ps-icon-btn"
-                          style={{ width: 32, height: 32 }}
-                          onClick={() => onCancelDownload(item.download_id)}
-                          aria-label={`${t("common.cancel")} ${item.title}`}
-                          title={t("common.cancel")}
-                        >
-                          <X size={14} />
-                        </button>
+                        {!isError && !isInstalling && (
+                          <button
+                            type="button"
+                            className="ps-icon-btn"
+                            style={{ width: 32, height: 32 }}
+                            onClick={() => onCancelDownload(item.download_id)}
+                            aria-label={`${t("common.cancel")} ${item.title}`}
+                            title={t("common.cancel")}
+                          >
+                            <X size={14} />
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     <div className="ps-progress-track">
                       <div
-                        className="ps-progress-fill"
+                        className={`ps-progress-fill ${
+                          isInstalling ? "ps-progress-installing" : ""
+                        }`}
                         style={{
-                          width: `${Math.min(100, Math.max(0, item.progress_percent))}%`
+                          width: isInstalling
+                            ? "100%"
+                            : `${Math.min(100, Math.max(0, item.progress_percent))}%`
                         }}
                       />
                     </div>
 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ps-text-muted)" }}>
                       <span>
-                        {formatBytes(item.downloaded_bytes)} / {formatBytes(item.total_bytes)}
+                        {isInstalling
+                          ? t("downloads.finalizingInstall")
+                          : `${formatBytes(item.downloaded_bytes)} / ${formatBytes(item.total_bytes)}`}
                       </span>
-                      <span>{Math.round(item.progress_percent)}%</span>
+                      <span>
+                        {isInstalling
+                          ? t("downloads.state.installing")
+                          : `${Math.round(item.progress_percent)}%`}
+                      </span>
                     </div>
 
                     {item.error_message && (
@@ -674,6 +744,30 @@ export function DownloadsDrawer({
                               : t("downloads.switchMirror")}
                           </span>
                         </button>
+                        {isError && (
+                          <>
+                            <button
+                              type="button"
+                              className="ps-dl-mirror-btn"
+                              onClick={() => {
+                                onResumeDownload(item.download_id).catch(() => {});
+                              }}
+                            >
+                              <RotateCcw size={12} strokeWidth={1.9} />
+                              <span>{t("downloads.retry")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-dl-mirror-btn"
+                              onClick={() => {
+                                onCancelDownload(item.download_id).catch(() => {});
+                              }}
+                            >
+                              <X size={12} strokeWidth={1.9} />
+                              <span>{t("downloads.remove")}</span>
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
 
@@ -692,6 +786,7 @@ export function DownloadsDrawer({
                             {mirrorOptions.map((mirror) => {
                               const rowKey = `${item.download_id}::${mirror.option_id}`;
                               const isSwitching = switchingMirrorKey === rowKey;
+                              const deliveryKind = classifyReleaseDelivery(mirror);
                               const sizeLabel =
                                 mirror.file_size_text ||
                                 (mirror.file_size_bytes > 0
@@ -701,7 +796,12 @@ export function DownloadsDrawer({
                                 <div key={mirror.option_id} className="ps-dl-mirror-row">
                                   <div className="ps-dl-mirror-info">
                                     <div className="ps-dl-mirror-source">
-                                      {mirror.source_name}
+                                      <span>{mirror.source_name}</span>
+                                      <span
+                                        className={`ps-delivery-badge ${deliveryKind}`}
+                                      >
+                                        {formatDeliveryLabel(deliveryKind)}
+                                      </span>
                                     </div>
                                     <div className="ps-dl-mirror-meta">
                                       <span className="ps-dl-mirror-proto">

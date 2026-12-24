@@ -376,8 +376,11 @@ export function extractReleaseTags(rawTitle: string): string[] {
   const featureRules: ReadonlyArray<readonly [RegExp, string]> = [
     [/\bonline[\s._-]*fix\b/i, "Online-Fix"],
     [/\bgog\b/i, "GOG"],
-    [/\bportable\b/i, "Portable"],
-    [/\brepack\b/i, "Repack"],
+    [
+      /\b(?:portable|pre[\s-]?installed|preinstalled|steam[\s-]?rip|steamrip|unpacked|no[\s-]?install|direct[\s-]?play)\b|распакован|портатив/i,
+      "Portable"
+    ],
+    [/\brepack\b|репак/i, "Repack"],
     [
       /\b(?:all[\s._-]*dlcs?|complete[\s._-]*edition|goty|definitive[\s._-]*edition)\b|\+\s*(?:all\s+)?dlcs?\b/i,
       "All DLC"
