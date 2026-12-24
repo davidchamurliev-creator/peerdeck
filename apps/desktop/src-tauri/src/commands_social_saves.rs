@@ -2002,6 +2002,16 @@ pub async fn toggle_game_mod(
                 .unwrap_or_else(|| PathBuf::from(&m.target_subdir))
                 .to_string_lossy()
                 .to_string();
+            let existing_mods = state
+                .store
+                .list_installed_mods(&source_id, &game_id)
+                .map_err(|e| e.to_string())?;
+            let load_order = existing_mods
+                .iter()
+                .map(|item| item.load_order)
+                .max()
+                .map(|max_order| max_order.saturating_add(1))
+                .unwrap_or(0);
             let record = InstalledModRecord {
                 source_id: source_id.clone(),
                 game_id: game_id.clone(),
@@ -2011,6 +2021,7 @@ pub async fn toggle_game_mod(
                 target_subdir: m.target_subdir,
                 enabled,
                 install_path,
+                load_order,
             };
             state
                 .store

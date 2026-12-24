@@ -18,7 +18,10 @@ pub use launchers::{
     parse_epic_manifest_bytes, parse_gog_info_bytes, parse_heroic_installed_bytes,
     parse_lutris_yml_str,
 };
-pub use mods::{InstalledModManifest, install_mod_from_path, set_mod_enabled, uninstall_mod};
+pub use mods::{
+    InstalledModManifest, ModConflictReport, ModFileConflict, detect_mod_conflicts,
+    install_mod_from_path, reapply_mods_in_order, set_mod_enabled, uninstall_mod,
+};
 pub use power::{
     DownloadScheduleSettings, PowerActionMode, detect_battery_status, is_hour_in_window,
     parse_macos_pmset_batt, trigger_system_power_action,

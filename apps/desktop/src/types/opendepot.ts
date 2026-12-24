@@ -574,6 +574,33 @@ export interface InstalledModView {
   enabled: boolean;
   install_path: string;
   file_count?: number;
+  load_order: number;
+}
+
+export interface ModFileConflictView {
+  rel_path: string;
+  mod_ids: string[];
+  mod_names: string[];
+  winning_mod_id: string;
+  winning_mod_name: string;
+}
+
+export interface ModConflictReportView {
+  source_id: string;
+  game_id: string;
+  total_conflicts: number;
+  conflicting_mod_ids: string[];
+  conflicts: ModFileConflictView[];
+}
+
+export interface ModProfileView {
+  profile_id: string;
+  source_id: string;
+  game_id: string;
+  name: string;
+  enabled_mod_ids: string[];
+  mod_order: string[];
+  updated_at: string;
 }
 
 export interface ChatGameCardView {

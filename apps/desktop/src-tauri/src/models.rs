@@ -779,6 +779,37 @@ pub struct InstalledModView {
     pub install_path: String,
     #[serde(default)]
     pub file_count: usize,
+    #[serde(default)]
+    pub load_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModFileConflictView {
+    pub rel_path: String,
+    pub mod_ids: Vec<String>,
+    pub mod_names: Vec<String>,
+    pub winning_mod_id: String,
+    pub winning_mod_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModConflictReportView {
+    pub source_id: String,
+    pub game_id: String,
+    pub total_conflicts: usize,
+    pub conflicting_mod_ids: Vec<String>,
+    pub conflicts: Vec<ModFileConflictView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModProfileView {
+    pub profile_id: String,
+    pub source_id: String,
+    pub game_id: String,
+    pub name: String,
+    pub enabled_mod_ids: Vec<String>,
+    pub mod_order: Vec<String>,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -8023,6 +8023,7 @@ mod tests {
                 target_subdir: manifest.target_subdir.clone(),
                 enabled: true,
                 install_path: game_dir.join("mods").to_string_lossy().to_string(),
+                load_order: 0,
             })
             .unwrap();
 

@@ -156,6 +156,19 @@ pub struct InstalledModRecord {
     pub target_subdir: String,
     pub enabled: bool,
     pub install_path: String,
+    #[serde(default)]
+    pub load_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModProfileRecord {
+    pub profile_id: String,
+    pub source_id: String,
+    pub game_id: String,
+    pub name: String,
+    pub enabled_mod_ids: Vec<String>,
+    pub mod_order: Vec<String>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -599,8 +612,22 @@ impl Store {
                 target_subdir TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 install_path TEXT NOT NULL,
+                load_order INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source_id, game_id, mod_id)
             );
+
+            CREATE TABLE IF NOT EXISTS mod_profiles (
+                profile_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                enabled_mod_ids_json TEXT NOT NULL,
+                mod_order_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mod_profiles_game
+                ON mod_profiles (source_id, game_id);
 
             CREATE TABLE IF NOT EXISTS swarm_peers (
                 source_id TEXT NOT NULL,
@@ -756,6 +783,12 @@ impl Store {
             "play_sessions",
             "game_title",
             "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "installed_mods",
+            "load_order",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_metadata_cache_controller
@@ -1510,14 +1543,15 @@ impl Store {
         conn.execute(
             "INSERT INTO installed_mods (
                 source_id, game_id, mod_id, name, version,
-                target_subdir, enabled, install_path
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                target_subdir, enabled, install_path, load_order
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(source_id, game_id, mod_id) DO UPDATE SET
                 name = excluded.name,
                 version = excluded.version,
                 target_subdir = excluded.target_subdir,
                 enabled = excluded.enabled,
-                install_path = excluded.install_path",
+                install_path = excluded.install_path,
+                load_order = excluded.load_order",
             params![
                 record.source_id,
                 record.game_id,
@@ -1526,7 +1560,8 @@ impl Store {
                 record.version,
                 record.target_subdir,
                 bool_to_i64(record.enabled),
-                record.install_path
+                record.install_path,
+                i64::from(record.load_order)
             ],
         )?;
         Ok(())
@@ -1540,13 +1575,121 @@ impl Store {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT source_id, game_id, mod_id, name, version,
-                    target_subdir, enabled, install_path
+                    target_subdir, enabled, install_path, load_order
              FROM installed_mods
              WHERE source_id = ?1 AND game_id = ?2
-             ORDER BY name COLLATE NOCASE ASC, mod_id ASC",
+             ORDER BY load_order ASC, LOWER(name) ASC, mod_id ASC",
         )?;
         let rows = stmt.query_map(params![source_id, game_id], map_installed_mod_row)?;
         collect_rows(rows)
+    }
+
+    pub fn update_installed_mod_order(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        ordered_mod_ids: &[String],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE installed_mods
+                 SET load_order = ?1
+                 WHERE source_id = ?2 AND game_id = ?3 AND mod_id = ?4",
+            )?;
+            for (idx, mod_id) in ordered_mod_ids.iter().enumerate() {
+                let order = i32::try_from(idx).unwrap_or(i32::MAX);
+                stmt.execute(params![i64::from(order), source_id, game_id, mod_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_mod_profiles(
+        &self,
+        source_id: &str,
+        game_id: &str,
+    ) -> Result<Vec<ModProfileRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, source_id, game_id, name,
+                    enabled_mod_ids_json, mod_order_json, updated_at
+             FROM mod_profiles
+             WHERE source_id = ?1 AND game_id = ?2
+             ORDER BY LOWER(name) ASC, profile_id ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, game_id], map_mod_profile_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn upsert_mod_profile(&self, record: &ModProfileRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let enabled_json = serde_json::to_string(&record.enabled_mod_ids)?;
+        let order_json = serde_json::to_string(&record.mod_order)?;
+        let updated_at = format_sortable_timestamp(record.updated_at);
+        conn.execute(
+            "INSERT INTO mod_profiles (
+                profile_id, source_id, game_id, name,
+                enabled_mod_ids_json, mod_order_json, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(profile_id) DO UPDATE SET
+                source_id = excluded.source_id,
+                game_id = excluded.game_id,
+                name = excluded.name,
+                enabled_mod_ids_json = excluded.enabled_mod_ids_json,
+                mod_order_json = excluded.mod_order_json,
+                updated_at = excluded.updated_at",
+            params![
+                record.profile_id,
+                record.source_id,
+                record.game_id,
+                record.name,
+                enabled_json,
+                order_json,
+                updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mod_profile(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        profile_id: &str,
+    ) -> Result<Option<ModProfileRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT profile_id, source_id, game_id, name,
+                        enabled_mod_ids_json, mod_order_json, updated_at
+                 FROM mod_profiles
+                 WHERE source_id = ?1 AND game_id = ?2 AND profile_id = ?3",
+                params![source_id, game_id, profile_id],
+                map_mod_profile_row,
+            )
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_mod_profile(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        profile_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM mod_profiles
+             WHERE source_id = ?1 AND game_id = ?2 AND profile_id = ?3",
+            params![source_id, game_id, profile_id],
+        )?;
+        Ok(deleted > 0)
     }
 
     pub fn count_installed_mods_by_game(
@@ -3465,6 +3608,7 @@ fn map_installed_mod_row(
     let target_subdir: String = row.get(5)?;
     let enabled: i64 = row.get(6)?;
     let install_path: String = row.get(7)?;
+    let load_order: i64 = row.get(8)?;
 
     Ok(Ok(InstalledModRecord {
         source_id,
@@ -3475,7 +3619,35 @@ fn map_installed_mod_row(
         target_subdir,
         enabled: i64_to_bool(enabled),
         install_path,
+        load_order: load_order.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     }))
+}
+
+fn map_mod_profile_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ModProfileRecord, StoreError>> {
+    let profile_id: String = row.get(0)?;
+    let source_id: String = row.get(1)?;
+    let game_id: String = row.get(2)?;
+    let name: String = row.get(3)?;
+    let enabled_mod_ids_json: String = row.get(4)?;
+    let mod_order_json: String = row.get(5)?;
+    let updated_at_raw: String = row.get(6)?;
+
+    Ok((|| {
+        let enabled_mod_ids: Vec<String> = serde_json::from_str(&enabled_mod_ids_json)?;
+        let mod_order: Vec<String> = serde_json::from_str(&mod_order_json)?;
+        let updated_at = parse_timestamp(&updated_at_raw)?;
+        Ok(ModProfileRecord {
+            profile_id,
+            source_id,
+            game_id,
+            name,
+            enabled_mod_ids,
+            mod_order,
+            updated_at,
+        })
+    })())
 }
 
 fn map_swarm_peer_row(
@@ -5230,6 +5402,7 @@ mod tests {
                     target_subdir: "mods".to_string(),
                     enabled,
                     install_path: "/games/mods".to_string(),
+                    load_order: 0,
                 })
                 .unwrap();
         }
@@ -5257,6 +5430,7 @@ mod tests {
             target_subdir: "mods/textures".to_string(),
             enabled: true,
             install_path: "/games/game-a/mods/textures".to_string(),
+            load_order: 0,
         };
         let mod_b = InstalledModRecord {
             source_id: "src-1".to_string(),
@@ -5267,6 +5441,7 @@ mod tests {
             target_subdir: "mods/ai".to_string(),
             enabled: true,
             install_path: "/games/game-a/mods/ai".to_string(),
+            load_order: 0,
         };
 
         store.upsert_installed_mod(&mod_a).unwrap();
@@ -5303,6 +5478,140 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.list_installed_mods("src-1", "game-a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn installed_mods_load_order_persistence_and_reordering() {
+        let store = Store::open_in_memory().unwrap();
+        for (mod_id, name, load_order) in [
+            ("mod-z", "Zeta Pack", 0),
+            ("mod-a", "Alpha Pack", 1),
+            ("mod-m", "Mid Pack", 2),
+        ] {
+            store
+                .upsert_installed_mod(&InstalledModRecord {
+                    source_id: "src-1".to_string(),
+                    game_id: "game-order".to_string(),
+                    mod_id: mod_id.to_string(),
+                    name: name.to_string(),
+                    version: "local".to_string(),
+                    target_subdir: String::new(),
+                    enabled: true,
+                    install_path: "/games/order".to_string(),
+                    load_order,
+                })
+                .unwrap();
+        }
+
+        let initial = store.list_installed_mods("src-1", "game-order").unwrap();
+        let initial_ids: Vec<&str> = initial.iter().map(|m| m.mod_id.as_str()).collect();
+        assert_eq!(initial_ids, vec!["mod-z", "mod-a", "mod-m"]);
+
+        store
+            .update_installed_mod_order(
+                "src-1",
+                "game-order",
+                &[
+                    "mod-m".to_string(),
+                    "mod-z".to_string(),
+                    "mod-a".to_string(),
+                ],
+            )
+            .unwrap();
+
+        let reordered = store.list_installed_mods("src-1", "game-order").unwrap();
+        let reordered_pairs: Vec<(&str, i32)> = reordered
+            .iter()
+            .map(|m| (m.mod_id.as_str(), m.load_order))
+            .collect();
+        assert_eq!(
+            reordered_pairs,
+            vec![("mod-m", 0), ("mod-z", 1), ("mod-a", 2)]
+        );
+    }
+
+    #[test]
+    fn mod_profiles_crud_and_scoping() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let profile_a = ModProfileRecord {
+            profile_id: "prof-vanilla-plus".to_string(),
+            source_id: "src-1".to_string(),
+            game_id: "skyrim".to_string(),
+            name: "Vanilla Plus".to_string(),
+            enabled_mod_ids: vec!["mod-1".to_string()],
+            mod_order: vec!["mod-1".to_string(), "mod-2".to_string()],
+            updated_at: now,
+        };
+        let profile_b = ModProfileRecord {
+            profile_id: "prof-hardcore".to_string(),
+            source_id: "src-1".to_string(),
+            game_id: "skyrim".to_string(),
+            name: "Hardcore".to_string(),
+            enabled_mod_ids: vec!["mod-2".to_string(), "mod-1".to_string()],
+            mod_order: vec!["mod-2".to_string(), "mod-1".to_string()],
+            updated_at: now,
+        };
+        let other_game = ModProfileRecord {
+            profile_id: "prof-other".to_string(),
+            source_id: "src-1".to_string(),
+            game_id: "fallout".to_string(),
+            name: "Default".to_string(),
+            enabled_mod_ids: vec![],
+            mod_order: vec![],
+            updated_at: now,
+        };
+
+        store.upsert_mod_profile(&profile_a).unwrap();
+        store.upsert_mod_profile(&profile_b).unwrap();
+        store.upsert_mod_profile(&other_game).unwrap();
+
+        let listed = store.list_mod_profiles("src-1", "skyrim").unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].profile_id, "prof-hardcore");
+        assert_eq!(listed[1].profile_id, "prof-vanilla-plus");
+
+        let fetched = store
+            .get_mod_profile("src-1", "skyrim", "prof-hardcore")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.name, "Hardcore");
+        assert_eq!(
+            fetched.enabled_mod_ids,
+            vec!["mod-2".to_string(), "mod-1".to_string()]
+        );
+        assert!(
+            store
+                .get_mod_profile("src-1", "fallout", "prof-hardcore")
+                .unwrap()
+                .is_none()
+        );
+
+        let mut updated_b = profile_b.clone();
+        updated_b.enabled_mod_ids = vec!["mod-1".to_string()];
+        store.upsert_mod_profile(&updated_b).unwrap();
+        let refetched = store
+            .get_mod_profile("src-1", "skyrim", "prof-hardcore")
+            .unwrap()
+            .unwrap();
+        assert_eq!(refetched.enabled_mod_ids, vec!["mod-1".to_string()]);
+
+        assert!(
+            !store
+                .delete_mod_profile("src-1", "fallout", "prof-hardcore")
+                .unwrap()
+        );
+        assert!(
+            store
+                .delete_mod_profile("src-1", "skyrim", "prof-hardcore")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_mod_profile("src-1", "skyrim", "prof-hardcore")
+                .unwrap()
+        );
+        assert_eq!(store.list_mod_profiles("src-1", "skyrim").unwrap().len(), 1);
     }
 
     #[test]

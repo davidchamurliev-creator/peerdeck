@@ -2,10 +2,16 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   AlertTriangle,
   Archive,
+  ArrowDown,
+  ArrowUp,
   Award,
+  BookmarkPlus,
   Camera,
   Cast,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CloudUpload,
   Copy,
   ExternalLink,
@@ -16,6 +22,7 @@ import {
   FolderPlus,
   Image,
   ImagePlus,
+  Layers,
   Pin,
   Puzzle,
   RefreshCw,
@@ -40,6 +47,8 @@ import type {
   GameTrophiesView,
   InstalledGameView,
   InstalledModView,
+  ModConflictReportView,
+  ModProfileView,
   MoonlightStatusView,
   PlayStatus,
   PropertiesTab,
@@ -303,6 +312,13 @@ export function GamePropertiesModal({
   const [screenshots, setScreenshots] = useState<ScreenshotView[]>([]);
   const [lightboxShot, setLightboxShot] = useState<ScreenshotView | null>(null);
   const [installedMods, setInstalledMods] = useState<InstalledModView[]>([]);
+  const [conflictReport, setConflictReport] =
+    useState<ModConflictReportView | null>(null);
+  const [conflictsExpanded, setConflictsExpanded] = useState(false);
+  const [modProfiles, setModProfiles] = useState<ModProfileView[]>([]);
+  const [profileNameInput, setProfileNameInput] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [busyProfileId, setBusyProfileId] = useState<string | null>(null);
   const [pendingModPath, setPendingModPath] = useState<string | null>(null);
   const [pendingModName, setPendingModName] = useState("");
   const [pendingModSubdir, setPendingModSubdir] = useState("");
@@ -357,6 +373,8 @@ export function GamePropertiesModal({
           loadedTrophies,
           loadedShots,
           loadedMods,
+          loadedModConflicts,
+          loadedModProfiles,
           loadedRunners,
           loadedConflicts,
           loadedMoonlight
@@ -366,6 +384,8 @@ export function GamePropertiesModal({
           api.getGameTrophies(target.source_id, target.game_id).catch(() => null),
           api.listScreenshots(target.game_id).catch(() => []),
           api.listInstalledMods(target.source_id, target.game_id).catch(() => []),
+          api.detectModConflicts(target.source_id, target.game_id).catch(() => null),
+          api.listModProfiles(target.source_id, target.game_id).catch(() => []),
           api.listCompatRunners().catch(() => []),
           api.listPendingSaveConflicts().catch(() => []),
           api.getMoonlightStatus().catch(() => null)
@@ -380,6 +400,8 @@ export function GamePropertiesModal({
         setTrophies(loadedTrophies);
         setScreenshots(loadedShots);
         setInstalledMods(loadedMods);
+        setConflictReport(loadedModConflicts);
+        setModProfiles(loadedModProfiles);
         setCompatRunners(loadedRunners);
         setMoonlightStatus(loadedMoonlight);
         const matchingConflict =
@@ -406,6 +428,8 @@ export function GamePropertiesModal({
     setSafetyReport(null);
     setScanningSafety(false);
     setShaCopied(false);
+    setConflictsExpanded(false);
+    setProfileNameInput("");
     if (game) {
       loadAllForGame(game);
     } else {
@@ -413,11 +437,36 @@ export function GamePropertiesModal({
       setArtCandidates([]);
       setSaveConflict(null);
       setLightboxShot(null);
+      setInstalledMods([]);
+      setConflictReport(null);
+      setModProfiles([]);
       setPendingModPath(null);
       setPendingModName("");
       setPendingModSubdir("");
     }
   }, [game, loadAllForGame]);
+
+  useEffect(() => {
+    if (!game || tab !== "mods") {
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      api.listInstalledMods(game.source_id, game.game_id).catch(() => []),
+      api.detectModConflicts(game.source_id, game.game_id).catch(() => null),
+      api.listModProfiles(game.source_id, game.game_id).catch(() => [])
+    ]).then(([mods, conflicts, profiles]) => {
+      if (cancelled) {
+        return;
+      }
+      setInstalledMods(mods);
+      setConflictReport(conflicts);
+      setModProfiles(profiles);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [game, tab]);
 
   useEffect(() => {
     if (!game) {
@@ -893,11 +942,20 @@ export function GamePropertiesModal({
     }
   };
 
+  const refreshModConflicts = async () => {
+    const nextReport = await api
+      .detectModConflicts(game.source_id, game.game_id)
+      .catch(() => null);
+    setConflictReport(nextReport);
+  };
+
   const refreshInstalledMods = async () => {
-    const nextMods = await api
-      .listInstalledMods(game.source_id, game.game_id)
-      .catch(() => []);
+    const [nextMods, nextReport] = await Promise.all([
+      api.listInstalledMods(game.source_id, game.game_id).catch(() => []),
+      api.detectModConflicts(game.source_id, game.game_id).catch(() => null)
+    ]);
     setInstalledMods(nextMods);
+    setConflictReport(nextReport);
   };
 
   const handlePickLocalMod = async (pickFolder: boolean) => {
@@ -948,7 +1006,7 @@ export function GamePropertiesModal({
   };
 
   const handleToggleLocalMod = async (mod: InstalledModView) => {
-    if (busyModId) {
+    if (busyModId || busyProfileId) {
       return;
     }
     setBusyModId(mod.mod_id);
@@ -961,6 +1019,7 @@ export function GamePropertiesModal({
         nextEnabled
       );
       setInstalledMods(updatedList);
+      await refreshModConflicts();
       onNotify(
         "success",
         `${mod.name} ${
@@ -978,7 +1037,7 @@ export function GamePropertiesModal({
   };
 
   const handleUninstallLocalMod = async (mod: InstalledModView) => {
-    if (busyModId) {
+    if (busyModId || busyProfileId) {
       return;
     }
     setBusyModId(mod.mod_id);
@@ -993,6 +1052,108 @@ export function GamePropertiesModal({
       );
     } finally {
       setBusyModId(null);
+    }
+  };
+
+  const handleReorderLocalMod = async (
+    mod: InstalledModView,
+    direction: "up" | "down"
+  ) => {
+    if (busyModId || busyProfileId) {
+      return;
+    }
+    setBusyModId(mod.mod_id);
+    try {
+      const reordered = await api.reorderLocalMod(
+        game.source_id,
+        game.game_id,
+        mod.mod_id,
+        direction
+      );
+      setInstalledMods(reordered);
+      await refreshModConflicts();
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Unable to reorder mod."
+      );
+    } finally {
+      setBusyModId(null);
+    }
+  };
+
+  const handleSaveModProfile = async () => {
+    const trimmed = profileNameInput.trim();
+    if (!trimmed || savingProfile) {
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const saved = await api.saveModProfile(
+        game.source_id,
+        game.game_id,
+        trimmed
+      );
+      const nextProfiles = await api
+        .listModProfiles(game.source_id, game.game_id)
+        .catch(() => modProfiles);
+      setModProfiles(nextProfiles);
+      setProfileNameInput("");
+      onNotify("success", `${t("mods.profileSavedToast")}: ${saved.name}`);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Unable to save mod profile."
+      );
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleApplyModProfile = async (profile: ModProfileView) => {
+    if (busyProfileId || busyModId) {
+      return;
+    }
+    setBusyProfileId(profile.profile_id);
+    try {
+      const updatedMods = await api.applyModProfile(
+        game.source_id,
+        game.game_id,
+        profile.profile_id
+      );
+      setInstalledMods(updatedMods);
+      await refreshModConflicts();
+      onNotify("success", `${t("mods.profileAppliedToast")}: ${profile.name}`);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Unable to apply mod profile."
+      );
+    } finally {
+      setBusyProfileId(null);
+    }
+  };
+
+  const handleDeleteModProfile = async (profile: ModProfileView) => {
+    if (busyProfileId || busyModId) {
+      return;
+    }
+    setBusyProfileId(profile.profile_id);
+    try {
+      const remaining = await api.deleteModProfile(
+        game.source_id,
+        game.game_id,
+        profile.profile_id
+      );
+      setModProfiles(remaining);
+      onNotify("info", `${t("mods.profileDeletedToast")}: ${profile.name}`);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Unable to delete mod profile."
+      );
+    } finally {
+      setBusyProfileId(null);
     }
   };
 
@@ -2085,197 +2246,416 @@ export function GamePropertiesModal({
                 </div>
               )}
 
-              {tab === "mods" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      flexWrap: "wrap"
-                    }}
-                  >
-                    <div className="ps-label">
-                      {t("mods.title")} ({installedMods.length})
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="ps-btn ps-btn-primary ps-btn-sm"
-                        disabled={installingMod}
-                        onClick={() => {
-                          handlePickLocalMod(false).catch(() => {});
-                        }}
-                      >
-                        <Archive size={14} />
-                        <span>{t("mods.installZip")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="ps-btn ps-btn-sm"
-                        disabled={installingMod}
-                        onClick={() => {
-                          handlePickLocalMod(true).catch(() => {});
-                        }}
-                      >
-                        <FolderPlus size={14} />
-                        <span>{t("mods.installFolder")}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {pendingModPath && (
+              {tab === "mods" && (() => {
+                const enabledModsCount = installedMods.filter((m) => m.enabled).length;
+                const conflictingModIds = new Set(
+                  conflictReport?.conflicting_mod_ids ?? []
+                );
+                const totalConflicts = conflictReport?.total_conflicts ?? 0;
+                const modsLocked = busyModId !== null || busyProfileId !== null;
+                return (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                     <div
-                      className="ps-surface-block"
-                      style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap"
+                      }}
                     >
-                      <div>
-                        <div className="ps-label">{t("mods.selectedPath")}</div>
-                        <div
-                          className="ps-mono"
-                          style={{
-                            fontSize: 12,
-                            color: "var(--ps-text-secondary)",
-                            marginTop: 4,
-                            wordBreak: "break-all"
-                          }}
-                        >
-                          {pendingModPath}
-                        </div>
+                      <div className="ps-label">
+                        {t("mods.title")} ({installedMods.length})
                       </div>
-
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                        <div className="ps-field">
-                          <label className="ps-label">{t("mods.modNameLabel")}</label>
-                          <input
-                            className="ps-input"
-                            value={pendingModName}
-                            onChange={(event) => setPendingModName(event.target.value)}
-                            placeholder={t("mods.modNamePlaceholder")}
-                          />
-                        </div>
-                        <div className="ps-field">
-                          <label className="ps-label">{t("mods.targetSubdirLabel")}</label>
-                          <input
-                            className="ps-input ps-mono"
-                            value={pendingModSubdir}
-                            onChange={(event) => setPendingModSubdir(event.target.value)}
-                            placeholder={t("mods.targetSubdirPlaceholder")}
-                          />
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                        <button
-                          type="button"
-                          className="ps-btn ps-btn-ghost ps-btn-sm"
-                          disabled={installingMod}
-                          onClick={() => {
-                            setPendingModPath(null);
-                            setPendingModName("");
-                            setPendingModSubdir("");
-                          }}
-                        >
-                          {t("common.cancel")}
-                        </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <button
                           type="button"
                           className="ps-btn ps-btn-primary ps-btn-sm"
                           disabled={installingMod}
                           onClick={() => {
-                            handleConfirmInstallMod().catch(() => {});
+                            handlePickLocalMod(false).catch(() => {});
                           }}
                         >
-                          <span>
-                            {installingMod ? t("mods.installing") : t("mods.installMod")}
-                          </span>
+                          <Archive size={14} />
+                          <span>{t("mods.installZip")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ps-btn ps-btn-sm"
+                          disabled={installingMod}
+                          onClick={() => {
+                            handlePickLocalMod(true).catch(() => {});
+                          }}
+                        >
+                          <FolderPlus size={14} />
+                          <span>{t("mods.installFolder")}</span>
                         </button>
                       </div>
                     </div>
-                  )}
 
-                  {installedMods.length === 0 ? (
-                    <div
-                      className="ps-surface-block"
-                      style={{ display: "flex", flexDirection: "column", gap: 6, padding: "18px 20px" }}
-                    >
-                      <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--ps-text)" }}>
-                        {t("mods.emptyTitle")}
+                    <div className="ps-mod-profiles">
+                      <div className="ps-mod-profiles-head">
+                        <div className="ps-mod-profiles-title">
+                          <Layers size={14} strokeWidth={1.8} />
+                          <span>{t("mods.profilesTitle")}</span>
+                        </div>
+                        <form
+                          className="ps-mod-profile-form"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            handleSaveModProfile().catch(() => {});
+                          }}
+                        >
+                          <input
+                            className="ps-input ps-mod-profile-input"
+                            value={profileNameInput}
+                            maxLength={64}
+                            disabled={savingProfile}
+                            onChange={(event) => setProfileNameInput(event.target.value)}
+                            placeholder={t("mods.profileNamePlaceholder")}
+                            aria-label={t("mods.profileNamePlaceholder")}
+                          />
+                          <button
+                            type="submit"
+                            className="ps-btn ps-btn-sm"
+                            disabled={savingProfile || !profileNameInput.trim()}
+                          >
+                            <BookmarkPlus size={13} />
+                            <span>
+                              {savingProfile
+                                ? t("mods.savingProfile")
+                                : t("mods.saveProfileBtn")}
+                            </span>
+                          </button>
+                        </form>
                       </div>
-                      <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", lineHeight: 1.55 }}>
-                        {t("mods.emptyDesc")}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="ps-row-list">
-                      {installedMods.map((mod) => {
-                        const isBusy = busyModId === mod.mod_id;
-                        const targetDisplay = mod.target_subdir.trim()
-                          ? `${t("mods.targetPrefix")}: ${mod.target_subdir}`
-                          : t("mods.gameRoot");
-                        return (
-                          <div key={mod.mod_id} className="ps-row-item">
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                <span style={{ fontWeight: 500, fontSize: 14.5 }}>
-                                  {mod.name}
-                                </span>
-                                {mod.version && (
-                                  <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
-                                    v{mod.version}
-                                  </span>
-                                )}
-                                <span style={{ fontSize: 11.5, color: "var(--ps-text-secondary)" }}>
-                                  {mod.enabled ? t("mods.enabled") : t("mods.disabled")}
-                                </span>
-                              </div>
+
+                      {modProfiles.length === 0 ? (
+                        <div className="ps-mod-profiles-empty">
+                          {t("mods.profilesEmpty")}
+                        </div>
+                      ) : (
+                        <div className="ps-mod-profiles-list">
+                          {modProfiles.map((profile) => {
+                            const isProfileBusy = busyProfileId === profile.profile_id;
+                            const activeCount = profile.enabled_mod_ids.length;
+                            return (
                               <div
-                                className="ps-mono"
-                                style={{
-                                  fontSize: 12,
-                                  color: "var(--ps-text-muted)",
-                                  marginTop: 4,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap"
-                                }}
-                                title={mod.install_path}
+                                key={profile.profile_id}
+                                className="ps-mod-profile-pill"
                               >
-                                {targetDisplay}
+                                <button
+                                  type="button"
+                                  className="ps-mod-profile-apply-btn"
+                                  disabled={modsLocked}
+                                  onClick={() => {
+                                    handleApplyModProfile(profile).catch(() => {});
+                                  }}
+                                >
+                                  <span className="ps-mod-profile-name">
+                                    {profile.name}
+                                  </span>
+                                  <span className="ps-mod-profile-count">
+                                    {isProfileBusy
+                                      ? t("mods.applyingProfile")
+                                      : `${activeCount} ${t("mods.activeShort")}`}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ps-mod-profile-del-btn"
+                                  disabled={modsLocked}
+                                  aria-label={`${t("mods.deleteProfileAria")}: ${profile.name}`}
+                                  title={t("mods.deleteProfileAria")}
+                                  onClick={() => {
+                                    handleDeleteModProfile(profile).catch(() => {});
+                                  }}
+                                >
+                                  <X size={13} />
+                                </button>
                               </div>
-                            </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
 
-                            <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-                              <button
-                                type="button"
-                                className={`ps-switch ${mod.enabled ? "on" : ""}`}
-                                disabled={isBusy}
-                                onClick={() => {
-                                  handleToggleLocalMod(mod).catch(() => {});
-                                }}
-                                aria-label={`${mod.name}`}
-                                aria-pressed={mod.enabled}
-                              />
-                              <button
-                                type="button"
-                                className="ps-btn ps-btn-ghost ps-btn-sm"
-                                disabled={isBusy}
-                                onClick={() => {
-                                  handleUninstallLocalMod(mod).catch(() => {});
-                                }}
-                              >
-                                <Trash2 size={13} />
-                                <span>{isBusy ? t("mods.removing") : t("mods.remove")}</span>
-                              </button>
+                    {pendingModPath && (
+                      <div
+                        className="ps-surface-block"
+                        style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                      >
+                        <div>
+                          <div className="ps-label">{t("mods.selectedPath")}</div>
+                          <div
+                            className="ps-mono"
+                            style={{
+                              fontSize: 12,
+                              color: "var(--ps-text-secondary)",
+                              marginTop: 4,
+                              wordBreak: "break-all"
+                            }}
+                          >
+                            {pendingModPath}
+                          </div>
+                        </div>
+
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                          <div className="ps-field">
+                            <label className="ps-label">{t("mods.modNameLabel")}</label>
+                            <input
+                              className="ps-input"
+                              value={pendingModName}
+                              onChange={(event) => setPendingModName(event.target.value)}
+                              placeholder={t("mods.modNamePlaceholder")}
+                            />
+                          </div>
+                          <div className="ps-field">
+                            <label className="ps-label">{t("mods.targetSubdirLabel")}</label>
+                            <input
+                              className="ps-input ps-mono"
+                              value={pendingModSubdir}
+                              onChange={(event) => setPendingModSubdir(event.target.value)}
+                              placeholder={t("mods.targetSubdirPlaceholder")}
+                            />
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-ghost ps-btn-sm"
+                            disabled={installingMod}
+                            onClick={() => {
+                              setPendingModPath(null);
+                              setPendingModName("");
+                              setPendingModSubdir("");
+                            }}
+                          >
+                            {t("common.cancel")}
+                          </button>
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-primary ps-btn-sm"
+                            disabled={installingMod}
+                            onClick={() => {
+                              handleConfirmInstallMod().catch(() => {});
+                            }}
+                          >
+                            <span>
+                              {installingMod ? t("mods.installing") : t("mods.installMod")}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {totalConflicts > 0 ? (
+                      <div className="ps-mod-conflict-banner">
+                        <div className="ps-mod-conflict-banner-head">
+                          <div className="ps-mod-conflict-summary">
+                            <AlertTriangle size={16} strokeWidth={1.8} />
+                            <div>
+                              <div className="ps-mod-conflict-heading">
+                                {formatCountLabel(
+                                  totalConflicts,
+                                  lang,
+                                  "file conflict",
+                                  "file conflicts",
+                                  "конфликт файлов",
+                                  "конфликта файлов",
+                                  "конфликтов файлов"
+                                )}{" "}
+                                {t("mods.conflictsDetectedSuffix")}
+                              </div>
+                              <div className="ps-mod-conflict-sub">
+                                {t("mods.conflictsBannerSub")}
+                              </div>
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-sm"
+                            aria-expanded={conflictsExpanded}
+                            onClick={() => setConflictsExpanded((prev) => !prev)}
+                          >
+                            <span>
+                              {conflictsExpanded
+                                ? t("mods.hideConflicts")
+                                : t("mods.inspectConflicts")}
+                            </span>
+                            {conflictsExpanded ? (
+                              <ChevronUp size={14} />
+                            ) : (
+                              <ChevronDown size={14} />
+                            )}
+                          </button>
+                        </div>
+
+                        {conflictsExpanded && conflictReport && (
+                          <div className="ps-mod-conflict-list">
+                            {conflictReport.conflicts.map((conflict) => (
+                              <div
+                                key={conflict.rel_path}
+                                className="ps-mod-conflict-row"
+                              >
+                                <div className="ps-mod-conflict-row-main">
+                                  <div className="ps-mono ps-mod-conflict-path">
+                                    {conflict.rel_path}
+                                  </div>
+                                  <div className="ps-mod-conflict-meta">
+                                    {t("mods.conflictModsPrefix")}:{" "}
+                                    {conflict.mod_names.join(", ")}
+                                  </div>
+                                </div>
+                                <span className="ps-mod-conflict-winner">
+                                  {t("mods.conflictWinner")}: {conflict.winning_mod_name}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      enabledModsCount >= 2 &&
+                      conflictReport && (
+                        <div className="ps-mod-no-conflicts-pill">
+                          <CheckCircle2 size={14} strokeWidth={1.8} />
+                          <span>{t("mods.noConflicts")}</span>
+                        </div>
+                      )
+                    )}
+
+                    {installedMods.length === 0 ? (
+                      <div
+                        className="ps-surface-block"
+                        style={{ display: "flex", flexDirection: "column", gap: 6, padding: "18px 20px" }}
+                      >
+                        <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--ps-text)" }}>
+                          {t("mods.emptyTitle")}
+                        </div>
+                        <div style={{ fontSize: 13, color: "var(--ps-text-secondary)", lineHeight: 1.55 }}>
+                          {t("mods.emptyDesc")}
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {installedMods.length > 1 && (
+                          <div className="ps-mod-order-hint">
+                            {t("mods.loadOrderHint")}
+                          </div>
+                        )}
+                        <div className="ps-row-list">
+                          {installedMods.map((mod, index) => {
+                            const isBusy = busyModId === mod.mod_id;
+                            const hasConflict = conflictingModIds.has(mod.mod_id);
+                            const isFirst = index === 0;
+                            const isLast = index === installedMods.length - 1;
+                            const targetDisplay = mod.target_subdir.trim()
+                              ? `${t("mods.targetPrefix")}: ${mod.target_subdir}`
+                              : t("mods.gameRoot");
+                            return (
+                              <div key={mod.mod_id} className="ps-row-item ps-mod-row">
+                                <div className="ps-mod-order-cluster">
+                                  <div className="ps-mod-order-controls">
+                                    <button
+                                      type="button"
+                                      className="ps-mod-order-btn"
+                                      disabled={isFirst || modsLocked}
+                                      aria-label={`${t("mods.moveUpAria")}: ${mod.name}`}
+                                      title={t("mods.moveUpAria")}
+                                      onClick={() => {
+                                        handleReorderLocalMod(mod, "up").catch(() => {});
+                                      }}
+                                    >
+                                      <ArrowUp size={13} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ps-mod-order-btn"
+                                      disabled={isLast || modsLocked}
+                                      aria-label={`${t("mods.moveDownAria")}: ${mod.name}`}
+                                      title={t("mods.moveDownAria")}
+                                      onClick={() => {
+                                        handleReorderLocalMod(mod, "down").catch(() => {});
+                                      }}
+                                    >
+                                      <ArrowDown size={13} />
+                                    </button>
+                                  </div>
+                                  <span className="ps-mod-rank-badge ps-mono">
+                                    #{index + 1}
+                                  </span>
+                                </div>
+
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                    <span style={{ fontWeight: 500, fontSize: 14.5 }}>
+                                      {mod.name}
+                                    </span>
+                                    {mod.version && (
+                                      <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
+                                        v{mod.version}
+                                      </span>
+                                    )}
+                                    <span style={{ fontSize: 11.5, color: "var(--ps-text-secondary)" }}>
+                                      {mod.enabled ? t("mods.enabled") : t("mods.disabled")}
+                                    </span>
+                                    {hasConflict && (
+                                      <span className="ps-mod-conflict-badge">
+                                        <AlertTriangle size={11} strokeWidth={2} />
+                                        <span>{t("mods.conflictBadge")}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div
+                                    className="ps-mono"
+                                    style={{
+                                      fontSize: 12,
+                                      color: "var(--ps-text-muted)",
+                                      marginTop: 4,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap"
+                                    }}
+                                    title={mod.install_path}
+                                  >
+                                    {targetDisplay}
+                                  </div>
+                                </div>
+
+                                <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                                  <button
+                                    type="button"
+                                    className={`ps-switch ${mod.enabled ? "on" : ""}`}
+                                    disabled={modsLocked}
+                                    onClick={() => {
+                                      handleToggleLocalMod(mod).catch(() => {});
+                                    }}
+                                    aria-label={`${mod.name}`}
+                                    aria-pressed={mod.enabled}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="ps-btn ps-btn-ghost ps-btn-sm"
+                                    disabled={modsLocked}
+                                    onClick={() => {
+                                      handleUninstallLocalMod(mod).catch(() => {});
+                                    }}
+                                  >
+                                    <Trash2 size={13} />
+                                    <span>{isBusy ? t("mods.removing") : t("mods.remove")}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
 
               {tab === "notes" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>

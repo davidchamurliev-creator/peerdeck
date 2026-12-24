@@ -58,6 +58,9 @@ import type {
   LocalTorrentInspectView,
   MagnetHealthView,
   MediaGalleryItemView,
+  ModConflictReportView,
+  ModFileConflictView,
+  ModProfileView,
   MoonlightLaunchResult,
   MoonlightStatusView,
   NetworkDiagnosticsView,
@@ -145,6 +148,8 @@ interface DemoStore {
   screenshotsByGame: Record<string, ScreenshotView[]>;
   modsByGame: Record<string, GameModView[]>;
   installedModsByGame: Record<string, InstalledModView[]>;
+  modFilesByModId: Record<string, string[]>;
+  modProfilesByGame: Record<string, ModProfileView[]>;
   chatMessagesByPeer: Record<string, ChatMessageView[]>;
   unreadChatByPeer: Record<string, number>;
   social: SocialStateView;
@@ -1758,32 +1763,86 @@ function createInitialDemoStore(): DemoStore {
       {
         source_id: "src-indie-commons",
         game_id: "starlight-foundry",
-        mod_id: "local-mod-blueprints",
-        name: "Orbital Megabase Blueprints",
+        mod_id: "local-mod-hd-lighting",
+        name: "HD Lighting Overhaul",
         version: "2.3.1",
-        target_subdir: "mods/blueprints",
+        target_subdir: "data",
         enabled: true,
-        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\mods\\blueprints"
+        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\data",
+        file_count: 18,
+        load_order: 0
       },
       {
         source_id: "src-indie-commons",
         game_id: "starlight-foundry",
-        mod_id: "local-mod-hud",
-        name: "Telemetry HUD Pro",
-        version: "1.1.0",
-        target_subdir: "mods/hud",
+        mod_id: "local-mod-minimal-hud",
+        name: "Clean Minimal HUD",
+        version: "1.4.0",
+        target_subdir: "data",
         enabled: true,
-        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\mods\\hud"
+        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\data",
+        file_count: 9,
+        load_order: 1
       },
       {
         source_id: "src-indie-commons",
         game_id: "starlight-foundry",
-        mod_id: "local-mod-deep-belt",
-        name: "Deep Belt Expansion",
-        version: "0.9.4",
-        target_subdir: "data/expansions",
+        mod_id: "local-mod-bugfix-pack",
+        name: "Community Bugfix Pack",
+        version: "1.9.2",
+        target_subdir: "data/patches",
         enabled: false,
-        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\data\\expansions"
+        install_path: "C:\\Games\\Peerdeck\\starlight-foundry\\data\\patches",
+        file_count: 24,
+        load_order: 2
+      }
+    ]
+  };
+
+  const modFilesByModId: Record<string, string[]> = {
+    "local-mod-hd-lighting": [
+      "data/shaders/lighting.cfg",
+      "data/shaders/bloom_pass.glsl",
+      "data/ui/hud_layout.json"
+    ],
+    "local-mod-minimal-hud": [
+      "data/shaders/lighting.cfg",
+      "data/ui/hud_layout.json",
+      "data/ui/minimap.cfg"
+    ],
+    "local-mod-bugfix-pack": [
+      "data/patches/belt_solver.lua",
+      "data/ui/hud_layout.json"
+    ]
+  };
+
+  const modProfilesByGame: Record<string, ModProfileView[]> = {
+    "src-indie-commons::starlight-foundry": [
+      {
+        profile_id: "profile-vanilla-plus",
+        source_id: "src-indie-commons",
+        game_id: "starlight-foundry",
+        name: "Vanilla+",
+        enabled_mod_ids: ["local-mod-bugfix-pack"],
+        mod_order: [
+          "local-mod-bugfix-pack",
+          "local-mod-hd-lighting",
+          "local-mod-minimal-hud"
+        ],
+        updated_at: "2026-12-17T18:20:00Z"
+      },
+      {
+        profile_id: "profile-visual-overhaul",
+        source_id: "src-indie-commons",
+        game_id: "starlight-foundry",
+        name: "Visual Overhaul",
+        enabled_mod_ids: ["local-mod-minimal-hud", "local-mod-hd-lighting"],
+        mod_order: [
+          "local-mod-minimal-hud",
+          "local-mod-hd-lighting",
+          "local-mod-bugfix-pack"
+        ],
+        updated_at: "2026-12-18T09:10:00Z"
       }
     ]
   };
@@ -1946,6 +2005,8 @@ function createInitialDemoStore(): DemoStore {
     screenshotsByGame,
     modsByGame,
     installedModsByGame,
+    modFilesByModId,
+    modProfilesByGame,
     chatMessagesByPeer,
     unreadChatByPeer,
     social,
@@ -5703,6 +5764,14 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
   ];
 }
 
+function normalizeDemoModOrder(list: InstalledModView[]): InstalledModView[] {
+  const ordered = [...list].sort((a, b) => a.load_order - b.load_order);
+  return ordered.map((item, idx) => ({
+    ...item,
+    load_order: idx
+  }));
+}
+
 export async function listInstalledMods(
   sourceId: string,
   gameId: string
@@ -5715,8 +5784,9 @@ export async function listInstalledMods(
   }
   const key = `${sourceId}::${gameId}`;
   const store = getDemoStore();
-  const list = store.installedModsByGame[key] ?? [];
-  return list.map((item) => ({ ...item }));
+  const normalized = normalizeDemoModOrder(store.installedModsByGame[key] ?? []);
+  store.installedModsByGame[key] = normalized;
+  return normalized.map((item) => ({ ...item }));
 }
 
 export async function pickModFileOrFolder(
@@ -5750,7 +5820,7 @@ export async function installLocalMod(
   }
   const store = getDemoStore();
   const key = `${sourceId}::${gameId}`;
-  const existing = store.installedModsByGame[key] ?? [];
+  const existing = normalizeDemoModOrder(store.installedModsByGame[key] ?? []);
   const rawLeaf = modPath.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? "Local Mod";
   const inferredName = rawLeaf.replace(/\.zip$/i, "").trim() || "Local Mod";
   const cleanSubdir = (targetSubdir ?? "").trim().replace(/^[/\\]+|[/\\]+$/g, "");
@@ -5758,18 +5828,25 @@ export async function installLocalMod(
     (g) => g.source_id === sourceId && g.game_id === gameId
   );
   const basePath = installedGame?.install_path ?? `C:\\Games\\Peerdeck\\${gameId}`;
+  const modId = `local-mod-${Date.now().toString(36)}`;
   const created: InstalledModView = {
     source_id: sourceId,
     game_id: gameId,
-    mod_id: `local-mod-${Date.now().toString(36)}`,
+    mod_id: modId,
     name: name?.trim() || inferredName,
     version: "1.0.0",
     target_subdir: cleanSubdir,
     enabled: true,
     install_path: cleanSubdir ? `${basePath}\\${cleanSubdir.replace(/\//g, "\\")}` : basePath,
-    file_count: 14
+    file_count: 14,
+    load_order: existing.length
   };
-  store.installedModsByGame[key] = [created, ...existing];
+  const prefix = cleanSubdir ? `${cleanSubdir}/` : "data/";
+  store.modFilesByModId[modId] = [
+    `${prefix}shaders/lighting.cfg`,
+    `${prefix}${modId}.pak`
+  ];
+  store.installedModsByGame[key] = normalizeDemoModOrder([...existing, created]);
   return { ...created };
 }
 
@@ -5789,12 +5866,13 @@ export async function setLocalModEnabled(
   }
   const store = getDemoStore();
   const key = `${sourceId}::${gameId}`;
-  const list = store.installedModsByGame[key] ?? [];
+  const list = normalizeDemoModOrder(store.installedModsByGame[key] ?? []);
   const target = list.find((item) => item.mod_id === modId);
   if (!target) {
     throw new Error("Mod not found");
   }
   target.enabled = enabled;
+  store.installedModsByGame[key] = list;
   return list.map((item) => ({ ...item }));
 }
 
@@ -5812,10 +5890,250 @@ export async function uninstallLocalMod(
   }
   const store = getDemoStore();
   const key = `${sourceId}::${gameId}`;
-  store.installedModsByGame[key] = (store.installedModsByGame[key] ?? []).filter(
+  const remaining = (store.installedModsByGame[key] ?? []).filter(
     (item) => item.mod_id !== modId
   );
-  return (store.installedModsByGame[key] ?? []).map((item) => ({ ...item }));
+  delete store.modFilesByModId[modId];
+  const normalized = normalizeDemoModOrder(remaining);
+  store.installedModsByGame[key] = normalized;
+  return normalized.map((item) => ({ ...item }));
+}
+
+export async function detectModConflicts(
+  sourceId: string,
+  gameId: string
+): Promise<ModConflictReportView> {
+  if (isTauriRuntime()) {
+    return invoke<ModConflictReportView>("detect_mod_conflicts", {
+      sourceId,
+      gameId
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  const orderedEnabled = normalizeDemoModOrder(
+    store.installedModsByGame[key] ?? []
+  ).filter((mod) => mod.enabled);
+  const pathMap = new Map<string, InstalledModView[]>();
+  for (const mod of orderedEnabled) {
+    const files = store.modFilesByModId[mod.mod_id] ?? [];
+    for (const relPath of files) {
+      const normalizedPath = relPath.replace(/\\/g, "/").trim();
+      if (!normalizedPath) {
+        continue;
+      }
+      const bucket = pathMap.get(normalizedPath) ?? [];
+      bucket.push(mod);
+      pathMap.set(normalizedPath, bucket);
+    }
+  }
+  const conflicts: ModFileConflictView[] = [];
+  const conflictingIds = new Set<string>();
+  const sortedPaths = Array.from(pathMap.keys()).sort((a, b) =>
+    a.localeCompare(b)
+  );
+  for (const relPath of sortedPaths) {
+    const modsForPath = pathMap.get(relPath) ?? [];
+    if (modsForPath.length < 2) {
+      continue;
+    }
+    const winner = modsForPath[modsForPath.length - 1];
+    for (const item of modsForPath) {
+      conflictingIds.add(item.mod_id);
+    }
+    conflicts.push({
+      rel_path: relPath,
+      mod_ids: modsForPath.map((item) => item.mod_id),
+      mod_names: modsForPath.map((item) => item.name),
+      winning_mod_id: winner.mod_id,
+      winning_mod_name: winner.name
+    });
+  }
+  return {
+    source_id: sourceId,
+    game_id: gameId,
+    total_conflicts: conflicts.length,
+    conflicting_mod_ids: Array.from(conflictingIds),
+    conflicts
+  };
+}
+
+export async function reorderLocalMod(
+  sourceId: string,
+  gameId: string,
+  modId: string,
+  direction: "up" | "down"
+): Promise<InstalledModView[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledModView[]>("reorder_local_mod", {
+      sourceId,
+      gameId,
+      modId,
+      direction
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  const list = normalizeDemoModOrder(store.installedModsByGame[key] ?? []);
+  const idx = list.findIndex((item) => item.mod_id === modId);
+  if (idx === -1) {
+    throw new Error("Mod not found");
+  }
+  const swapIdx = direction === "up" ? idx - 1 : idx + 1;
+  if (swapIdx >= 0 && swapIdx < list.length) {
+    const temp = list[idx];
+    list[idx] = list[swapIdx];
+    list[swapIdx] = temp;
+  }
+  const reindexed = list.map((item, orderIdx) => ({
+    ...item,
+    load_order: orderIdx
+  }));
+  store.installedModsByGame[key] = reindexed;
+  return reindexed.map((item) => ({ ...item }));
+}
+
+export async function listModProfiles(
+  sourceId: string,
+  gameId: string
+): Promise<ModProfileView[]> {
+  if (isTauriRuntime()) {
+    return invoke<ModProfileView[]>("list_mod_profiles", {
+      sourceId,
+      gameId
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  return (store.modProfilesByGame[key] ?? []).map((profile) => ({
+    ...profile,
+    enabled_mod_ids: [...profile.enabled_mod_ids],
+    mod_order: [...profile.mod_order]
+  }));
+}
+
+export async function saveModProfile(
+  sourceId: string,
+  gameId: string,
+  name: string
+): Promise<ModProfileView> {
+  if (isTauriRuntime()) {
+    return invoke<ModProfileView>("save_mod_profile", {
+      sourceId,
+      gameId,
+      name
+    });
+  }
+  const trimmedName = name.trim().slice(0, 64);
+  if (!trimmedName) {
+    throw new Error("Profile name cannot be empty");
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  const mods = normalizeDemoModOrder(store.installedModsByGame[key] ?? []);
+  const enabledModIds = mods.filter((item) => item.enabled).map((item) => item.mod_id);
+  const modOrder = mods.map((item) => item.mod_id);
+  const existing = store.modProfilesByGame[key] ?? [];
+  const matchIdx = existing.findIndex(
+    (item) => item.name.toLowerCase() === trimmedName.toLowerCase()
+  );
+  const nowIso = new Date().toISOString();
+  let saved: ModProfileView;
+  if (matchIdx >= 0) {
+    saved = {
+      ...existing[matchIdx],
+      name: trimmedName,
+      enabled_mod_ids: enabledModIds,
+      mod_order: modOrder,
+      updated_at: nowIso
+    };
+    existing[matchIdx] = saved;
+    store.modProfilesByGame[key] = [...existing];
+  } else {
+    saved = {
+      profile_id: `profile-${Date.now().toString(36)}`,
+      source_id: sourceId,
+      game_id: gameId,
+      name: trimmedName,
+      enabled_mod_ids: enabledModIds,
+      mod_order: modOrder,
+      updated_at: nowIso
+    };
+    store.modProfilesByGame[key] = [...existing, saved];
+  }
+  return {
+    ...saved,
+    enabled_mod_ids: [...saved.enabled_mod_ids],
+    mod_order: [...saved.mod_order]
+  };
+}
+
+export async function applyModProfile(
+  sourceId: string,
+  gameId: string,
+  profileId: string
+): Promise<InstalledModView[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledModView[]>("apply_mod_profile", {
+      sourceId,
+      gameId,
+      profileId
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  const profiles = store.modProfilesByGame[key] ?? [];
+  const profile = profiles.find((item) => item.profile_id === profileId);
+  if (!profile) {
+    throw new Error("Mod profile not found");
+  }
+  const current = normalizeDemoModOrder(store.installedModsByGame[key] ?? []);
+  const enabledSet = new Set(profile.enabled_mod_ids);
+  const rankMap = new Map<string, number>();
+  profile.mod_order.forEach((modId, idx) => {
+    rankMap.set(modId, idx);
+  });
+  const ordered = [...current]
+    .sort((a, b) => {
+      const rankA = rankMap.has(a.mod_id)
+        ? (rankMap.get(a.mod_id) as number)
+        : profile.mod_order.length + a.load_order;
+      const rankB = rankMap.has(b.mod_id)
+        ? (rankMap.get(b.mod_id) as number)
+        : profile.mod_order.length + b.load_order;
+      return rankA - rankB;
+    })
+    .map((item, idx) => ({
+      ...item,
+      enabled: enabledSet.has(item.mod_id),
+      load_order: idx
+    }));
+  store.installedModsByGame[key] = ordered;
+  return ordered.map((item) => ({ ...item }));
+}
+
+export async function deleteModProfile(
+  sourceId: string,
+  gameId: string,
+  profileId: string
+): Promise<ModProfileView[]> {
+  if (isTauriRuntime()) {
+    return invoke<ModProfileView[]>("delete_mod_profile", {
+      sourceId,
+      gameId,
+      profileId
+    });
+  }
+  const store = getDemoStore();
+  const key = `${sourceId}::${gameId}`;
+  store.modProfilesByGame[key] = (store.modProfilesByGame[key] ?? []).filter(
+    (item) => item.profile_id !== profileId
+  );
+  return (store.modProfilesByGame[key] ?? []).map((profile) => ({
+    ...profile,
+    enabled_mod_ids: [...profile.enabled_mod_ids],
+    mod_order: [...profile.mod_order]
+  }));
 }
 
 export async function listFriendChatMessages(

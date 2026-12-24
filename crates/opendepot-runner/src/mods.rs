@@ -1,7 +1,7 @@
 use crate::RunnerError;
 use opendepot_spec::validate_safe_relative_path;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +16,7 @@ const MANIFESTS_SUBDIR: &str = "manifests";
 const MAX_MOD_ID_LEN: usize = 64;
 const MAX_MOD_FILES: usize = 20_000;
 const MAX_MOD_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_MOD_CONFLICTS_REPORTED: usize = 200;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +33,22 @@ pub struct InstalledModManifest {
     pub backed_up_files: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModFileConflict {
+    pub rel_path: String,
+    pub mod_ids: Vec<String>,
+    pub mod_names: Vec<String>,
+    pub winning_mod_id: String,
+    pub winning_mod_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModConflictReport {
+    pub total_conflicts: usize,
+    pub conflicting_mod_ids: Vec<String>,
+    pub conflicts: Vec<ModFileConflict>,
 }
 
 pub fn install_mod_from_path(
@@ -391,6 +408,173 @@ pub fn uninstall_mod(game_install_dir: &Path, mod_id: &str) -> Result<(), Runner
     remove_dir_if_exists_safe(&backups_dir)?;
 
     remove_file_if_exists_safe(&manifest_path)?;
+    Ok(())
+}
+
+pub fn detect_mod_conflicts(
+    game_install_dir: &Path,
+    ordered_mods: &[(String, String, bool)],
+) -> Result<ModConflictReport, RunnerError> {
+    let canonical_game_root = resolve_canonical_game_root(game_install_dir)?;
+    let mut file_owners: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    for (mod_id, name, enabled) in ordered_mods {
+        if !*enabled {
+            continue;
+        }
+        validate_mod_id(mod_id)?;
+        let manifest_rel = format!("{MODS_METADATA_DIR}/{MANIFESTS_SUBDIR}/{mod_id}.json");
+        let manifest_path = ensure_no_symlink_under(&canonical_game_root, &manifest_rel)?;
+        if !symlink_exists_non_symlink(&manifest_path)? {
+            continue;
+        }
+        let manifest = match read_and_validate_manifest(&manifest_path, mod_id) {
+            Ok(m) => m,
+            Err(RunnerError::Io(err)) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let display_name = if name.trim().is_empty() {
+            manifest.name.clone()
+        } else {
+            name.clone()
+        };
+        for rel_path in &manifest.files {
+            let target_rel = join_rel(&manifest.target_subdir, rel_path);
+            let owners = file_owners.entry(target_rel).or_default();
+            if !owners.iter().any(|(existing_id, _)| existing_id == mod_id) {
+                owners.push((mod_id.clone(), display_name.clone()));
+            }
+        }
+    }
+
+    let mut total_conflicts = 0usize;
+    let mut conflicting_ids_set: BTreeSet<String> = BTreeSet::new();
+    let mut conflicts: Vec<ModFileConflict> = Vec::new();
+
+    for (rel_path, owners) in file_owners {
+        if owners.len() < 2 {
+            continue;
+        }
+        total_conflicts += 1;
+        for (mod_id, _) in &owners {
+            conflicting_ids_set.insert(mod_id.clone());
+        }
+        if conflicts.len() < MAX_MOD_CONFLICTS_REPORTED
+            && let Some((winning_mod_id, winning_mod_name)) = owners.last().cloned()
+        {
+            let mod_ids = owners.iter().map(|(id, _)| id.clone()).collect();
+            let mod_names = owners.iter().map(|(_, n)| n.clone()).collect();
+            conflicts.push(ModFileConflict {
+                rel_path,
+                mod_ids,
+                mod_names,
+                winning_mod_id,
+                winning_mod_name,
+            });
+        }
+    }
+
+    Ok(ModConflictReport {
+        total_conflicts,
+        conflicting_mod_ids: conflicting_ids_set.into_iter().collect(),
+        conflicts,
+    })
+}
+
+pub fn reapply_mods_in_order(
+    game_install_dir: &Path,
+    prev_enabled_in_order: &[String],
+    next_enabled_in_order: &[String],
+) -> Result<(), RunnerError> {
+    let canonical_game_root = resolve_canonical_game_root(game_install_dir)?;
+    for mod_id in prev_enabled_in_order
+        .iter()
+        .chain(next_enabled_in_order.iter())
+    {
+        validate_mod_id(mod_id)?;
+    }
+
+    let mut disabled_prev: Vec<String> = Vec::new();
+    for mod_id in prev_enabled_in_order.iter().rev() {
+        match disable_mod_and_clear_backup(&canonical_game_root, mod_id) {
+            Ok(true) => disabled_prev.push(mod_id.clone()),
+            Ok(false) => {}
+            Err(err) => {
+                for restore_id in disabled_prev.iter().rev() {
+                    let _ = clear_disabled_mod_backups(&canonical_game_root, restore_id);
+                    let _ = set_mod_enabled(&canonical_game_root, restore_id, true);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let mut applied_next: Vec<String> = Vec::new();
+    for mod_id in next_enabled_in_order {
+        let enable_step = clear_disabled_mod_backups(&canonical_game_root, mod_id)
+            .and_then(|()| set_mod_enabled(&canonical_game_root, mod_id, true));
+        match enable_step {
+            Ok(()) => applied_next.push(mod_id.clone()),
+            Err(err) => {
+                for applied_id in applied_next.iter().rev() {
+                    let _ = disable_mod_and_clear_backup(&canonical_game_root, applied_id);
+                }
+                for prev_id in prev_enabled_in_order {
+                    let _ = clear_disabled_mod_backups(&canonical_game_root, prev_id);
+                    let _ = set_mod_enabled(&canonical_game_root, prev_id, true);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn disable_mod_and_clear_backup(
+    canonical_game_root: &Path,
+    mod_id: &str,
+) -> Result<bool, RunnerError> {
+    let manifest_rel = format!("{MODS_METADATA_DIR}/{MANIFESTS_SUBDIR}/{mod_id}.json");
+    let manifest_path = ensure_no_symlink_under(canonical_game_root, &manifest_rel)?;
+    if !symlink_exists_non_symlink(&manifest_path)? {
+        return Ok(false);
+    }
+
+    set_mod_enabled(canonical_game_root, mod_id, false)?;
+
+    let backup_rel = format!("{MODS_METADATA_DIR}/{BACKUPS_SUBDIR}/{mod_id}");
+    let backup_dir = ensure_no_symlink_under(canonical_game_root, &backup_rel)?;
+    remove_dir_if_exists_safe(&backup_dir)?;
+
+    let mut manifest = read_and_validate_manifest(&manifest_path, mod_id)?;
+    if !manifest.backed_up_files.is_empty() {
+        manifest.backed_up_files.clear();
+        write_manifest_atomic(canonical_game_root, &manifest_path, &manifest)?;
+    }
+
+    Ok(true)
+}
+
+fn clear_disabled_mod_backups(
+    canonical_game_root: &Path,
+    mod_id: &str,
+) -> Result<(), RunnerError> {
+    let manifest_rel = format!("{MODS_METADATA_DIR}/{MANIFESTS_SUBDIR}/{mod_id}.json");
+    let manifest_path = ensure_no_symlink_under(canonical_game_root, &manifest_rel)?;
+    if !symlink_exists_non_symlink(&manifest_path)? {
+        return Ok(());
+    }
+    let mut manifest = read_and_validate_manifest(&manifest_path, mod_id)?;
+    if !manifest.enabled {
+        let backup_rel = format!("{MODS_METADATA_DIR}/{BACKUPS_SUBDIR}/{mod_id}");
+        let backup_dir = ensure_no_symlink_under(canonical_game_root, &backup_rel)?;
+        remove_dir_if_exists_safe(&backup_dir)?;
+        if !manifest.backed_up_files.is_empty() {
+            manifest.backed_up_files.clear();
+            write_manifest_atomic(canonical_game_root, &manifest_path, &manifest)?;
+        }
+    }
     Ok(())
 }
 
@@ -1265,5 +1449,189 @@ mod tests {
         let zip_err =
             install_mod_from_path(&game_dir, &sym_zip, "sym_zip", "Sym Zip", "").unwrap_err();
         assert!(matches!(zip_err, RunnerError::PathEscape(_)));
+    }
+
+    #[test]
+    fn detect_mod_conflicts_reports_overlaps_and_flips_winner_on_reorder() {
+        let temp = tempdir().unwrap();
+        let game_dir = temp.path().join("game");
+        let mod_a_src = temp.path().join("mod_a");
+        let mod_b_src = temp.path().join("mod_b");
+        let mod_c_src = temp.path().join("mod_c");
+
+        write_file_bytes(&game_dir.join("data/shared.ini"), b"vanilla");
+        write_file_bytes(&mod_a_src.join("shared.ini"), b"from_a");
+        write_file_bytes(&mod_a_src.join("only_a.txt"), b"a");
+        write_file_bytes(&mod_b_src.join("shared.ini"), b"from_b");
+        write_file_bytes(&mod_b_src.join("only_b.txt"), b"b");
+        write_file_bytes(&mod_c_src.join("shared.ini"), b"from_c");
+
+        install_mod_from_path(&game_dir, &mod_a_src, "mod_a", "Mod A", "data").unwrap();
+        install_mod_from_path(&game_dir, &mod_b_src, "mod_b", "Mod B", "data").unwrap();
+        install_mod_from_path(&game_dir, &mod_c_src, "mod_c", "Mod C", "data").unwrap();
+
+        let report_ab = detect_mod_conflicts(
+            &game_dir,
+            &[
+                ("mod_a".to_string(), "Mod A".to_string(), true),
+                ("mod_b".to_string(), "Mod B".to_string(), true),
+                ("mod_c".to_string(), "Mod C".to_string(), false),
+                ("missing_mod".to_string(), "Missing".to_string(), true),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(report_ab.total_conflicts, 1);
+        assert_eq!(
+            report_ab.conflicting_mod_ids,
+            vec!["mod_a".to_string(), "mod_b".to_string()]
+        );
+        assert_eq!(report_ab.conflicts.len(), 1);
+        assert_eq!(report_ab.conflicts[0].rel_path, "data/shared.ini");
+        assert_eq!(
+            report_ab.conflicts[0].mod_ids,
+            vec!["mod_a".to_string(), "mod_b".to_string()]
+        );
+        assert_eq!(report_ab.conflicts[0].winning_mod_id, "mod_b");
+        assert_eq!(report_ab.conflicts[0].winning_mod_name, "Mod B");
+
+        let report_ba = detect_mod_conflicts(
+            &game_dir,
+            &[
+                ("mod_b".to_string(), "Mod B".to_string(), true),
+                ("mod_a".to_string(), "Mod A".to_string(), true),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(report_ba.total_conflicts, 1);
+        assert_eq!(report_ba.conflicts[0].winning_mod_id, "mod_a");
+        assert_eq!(report_ba.conflicts[0].winning_mod_name, "Mod A");
+    }
+
+    #[test]
+    fn detect_mod_conflicts_caps_reported_list_at_200() {
+        let temp = tempdir().unwrap();
+        let game_dir = temp.path().join("game");
+        let mod_a_src = temp.path().join("cap_a");
+        let mod_b_src = temp.path().join("cap_b");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        for idx in 0..215 {
+            let rel = format!("file_{idx:03}.txt");
+            write_file_bytes(&mod_a_src.join(&rel), b"a");
+            write_file_bytes(&mod_b_src.join(&rel), b"b");
+        }
+
+        install_mod_from_path(&game_dir, &mod_a_src, "cap_a", "Cap A", "").unwrap();
+        install_mod_from_path(&game_dir, &mod_b_src, "cap_b", "Cap B", "").unwrap();
+
+        let report = detect_mod_conflicts(
+            &game_dir,
+            &[
+                ("cap_a".to_string(), "Cap A".to_string(), true),
+                ("cap_b".to_string(), "Cap B".to_string(), true),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(report.total_conflicts, 215);
+        assert_eq!(report.conflicts.len(), MAX_MOD_CONFLICTS_REPORTED);
+        assert_eq!(report.conflicts[0].rel_path, "file_000.txt");
+        assert_eq!(report.conflicts[199].rel_path, "file_199.txt");
+    }
+
+    #[test]
+    fn reapply_mods_in_order_preserves_vanilla_and_switches_priority() {
+        let temp = tempdir().unwrap();
+        let game_dir = temp.path().join("game");
+        let mod_a_src = temp.path().join("mod_a");
+        let mod_b_src = temp.path().join("mod_b");
+
+        let vanilla = b"VANILLA_ORIGINAL_CONTENT_01";
+        let mod_a_bytes = b"MOD_A_OVERRIDE_CONTENT";
+        let mod_b_bytes = b"MOD_B_OVERRIDE_CONTENT";
+
+        write_file_bytes(&game_dir.join("data/balance.ini"), vanilla);
+        write_file_bytes(&mod_a_src.join("data/balance.ini"), mod_a_bytes);
+        write_file_bytes(&mod_a_src.join("data/a_only.txt"), b"only_a");
+        write_file_bytes(&mod_b_src.join("data/balance.ini"), mod_b_bytes);
+        write_file_bytes(&mod_b_src.join("data/b_only.txt"), b"only_b");
+
+        install_mod_from_path(&game_dir, &mod_a_src, "mod_a", "Mod A", "").unwrap();
+        assert_eq!(
+            fs::read(game_dir.join(".peerdeck-mods/backups/mod_a/data/balance.ini")).unwrap(),
+            vanilla
+        );
+        assert_eq!(
+            fs::read(game_dir.join("data/balance.ini")).unwrap(),
+            mod_a_bytes
+        );
+
+        install_mod_from_path(&game_dir, &mod_b_src, "mod_b", "Mod B", "").unwrap();
+        assert_eq!(
+            fs::read(game_dir.join("data/balance.ini")).unwrap(),
+            mod_b_bytes
+        );
+
+        reapply_mods_in_order(
+            &game_dir,
+            &["mod_a".to_string(), "mod_b".to_string()],
+            &["mod_b".to_string(), "mod_a".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(game_dir.join("data/balance.ini")).unwrap(),
+            mod_a_bytes
+        );
+        assert!(game_dir.join("data/a_only.txt").is_file());
+        assert!(game_dir.join("data/b_only.txt").is_file());
+        assert_eq!(
+            fs::read(game_dir.join(".peerdeck-mods/backups/mod_b/data/balance.ini")).unwrap(),
+            vanilla
+        );
+        assert_eq!(
+            fs::read(game_dir.join(".peerdeck-mods/backups/mod_a/data/balance.ini")).unwrap(),
+            mod_b_bytes
+        );
+
+        reapply_mods_in_order(
+            &game_dir,
+            &["mod_b".to_string(), "mod_a".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(game_dir.join("data/balance.ini")).unwrap(),
+            vanilla
+        );
+        assert!(!game_dir.join("data/a_only.txt").exists());
+        assert!(!game_dir.join("data/b_only.txt").exists());
+        assert!(!game_dir.join(".peerdeck-mods/backups/mod_a").exists());
+        assert!(!game_dir.join(".peerdeck-mods/backups/mod_b").exists());
+
+        reapply_mods_in_order(
+            &game_dir,
+            &[],
+            &["mod_a".to_string(), "mod_b".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(game_dir.join("data/balance.ini")).unwrap(),
+            mod_b_bytes
+        );
+
+        let rollback_err = reapply_mods_in_order(
+            &game_dir,
+            &["mod_a".to_string(), "mod_b".to_string()],
+            &["mod_b".to_string(), "nonexistent_mod".to_string()],
+        );
+        assert!(rollback_err.is_err());
+        assert_eq!(
+            fs::read(game_dir.join("data/balance.ini")).unwrap(),
+            mod_b_bytes
+        );
     }
 }

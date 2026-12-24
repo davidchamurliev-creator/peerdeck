@@ -11,12 +11,13 @@ use opendepot_runner::{
     detect_moonlight_client, detect_system_hardware_specs, discover_multi_launcher_games,
     discover_steam_installed_apps, evaluate_requirements, inspect_drive_space,
     inspect_gog_game_dir, install_mod_from_path, move_game_installation, open_in_file_manager,
-    scan_executable_safety, set_mod_enabled, spawn_moonlight_stream, uninstall_mod,
+    reapply_mods_in_order, scan_executable_safety, spawn_moonlight_stream, uninstall_mod,
     validate_moonlight_app_name, validate_moonlight_host, verify_all_files,
 };
 use opendepot_store::{
-    GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
-    clamp_personal_rating, clean_release_title, normalize_game_title, validate_play_status,
+    GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, ModProfileRecord, Store,
+    WishlistEntryRecord, clamp_personal_rating, clean_release_title, normalize_game_title,
+    validate_play_status,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -29,10 +30,10 @@ use crate::models::{
     AppSettings, CacheCleanupResultView, CollectionExportResult, CollectionImportResult,
     ControllerBatteryView, DatabaseOptimizeResult, DiscoveredPcGameView, DiskSpaceCheckView,
     ExecutableSafetyReportView, GameProperties, HardwareCheckItem, HardwareCompatibilityView,
-    InstalledGameView, InstalledModView, LibraryFolderView, MoonlightLaunchResult,
-    MoonlightStatusView, PowerActionCountdownEvent, RuntimeMetricsView, StorageDiagnosticsView,
-    SystemHardwareSpecsView, SystemPowerStatusView, UploadPeerView, VerifyResult,
-    WindowChromeInfoView,
+    InstalledGameView, InstalledModView, LibraryFolderView, ModConflictReportView,
+    ModFileConflictView, ModProfileView, MoonlightLaunchResult, MoonlightStatusView,
+    PowerActionCountdownEvent, RuntimeMetricsView, StorageDiagnosticsView, SystemHardwareSpecsView,
+    SystemPowerStatusView, UploadPeerView, VerifyResult, WindowChromeInfoView,
 };
 use crate::state::{
     AppState, effective_download_limit_for_settings, emit_if_window_exists, expand_tilde_path,
@@ -49,6 +50,8 @@ const EXTRACT_STAGING_DIR_NAME: &str = ".peerdeck-extract";
 const METADATA_CACHE_RETENTION_DAYS: i64 = 14;
 const MAX_BATCH_UPDATE_GAMES: usize = 500;
 const MAX_BATCH_COLLECTION_NAME_LEN: usize = 64;
+const MAX_MOD_PROFILE_NAME_LEN: usize = 64;
+const MAX_MOD_PROFILES_PER_GAME: usize = 30;
 
 static LOCAL_MOD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1481,13 +1484,14 @@ fn build_installed_mod_views(
                 enabled: rec.enabled,
                 install_path: rec.install_path,
                 file_count,
+                load_order: rec.load_order,
             }
         })
         .collect();
     views.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
+        a.load_order
+            .cmp(&b.load_order)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
             .then_with(|| a.mod_id.cmp(&b.mod_id))
     });
     Ok(views)
@@ -1573,6 +1577,17 @@ pub async fn install_local_mod(
     .to_string_lossy()
     .to_string();
 
+    let existing_mods = state
+        .store
+        .list_installed_mods(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let load_order = existing_mods
+        .iter()
+        .map(|m| m.load_order)
+        .max()
+        .map(|max_order| max_order.saturating_add(1))
+        .unwrap_or(0);
+
     let record = InstalledModRecord {
         source_id: source_id.clone(),
         game_id: game_id.clone(),
@@ -1582,6 +1597,7 @@ pub async fn install_local_mod(
         target_subdir: manifest.target_subdir.clone(),
         enabled: true,
         install_path: target_install_path.clone(),
+        load_order,
     };
     state
         .store
@@ -1607,6 +1623,7 @@ pub async fn install_local_mod(
         enabled: true,
         install_path: target_install_path,
         file_count: manifest.files.len(),
+        load_order,
     })
 }
 
@@ -1632,13 +1649,26 @@ pub async fn set_local_mod_enabled(
         return Err(format!("mod not found: {mod_id}"));
     }
 
-    let install_dir = expand_tilde_path(&installed.install_path);
-    let mod_id_for_task = mod_id.clone();
+    let prev_enabled_in_order: Vec<String> = mods
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.mod_id.clone())
+        .collect();
+    let next_enabled_in_order: Vec<String> = mods
+        .iter()
+        .filter(|m| if m.mod_id == mod_id { enabled } else { m.enabled })
+        .map(|m| m.mod_id.clone())
+        .collect();
 
-    tokio::task::spawn_blocking(move || set_mod_enabled(&install_dir, &mod_id_for_task, enabled))
+    if prev_enabled_in_order != next_enabled_in_order {
+        let install_dir = expand_tilde_path(&installed.install_path);
+        tokio::task::spawn_blocking(move || {
+            reapply_mods_in_order(&install_dir, &prev_enabled_in_order, &next_enabled_in_order)
+        })
         .await
         .map_err(|e| format!("mod toggle task failed: {e}"))?
         .map_err(|e| format!("failed to toggle mod: {e}"))?;
+    }
 
     state
         .store
@@ -1662,13 +1692,35 @@ pub async fn uninstall_local_mod(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("game is not installed: {game_id}"))?;
 
+    let mods = state
+        .store
+        .list_installed_mods(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let prev_enabled_in_order: Vec<String> = mods
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.mod_id.clone())
+        .collect();
+    let needs_reapply =
+        prev_enabled_in_order.len() > 1 && prev_enabled_in_order.iter().any(|id| id == &mod_id);
+    let next_enabled_in_order: Vec<String> = prev_enabled_in_order
+        .iter()
+        .filter(|id| id.as_str() != mod_id)
+        .cloned()
+        .collect();
+
     let install_dir = expand_tilde_path(&installed.install_path);
     let mod_id_for_task = mod_id.clone();
 
-    tokio::task::spawn_blocking(move || uninstall_mod(&install_dir, &mod_id_for_task))
-        .await
-        .map_err(|e| format!("mod uninstall task failed: {e}"))?
-        .map_err(|e| format!("failed to uninstall mod: {e}"))?;
+    tokio::task::spawn_blocking(move || {
+        if needs_reapply {
+            reapply_mods_in_order(&install_dir, &prev_enabled_in_order, &next_enabled_in_order)?;
+        }
+        uninstall_mod(&install_dir, &mod_id_for_task)
+    })
+    .await
+    .map_err(|e| format!("mod uninstall task failed: {e}"))?
+    .map_err(|e| format!("failed to uninstall mod: {e}"))?;
 
     state
         .store
@@ -1679,6 +1731,379 @@ pub async fn uninstall_local_mod(
     }
 
     build_installed_mod_views(&state, &source_id, &game_id)
+}
+
+fn compute_reordered_mod_ids(
+    current_order: &[String],
+    mod_id: &str,
+    direction: &str,
+) -> Result<(Vec<String>, bool), String> {
+    let dir = direction.trim().to_ascii_lowercase();
+    if dir != "up" && dir != "down" {
+        return Err(format!(
+            "invalid reorder direction '{direction}': expected 'up' or 'down'"
+        ));
+    }
+    let Some(idx) = current_order.iter().position(|id| id == mod_id) else {
+        return Err(format!("mod not found: {mod_id}"));
+    };
+    let mut next = current_order.to_vec();
+    if dir == "up" {
+        if idx == 0 {
+            return Ok((next, false));
+        }
+        next.swap(idx - 1, idx);
+        Ok((next, true))
+    } else {
+        if idx + 1 >= next.len() {
+            return Ok((next, false));
+        }
+        next.swap(idx, idx + 1);
+        Ok((next, true))
+    }
+}
+
+fn validate_mod_profile_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("mod profile name cannot be empty".to_string());
+    }
+    if trimmed.chars().count() > MAX_MOD_PROFILE_NAME_LEN {
+        return Err(format!(
+            "mod profile name cannot exceed {MAX_MOD_PROFILE_NAME_LEN} characters"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("mod profile name cannot contain control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn derive_mod_profile_id(name: &str) -> String {
+    let mut prefix = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            prefix.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !prefix.is_empty() {
+            prefix.push('-');
+            prev_dash = true;
+        }
+        if prefix.len() >= 36 {
+            break;
+        }
+    }
+    let prefix = prefix.trim_matches('-');
+    let prefix = if prefix.is_empty() { "profile" } else { prefix };
+    let seq = LOCAL_MOD_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seed = format!("{prefix}:{now_nanos}:{seq}:{}", std::process::id());
+    let digest = blake3::hash(seed.as_bytes()).to_hex();
+    let suffix = &digest.as_str()[..8];
+    format!("prof-{prefix}-{suffix}")
+}
+
+fn mod_profile_to_view(record: ModProfileRecord) -> ModProfileView {
+    ModProfileView {
+        profile_id: record.profile_id,
+        source_id: record.source_id,
+        game_id: record.game_id,
+        name: record.name,
+        enabled_mod_ids: record.enabled_mod_ids,
+        mod_order: record.mod_order,
+        updated_at: record.updated_at.to_rfc3339(),
+    }
+}
+
+fn save_mod_profile_in_store(
+    store: &Store,
+    source_id: &str,
+    game_id: &str,
+    name: &str,
+) -> Result<ModProfileView, String> {
+    let clean_name = validate_mod_profile_name(name)?;
+    let existing_profiles = store
+        .list_mod_profiles(source_id, game_id)
+        .map_err(|e| e.to_string())?;
+    let existing_match = existing_profiles
+        .iter()
+        .find(|p| p.name.trim().eq_ignore_ascii_case(&clean_name));
+
+    if existing_match.is_none() && existing_profiles.len() >= MAX_MOD_PROFILES_PER_GAME {
+        return Err(format!(
+            "maximum of {MAX_MOD_PROFILES_PER_GAME} mod profiles per game reached"
+        ));
+    }
+
+    let mods = store
+        .list_installed_mods(source_id, game_id)
+        .map_err(|e| e.to_string())?;
+    let mod_order: Vec<String> = mods.iter().map(|m| m.mod_id.clone()).collect();
+    let enabled_mod_ids: Vec<String> = mods
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.mod_id.clone())
+        .collect();
+
+    let profile_id = existing_match
+        .map(|p| p.profile_id.clone())
+        .unwrap_or_else(|| derive_mod_profile_id(&clean_name));
+
+    let record = ModProfileRecord {
+        profile_id,
+        source_id: source_id.to_string(),
+        game_id: game_id.to_string(),
+        name: clean_name,
+        enabled_mod_ids,
+        mod_order,
+        updated_at: Utc::now(),
+    };
+
+    store
+        .upsert_mod_profile(&record)
+        .map_err(|e| e.to_string())?;
+
+    Ok(mod_profile_to_view(record))
+}
+
+#[tauri::command]
+pub async fn detect_mod_conflicts(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<ModConflictReportView, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let mods = state
+        .store
+        .list_installed_mods(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let ordered_mods: Vec<(String, String, bool)> = mods
+        .into_iter()
+        .map(|m| (m.mod_id, m.name, m.enabled))
+        .collect();
+
+    let install_dir = expand_tilde_path(&installed.install_path);
+    let report = tokio::task::spawn_blocking(move || {
+        opendepot_runner::detect_mod_conflicts(&install_dir, &ordered_mods)
+    })
+    .await
+    .map_err(|e| format!("mod conflict detection task failed: {e}"))?
+    .map_err(|e| format!("failed to detect mod conflicts: {e}"))?;
+
+    Ok(ModConflictReportView {
+        source_id,
+        game_id,
+        total_conflicts: report.total_conflicts,
+        conflicting_mod_ids: report.conflicting_mod_ids,
+        conflicts: report
+            .conflicts
+            .into_iter()
+            .map(|c| ModFileConflictView {
+                rel_path: c.rel_path,
+                mod_ids: c.mod_ids,
+                mod_names: c.mod_names,
+                winning_mod_id: c.winning_mod_id,
+                winning_mod_name: c.winning_mod_name,
+            })
+            .collect(),
+    })
+}
+
+#[tauri::command]
+pub async fn reorder_local_mod(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    mod_id: String,
+    direction: String,
+) -> Result<Vec<InstalledModView>, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let mods = state
+        .store
+        .list_installed_mods(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let current_order: Vec<String> = mods.iter().map(|m| m.mod_id.clone()).collect();
+    let (next_order, changed) = compute_reordered_mod_ids(&current_order, &mod_id, &direction)?;
+
+    if changed {
+        let enabled_set: HashSet<&str> = mods
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.mod_id.as_str())
+            .collect();
+        let prev_enabled_in_order: Vec<String> = mods
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.mod_id.clone())
+            .collect();
+        let next_enabled_in_order: Vec<String> = next_order
+            .iter()
+            .filter(|id| enabled_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+
+        if prev_enabled_in_order != next_enabled_in_order {
+            let install_dir = expand_tilde_path(&installed.install_path);
+            tokio::task::spawn_blocking(move || {
+                reapply_mods_in_order(
+                    &install_dir,
+                    &prev_enabled_in_order,
+                    &next_enabled_in_order,
+                )
+            })
+            .await
+            .map_err(|e| format!("mod reorder task failed: {e}"))?
+            .map_err(|e| format!("failed to reorder mods on disk: {e}"))?;
+        }
+
+        state
+            .store
+            .update_installed_mod_order(&source_id, &game_id, &next_order)
+            .map_err(|e| e.to_string())?;
+    }
+
+    build_installed_mod_views(&state, &source_id, &game_id)
+}
+
+#[tauri::command]
+pub async fn list_mod_profiles(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+) -> Result<Vec<ModProfileView>, String> {
+    let profiles = state
+        .store
+        .list_mod_profiles(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    Ok(profiles.into_iter().map(mod_profile_to_view).collect())
+}
+
+#[tauri::command]
+pub async fn save_mod_profile(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    name: String,
+) -> Result<ModProfileView, String> {
+    save_mod_profile_in_store(&state.store, &source_id, &game_id, &name)
+}
+
+#[tauri::command]
+pub async fn apply_mod_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    profile_id: String,
+) -> Result<Vec<InstalledModView>, String> {
+    let installed = state
+        .store
+        .get_installed_game(&source_id, &game_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("game is not installed: {game_id}"))?;
+
+    let profile = state
+        .store
+        .get_mod_profile(&source_id, &game_id, &profile_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("mod profile not found: {profile_id}"))?;
+
+    let mods = state
+        .store
+        .list_installed_mods(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    let installed_ids: HashSet<&str> = mods.iter().map(|m| m.mod_id.as_str()).collect();
+
+    let mut next_order: Vec<String> = Vec::with_capacity(mods.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(mods.len());
+    for id in &profile.mod_order {
+        if installed_ids.contains(id.as_str()) && seen.insert(id.clone()) {
+            next_order.push(id.clone());
+        }
+    }
+    for m in &mods {
+        if seen.insert(m.mod_id.clone()) {
+            next_order.push(m.mod_id.clone());
+        }
+    }
+
+    let enabled_set: HashSet<&str> = profile.enabled_mod_ids.iter().map(String::as_str).collect();
+    let prev_enabled_in_order: Vec<String> = mods
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.mod_id.clone())
+        .collect();
+    let next_enabled_in_order: Vec<String> = next_order
+        .iter()
+        .filter(|id| enabled_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+
+    if prev_enabled_in_order != next_enabled_in_order {
+        let install_dir = expand_tilde_path(&installed.install_path);
+        tokio::task::spawn_blocking(move || {
+            reapply_mods_in_order(
+                &install_dir,
+                &prev_enabled_in_order,
+                &next_enabled_in_order,
+            )
+        })
+        .await
+        .map_err(|e| format!("mod profile apply task failed: {e}"))?
+        .map_err(|e| format!("failed to apply mod profile on disk: {e}"))?;
+    }
+
+    state
+        .store
+        .update_installed_mod_order(&source_id, &game_id, &next_order)
+        .map_err(|e| e.to_string())?;
+    for m in &mods {
+        let should_enable = enabled_set.contains(m.mod_id.as_str());
+        if m.enabled != should_enable {
+            state
+                .store
+                .set_mod_enabled(&source_id, &game_id, &m.mod_id, should_enable)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+
+    build_installed_mod_views(&state, &source_id, &game_id)
+}
+
+#[tauri::command]
+pub async fn delete_mod_profile(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    profile_id: String,
+) -> Result<Vec<ModProfileView>, String> {
+    let deleted = state
+        .store
+        .delete_mod_profile(&source_id, &game_id, &profile_id)
+        .map_err(|e| e.to_string())?;
+    if !deleted {
+        return Err(format!("mod profile not found: {profile_id}"));
+    }
+    let remaining = state
+        .store
+        .list_mod_profiles(&source_id, &game_id)
+        .map_err(|e| e.to_string())?;
+    Ok(remaining.into_iter().map(mod_profile_to_view).collect())
 }
 
 #[tauri::command]
@@ -4222,6 +4647,110 @@ mod tests {
             .collect();
         assert!(
             batch_update_games_in_store(&store, too_many, None, None, None, Some(true)).is_err()
+        );
+    }
+
+    #[test]
+    fn compute_reordered_mod_ids_validates_direction_and_boundaries() {
+        let initial = vec![
+            "mod-a".to_string(),
+            "mod-b".to_string(),
+            "mod-c".to_string(),
+        ];
+
+        assert!(compute_reordered_mod_ids(&initial, "mod-b", "left").is_err());
+        assert!(compute_reordered_mod_ids(&initial, "mod-missing", "up").is_err());
+
+        let (top_up, changed_top) = compute_reordered_mod_ids(&initial, "mod-a", "up").unwrap();
+        assert!(!changed_top);
+        assert_eq!(top_up, initial);
+
+        let (bottom_down, changed_bottom) =
+            compute_reordered_mod_ids(&initial, "mod-c", "down").unwrap();
+        assert!(!changed_bottom);
+        assert_eq!(bottom_down, initial);
+
+        let (moved_up, changed_up) = compute_reordered_mod_ids(&initial, "mod-b", "UP").unwrap();
+        assert!(changed_up);
+        assert_eq!(
+            moved_up,
+            vec!["mod-b".to_string(), "mod-a".to_string(), "mod-c".to_string()]
+        );
+
+        let (moved_down, changed_down) =
+            compute_reordered_mod_ids(&initial, "mod-b", "down").unwrap();
+        assert!(changed_down);
+        assert_eq!(
+            moved_down,
+            vec!["mod-a".to_string(), "mod-c".to_string(), "mod-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn mod_profile_name_validation_case_insensitive_upsert_and_cap() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_installed_mod(&InstalledModRecord {
+                source_id: "src-1".to_string(),
+                game_id: "elden-ring".to_string(),
+                mod_id: "mod-1".to_string(),
+                name: "Seamless Coop".to_string(),
+                version: "local".to_string(),
+                target_subdir: String::new(),
+                enabled: true,
+                install_path: "/games/elden-ring".to_string(),
+                load_order: 0,
+            })
+            .unwrap();
+
+        assert!(validate_mod_profile_name("").is_err());
+        assert!(validate_mod_profile_name("   ").is_err());
+        assert!(validate_mod_profile_name(&"x".repeat(MAX_MOD_PROFILE_NAME_LEN + 1)).is_err());
+        assert!(validate_mod_profile_name("bad\nname").is_err());
+        assert_eq!(
+            validate_mod_profile_name(&"a".repeat(MAX_MOD_PROFILE_NAME_LEN)).unwrap().len(),
+            MAX_MOD_PROFILE_NAME_LEN
+        );
+
+        let first =
+            save_mod_profile_in_store(&store, "src-1", "elden-ring", "  Co-op Preset ").unwrap();
+        assert_eq!(first.name, "Co-op Preset");
+        assert_eq!(first.enabled_mod_ids, vec!["mod-1".to_string()]);
+        assert_eq!(first.mod_order, vec!["mod-1".to_string()]);
+
+        let updated =
+            save_mod_profile_in_store(&store, "src-1", "elden-ring", "co-op preset").unwrap();
+        assert_eq!(updated.profile_id, first.profile_id);
+        assert_eq!(updated.name, "co-op preset");
+        assert_eq!(
+            store.list_mod_profiles("src-1", "elden-ring").unwrap().len(),
+            1
+        );
+
+        for idx in 1..MAX_MOD_PROFILES_PER_GAME {
+            save_mod_profile_in_store(
+                &store,
+                "src-1",
+                "elden-ring",
+                &format!("Profile {idx:02}"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store.list_mod_profiles("src-1", "elden-ring").unwrap().len(),
+            MAX_MOD_PROFILES_PER_GAME
+        );
+
+        let cap_err =
+            save_mod_profile_in_store(&store, "src-1", "elden-ring", "One Too Many").unwrap_err();
+        assert!(cap_err.contains("maximum"));
+
+        let update_at_cap =
+            save_mod_profile_in_store(&store, "src-1", "elden-ring", "PROFILE 01").unwrap();
+        assert_eq!(update_at_cap.name, "PROFILE 01");
+        assert_eq!(
+            store.list_mod_profiles("src-1", "elden-ring").unwrap().len(),
+            MAX_MOD_PROFILES_PER_GAME
         );
     }
 }
