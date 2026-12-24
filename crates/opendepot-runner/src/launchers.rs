@@ -516,6 +516,7 @@ fn current_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn scan_epic_manifests_dir(manifests_dir: &Path) -> Vec<LauncherGameEntry> {
     if !is_safe_real_dir(manifests_dir) {
         return Vec::new();
@@ -557,45 +558,52 @@ fn scan_epic_manifests_dir(manifests_dir: &Path) -> Vec<LauncherGameEntry> {
 }
 
 fn discover_epic_games() -> Vec<LauncherGameEntry> {
-    let mut dirs = Vec::new();
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let program_data = std::env::var_os("ProgramData")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        dirs.push(
-            program_data
-                .join("Epic")
-                .join("EpicGamesLauncher")
-                .join("Data")
-                .join("Manifests"),
-        );
+        Vec::new()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        if let Some(home) = current_home_dir() {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            let program_data = std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
             dirs.push(
-                home.join("Library")
-                    .join("Application Support")
+                program_data
                     .join("Epic")
                     .join("EpicGamesLauncher")
                     .join("Data")
                     .join("Manifests"),
             );
         }
-    }
-
-    let mut results = Vec::new();
-    for dir in dirs {
-        for entry in scan_epic_manifests_dir(&dir) {
-            if results.len() >= MAX_ENTRIES_PER_LAUNCHER {
-                break;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = current_home_dir() {
+                dirs.push(
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("Epic")
+                        .join("EpicGamesLauncher")
+                        .join("Data")
+                        .join("Manifests"),
+                );
             }
-            results.push(entry);
         }
+
+        let mut results = Vec::new();
+        for dir in dirs {
+            for entry in scan_epic_manifests_dir(&dir) {
+                if results.len() >= MAX_ENTRIES_PER_LAUNCHER {
+                    break;
+                }
+                results.push(entry);
+            }
+        }
+        results
     }
-    results
 }
 
 fn scan_gog_games_root(root: &Path) -> Vec<LauncherGameEntry> {
@@ -686,7 +694,7 @@ fn scan_heroic_config_dir(config_dir: &Path) -> Vec<LauncherGameEntry> {
 }
 
 fn discover_heroic_games() -> Vec<LauncherGameEntry> {
-    let mut config_dirs = Vec::new();
+    let mut config_dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = current_home_dir() {
