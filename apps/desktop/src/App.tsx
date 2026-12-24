@@ -950,7 +950,11 @@ export function App() {
   );
 
   const handleRequestDownload = useCallback(
-    async (target: InstallDialogTarget) => {
+    async (target: InstallDialogTarget, explicitFolderId?: string | null) => {
+      if (explicitFolderId) {
+        await handleConfirmInstall(target, explicitFolderId);
+        return;
+      }
       if (libraryFolders.length <= 1) {
         await handleConfirmInstall(target, libraryFolders[0]?.folder_id ?? null);
       } else {
@@ -961,18 +965,25 @@ export function App() {
   );
 
   const handleInstallPeerdeckOption = useCallback(
-    async (option: DownloadOptionView, group: StoreGameGroupView) => {
+    async (
+      option: DownloadOptionView,
+      group: StoreGameGroupView,
+      targetFolderId?: string | null
+    ) => {
       if (!option.game_id) {
         return;
       }
-      await handleRequestDownload({
-        kind: "peerdeck",
-        sourceId: option.source_id,
-        gameId: option.game_id,
-        title: group.title,
-        version: "latest",
-        sizeBytes: option.file_size_bytes || group.best_size_bytes
-      });
+      await handleRequestDownload(
+        {
+          kind: "peerdeck",
+          sourceId: option.source_id,
+          gameId: option.game_id,
+          title: group.title,
+          version: "latest",
+          sizeBytes: option.file_size_bytes || group.best_size_bytes
+        },
+        targetFolderId
+      );
     },
     [handleRequestDownload]
   );
@@ -983,19 +994,23 @@ export function App() {
       uriIndex: number,
       option: DownloadOptionView | null,
       group: StoreGameGroupView,
-      onlyFiles?: number[] | null
+      onlyFiles?: number[] | null,
+      targetFolderId?: string | null
     ) => {
-      await handleRequestDownload({
-        kind: "external",
-        sourceId: option?.source_id ?? group.primary_source_id,
-        gameId: option?.option_id ?? group.primary_game_id ?? downloadKey,
-        downloadKey,
-        uriIndex,
-        onlyFiles: onlyFiles ?? null,
-        title: group.title,
-        version: "external",
-        sizeBytes: option?.file_size_bytes ?? group.best_size_bytes
-      });
+      await handleRequestDownload(
+        {
+          kind: "external",
+          sourceId: option?.source_id ?? group.primary_source_id,
+          gameId: option?.option_id ?? group.primary_game_id ?? downloadKey,
+          downloadKey,
+          uriIndex,
+          onlyFiles: onlyFiles ?? null,
+          title: group.title,
+          version: "external",
+          sizeBytes: option?.file_size_bytes ?? group.best_size_bytes
+        },
+        targetFolderId
+      );
     },
     [handleRequestDownload]
   );
@@ -1281,6 +1296,50 @@ export function App() {
         pushToast(
           "error",
           error instanceof Error ? error.message : "Unable to cancel transfer."
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handlePauseAllDownloads = useCallback(async () => {
+    try {
+      const updated = await api.pauseAllDownloads();
+      setDownloads(updated);
+      playFocusTick();
+      pushToast("info", translate(getUiLanguage(), "downloads.pausedAllToast"));
+    } catch (error) {
+      pushToast(
+        "error",
+        error instanceof Error ? error.message : "Unable to pause downloads."
+      );
+    }
+  }, [pushToast]);
+
+  const handleResumeAllDownloads = useCallback(async () => {
+    try {
+      const updated = await api.resumeAllDownloads();
+      setDownloads(updated);
+      playConfirmChime();
+      pushToast("success", translate(getUiLanguage(), "downloads.resumedAllToast"));
+    } catch (error) {
+      pushToast(
+        "error",
+        error instanceof Error ? error.message : "Unable to resume downloads."
+      );
+    }
+  }, [pushToast]);
+
+  const handleMoveDownloadInQueue = useCallback(
+    async (downloadId: string, direction: "up" | "down") => {
+      try {
+        const updated = await api.moveDownloadInQueue(downloadId, direction);
+        setDownloads(updated);
+        playFocusTick();
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Unable to reorder queue."
         );
       }
     },
@@ -3672,6 +3731,7 @@ export function App() {
             }
             downloads={downloads}
             installedGames={installedGames}
+            libraryFolders={libraryFolders}
             smartRepackFilter={settings.smart_repack_filter ?? true}
             preferredRepackLanguages={settings.preferred_repack_languages}
             isWishlisted={storeSheetWishlisted}
@@ -3782,6 +3842,9 @@ export function App() {
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
             onCancelDownload={handleCancelDownload}
+            onPauseAllDownloads={handlePauseAllDownloads}
+            onResumeAllDownloads={handleResumeAllDownloads}
+            onMoveInQueue={handleMoveDownloadInQueue}
             onSetDownloadPriority={handleSetDownloadPriority}
             onSwitchDownloadMirror={handleSwitchDownloadMirror}
             onTogglePauseWhilePlaying={handleTogglePauseWhilePlaying}

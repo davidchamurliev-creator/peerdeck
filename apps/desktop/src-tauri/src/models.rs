@@ -775,6 +775,14 @@ pub struct DiskSpaceCheckView {
     pub recommended_bytes: u64,
     pub has_enough_space: bool,
     pub warning_message: Option<String>,
+    #[serde(default)]
+    pub headroom_bytes: u64,
+    #[serde(default)]
+    pub suggested_folder_id: Option<String>,
+    #[serde(default)]
+    pub suggested_folder_label: Option<String>,
+    #[serde(default)]
+    pub suggested_folder_free_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

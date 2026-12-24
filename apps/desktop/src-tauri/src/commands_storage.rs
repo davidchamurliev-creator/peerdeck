@@ -813,27 +813,96 @@ pub fn parse_launch_args(raw: &str) -> Vec<String> {
     args
 }
 
+pub fn compute_required_disk_headroom(
+    required_bytes: u64,
+    needs_extraction_headroom: bool,
+) -> u64 {
+    if needs_extraction_headroom {
+        required_bytes.saturating_add(required_bytes / 4)
+    } else {
+        required_bytes
+    }
+}
+
+fn normalize_comparable_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let replaced = expanded.to_string_lossy().replace('\\', "/");
+    let stripped = replaced.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
+pub fn select_suggested_library_folder<'a>(
+    folders: &'a [LibraryFolderView],
+    target_dir: &str,
+    target_folder_id: Option<&str>,
+    headroom_bytes: u64,
+) -> Option<&'a LibraryFolderView> {
+    let target_norm = normalize_comparable_path(target_dir);
+    folders
+        .iter()
+        .filter(|folder| {
+            if let Some(tid) = target_folder_id
+                && folder.folder_id == tid
+            {
+                return false;
+            }
+            let folder_norm = normalize_comparable_path(&folder.path);
+            if !target_norm.is_empty() && folder_norm == target_norm {
+                return false;
+            }
+            folder.free_bytes >= headroom_bytes
+        })
+        .max_by(|a, b| {
+            a.free_bytes
+                .cmp(&b.free_bytes)
+                .then_with(|| b.folder_id.cmp(&a.folder_id))
+        })
+}
+
 #[tauri::command]
 pub async fn check_install_disk_space(
     state: State<'_, AppState>,
     target_folder_id: Option<String>,
+    target_dir: Option<String>,
     required_bytes: u64,
+    needs_extraction_headroom: Option<bool>,
 ) -> Result<DiskSpaceCheckView, String> {
     let default_install_dir = {
         let cfg = state.settings.read().await;
         cfg.install_dir.clone()
     };
-    let install_root = resolve_target_install_root(
-        &state,
-        &default_install_dir,
-        target_folder_id.as_deref(),
-    );
+    let install_root = match target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_dir) => expand_tilde_path(raw_dir),
+        None => resolve_target_install_root(
+            &state,
+            &default_install_dir,
+            target_folder_id.as_deref(),
+        ),
+    };
+    let target_dir_str = install_root.to_string_lossy().to_string();
+    let root_for_probe = install_root.clone();
     let (total_bytes, free_bytes) =
-        tokio::task::spawn_blocking(move || inspect_drive_space(&install_root))
+        tokio::task::spawn_blocking(move || inspect_drive_space(&root_for_probe))
             .await
             .map_err(|e| format!("disk space check task failed: {e}"))?;
 
-    let recommended_bytes = required_bytes.saturating_add(required_bytes / 3);
+    let headroom_bytes =
+        compute_required_disk_headroom(required_bytes, needs_extraction_headroom.unwrap_or(false));
+    let recommended_bytes = required_bytes
+        .saturating_add(required_bytes / 3)
+        .max(headroom_bytes);
     if total_bytes == 0 {
         return Ok(DiskSpaceCheckView {
             free_bytes: 0,
@@ -841,16 +910,55 @@ pub async fn check_install_disk_space(
             recommended_bytes,
             has_enough_space: true,
             warning_message: None,
+            headroom_bytes,
+            suggested_folder_id: None,
+            suggested_folder_label: None,
+            suggested_folder_free_bytes: None,
         });
     }
-    let has_enough_space = free_bytes >= required_bytes;
-    let warning_message = if !has_enough_space {
-        Some(format!(
-            "Not enough free disk space: {} available, {} required ({} recommended for extraction).",
-            format_storage_bytes(free_bytes),
-            format_storage_bytes(required_bytes),
-            format_storage_bytes(recommended_bytes),
-        ))
+
+    let sufficient = free_bytes >= headroom_bytes;
+    let shortfall_bytes = headroom_bytes.saturating_sub(free_bytes);
+    let (suggested_folder_id, suggested_folder_label, suggested_folder_free_bytes) =
+        if !sufficient {
+            let folders = state.build_library_folder_views().unwrap_or_default();
+            match select_suggested_library_folder(
+                &folders,
+                &target_dir_str,
+                target_folder_id.as_deref(),
+                headroom_bytes,
+            ) {
+                Some(best) => (
+                    Some(best.folder_id.clone()),
+                    Some(best.label.clone()),
+                    Some(best.free_bytes),
+                ),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let warning_message = if !sufficient {
+        if let (Some(label), Some(alt_free)) =
+            (&suggested_folder_label, suggested_folder_free_bytes)
+        {
+            Some(format!(
+                "Not enough free disk space: {} available, {} required ({} short). {} has {} free.",
+                format_storage_bytes(free_bytes),
+                format_storage_bytes(headroom_bytes),
+                format_storage_bytes(shortfall_bytes),
+                label,
+                format_storage_bytes(alt_free),
+            ))
+        } else {
+            Some(format!(
+                "Not enough free disk space: {} available, {} required ({} short).",
+                format_storage_bytes(free_bytes),
+                format_storage_bytes(headroom_bytes),
+                format_storage_bytes(shortfall_bytes),
+            ))
+        }
     } else if free_bytes < recommended_bytes {
         Some(format!(
             "Low disk space headroom: {} available, {} recommended for archive extraction and temporary files.",
@@ -865,8 +973,12 @@ pub async fn check_install_disk_space(
         free_bytes,
         required_bytes,
         recommended_bytes,
-        has_enough_space,
+        has_enough_space: sufficient,
         warning_message,
+        headroom_bytes,
+        suggested_folder_id,
+        suggested_folder_label,
+        suggested_folder_free_bytes,
     })
 }
 
@@ -4752,5 +4864,84 @@ mod tests {
             store.list_mod_profiles("src-1", "elden-ring").unwrap().len(),
             MAX_MOD_PROFILES_PER_GAME
         );
+    }
+
+    #[test]
+    fn compute_required_disk_headroom_applies_extraction_margin_and_saturates() {
+        assert_eq!(compute_required_disk_headroom(0, false), 0);
+        assert_eq!(compute_required_disk_headroom(0, true), 0);
+        assert_eq!(
+            compute_required_disk_headroom(1_000_000_000, false),
+            1_000_000_000
+        );
+        assert_eq!(
+            compute_required_disk_headroom(1_000_000_000, true),
+            1_250_000_000
+        );
+        assert_eq!(compute_required_disk_headroom(u64::MAX, false), u64::MAX);
+        assert_eq!(compute_required_disk_headroom(u64::MAX, true), u64::MAX);
+        assert_eq!(
+            compute_required_disk_headroom(u64::MAX - 10, true),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn select_suggested_library_folder_picks_highest_qualifying_alternate_drive() {
+        let gib = 1024u64 * 1024 * 1024;
+        let folders = vec![
+            LibraryFolderView {
+                folder_id: "drive-c".to_string(),
+                label: "System SSD".to_string(),
+                path: "/mnt/drive-c".to_string(),
+                is_default: true,
+                total_bytes: 500 * gib,
+                free_bytes: 20 * gib,
+                peerdeck_bytes: 100 * gib,
+                other_bytes: 380 * gib,
+                game_count: 3,
+            },
+            LibraryFolderView {
+                folder_id: "drive-d".to_string(),
+                label: "Games NVMe".to_string(),
+                path: "/mnt/drive-d".to_string(),
+                is_default: false,
+                total_bytes: 1000 * gib,
+                free_bytes: 80 * gib,
+                peerdeck_bytes: 200 * gib,
+                other_bytes: 720 * gib,
+                game_count: 5,
+            },
+            LibraryFolderView {
+                folder_id: "drive-e".to_string(),
+                label: "Archive HDD".to_string(),
+                path: "/mnt/drive-e".to_string(),
+                is_default: false,
+                total_bytes: 2000 * gib,
+                free_bytes: 250 * gib,
+                peerdeck_bytes: 50 * gib,
+                other_bytes: 1700 * gib,
+                game_count: 1,
+            },
+        ];
+
+        let best = select_suggested_library_folder(&folders, "/mnt/drive-c/", None, 50 * gib)
+            .expect("expected alternate folder suggestion");
+        assert_eq!(best.folder_id, "drive-e");
+        assert_eq!(best.label, "Archive HDD");
+        assert_eq!(best.free_bytes, 250 * gib);
+
+        let exclude_by_path =
+            select_suggested_library_folder(&folders, "/mnt/drive-e", None, 50 * gib)
+                .expect("expected drive-d when drive-e is target");
+        assert_eq!(exclude_by_path.folder_id, "drive-d");
+
+        let exclude_by_id =
+            select_suggested_library_folder(&folders, "", Some("drive-e"), 50 * gib)
+                .expect("expected drive-d when drive-e excluded by id");
+        assert_eq!(exclude_by_id.folder_id, "drive-d");
+
+        assert!(select_suggested_library_folder(&folders, "/mnt/drive-c", None, 300 * gib).is_none());
+        assert!(select_suggested_library_folder(&folders, "/mnt/drive-e/", None, 100 * gib).is_none());
     }
 }

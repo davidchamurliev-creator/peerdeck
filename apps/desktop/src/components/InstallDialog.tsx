@@ -49,9 +49,15 @@ export function InstallDialog({
     if (!target) {
       return;
     }
+    const targetFolder =
+      folders.find((f) => f.folder_id === selectedFolderId) ??
+      folders.find((f) => f.is_default) ??
+      folders[0] ??
+      null;
+    const targetDir = targetFolder?.path ?? "";
     let active = true;
     api
-      .checkInstallDiskSpace(selectedFolderId, target.sizeBytes)
+      .checkInstallDiskSpace(targetDir, target.sizeBytes, false)
       .then((res) => {
         if (active) {
           setDiskCheck(res);
@@ -65,7 +71,7 @@ export function InstallDialog({
     return () => {
       active = false;
     };
-  }, [target, selectedFolderId]);
+  }, [target, selectedFolderId, folders]);
 
   if (!target) {
     return null;
@@ -74,9 +80,11 @@ export function InstallDialog({
   const chosenFolder = folders.find((f) => f.folder_id === selectedFolderId) ?? null;
   const knownSize = target.sizeBytes > 0;
   const effectiveFreeBytes = diskCheck?.free_bytes ?? chosenFolder?.free_bytes ?? 0;
+  const diskSufficient =
+    diskCheck !== null ? (diskCheck.sufficient ?? diskCheck.has_enough_space) : true;
   const insufficientSpace =
     diskCheck !== null
-      ? !diskCheck.has_enough_space
+      ? !diskSufficient
       : knownSize && chosenFolder !== null && chosenFolder.free_bytes < target.sizeBytes;
   const remainingAfterInstall =
     knownSize && effectiveFreeBytes >= target.sizeBytes
@@ -205,7 +213,7 @@ export function InstallDialog({
           )}
 
           {diskCheck?.warning_message ? (
-            <div className={diskCheck.has_enough_space ? "ps-alert-warn" : "ps-alert-danger"}>
+            <div className={diskSufficient ? "ps-alert-warn" : "ps-alert-danger"}>
               <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
               <span>{diskCheck.warning_message}</span>
             </div>

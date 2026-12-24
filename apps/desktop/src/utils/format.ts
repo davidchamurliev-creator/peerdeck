@@ -346,6 +346,38 @@ export function formatEtaSeconds(
   return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
 }
 
+export function formatEta(
+  remainingBytes: number,
+  speedBps: number,
+  lang: ResolvedUiLanguage = "en"
+): string | null {
+  if (
+    !Number.isFinite(remainingBytes) ||
+    !Number.isFinite(speedBps) ||
+    remainingBytes <= 0 ||
+    speedBps <= 1024
+  ) {
+    return null;
+  }
+  const seconds = remainingBytes / speedBps;
+  if (seconds < 60) {
+    return lang === "ru" ? "< 1м осталось" : "< 1m left";
+  }
+  const totalMinutes = Math.round(seconds / 60);
+  if (totalMinutes < 1) {
+    return lang === "ru" ? "< 1м осталось" : "< 1m left";
+  }
+  if (totalMinutes < 60) {
+    return lang === "ru" ? `${totalMinutes}м осталось` : `${totalMinutes}m left`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (lang === "ru") {
+    return mins > 0 ? `${hours}ч ${mins}м осталось` : `${hours}ч осталось`;
+  }
+  return mins > 0 ? `${hours}h ${mins}m left` : `${hours}h left`;
+}
+
 export function extractReleaseTags(rawTitle: string): string[] {
   const input = rawTitle.trim();
   if (!input) {

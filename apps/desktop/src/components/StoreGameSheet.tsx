@@ -17,6 +17,7 @@ import {
   FolderTree,
   Gamepad2,
   Globe,
+  HardDrive,
   Loader2,
   Minus,
   MonitorCheck,
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 import * as api from "../api/client";
 import type {
+  DiskSpaceCheckView,
   DownloadOptionView,
   DownloadView,
   GameCompletionTimeView,
@@ -36,6 +38,7 @@ import type {
   HardwareCompatibilityView,
   HydratedMetadataView,
   InstalledGameView,
+  LibraryFolderView,
   MagnetHealthView,
   SourceReputationView,
   StoreGameGroupView,
@@ -64,6 +67,7 @@ interface StoreGameSheetProps {
   navActive: boolean;
   downloads: DownloadView[];
   installedGames: InstalledGameView[];
+  libraryFolders?: LibraryFolderView[];
   smartRepackFilter?: boolean;
   preferredRepackLanguages?: string[];
   isWishlisted?: boolean;
@@ -81,14 +85,16 @@ interface StoreGameSheetProps {
   onJumpToHomeGame?: (sourceId: string, gameId: string) => void;
   onInstallPeerdeck: (
     option: DownloadOptionView,
-    group: StoreGameGroupView
+    group: StoreGameGroupView,
+    targetFolderId?: string | null
   ) => Promise<void> | void;
   onInstallExternal: (
     downloadKey: string,
     uriIndex: number,
     option: DownloadOptionView | null,
     group: StoreGameGroupView,
-    onlyFiles?: number[] | null
+    onlyFiles?: number[] | null,
+    targetFolderId?: string | null
   ) => Promise<void> | void;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
@@ -118,6 +124,7 @@ export function StoreGameSheet({
   navActive,
   downloads,
   installedGames,
+  libraryFolders = [],
   smartRepackFilter = true,
   preferredRepackLanguages,
   isWishlisted = false,
@@ -184,6 +191,7 @@ export function StoreGameSheet({
   const [protocolFilter, setProtocolFilter] = useState<
     "all" | DownloadOptionView["protocol"]
   >("all");
+  const [diskCheck, setDiskCheck] = useState<DiskSpaceCheckView | null>(null);
 
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const trailerVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -246,6 +254,7 @@ export function StoreGameSheet({
     setSelectedFileIndicesByOption({});
     setSmartFilterByOption({});
     setProtocolFilter("all");
+    setDiskCheck(null);
     if (!group) {
       setOptions([]);
       setLoadingOptions(false);
@@ -511,6 +520,56 @@ export function StoreGameSheet({
   const recommendedOption = releaseRank.recommended;
   const primaryOption = recommendedOption ?? rankedOptions[0] ?? null;
 
+  const defaultFolder = useMemo(
+    () => libraryFolders.find((f) => f.is_default) ?? libraryFolders[0] ?? null,
+    [libraryFolders]
+  );
+
+  const recommendedDelivery = useMemo(
+    () => (recommendedOption ? classifyReleaseDelivery(recommendedOption) : null),
+    [recommendedOption]
+  );
+
+  useEffect(() => {
+    if (
+      installedMatch ||
+      activeDownload ||
+      !recommendedOption ||
+      recommendedOption.file_size_bytes <= 0 ||
+      !defaultFolder?.path
+    ) {
+      setDiskCheck(null);
+      return;
+    }
+    let active = true;
+    api
+      .checkInstallDiskSpace(
+        defaultFolder.path,
+        recommendedOption.file_size_bytes,
+        recommendedDelivery !== "instant"
+      )
+      .then((res) => {
+        if (active) {
+          setDiskCheck(res);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setDiskCheck(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    installedMatch,
+    activeDownload,
+    recommendedOption?.option_id,
+    recommendedOption?.file_size_bytes,
+    recommendedDelivery,
+    defaultFolder?.path
+  ]);
+
   const protocolCounts = useMemo(() => {
     let swarm = 0;
     let magnet = 0;
@@ -563,7 +622,11 @@ export function StoreGameSheet({
   }, [activeDownload, rankedOptions]);
 
   const triggerOptionInstall = useCallback(
-    async (option: DownloadOptionView, onlyFiles?: number[] | null) => {
+    async (
+      option: DownloadOptionView,
+      onlyFiles?: number[] | null,
+      targetFolderId?: string | null
+    ) => {
       if (!effectiveGroup || installingRef.current) {
         return;
       }
@@ -571,7 +634,7 @@ export function StoreGameSheet({
       setInstallingOptionId(option.option_id);
       try {
         if (option.trust_status === "verified" && option.game_id) {
-          await onInstallPeerdeck(option, effectiveGroup);
+          await onInstallPeerdeck(option, effectiveGroup, targetFolderId ?? null);
           return;
         }
         if (option.download_key) {
@@ -580,7 +643,8 @@ export function StoreGameSheet({
             option.uri_index,
             option,
             effectiveGroup,
-            onlyFiles ?? null
+            onlyFiles ?? null,
+            targetFolderId ?? null
           );
         }
       } finally {
@@ -1348,60 +1412,149 @@ export function StoreGameSheet({
           )}
 
           {!installedMatch && !activeDownload && recommendedOption && (() => {
-            const recommendedDelivery = classifyReleaseDelivery(recommendedOption);
+            const delivery = recommendedDelivery ?? classifyReleaseDelivery(recommendedOption);
+            const diskSufficient =
+              diskCheck !== null
+                ? (diskCheck.sufficient ?? diskCheck.has_enough_space)
+                : true;
+            const showDiskGuard = diskCheck !== null && !diskSufficient;
+            const headroomBytes =
+              diskCheck?.headroom_bytes ??
+              diskCheck?.recommended_bytes ??
+              diskCheck?.required_bytes ??
+              recommendedOption.file_size_bytes;
+            const hasExtractionHeadroom =
+              diskCheck !== null && headroomBytes > diskCheck.required_bytes;
+            const shortfallBytes =
+              diskCheck !== null
+                ? (diskCheck.shortfall_bytes ??
+                    Math.max(0, headroomBytes - diskCheck.free_bytes))
+                : 0;
+            const suggestedFolderId = diskCheck?.suggested_folder_id ?? null;
+            const suggestedFolderLabel = diskCheck?.suggested_folder_label ?? null;
+            const suggestedFolderFree = diskCheck?.suggested_folder_free_bytes ?? null;
+
             return (
-              <div
-                className="ps-smart-pick-banner"
-                role="region"
-                aria-label={t("sheet.recommendedRelease")}
-              >
-                <div className="ps-smart-pick-main">
-                  <div className="ps-smart-pick-kicker">
-                    <Sparkles size={13} strokeWidth={1.8} />
-                    <span>{t("sheet.recommendedRelease")}</span>
-                    <span className="ps-smart-pick-source">
-                      {recommendedOption.source_name}
-                    </span>
-                    {(recommendedOption.file_size_text.trim() ||
-                      recommendedOption.file_size_bytes > 0) && (
-                      <span className="ps-smart-pick-size">
-                        {recommendedOption.file_size_text.trim() ||
-                          formatBytes(recommendedOption.file_size_bytes)}
-                      </span>
-                    )}
-                  </div>
-                  <div className="ps-smart-pick-title">
-                    {recommendedOption.raw_title}
-                  </div>
-                  {releaseRank.reason && (
-                    <div className="ps-smart-pick-reason">{releaseRank.reason}</div>
-                  )}
-                </div>
-                <div className="ps-smart-pick-cta-col">
-                  <button
-                    type="button"
-                    className="ps-btn ps-btn-primary ps-smart-pick-cta"
-                    disabled={isInstalling}
-                    onClick={() => {
-                      triggerOptionInstall(recommendedOption).catch(() => {});
-                    }}
+              <>
+                {showDiskGuard && diskCheck && (
+                  <div
+                    className="ps-disk-guard-banner"
+                    role="alert"
+                    aria-label={t("diskGuard.title")}
                   >
-                    {installingOptionId === recommendedOption.option_id ? (
-                      <Loader2 size={15} className="ps-spin" />
-                    ) : (
-                      <Download size={15} strokeWidth={2} />
+                    <div className="ps-disk-guard-main">
+                      <div className="ps-disk-guard-kicker">
+                        <AlertTriangle size={14} strokeWidth={2} />
+                        <span>{t("diskGuard.title")}</span>
+                        {defaultFolder?.label && (
+                          <span className="ps-disk-guard-drive">
+                            {defaultFolder.label}
+                          </span>
+                        )}
+                      </div>
+                      <div className="ps-disk-guard-stats">
+                        <span>
+                          {t("diskGuard.required")}: {formatBytes(headroomBytes)}
+                          {hasExtractionHeadroom
+                            ? ` (${t("diskGuard.extractionHeadroom")})`
+                            : ""}
+                        </span>
+                        <span>
+                          {t("diskGuard.available")}: {formatBytes(diskCheck.free_bytes)}
+                        </span>
+                        <span className="ps-disk-guard-shortfall">
+                          {t("diskGuard.shortfall")}: {formatBytes(shortfallBytes)}
+                        </span>
+                      </div>
+                      {!suggestedFolderId && (
+                        <div className="ps-disk-guard-hint">
+                          {t("diskGuard.freeEnoughHint")}
+                        </div>
+                      )}
+                    </div>
+                    {suggestedFolderId && suggestedFolderLabel && (
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn-primary ps-btn-sm ps-disk-guard-cta"
+                        disabled={isInstalling}
+                        onClick={() => {
+                          triggerOptionInstall(
+                            recommendedOption,
+                            null,
+                            suggestedFolderId
+                          ).catch(() => {});
+                        }}
+                      >
+                        {installingOptionId === recommendedOption.option_id ? (
+                          <Loader2 size={14} className="ps-spin" />
+                        ) : (
+                          <HardDrive size={14} strokeWidth={1.9} />
+                        )}
+                        <span>
+                          {t("diskGuard.installOn")} {suggestedFolderLabel}
+                          {typeof suggestedFolderFree === "number" &&
+                          suggestedFolderFree > 0
+                            ? ` (${formatBytes(suggestedFolderFree)})`
+                            : ""}
+                        </span>
+                      </button>
                     )}
-                    <span>
-                      {installingOptionId === recommendedOption.option_id
-                        ? t("sheet.installing")
-                        : t("sheet.smartInstall")}
+                  </div>
+                )}
+
+                <div
+                  className="ps-smart-pick-banner"
+                  role="region"
+                  aria-label={t("sheet.recommendedRelease")}
+                >
+                  <div className="ps-smart-pick-main">
+                    <div className="ps-smart-pick-kicker">
+                      <Sparkles size={13} strokeWidth={1.8} />
+                      <span>{t("sheet.recommendedRelease")}</span>
+                      <span className="ps-smart-pick-source">
+                        {recommendedOption.source_name}
+                      </span>
+                      {(recommendedOption.file_size_text.trim() ||
+                        recommendedOption.file_size_bytes > 0) && (
+                        <span className="ps-smart-pick-size">
+                          {recommendedOption.file_size_text.trim() ||
+                            formatBytes(recommendedOption.file_size_bytes)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="ps-smart-pick-title">
+                      {recommendedOption.raw_title}
+                    </div>
+                    {releaseRank.reason && (
+                      <div className="ps-smart-pick-reason">{releaseRank.reason}</div>
+                    )}
+                  </div>
+                  <div className="ps-smart-pick-cta-col">
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-primary ps-smart-pick-cta"
+                      disabled={isInstalling}
+                      onClick={() => {
+                        triggerOptionInstall(recommendedOption).catch(() => {});
+                      }}
+                    >
+                      {installingOptionId === recommendedOption.option_id ? (
+                        <Loader2 size={15} className="ps-spin" />
+                      ) : (
+                        <Download size={15} strokeWidth={2} />
+                      )}
+                      <span>
+                        {installingOptionId === recommendedOption.option_id
+                          ? t("sheet.installing")
+                          : t("sheet.smartInstall")}
+                      </span>
+                    </button>
+                    <span className={`ps-delivery-badge ${delivery}`}>
+                      {deliveryLabel(delivery)}
                     </span>
-                  </button>
-                  <span className={`ps-delivery-badge ${recommendedDelivery}`}>
-                    {deliveryLabel(recommendedDelivery)}
-                  </span>
+                  </div>
                 </div>
-              </div>
+              </>
             );
           })()}
 

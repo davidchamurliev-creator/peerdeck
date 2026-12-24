@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   ArrowUpToLine,
   Battery,
   Clock,
@@ -24,7 +26,13 @@ import type {
   StoreReleaseOptionView,
   SystemPowerStatusView
 } from "../types/opendepot";
-import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
+import {
+  formatBytes,
+  formatCountLabel,
+  formatEta,
+  formatEtaSeconds,
+  formatSpeed
+} from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import {
   classifyReleaseDelivery,
@@ -54,6 +62,9 @@ interface DownloadsDrawerProps {
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
   onCancelDownload: (downloadId: string) => Promise<void>;
+  onPauseAllDownloads?: () => Promise<void>;
+  onResumeAllDownloads?: () => Promise<void>;
+  onMoveInQueue?: (downloadId: string, direction: "up" | "down") => Promise<void>;
   onSetDownloadPriority?: (
     downloadId: string,
     priority: "high" | "normal"
@@ -86,6 +97,9 @@ export function DownloadsDrawer({
   onPauseDownload,
   onResumeDownload,
   onCancelDownload,
+  onPauseAllDownloads,
+  onResumeAllDownloads,
+  onMoveInQueue,
   onSetDownloadPriority,
   onSwitchDownloadMirror,
   onTogglePauseWhilePlaying,
@@ -93,6 +107,8 @@ export function DownloadsDrawer({
 }: DownloadsDrawerProps) {
   const t = createTranslator(lang);
   const [priorityBusyId, setPriorityBusyId] = useState<string | null>(null);
+  const [reorderBusyId, setReorderBusyId] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState<"pause" | "resume" | null>(null);
   const [expandedMirrorId, setExpandedMirrorId] = useState<string | null>(null);
   const [loadingMirrorsId, setLoadingMirrorsId] = useState<string | null>(null);
   const [mirrorsByDownloadId, setMirrorsByDownloadId] = useState<
@@ -100,6 +116,48 @@ export function DownloadsDrawer({
   >({});
   const [switchingMirrorKey, setSwitchingMirrorKey] = useState<string | null>(
     null
+  );
+  const emaSpeedRef = useRef<Record<string, number>>({});
+
+  const smoothedSpeedById = useMemo(() => {
+    const next: Record<string, number> = {};
+    for (const item of downloads) {
+      if (item.state === "downloading") {
+        const current = Math.max(0, item.download_speed_bps);
+        const prev = emaSpeedRef.current[item.download_id];
+        if (current > 0) {
+          next[item.download_id] =
+            prev !== undefined && prev > 0 ? prev * 0.65 + current * 0.35 : current;
+        } else {
+          next[item.download_id] = 0;
+        }
+      }
+    }
+    return next;
+  }, [downloads]);
+
+  useEffect(() => {
+    const pruned: Record<string, number> = {};
+    for (const item of downloads) {
+      if (item.state === "downloading") {
+        const val = smoothedSpeedById[item.download_id];
+        if (val !== undefined && val > 0) {
+          pruned[item.download_id] = val;
+        }
+      }
+    }
+    emaSpeedRef.current = pruned;
+  }, [downloads, smoothedSpeedById]);
+
+  const queueableDownloads = useMemo(
+    () =>
+      downloads.filter(
+        (item) =>
+          item.state === "downloading" ||
+          item.state === "queued" ||
+          item.state === "paused"
+      ),
+    [downloads]
   );
 
   useEffect(() => {
@@ -142,6 +200,72 @@ export function DownloadsDrawer({
         return 1;
       case "installer":
         return 2;
+    }
+  };
+
+  const handlePauseAll = async () => {
+    if (batchBusy !== null) {
+      return;
+    }
+    setBatchBusy("pause");
+    try {
+      if (onPauseAllDownloads) {
+        await onPauseAllDownloads();
+      } else {
+        await api.pauseAllDownloads();
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Unable to pause downloads."
+      );
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleResumeAll = async () => {
+    if (batchBusy !== null) {
+      return;
+    }
+    setBatchBusy("resume");
+    try {
+      if (onResumeAllDownloads) {
+        await onResumeAllDownloads();
+      } else {
+        await api.resumeAllDownloads();
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Unable to resume downloads."
+      );
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleMoveInQueue = async (
+    downloadId: string,
+    direction: "up" | "down"
+  ) => {
+    if (reorderBusyId === downloadId) {
+      return;
+    }
+    setReorderBusyId(downloadId);
+    try {
+      if (onMoveInQueue) {
+        await onMoveInQueue(downloadId, direction);
+      } else {
+        await api.moveDownloadInQueue(downloadId, direction);
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Unable to reorder queue."
+      );
+    } finally {
+      setReorderBusyId(null);
     }
   };
 
@@ -366,6 +490,10 @@ export function DownloadsDrawer({
       item.state === "verifying" ||
       item.state === "installing"
   );
+  const hasPausable = downloads.some(
+    (item) => item.state === "downloading" || item.state === "queued"
+  );
+  const hasResumable = downloads.some((item) => item.state === "paused");
   const batteryPauseActive = Boolean(
     powerStatus?.on_battery && downloadSchedule?.pause_on_battery
   );
@@ -410,6 +538,37 @@ export function DownloadsDrawer({
             </button>
           </div>
         </div>
+
+        {(hasPausable || hasResumable) && (
+          <div className="ps-dl-batch-actions" role="toolbar" aria-label={t("downloads.title")}>
+            {hasPausable && (
+              <button
+                type="button"
+                className="ps-btn ps-btn-ghost ps-btn-sm"
+                disabled={batchBusy !== null}
+                onClick={() => {
+                  handlePauseAll().catch(() => {});
+                }}
+              >
+                <Pause size={12} />
+                <span>{t("downloads.pauseAll")}</span>
+              </button>
+            )}
+            {hasResumable && (
+              <button
+                type="button"
+                className="ps-btn ps-btn-ghost ps-btn-sm"
+                disabled={batchBusy !== null}
+                onClick={() => {
+                  handleResumeAll().catch(() => {});
+                }}
+              >
+                <Play size={12} />
+                <span>{t("downloads.resumeAll")}</span>
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="ps-drawer-body">
           <div className="ps-net-graph-card" aria-label={t("downloads.title")}>
@@ -568,6 +727,24 @@ export function DownloadsDrawer({
                 const isMirrorExpanded = expandedMirrorId === item.download_id;
                 const isLoadingMirrors = loadingMirrorsId === item.download_id;
                 const mirrorOptions = mirrorsByDownloadId[item.download_id] ?? [];
+                const queueIdx = queueableDownloads.findIndex(
+                  (dl) => dl.download_id === item.download_id
+                );
+                const showQueueOrder =
+                  queueableDownloads.length >= 2 && queueIdx !== -1;
+                const canMoveUp = showQueueOrder && queueIdx > 0;
+                const canMoveDown =
+                  showQueueOrder && queueIdx < queueableDownloads.length - 1;
+                const remainingBytes = Math.max(
+                  0,
+                  item.total_bytes - item.downloaded_bytes
+                );
+                const smoothedSpeed =
+                  smoothedSpeedById[item.download_id] ?? item.download_speed_bps;
+                const itemEta =
+                  item.state === "downloading"
+                    ? formatEta(remainingBytes, smoothedSpeed, lang)
+                    : null;
 
                 return (
                   <div
@@ -591,15 +768,11 @@ export function DownloadsDrawer({
                           )}
                         </div>
                         <div
+                          className="ps-dl-status-line"
                           style={{
-                            fontSize: 12.5,
                             color: isInstalling
                               ? "var(--ps-white)"
-                              : "var(--ps-text-secondary)",
-                            marginTop: 2,
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6
+                              : "var(--ps-text-secondary)"
                           }}
                         >
                           {isInstalling && (
@@ -613,6 +786,20 @@ export function DownloadsDrawer({
                               ? `, ${formatSpeed(item.upload_speed_bps)}`
                               : ""}
                           </span>
+                          {isDownloading && item.peers > 0 && (
+                            <span className="ps-dl-peers">
+                              {formatCountLabel(
+                                item.peers,
+                                lang,
+                                "peer",
+                                "peers",
+                                "пир",
+                                "пира",
+                                "пиров"
+                              )}
+                            </span>
+                          )}
+                          {itemEta && <span className="ps-dl-eta">{itemEta}</span>}
                         </div>
                       </div>
 
@@ -630,6 +817,34 @@ export function DownloadsDrawer({
                             <FolderOpen size={13} />
                             <span>{t("common.openFolder")}</span>
                           </button>
+                        )}
+                        {showQueueOrder && (
+                          <div className="ps-dl-queue-order">
+                            <button
+                              type="button"
+                              className="ps-icon-btn ps-dl-order-btn"
+                              disabled={!canMoveUp || reorderBusyId === item.download_id}
+                              onClick={() => {
+                                handleMoveInQueue(item.download_id, "up").catch(() => {});
+                              }}
+                              aria-label={`${t("downloads.moveUp")} ${item.title}`}
+                              title={t("downloads.moveUp")}
+                            >
+                              <ArrowUp size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="ps-icon-btn ps-dl-order-btn"
+                              disabled={!canMoveDown || reorderBusyId === item.download_id}
+                              onClick={() => {
+                                handleMoveInQueue(item.download_id, "down").catch(() => {});
+                              }}
+                              aria-label={`${t("downloads.moveDown")} ${item.title}`}
+                              title={t("downloads.moveDown")}
+                            >
+                              <ArrowDown size={13} />
+                            </button>
+                          </div>
                         )}
                         {canPrioritize && (
                           <button

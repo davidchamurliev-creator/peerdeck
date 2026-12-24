@@ -1296,7 +1296,21 @@ const EN_MESSAGES = {
   "hub.saveNote": "Save Note",
   "hub.savingNote": "Saving...",
   "hub.noteSavedToast": "Note saved.",
-  "hub.noteSaveFailedToast": "Failed to save note."
+  "hub.noteSaveFailedToast": "Failed to save note.",
+  "diskGuard.title": "Low Disk Space",
+  "diskGuard.required": "Required",
+  "diskGuard.available": "Available",
+  "diskGuard.shortfall": "Shortfall",
+  "diskGuard.extractionHeadroom": "+25% extraction headroom",
+  "diskGuard.installOn": "Install on",
+  "diskGuard.freeEnoughHint": "Free up space on your default drive or install to another drive.",
+  "downloads.pauseAll": "Pause All",
+  "downloads.resumeAll": "Resume All",
+  "downloads.pausedAllToast": "Paused all active downloads.",
+  "downloads.resumedAllToast": "Resumed all paused downloads.",
+  "downloads.moveUp": "Move up in queue",
+  "downloads.moveDown": "Move down in queue",
+  "downloads.etaLabel": "ETA"
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;
@@ -2596,7 +2610,21 @@ const RU_MESSAGES: Record<I18nKey, string> = {
   "hub.saveNote": "Сохранить",
   "hub.savingNote": "Сохранение...",
   "hub.noteSavedToast": "Заметка сохранена.",
-  "hub.noteSaveFailedToast": "Не удалось сохранить заметку."
+  "hub.noteSaveFailedToast": "Не удалось сохранить заметку.",
+  "diskGuard.title": "Недостаточно места на диске",
+  "diskGuard.required": "Требуется",
+  "diskGuard.available": "Доступно",
+  "diskGuard.shortfall": "Не хватает",
+  "diskGuard.extractionHeadroom": "+25% запас для распаковки",
+  "diskGuard.installOn": "Установить на",
+  "diskGuard.freeEnoughHint": "Освободите место на основном диске или выберите другой накопитель.",
+  "downloads.pauseAll": "Пауза для всех",
+  "downloads.resumeAll": "Возобновить все",
+  "downloads.pausedAllToast": "Все активные загрузки приостановлены.",
+  "downloads.resumedAllToast": "Все приостановленные загрузки возобновлены.",
+  "downloads.moveUp": "Поднять выше в очереди",
+  "downloads.moveDown": "Опустить ниже в очереди",
+  "downloads.etaLabel": "Осталось"
 };
 
 let activeUiLanguage: ResolvedUiLanguage = resolveUiLanguage("auto");

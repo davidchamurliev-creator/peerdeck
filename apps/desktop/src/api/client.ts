@@ -874,6 +874,24 @@ function createInitialDemoStore(): DemoStore {
       priority: 0
     },
     {
+      download_id: "dl-aether-cartographer",
+      source_id: "src-indie-commons",
+      game_id: "aether-cartographer",
+      title: "Aether Cartographer",
+      version: "1.0.5",
+      state: "queued",
+      progress_percent: 18.2,
+      downloaded_bytes: 396_760_000,
+      total_bytes: 2_180_000_000,
+      download_speed_bps: 0,
+      upload_speed_bps: 0,
+      peers: 14,
+      error_message: null,
+      connection_type: "internet_direct",
+      target_folder_id: "folder-e-games",
+      priority: 0
+    },
+    {
       download_id: "dl-starlight-seed",
       source_id: "src-indie-commons",
       game_id: "starlight-foundry",
@@ -2613,6 +2631,84 @@ export async function setDownloadPriority(
     }
     return 0;
   });
+  return store.downloads.map((item) => ({ ...item }));
+}
+
+export async function pauseAllDownloads(): Promise<DownloadView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView[]>("pause_all_downloads");
+  }
+  const store = getDemoStore();
+  for (const item of store.downloads) {
+    if (item.state === "downloading" || item.state === "queued") {
+      item.state = "paused";
+      item.download_speed_bps = 0;
+      item.upload_speed_bps = 0;
+    }
+  }
+  return store.downloads.map((item) => ({ ...item }));
+}
+
+export async function resumeAllDownloads(): Promise<DownloadView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView[]>("resume_all_downloads");
+  }
+  const store = getDemoStore();
+  let resumedFirst = false;
+  for (const item of store.downloads) {
+    if (item.state === "paused") {
+      if (item.progress_percent >= 100) {
+        item.state = "seeding";
+        item.download_speed_bps = 0;
+        item.upload_speed_bps = 1_200_000;
+      } else if (!resumedFirst) {
+        item.state = "downloading";
+        item.download_speed_bps = 16_500_000;
+        item.upload_speed_bps = 1_200_000;
+        resumedFirst = true;
+      } else {
+        item.state = "queued";
+        item.download_speed_bps = 0;
+        item.upload_speed_bps = 0;
+      }
+    }
+  }
+  return store.downloads.map((item) => ({ ...item }));
+}
+
+export async function moveDownloadInQueue(
+  downloadId: string,
+  direction: "up" | "down"
+): Promise<DownloadView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView[]>("move_download_in_queue", {
+      downloadId,
+      direction
+    });
+  }
+  const store = getDemoStore();
+  const queueableIndices: number[] = [];
+  for (let i = 0; i < store.downloads.length; i += 1) {
+    const state = store.downloads[i].state;
+    if (state === "downloading" || state === "queued" || state === "paused") {
+      queueableIndices.push(i);
+    }
+  }
+  const pos = queueableIndices.findIndex(
+    (idx) => store.downloads[idx].download_id === downloadId
+  );
+  if (pos === -1) {
+    return store.downloads.map((item) => ({ ...item }));
+  }
+  const swapPos = direction === "up" ? pos - 1 : pos + 1;
+  if (swapPos < 0 || swapPos >= queueableIndices.length) {
+    return store.downloads.map((item) => ({ ...item }));
+  }
+  const idxA = queueableIndices[pos];
+  const idxB = queueableIndices[swapPos];
+  const temp = store.downloads[idxA];
+  store.downloads[idxA] = store.downloads[idxB];
+  store.downloads[idxB] = temp;
   return store.downloads.map((item) => ({ ...item }));
 }
 
@@ -5903,35 +5999,64 @@ export async function importLocalJsonSource(
 }
 
 export async function checkInstallDiskSpace(
-  targetFolderId: string | null,
-  requiredBytes: number
+  targetDir: string,
+  requiredBytes: number,
+  needsExtractionHeadroom = false
 ): Promise<DiskSpaceCheckView> {
   if (isTauriRuntime()) {
     return invoke<DiskSpaceCheckView>("check_install_disk_space", {
-      targetFolderId,
-      requiredBytes
+      targetDir,
+      requiredBytes,
+      needsExtractionHeadroom: Boolean(needsExtractionHeadroom)
     });
   }
   const store = getDemoStore();
+  const normalizedTarget = targetDir.trim().toLowerCase();
   const folder =
-    store.libraryFolders.find((f) => f.folder_id === targetFolderId) ??
+    store.libraryFolders.find(
+      (f) =>
+        f.path.trim().toLowerCase() === normalizedTarget ||
+        f.folder_id.trim().toLowerCase() === normalizedTarget
+    ) ??
     store.libraryFolders.find((f) => f.is_default) ??
     store.libraryFolders[0];
   const freeBytes = folder?.free_bytes ?? 500_000_000_000;
-  const recommendedBytes = Math.round(requiredBytes * 1.15);
-  const hasEnough = requiredBytes <= 0 || freeBytes >= requiredBytes;
+  const headroomBytes = needsExtractionHeadroom
+    ? Math.round(requiredBytes * 1.25)
+    : requiredBytes;
+  const recommendedBytes = Math.max(headroomBytes, Math.round(requiredBytes * 1.25));
+  const sufficient = requiredBytes <= 0 || freeBytes >= headroomBytes;
+  const shortfallBytes = sufficient ? 0 : Math.max(0, headroomBytes - freeBytes);
+
+  let suggestedFolder: LibraryFolderView | null = null;
+  if (!sufficient) {
+    const candidates = store.libraryFolders
+      .filter(
+        (f) => f.folder_id !== folder?.folder_id && f.free_bytes >= headroomBytes
+      )
+      .sort((a, b) => b.free_bytes - a.free_bytes);
+    suggestedFolder = candidates[0] ?? null;
+  }
+
   let warningMessage: string | null = null;
-  if (!hasEnough) {
-    warningMessage = `Not enough free space on ${folder?.label ?? "this drive"}. Free at least ${formatBytes(requiredBytes - freeBytes)} more before installing.`;
+  if (!sufficient) {
+    warningMessage = `Not enough free space on ${folder?.label ?? "this drive"}. Free at least ${formatBytes(shortfallBytes)} more before installing.`;
   } else if (requiredBytes > 0 && freeBytes < recommendedBytes) {
     warningMessage = `Low headroom on ${folder?.label ?? "this drive"}. Recommended free space is ${formatBytes(recommendedBytes)} to allow temporary extraction files.`;
   }
+
   return {
     free_bytes: freeBytes,
     required_bytes: requiredBytes,
     recommended_bytes: recommendedBytes,
-    has_enough_space: hasEnough,
-    warning_message: warningMessage
+    headroom_bytes: headroomBytes,
+    has_enough_space: sufficient,
+    sufficient,
+    shortfall_bytes: shortfallBytes,
+    warning_message: warningMessage,
+    suggested_folder_id: suggestedFolder?.folder_id ?? null,
+    suggested_folder_label: suggestedFolder?.label ?? null,
+    suggested_folder_free_bytes: suggestedFolder?.free_bytes ?? null
   };
 }
 

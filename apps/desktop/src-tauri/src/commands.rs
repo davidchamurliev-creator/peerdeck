@@ -1770,23 +1770,76 @@ pub async fn set_download_priority(
     Ok(all_views)
 }
 
-#[tauri::command]
-pub async fn pause_download(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    download_id: String,
-) -> Result<DownloadView, String> {
+fn is_queue_reorderable_state(state: &str) -> bool {
+    matches!(
+        state,
+        "downloading" | "queued" | "verifying" | "installing" | "paused"
+    )
+}
+
+pub fn compute_reordered_download_queue(
+    ordered_ids: &[String],
+    download_id: &str,
+    direction: &str,
+) -> Result<Vec<(String, i32)>, String> {
+    let normalized_dir = direction.trim().to_ascii_lowercase();
+    let move_up = match normalized_dir.as_str() {
+        "up" => true,
+        "down" => false,
+        other => {
+            return Err(format!(
+                "invalid queue direction '{other}': expected 'up' or 'down'"
+            ));
+        }
+    };
+
+    let Some(idx) = ordered_ids.iter().position(|id| id == download_id) else {
+        return Err(format!("download not found in queue: {download_id}"));
+    };
+
+    let mut reordered = ordered_ids.to_vec();
+    if move_up {
+        if idx > 0 {
+            reordered.swap(idx, idx - 1);
+        }
+    } else if idx + 1 < reordered.len() {
+        reordered.swap(idx, idx + 1);
+    }
+
+    let total = reordered.len();
+    let priorities = reordered
+        .into_iter()
+        .enumerate()
+        .map(|(pos, id)| {
+            let prio = i32::try_from((total - pos).saturating_mul(10)).unwrap_or(i32::MAX);
+            (id, prio)
+        })
+        .collect();
+
+    Ok(priorities)
+}
+
+async fn pause_single_download(
+    state: &AppState,
+    download_id: &str,
+    allowed_states: Option<&[&str]>,
+) -> Result<Option<DownloadView>, String> {
     let infohash = {
         let guard = state.downloads.read().await;
-        guard
-            .get(&download_id)
-            .map(|d| d.record.infohash.clone())
-            .ok_or_else(|| format!("download not found: {download_id}"))?
+        let tracked = guard
+            .get(download_id)
+            .ok_or_else(|| format!("download not found: {download_id}"))?;
+        if let Some(states) = allowed_states
+            && !states.contains(&tracked.record.state.as_str())
+        {
+            return Ok(None);
+        }
+        tracked.record.infohash.clone()
     };
 
     if infohash.starts_with("iroh:") || infohash.starts_with("http:") {
         let mut cancels = state.iroh_cancels.write().await;
-        if let Some(flag) = cancels.remove(&download_id) {
+        if let Some(flag) = cancels.remove(download_id) {
             flag.store(true, Ordering::SeqCst);
         }
     } else if let Some(engine) = state.engine.lock().await.clone() {
@@ -1796,8 +1849,13 @@ pub async fn pause_download(
     let view = {
         let mut guard = state.downloads.write().await;
         let tracked = guard
-            .get_mut(&download_id)
+            .get_mut(download_id)
             .ok_or_else(|| format!("download not found: {download_id}"))?;
+        if let Some(states) = allowed_states
+            && !states.contains(&tracked.record.state.as_str())
+        {
+            return Ok(None);
+        }
         tracked.finalizing = false;
         tracked.record.state = "paused".to_string();
         tracked.download_speed_bps = 0;
@@ -1805,24 +1863,35 @@ pub async fn pause_download(
         tracked.peers = 0;
         tracked.record.updated_at = Utc::now();
         let _ = state.store.upsert_download(&tracked.record);
-        tracked.to_view_with_priority(state.get_download_priority(&download_id))
+        tracked.to_view_with_priority(state.get_download_priority(download_id))
     };
 
+    Ok(Some(view))
+}
+
+#[tauri::command]
+pub async fn pause_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<DownloadView, String> {
+    let view = pause_single_download(&state, &download_id, None)
+        .await?
+        .ok_or_else(|| format!("download not found: {download_id}"))?;
     let all_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", all_views);
     Ok(view)
 }
 
-#[tauri::command]
-pub async fn resume_download(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    download_id: String,
+async fn resume_single_download(
+    app: &AppHandle,
+    state: &AppState,
+    download_id: &str,
 ) -> Result<DownloadView, String> {
     let (record, ext_download_key) = {
         let guard = state.downloads.read().await;
         guard
-            .get(&download_id)
+            .get(download_id)
             .map(|d| (d.record.clone(), d.external_download_key.clone()))
             .ok_or_else(|| format!("download not found: {download_id}"))?
     };
@@ -1835,7 +1904,7 @@ pub async fn resume_download(
         let (updated_record, view) = {
             let mut guard = state.downloads.write().await;
             let tracked = guard
-                .get_mut(&download_id)
+                .get_mut(download_id)
                 .ok_or_else(|| format!("download not found: {download_id}"))?;
             tracked.finalizing = false;
             tracked.record.state = "downloading".to_string();
@@ -1846,12 +1915,10 @@ pub async fn resume_download(
             let _ = state.store.upsert_download(&tracked.record);
             (
                 tracked.record.clone(),
-                tracked.to_view_with_priority(state.get_download_priority(&download_id)),
+                tracked.to_view_with_priority(state.get_download_priority(download_id)),
             )
         };
         spawn_http_external_download(app.clone(), url, updated_record, ext_meta).await;
-        let all_views = state.build_download_views().await;
-        emit_if_window_exists(&app, "downloads-updated", all_views);
         return Ok(view);
     }
 
@@ -1890,7 +1957,7 @@ pub async fn resume_download(
         let (updated_record, view) = {
             let mut guard = state.downloads.write().await;
             let tracked = guard
-                .get_mut(&download_id)
+                .get_mut(download_id)
                 .ok_or_else(|| format!("download not found: {download_id}"))?;
             tracked.record.state = "downloading".to_string();
             tracked.record.error_message = None;
@@ -1899,7 +1966,7 @@ pub async fn resume_download(
             let _ = state.store.upsert_download(&tracked.record);
             (
                 tracked.record.clone(),
-                tracked.to_view_with_priority(state.get_download_priority(&download_id)),
+                tracked.to_view_with_priority(state.get_download_priority(download_id)),
             )
         };
 
@@ -1915,8 +1982,6 @@ pub async fn resume_download(
         )
         .await;
 
-        let all_views = state.build_download_views().await;
-        emit_if_window_exists(&app, "downloads-updated", all_views);
         return Ok(view);
     }
 
@@ -1976,7 +2041,7 @@ pub async fn resume_download(
             Err(err_msg) => {
                 {
                     let mut guard = state.downloads.write().await;
-                    if let Some(tracked) = guard.get_mut(&download_id) {
+                    if let Some(tracked) = guard.get_mut(download_id) {
                         tracked.finalizing = false;
                         tracked.record.state = "paused".to_string();
                         tracked.record.error_message = Some(err_msg.clone());
@@ -1987,8 +2052,6 @@ pub async fn resume_download(
                         let _ = state.store.upsert_download(&tracked.record);
                     }
                 }
-                let all_views = state.build_download_views().await;
-                emit_if_window_exists(&app, "downloads-updated", all_views);
                 return Err(err_msg);
             }
         }
@@ -1997,7 +2060,7 @@ pub async fn resume_download(
     let view = {
         let mut guard = state.downloads.write().await;
         let tracked = guard
-            .get_mut(&download_id)
+            .get_mut(download_id)
             .ok_or_else(|| format!("download not found: {download_id}"))?;
         if let Some(new_hash) = refreshed_infohash {
             tracked.record.infohash = new_hash;
@@ -2011,12 +2074,101 @@ pub async fn resume_download(
         tracked.record.error_message = None;
         tracked.record.updated_at = Utc::now();
         let _ = state.store.upsert_download(&tracked.record);
-        tracked.to_view_with_priority(state.get_download_priority(&download_id))
+        tracked.to_view_with_priority(state.get_download_priority(download_id))
     };
 
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn resume_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<DownloadView, String> {
+    let result = resume_single_download(&app, &state, &download_id).await;
     let all_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", all_views);
-    Ok(view)
+    result
+}
+
+#[tauri::command]
+pub async fn pause_all_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadView>, String> {
+    let target_ids: Vec<String> = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .filter(|d| matches!(d.record.state.as_str(), "downloading" | "queued"))
+            .map(|d| d.record.download_id.clone())
+            .collect()
+    };
+    for dl_id in target_ids {
+        if let Err(err) =
+            pause_single_download(&state, &dl_id, Some(&["downloading", "queued"])).await
+        {
+            warn!(download_id = %dl_id, error = %err, "pause_all_downloads skipped download");
+        }
+    }
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views.clone());
+    Ok(all_views)
+}
+
+#[tauri::command]
+pub async fn resume_all_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadView>, String> {
+    let paused_ids: Vec<String> = state
+        .build_download_views()
+        .await
+        .into_iter()
+        .filter(|v| v.state == "paused")
+        .map(|v| v.download_id)
+        .collect();
+    for dl_id in paused_ids {
+        let still_paused = {
+            let guard = state.downloads.read().await;
+            guard
+                .get(&dl_id)
+                .map(|d| d.record.state == "paused")
+                .unwrap_or(false)
+        };
+        if !still_paused {
+            continue;
+        }
+        if let Err(err) = resume_single_download(&app, &state, &dl_id).await {
+            warn!(download_id = %dl_id, error = %err, "resume_all_downloads skipped download");
+        }
+    }
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views.clone());
+    Ok(all_views)
+}
+
+#[tauri::command]
+pub async fn move_download_in_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+    direction: String,
+) -> Result<Vec<DownloadView>, String> {
+    let current_views = state.build_download_views().await;
+    let queue_ids: Vec<String> = current_views
+        .into_iter()
+        .filter(|v| is_queue_reorderable_state(&v.state))
+        .map(|v| v.download_id)
+        .collect();
+    let reordered = compute_reordered_download_queue(&queue_ids, &download_id, &direction)?;
+    for (id, prio) in reordered {
+        state.set_download_priority_value(&id, prio);
+    }
+    let all_views = state.build_download_views().await;
+    emit_if_window_exists(&app, "downloads-updated", all_views.clone());
+    Ok(all_views)
 }
 
 fn is_valid_btih_infohash(raw: &str) -> bool {
@@ -9270,5 +9422,97 @@ mod tests {
                 "iso-magnet",
             ]
         );
+    }
+
+    #[test]
+    fn compute_reordered_download_queue_validates_direction_clamps_bounds_and_assigns_descending_priorities()
+    {
+        let initial = vec![
+            "dl-1".to_string(),
+            "dl-2".to_string(),
+            "dl-3".to_string(),
+        ];
+
+        assert!(compute_reordered_download_queue(&initial, "dl-2", "left").is_err());
+        assert!(compute_reordered_download_queue(&initial, "dl-2", "").is_err());
+        assert!(compute_reordered_download_queue(&initial, "dl-missing", "up").is_err());
+
+        let top_clamped = compute_reordered_download_queue(&initial, "dl-1", "up").unwrap();
+        assert_eq!(
+            top_clamped,
+            vec![
+                ("dl-1".to_string(), 30),
+                ("dl-2".to_string(), 20),
+                ("dl-3".to_string(), 10),
+            ]
+        );
+
+        let bottom_clamped = compute_reordered_download_queue(&initial, "dl-3", "down").unwrap();
+        assert_eq!(
+            bottom_clamped,
+            vec![
+                ("dl-1".to_string(), 30),
+                ("dl-2".to_string(), 20),
+                ("dl-3".to_string(), 10),
+            ]
+        );
+
+        let moved_up = compute_reordered_download_queue(&initial, "dl-2", " UP ").unwrap();
+        assert_eq!(
+            moved_up,
+            vec![
+                ("dl-2".to_string(), 30),
+                ("dl-1".to_string(), 20),
+                ("dl-3".to_string(), 10),
+            ]
+        );
+
+        let moved_down = compute_reordered_download_queue(&initial, "dl-2", "down").unwrap();
+        assert_eq!(
+            moved_down,
+            vec![
+                ("dl-1".to_string(), 30),
+                ("dl-3".to_string(), 20),
+                ("dl-2".to_string(), 10),
+            ]
+        );
+
+        let base = DateTime::parse_from_rfc3339("2026-12-24T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let prio_map: HashMap<String, i32> = moved_up.into_iter().collect();
+        let mut items: Vec<(DateTime<Utc>, DownloadView)> = [
+            ("dl-1", 100i64),
+            ("dl-2", 10i64),
+            ("dl-3", 200i64),
+        ]
+        .into_iter()
+        .map(|(id, offset)| {
+            (
+                base + chrono::Duration::seconds(offset),
+                DownloadView {
+                    download_id: id.to_string(),
+                    source_id: "src-a".to_string(),
+                    game_id: id.to_string(),
+                    title: id.to_string(),
+                    version: "1.0".to_string(),
+                    state: "queued".to_string(),
+                    progress_percent: 0.0,
+                    downloaded_bytes: 0,
+                    total_bytes: 1000,
+                    download_speed_bps: 0,
+                    upload_speed_bps: 0,
+                    peers: 0,
+                    error_message: None,
+                    connection_type: None,
+                    target_folder_id: None,
+                    priority: *prio_map.get(id).unwrap(),
+                },
+            )
+        })
+        .collect();
+        crate::state::sort_download_views(&mut items);
+        let sorted_ids: Vec<&str> = items.iter().map(|(_, v)| v.download_id.as_str()).collect();
+        assert_eq!(sorted_ids, vec!["dl-2", "dl-1", "dl-3"]);
     }
 }

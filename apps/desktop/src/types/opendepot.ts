@@ -163,6 +163,12 @@ export interface DiskSpaceCheckView {
   recommended_bytes: number;
   has_enough_space: boolean;
   warning_message: string | null;
+  sufficient?: boolean;
+  shortfall_bytes?: number;
+  headroom_bytes?: number;
+  suggested_folder_id?: string | null;
+  suggested_folder_label?: string | null;
+  suggested_folder_free_bytes?: number | null;
 }
 
 export interface CatalogEntryView {
