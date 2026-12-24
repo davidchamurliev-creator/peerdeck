@@ -78,6 +78,7 @@ import type {
   SaveConflictView,
   SaveSyncResult,
   ScreenshotView,
+  SendTransferOfferResult,
   ShareInfo,
   SocialStateView,
   SourceReputationBadge,
@@ -92,6 +93,7 @@ import type {
   SystemHardwareSpecsView,
   SystemPowerStatusView,
   TorrentFileEntry,
+  TransferOfferView,
   TrayLaunchGameEvent,
   TrophyShowcaseView,
   TrophyTier,
@@ -107,6 +109,9 @@ import { buildDemoArtworkSvg, formatBytes } from "../utils/format";
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
+  __peerdeckDemoTransferOffer?: (
+    override?: Partial<TransferOfferView>
+  ) => TransferOfferView;
 }
 
 export function isTauriRuntime(): boolean {
@@ -158,6 +163,7 @@ interface DemoStore {
   wishlist: WishlistEntryView[];
   gameUpdates: GameUpdateNoticeView[];
   lanPeers: LanPeerView[];
+  pendingTransferOffers: TransferOfferView[];
   pendingSaveConflicts: SaveConflictView[];
   downloadSchedule: DownloadScheduleSettings;
   pendingCountdownSecs: number | null;
@@ -2015,6 +2021,7 @@ function createInitialDemoStore(): DemoStore {
     wishlist,
     gameUpdates,
     lanPeers,
+    pendingTransferOffers: [],
     pendingSaveConflicts,
     downloadSchedule,
     pendingCountdownSecs: null,
@@ -7570,4 +7577,199 @@ export async function subscribeTrayLaunchGame(
     });
   }
   return () => {};
+}
+
+const demoIncomingOfferListeners = new Set<(offer: TransferOfferView) => void>();
+const demoOffersUpdatedListeners = new Set<(offers: TransferOfferView[]) => void>();
+
+function notifyDemoTransferOffers(offers: TransferOfferView[]): void {
+  const snapshot = offers.map((item) => ({ ...item }));
+  demoOffersUpdatedListeners.forEach((listener) => {
+    listener(snapshot);
+  });
+}
+
+export function queueDemoTransferOffer(
+  override?: Partial<TransferOfferView>
+): TransferOfferView {
+  const store = getDemoStore();
+  const samplePeer = store.lanPeers[0];
+  const sampleGame =
+    store.games.find((game) => !game.installed && !game.revoked) ??
+    store.games[0];
+  const offer: TransferOfferView = {
+    offer_id:
+      override?.offer_id ??
+      `offer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    sender_node_id:
+      override?.sender_node_id ?? samplePeer?.node_id ?? "lan-node-deck-01a8",
+    sender_name:
+      override?.sender_name ?? samplePeer?.display_name ?? "Living Room Deck",
+    source_id:
+      override?.source_id ?? sampleGame?.source_id ?? "src-indie-commons",
+    game_id: override?.game_id ?? sampleGame?.game_id ?? "hollow-signal",
+    title: override?.title ?? sampleGame?.title ?? "Hollow Signal",
+    version: override?.version ?? sampleGame?.version ?? "2.1.0",
+    size_bytes: override?.size_bytes ?? sampleGame?.total_size_bytes ?? 3_420_000_000,
+    cover_url:
+      override && "cover_url" in override
+        ? (override.cover_url ?? null)
+        : (sampleGame?.cover_url ?? null),
+    received_at: override?.received_at ?? new Date().toISOString()
+  };
+  store.pendingTransferOffers = [
+    offer,
+    ...store.pendingTransferOffers.filter(
+      (item) => item.offer_id !== offer.offer_id
+    )
+  ];
+  demoIncomingOfferListeners.forEach((listener) => {
+    listener({ ...offer });
+  });
+  notifyDemoTransferOffers(store.pendingTransferOffers);
+  return { ...offer };
+}
+
+export async function sendGameToLanPeer(
+  sourceId: string,
+  gameId: string,
+  targetNodeId: string
+): Promise<SendTransferOfferResult> {
+  if (isTauriRuntime()) {
+    return invoke<SendTransferOfferResult>("send_game_to_lan_peer", {
+      sourceId,
+      gameId,
+      targetNodeId
+    });
+  }
+  const store = getDemoStore();
+  const peer = store.lanPeers.find((item) => item.node_id === targetNodeId);
+  if (!peer) {
+    throw new Error("LAN peer is no longer reachable.");
+  }
+  const installedGame =
+    store.installed.find(
+      (item) => item.source_id === sourceId && item.game_id === gameId
+    ) ?? store.installed.find((item) => item.game_id === gameId);
+  const catalogGame =
+    store.games.find(
+      (item) => item.source_id === sourceId && item.game_id === gameId
+    ) ?? store.games.find((item) => item.game_id === gameId);
+  const title = installedGame?.title ?? catalogGame?.title ?? gameId;
+  return {
+    offer_id: `offer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    target_node_id: peer.node_id,
+    target_name: peer.display_name,
+    game_id: gameId,
+    title
+  };
+}
+
+export async function listPendingTransferOffers(): Promise<TransferOfferView[]> {
+  if (isTauriRuntime()) {
+    return invoke<TransferOfferView[]>("list_pending_transfer_offers");
+  }
+  return getDemoStore().pendingTransferOffers.map((item) => ({ ...item }));
+}
+
+export async function acceptTransferOffer(
+  offerId: string,
+  targetDir?: string
+): Promise<DownloadView> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadView>("accept_transfer_offer", {
+      offerId,
+      targetDir: targetDir ?? null
+    });
+  }
+  const store = getDemoStore();
+  const offer = store.pendingTransferOffers.find(
+    (item) => item.offer_id === offerId
+  );
+  if (!offer) {
+    throw new Error("Transfer offer is no longer available.");
+  }
+  store.pendingTransferOffers = store.pendingTransferOffers.filter(
+    (item) => item.offer_id !== offerId
+  );
+  const matchedFolder = targetDir
+    ? store.libraryFolders.find(
+        (folder) =>
+          folder.path === targetDir || folder.folder_id === targetDir
+      )
+    : store.libraryFolders.find((folder) => folder.is_default) ??
+      store.libraryFolders[0];
+  const totalBytes = Math.max(offer.size_bytes, 1);
+  const nextDownload: DownloadView = {
+    download_id: `dl-lan-${offer.game_id}-${Date.now().toString(36)}`,
+    source_id: offer.source_id,
+    game_id: offer.game_id,
+    title: offer.title,
+    version: offer.version,
+    state: "downloading",
+    progress_percent: 4,
+    downloaded_bytes: Math.round(totalBytes * 0.04),
+    total_bytes: totalBytes,
+    download_speed_bps: 92_400_000,
+    upload_speed_bps: 0,
+    peers: 1,
+    error_message: null,
+    connection_type: "lan_direct",
+    target_folder_id: matchedFolder?.folder_id ?? null,
+    priority: 10
+  };
+  store.downloads = [
+    nextDownload,
+    ...store.downloads.filter(
+      (item) =>
+        !(item.source_id === offer.source_id && item.game_id === offer.game_id)
+    )
+  ];
+  notifyDemoTransferOffers(store.pendingTransferOffers);
+  return { ...nextDownload };
+}
+
+export async function declineTransferOffer(
+  offerId: string
+): Promise<TransferOfferView[]> {
+  if (isTauriRuntime()) {
+    return invoke<TransferOfferView[]>("decline_transfer_offer", { offerId });
+  }
+  const store = getDemoStore();
+  store.pendingTransferOffers = store.pendingTransferOffers.filter(
+    (item) => item.offer_id !== offerId
+  );
+  notifyDemoTransferOffers(store.pendingTransferOffers);
+  return store.pendingTransferOffers.map((item) => ({ ...item }));
+}
+
+export async function subscribeIncomingTransferOffer(
+  handler: (offer: TransferOfferView) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<TransferOfferView>("incoming-transfer-offer", (event) => {
+      handler(event.payload);
+    });
+  }
+  demoIncomingOfferListeners.add(handler);
+  if (typeof window !== "undefined") {
+    (window as TauriWindow).__peerdeckDemoTransferOffer = queueDemoTransferOffer;
+  }
+  return () => {
+    demoIncomingOfferListeners.delete(handler);
+  };
+}
+
+export async function subscribeTransferOffersUpdated(
+  handler: (offers: TransferOfferView[]) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<TransferOfferView[]>("transfer-offers-updated", (event) => {
+      handler(event.payload);
+    });
+  }
+  demoOffersUpdatedListeners.add(handler);
+  return () => {
+    demoOffersUpdatedListeners.delete(handler);
+  };
 }

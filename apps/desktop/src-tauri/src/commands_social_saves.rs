@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use opendepot_p2p::{AppChannelHandler, IrohNode};
+use opendepot_p2p::{AppChannelHandler, FetchedSourceBundle, IrohNode, LanDiscoveryService};
 use opendepot_saves::{
     DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, SavesError,
     auto_detect_save_folder as detect_engine_save_folder, compare_snapshots, create_save_snapshot,
@@ -21,22 +21,27 @@ use opendepot_social::{
     SignedPresenceHeartbeat, SocialStore, encode_circle_invite, sign_chat_message,
     verify_chat_message, verifying_key_from_hex,
 };
+use opendepot_spec::validate_safe_relative_path;
 use opendepot_store::{InstalledModRecord, Store, SwarmPeerRecord};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::warn;
 
+use crate::commands::start_game_install_internal;
 use crate::models::{
-    ChatGameCardView, ChatMessageView, CircleMemberView, FriendTrophySummaryView, FriendView,
-    GameModView, GameTrophiesView, LanConnectResult, LanPeerView, MediaGalleryItemView,
-    PeerdeckCircleView, SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView,
-    SocialStateView, TrophyShowcaseView, UnreadChatCountsView,
+    ChatGameCardView, ChatMessageView, CircleMemberView, DownloadView, FriendTrophySummaryView,
+    FriendView, GameModView, GameTrophiesView, LanConnectResult, LanPeerView,
+    MediaGalleryItemView, PeerdeckCircleView, SaveBackupView, SaveConflictView, SaveSyncResult,
+    ScreenshotView, SendTransferOfferResult, SocialStateView, TransferOfferView,
+    TrophyShowcaseView, UnreadChatCountsView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
-    file_to_data_url_and_dimensions, map_connection_type, validate_safe_id_segment,
+    file_to_data_url_and_dimensions, is_external_like_source_id, map_connection_type,
+    validate_safe_id_segment,
 };
+use crate::swarm::{fetch_replicated_catalog_from_peer, replicated_sources_root};
 use crate::trophies_sync::{
     TrophyRpcResponse, auto_detect_save_dir_blocking, build_trophy_showcase_blocking,
     emit_trophy_unlocked_events, fetch_friend_trophy_summary_rpc, has_local_trophy_schema,
@@ -47,16 +52,40 @@ use crate::trophies_sync::{
 pub const CHANNEL_PRESENCE: &str = "peerdeck-presence";
 pub const CHANNEL_SAVES: &str = "peerdeck-saves";
 pub const CHANNEL_CHAT: &str = "peerdeck/chat/v1";
+pub const CHANNEL_TRANSFER_OFFER: &str = "peerdeck/transfer-offer/v1";
 
 const CIRCLE_INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
 const MAX_CHAT_PAYLOAD_BYTES: usize = 64 * 1024;
 const CHAT_SEND_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_TRANSFER_OFFER_PAYLOAD_BYTES: usize = 8 * 1024;
+const MAX_PENDING_TRANSFER_OFFERS: usize = 20;
+const TRANSFER_OFFER_SEND_TIMEOUT: Duration = Duration::from_secs(6);
+const TRANSFER_OFFER_TTL_SECS: i64 = 30 * 60;
+const MAX_TRANSFER_SENDER_NAME_CHARS: usize = 64;
+const MAX_TRANSFER_TITLE_CHARS: usize = 120;
+const MAX_TRANSFER_VERSION_CHARS: usize = 48;
+const MAX_TRANSFER_COVER_URL_LEN: usize = 512;
 const MAX_MEDIA_GALLERY_ITEMS: usize = 200;
 const MAX_MEDIA_SCAN_DIRS: usize = 500;
 const MAX_MEDIA_SCAN_FILES: usize = 2_000;
 const MAX_MEDIA_SIDECAR_BYTES: u64 = 64 * 1024;
 
 static CHAT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+static TRANSFER_OFFER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TransferOfferWirePayload {
+    offer_id: String,
+    sender_node_id: String,
+    sender_name: String,
+    source_id: String,
+    game_id: String,
+    title: String,
+    version: String,
+    size_bytes: u64,
+    #[serde(default)]
+    cover_url: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -291,6 +320,207 @@ pub fn make_chat_channel_handler(
             }
 
             Ok(b"{\"ok\":true}".to_vec())
+        })
+    })
+}
+
+fn sanitize_transfer_text(raw: &str, max_chars: usize) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn sanitize_transfer_cover_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_TRANSFER_COVER_URL_LEN
+        || trimmed.chars().any(|ch| ch.is_control())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn resolve_transfer_cover_url(raw: Option<&str>, share_url: Option<&str>) -> Option<String> {
+    let value = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(direct) = sanitize_transfer_cover_url(Some(value)) {
+        return Some(direct);
+    }
+    if let Some(base) = share_url
+        && !Path::new(value).is_absolute()
+        && validate_safe_relative_path(value).is_ok()
+    {
+        let combined = format!(
+            "{}/{}",
+            base.trim().trim_end_matches('/'),
+            value.trim_start_matches('/')
+        );
+        return sanitize_transfer_cover_url(Some(&combined));
+    }
+    None
+}
+
+fn prune_expired_transfer_offers(offers: &mut Vec<TransferOfferView>, now: DateTime<Utc>) {
+    offers.retain(|offer| {
+        let Ok(received) = DateTime::parse_from_rfc3339(&offer.received_at) else {
+            return false;
+        };
+        let age = now
+            .signed_duration_since(received.with_timezone(&Utc))
+            .num_seconds();
+        (-60..=TRANSFER_OFFER_TTL_SECS).contains(&age)
+    });
+}
+
+fn generate_transfer_offer_id(source_id: &str, game_id: &str, target_node_id: &str) -> String {
+    let seq = TRANSFER_OFFER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = Utc::now();
+    let nanos = now.timestamp_nanos_opt().unwrap_or(0);
+    let seed = format!(
+        "{nanos}:{seq}:{}:{source_id}:{game_id}:{target_node_id}",
+        std::process::id()
+    );
+    let digest = blake3::hash(seed.as_bytes()).to_hex();
+    format!("offer-{}-{}", now.timestamp_millis(), &digest.as_str()[..8])
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_incoming_transfer_offer(
+    remote_peer: &str,
+    payload: &[u8],
+    is_lan_peer: bool,
+    social_store: &AsyncMutex<SocialStore>,
+    pending_transfer_offers: &AsyncMutex<Vec<TransferOfferView>>,
+    local_node_id: &str,
+    app_handle: &StdMutex<Option<AppHandle>>,
+    now: DateTime<Utc>,
+) -> Result<Vec<u8>, String> {
+    if payload.len() > MAX_TRANSFER_OFFER_PAYLOAD_BYTES {
+        return Err(format!(
+            "transfer offer payload exceeds maximum size of {MAX_TRANSFER_OFFER_PAYLOAD_BYTES} bytes"
+        ));
+    }
+    let remote_trimmed = remote_peer.trim();
+    if remote_trimmed.is_empty() {
+        return Err("remote peer id cannot be empty".to_string());
+    }
+
+    let offer: TransferOfferWirePayload = serde_json::from_slice(payload)
+        .map_err(|e| format!("invalid transfer offer payload: {e}"))?;
+
+    if !offer
+        .sender_node_id
+        .trim()
+        .eq_ignore_ascii_case(remote_trimmed)
+    {
+        return Err("transfer offer sender_node_id does not match authenticated peer".to_string());
+    }
+
+    let authorized = if is_lan_peer {
+        true
+    } else {
+        let social_guard = social_store.lock().await;
+        is_authorized_save_peer(&social_guard, remote_trimmed, local_node_id)
+    };
+    if !authorized {
+        return Err("unauthorized peer for game transfer offer".to_string());
+    }
+
+    validate_safe_id_segment(&offer.offer_id)?;
+    validate_safe_id_segment(&offer.source_id)?;
+    validate_safe_id_segment(&offer.game_id)?;
+
+    let sender_name = sanitize_transfer_text(&offer.sender_name, MAX_TRANSFER_SENDER_NAME_CHARS)
+        .unwrap_or_else(|| "Nearby PC".to_string());
+    let title = sanitize_transfer_text(&offer.title, MAX_TRANSFER_TITLE_CHARS)
+        .ok_or_else(|| "transfer offer title cannot be empty".to_string())?;
+    let version = sanitize_transfer_text(&offer.version, MAX_TRANSFER_VERSION_CHARS)
+        .unwrap_or_else(|| "1.0.0".to_string());
+    let cover_url = sanitize_transfer_cover_url(offer.cover_url.as_deref());
+
+    let offer_view = TransferOfferView {
+        offer_id: offer.offer_id,
+        sender_node_id: remote_trimmed.to_string(),
+        sender_name,
+        source_id: offer.source_id,
+        game_id: offer.game_id,
+        title,
+        version,
+        size_bytes: offer.size_bytes,
+        cover_url,
+        received_at: now.to_rfc3339(),
+    };
+
+    let updated_offers = {
+        let mut guard = pending_transfer_offers.lock().await;
+        prune_expired_transfer_offers(&mut guard, now);
+        guard.retain(|existing| {
+            existing.offer_id != offer_view.offer_id
+                && !(existing
+                    .sender_node_id
+                    .eq_ignore_ascii_case(&offer_view.sender_node_id)
+                    && existing.game_id == offer_view.game_id)
+        });
+        guard.push(offer_view.clone());
+        if guard.len() > MAX_PENDING_TRANSFER_OFFERS {
+            let excess = guard.len() - MAX_PENDING_TRANSFER_OFFERS;
+            guard.drain(0..excess);
+        }
+        guard.clone()
+    };
+
+    let maybe_app = app_handle.lock().ok().and_then(|g| g.clone());
+    if let Some(app) = maybe_app {
+        emit_if_window_exists(&app, "incoming-transfer-offer", offer_view);
+        emit_if_window_exists(&app, "transfer-offers-updated", updated_offers);
+    }
+
+    Ok(b"{\"ok\":true}".to_vec())
+}
+
+pub fn make_transfer_offer_channel_handler(
+    social_store: Arc<AsyncMutex<SocialStore>>,
+    lan_discovery: Arc<LanDiscoveryService>,
+    pending_transfer_offers: Arc<AsyncMutex<Vec<TransferOfferView>>>,
+    local_node_id: String,
+    app_handle: Arc<StdMutex<Option<AppHandle>>>,
+) -> AppChannelHandler {
+    Arc::new(move |remote_peer, payload| {
+        let social_store = Arc::clone(&social_store);
+        let lan_discovery = Arc::clone(&lan_discovery);
+        let pending_offers = Arc::clone(&pending_transfer_offers);
+        let self_node_id = local_node_id.clone();
+        let app_ref = Arc::clone(&app_handle);
+        Box::pin(async move {
+            let is_lan_peer = lan_discovery.get_peer(&remote_peer).await.is_some();
+            process_incoming_transfer_offer(
+                &remote_peer,
+                &payload,
+                is_lan_peer,
+                &social_store,
+                &pending_offers,
+                &self_node_id,
+                &app_ref,
+                Utc::now(),
+            )
+            .await
         })
     })
 }
@@ -2523,6 +2753,461 @@ pub async fn connect_lan_peer(
     })
 }
 
+async fn resolve_target_peer_display_name(state: &AppState, target_node_id: &str) -> String {
+    if let Some(lan_peer) = state.lan_discovery.get_peer(target_node_id).await
+        && let Some(clean) =
+            sanitize_transfer_text(&lan_peer.display_name, MAX_TRANSFER_SENDER_NAME_CHARS)
+    {
+        return clean;
+    }
+    let social_name = {
+        let guard = state.social_store.lock().await;
+        guard
+            .list_friends()
+            .into_iter()
+            .find(|f| f.node_id.trim().eq_ignore_ascii_case(target_node_id))
+            .map(|f| f.display_name)
+            .or_else(|| {
+                guard
+                    .list_circles()
+                    .into_iter()
+                    .flat_map(|c| c.members.into_iter())
+                    .find(|m| m.node_id.trim().eq_ignore_ascii_case(target_node_id))
+                    .map(|m| m.display_name)
+            })
+    };
+    if let Some(name) = social_name
+        && let Some(clean) = sanitize_transfer_text(&name, MAX_TRANSFER_SENDER_NAME_CHARS)
+    {
+        return clean;
+    }
+    let short: String = target_node_id.chars().take(8).collect();
+    format!("Peer {short}")
+}
+
+#[tauri::command]
+pub async fn send_game_to_lan_peer(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    target_node_id: String,
+) -> Result<SendTransferOfferResult, String> {
+    let trimmed_game_id = game_id.trim().to_string();
+    validate_safe_id_segment(&trimmed_game_id)?;
+    let trimmed_source_id = source_id.trim().to_string();
+    if !trimmed_source_id.is_empty() {
+        validate_safe_id_segment(&trimmed_source_id)?;
+    }
+
+    let clean_target = normalize_peer_node_id(&target_node_id);
+    if clean_target.is_empty() {
+        return Err("target_node_id cannot be empty".to_string());
+    }
+    let clean_target = IrohNode::parse_node_id(&clean_target)
+        .map_err(|e| format!("invalid target peer node_id: {e}"))?;
+
+    let iroh_node = state.ensure_iroh_node().await?;
+    let self_node_id = iroh_node.node_id();
+    if clean_target.eq_ignore_ascii_case(&self_node_id) {
+        return Err("cannot send a game to this same PC".to_string());
+    }
+
+    let local_games = state.local_host.load_local_games()?;
+    let (resolved_source_id, resolved_game_id, resolved_title, resolved_version, resolved_size_bytes, resolved_cover_url) =
+        if let Some(local_game) = local_games.into_iter().find(|g| g.game_id == trimmed_game_id) {
+            let folder = PathBuf::from(&local_game.folder_path);
+            if !folder.is_dir() {
+                return Err(format!(
+                    "shared game folder is missing on disk: {}",
+                    local_game.folder_path
+                ));
+            }
+            let p2p_port = {
+                state
+                    .engine
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|e| e.listen_port())
+                    .unwrap_or(0)
+            };
+            let (share_url, source_doc, _) = state.local_host.ensure_source_ready(p2p_port).await?;
+            iroh_node
+                .set_catalog_source_dir(state.local_host.source_dir().to_path_buf())
+                .await;
+            iroh_node
+                .register_shared_game(
+                    local_game.game_id.clone(),
+                    local_game.version.clone(),
+                    folder,
+                )
+                .await;
+            let cover =
+                resolve_transfer_cover_url(local_game.cover_url.as_deref(), Some(&share_url));
+            (
+                source_doc.payload.source_id,
+                local_game.game_id,
+                local_game.title,
+                local_game.version,
+                local_game.total_size_bytes,
+                cover,
+            )
+        } else {
+            let installed = state
+                .store
+                .get_installed_game(&trimmed_source_id, &trimmed_game_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "game '{trimmed_game_id}' is not installed locally or shared in Host Library"
+                    )
+                })?;
+            let install_dir = PathBuf::from(&installed.install_path);
+            if !install_dir.is_dir() {
+                return Err(format!(
+                    "installed game folder is missing on disk: {}",
+                    installed.install_path
+                ));
+            }
+            if is_external_like_source_id(&installed.source_id) {
+                return Err(
+                    "Share this game in Host Library first before sending it to a nearby PC."
+                        .to_string(),
+                );
+            }
+            let stored_source = state
+                .store
+                .get_source(&installed.source_id)
+                .map_err(|e| e.to_string())?;
+            let manifest = state
+                .store
+                .get_manifest(
+                    &installed.source_id,
+                    &installed.game_id,
+                    &installed.version,
+                    &installed.platform,
+                )
+                .map_err(|e| e.to_string())?;
+            let (Some(stored_source), Some(manifest)) = (stored_source, manifest) else {
+                return Err(
+                    "Share this game in Host Library first before sending it to a nearby PC."
+                        .to_string(),
+                );
+            };
+            let replicated_dir =
+                replicated_sources_root(&state.catalog_cache_dir).join(&installed.source_id);
+            if !replicated_dir.join("source.json").is_file() {
+                return Err(
+                    "Sync this game's source or share it in Host Library first before sending it to a nearby PC."
+                        .to_string(),
+                );
+            }
+            let origin_node_id = stored_source.document.payload.transports.iroh_node_id.clone();
+            state
+                .register_replicated_source_if_ready(&installed.source_id, origin_node_id)
+                .await;
+            iroh_node
+                .register_shared_game(
+                    installed.game_id.clone(),
+                    installed.version.clone(),
+                    install_dir,
+                )
+                .await;
+            let size_bytes = if installed.size_bytes > 0 {
+                installed.size_bytes
+            } else {
+                manifest.payload.distribution.total_size_bytes
+            };
+            let cover = resolve_transfer_cover_url(
+                manifest.payload.metadata.cover_url.as_deref(),
+                stored_source
+                    .document
+                    .payload
+                    .transports
+                    .https_mirrors
+                    .first()
+                    .map(String::as_str),
+            );
+            (
+                installed.source_id,
+                installed.game_id,
+                installed.title,
+                installed.version,
+                size_bytes,
+                cover,
+            )
+        };
+
+    validate_safe_id_segment(&resolved_source_id)?;
+    validate_safe_id_segment(&resolved_game_id)?;
+
+    let clean_title = sanitize_transfer_text(&resolved_title, MAX_TRANSFER_TITLE_CHARS)
+        .unwrap_or_else(|| resolved_game_id.clone());
+    let clean_version = sanitize_transfer_text(&resolved_version, MAX_TRANSFER_VERSION_CHARS)
+        .unwrap_or_else(|| "1.0.0".to_string());
+    let sender_name = {
+        let guard = state.social_store.lock().await;
+        sanitize_transfer_text(&guard.self_profile().display_name, MAX_TRANSFER_SENDER_NAME_CHARS)
+            .unwrap_or_else(|| "Nearby PC".to_string())
+    };
+    let target_name = resolve_target_peer_display_name(&state, &clean_target).await;
+    let offer_id = generate_transfer_offer_id(&resolved_source_id, &resolved_game_id, &clean_target);
+
+    let wire_payload = TransferOfferWirePayload {
+        offer_id: offer_id.clone(),
+        sender_node_id: self_node_id,
+        sender_name,
+        source_id: resolved_source_id,
+        game_id: resolved_game_id.clone(),
+        title: clean_title.clone(),
+        version: clean_version,
+        size_bytes: resolved_size_bytes,
+        cover_url: resolved_cover_url,
+    };
+    let payload_bytes = serde_json::to_vec(&wire_payload).map_err(|e| e.to_string())?;
+    if payload_bytes.len() > MAX_TRANSFER_OFFER_PAYLOAD_BYTES {
+        return Err("transfer offer payload exceeds maximum size".to_string());
+    }
+
+    match tokio::time::timeout(
+        TRANSFER_OFFER_SEND_TIMEOUT,
+        iroh_node.send_channel_rpc(&clean_target, CHANNEL_TRANSFER_OFFER, payload_bytes),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            return Err(format!("failed to send game offer to {target_name}: {err}"));
+        }
+        Err(_) => {
+            return Err(format!(
+                "timed out waiting for {target_name} to receive the game offer"
+            ));
+        }
+    }
+
+    let _ = state.store.record_activity_event(
+        "lan_transfer_sent",
+        Some(&resolved_game_id),
+        &clean_title,
+        &format!("Sent to {target_name}"),
+    );
+
+    Ok(SendTransferOfferResult {
+        offer_id,
+        target_node_id: clean_target,
+        target_name,
+        game_id: resolved_game_id,
+        title: clean_title,
+    })
+}
+
+#[tauri::command]
+pub async fn list_pending_transfer_offers(
+    state: State<'_, AppState>,
+) -> Result<Vec<TransferOfferView>, String> {
+    let mut guard = state.pending_transfer_offers.lock().await;
+    prune_expired_transfer_offers(&mut guard, Utc::now());
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn accept_transfer_offer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    offer_id: String,
+    target_dir: Option<String>,
+) -> Result<DownloadView, String> {
+    let clean_offer_id = offer_id.trim().to_string();
+    validate_safe_id_segment(&clean_offer_id)?;
+
+    let (offer_opt, pruned_snapshot) = {
+        let mut guard = state.pending_transfer_offers.lock().await;
+        let before = guard.len();
+        prune_expired_transfer_offers(&mut guard, Utc::now());
+        let found = guard.iter().find(|o| o.offer_id == clean_offer_id).cloned();
+        let snapshot = if guard.len() != before {
+            Some(guard.clone())
+        } else {
+            None
+        };
+        (found, snapshot)
+    };
+    if let Some(snapshot) = pruned_snapshot {
+        emit_if_window_exists(&app, "transfer-offers-updated", snapshot);
+    }
+    let offer =
+        offer_opt.ok_or_else(|| format!("transfer offer not found or expired: {clean_offer_id}"))?;
+
+    let iroh_node = state.ensure_iroh_node().await?;
+    let mut matched_bundle: Option<FetchedSourceBundle> = None;
+    let mut fetch_error: Option<String> = None;
+
+    match state
+        .fetch_catalog_with_swarm_fallback(Some(&offer.sender_node_id), None, None, None, &[])
+        .await
+    {
+        Ok((bundle, _)) => {
+            if bundle
+                .catalog
+                .payload
+                .entries
+                .iter()
+                .any(|entry| entry.game_id == offer.game_id)
+            {
+                matched_bundle = Some(bundle);
+            } else {
+                fetch_error = Some(format!(
+                    "sender catalog does not contain game {}",
+                    offer.game_id
+                ));
+            }
+        }
+        Err(err) => {
+            fetch_error = Some(err);
+        }
+    }
+
+    if matched_bundle.is_none() {
+        match fetch_replicated_catalog_from_peer(
+            &iroh_node,
+            &offer.sender_node_id,
+            Some(offer.source_id.clone()),
+            None,
+        )
+        .await
+        {
+            Ok(bundle) => {
+                if bundle
+                    .catalog
+                    .payload
+                    .entries
+                    .iter()
+                    .any(|entry| entry.game_id == offer.game_id)
+                {
+                    matched_bundle = Some(bundle);
+                } else {
+                    fetch_error = Some(format!(
+                        "replicated source {} does not contain game {}",
+                        offer.source_id, offer.game_id
+                    ));
+                }
+            }
+            Err(rep_err) => {
+                if fetch_error.is_none() {
+                    fetch_error = Some(rep_err);
+                }
+            }
+        }
+    }
+
+    let bundle = matched_bundle.ok_or_else(|| {
+        format!(
+            "failed to sync game catalog from {}: {}",
+            offer.sender_name,
+            fetch_error.unwrap_or_else(|| "game not found in sender catalog".to_string())
+        )
+    })?;
+
+    let matched_version = bundle
+        .catalog
+        .payload
+        .entries
+        .iter()
+        .find(|entry| entry.game_id == offer.game_id)
+        .map(|entry| entry.version.clone())
+        .unwrap_or_else(|| offer.version.clone());
+    let origin_node_id = bundle.source.payload.transports.iroh_node_id.clone();
+    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+    let verified_source_id = sync.source_id;
+    state
+        .register_replicated_source_if_ready(&verified_source_id, origin_node_id)
+        .await;
+
+    if !offer
+        .sender_node_id
+        .eq_ignore_ascii_case(&iroh_node.node_id())
+    {
+        let now = Utc::now();
+        let _ = state.store.upsert_swarm_peer(&SwarmPeerRecord {
+            source_id: verified_source_id.clone(),
+            game_id: offer.game_id.clone(),
+            version: matched_version,
+            peer_node_id: offer.sender_node_id.clone(),
+            has_catalog: true,
+            has_game: true,
+            last_seen_at: now,
+        });
+        let _ = state.store.upsert_swarm_peer(&SwarmPeerRecord {
+            source_id: verified_source_id.clone(),
+            game_id: "*".to_string(),
+            version: "*".to_string(),
+            peer_node_id: offer.sender_node_id.clone(),
+            has_catalog: true,
+            has_game: false,
+            last_seen_at: now,
+        });
+    }
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(&app, "sources-updated", views);
+    }
+
+    let resolved_folder_id = target_dir.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(folders) = state.store.list_library_folders()
+            && let Some(found) = folders
+                .into_iter()
+                .find(|f| f.folder_id == trimmed || f.path == trimmed)
+        {
+            return Some(found.folder_id);
+        }
+        Some(trimmed.to_string())
+    });
+
+    let download_view = start_game_install_internal(
+        &app,
+        &state,
+        verified_source_id,
+        offer.game_id.clone(),
+        resolved_folder_id,
+        Some(offer.sender_node_id.clone()),
+    )
+    .await?;
+
+    let updated_offers = {
+        let mut guard = state.pending_transfer_offers.lock().await;
+        guard.retain(|o| o.offer_id != offer.offer_id);
+        guard.clone()
+    };
+    emit_if_window_exists(&app, "transfer-offers-updated", updated_offers);
+
+    Ok(download_view)
+}
+
+#[tauri::command]
+pub async fn decline_transfer_offer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    offer_id: String,
+) -> Result<Vec<TransferOfferView>, String> {
+    let trimmed = offer_id.trim();
+    if !trimmed.is_empty() {
+        validate_safe_id_segment(trimmed)?;
+    }
+    let updated = {
+        let mut guard = state.pending_transfer_offers.lock().await;
+        prune_expired_transfer_offers(&mut guard, Utc::now());
+        guard.retain(|o| o.offer_id != trimmed);
+        guard.clone()
+    };
+    emit_if_window_exists(&app, "transfer-offers-updated", updated.clone());
+    Ok(updated)
+}
+
 async fn build_social_state_view(state: &AppState) -> Result<SocialStateView, String> {
     let iroh_opt = state.iroh.lock().await.clone();
     let iroh_node_id = state.local_host.iroh_node_id();
@@ -3224,6 +3909,317 @@ mod tests {
         assert!(!sidecar_path.exists());
 
         assert!(delete_screenshot_blocking(&screenshots_root, "../escape", &target_id).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_transfer_payload(
+        offer_id: &str,
+        sender_node_id: &str,
+        sender_name: &str,
+        source_id: &str,
+        game_id: &str,
+        title: &str,
+        version: &str,
+        cover_url: Option<&str>,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&TransferOfferWirePayload {
+            offer_id: offer_id.to_string(),
+            sender_node_id: sender_node_id.to_string(),
+            sender_name: sender_name.to_string(),
+            source_id: source_id.to_string(),
+            game_id: game_id.to_string(),
+            title: title.to_string(),
+            version: version.to_string(),
+            size_bytes: 1_234_567,
+            cover_url: cover_url.map(str::to_string),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn transfer_offer_channel_enforces_auth_spoof_size_ids_and_cover_url() {
+        let root = unique_temp_dir("transfer-offer-security");
+        let social_path = root.join("social.json");
+        let mut social = SocialStore::load_or_init(&social_path, "local-self-node", "Host").unwrap();
+        social.add_friend("friend-node-alpha", "Alice", None).unwrap();
+        let circle = social.create_circle("LAN Squad").unwrap();
+        social
+            .add_circle_member(&circle.circle_id, "circle-node-beta", "Bob", None)
+            .unwrap();
+
+        let social_store = Arc::new(AsyncMutex::new(social));
+        let lan_discovery = Arc::new(LanDiscoveryService::new(
+            "local-self-node".to_string(),
+            "Host".to_string(),
+            "macos".to_string(),
+            1,
+        ));
+        let pending = Arc::new(AsyncMutex::new(Vec::<TransferOfferView>::new()));
+        let app_handle = Arc::new(StdMutex::new(None));
+
+        let handler = make_transfer_offer_channel_handler(
+            Arc::clone(&social_store),
+            Arc::clone(&lan_discovery),
+            Arc::clone(&pending),
+            "local-self-node".to_string(),
+            Arc::clone(&app_handle),
+        );
+
+        let oversized = vec![b'x'; MAX_TRANSFER_OFFER_PAYLOAD_BYTES + 1];
+        assert!((handler)("friend-node-alpha".to_string(), oversized).await.is_err());
+
+        let spoofed = make_test_transfer_payload(
+            "offer-100-aaaaaaaa",
+            "friend-node-alpha",
+            "Alice",
+            "local-src",
+            "hades",
+            "Hades",
+            "1.0.0",
+            None,
+        );
+        assert!((handler)("stranger-node-99".to_string(), spoofed).await.is_err());
+
+        let unauthorized = make_test_transfer_payload(
+            "offer-101-bbbbbbbb",
+            "stranger-node-99",
+            "Stranger",
+            "local-src",
+            "hades",
+            "Hades",
+            "1.0.0",
+            None,
+        );
+        assert!((handler)("stranger-node-99".to_string(), unauthorized).await.is_err());
+
+        let bad_game_id = make_test_transfer_payload(
+            "offer-102-cccccccc",
+            "friend-node-alpha",
+            "Alice",
+            "local-src",
+            "../escape",
+            "Evil Game",
+            "1.0.0",
+            None,
+        );
+        assert!((handler)("friend-node-alpha".to_string(), bad_game_id).await.is_err());
+
+        let bad_source_id = make_test_transfer_payload(
+            "offer-103-dddddddd",
+            "friend-node-alpha",
+            "Alice",
+            "bad/source",
+            "hades",
+            "Hades",
+            "1.0.0",
+            None,
+        );
+        assert!((handler)("friend-node-alpha".to_string(), bad_source_id).await.is_err());
+
+        let bad_offer_id = make_test_transfer_payload(
+            "../offer-bad",
+            "friend-node-alpha",
+            "Alice",
+            "local-src",
+            "hades",
+            "Hades",
+            "1.0.0",
+            None,
+        );
+        assert!((handler)("friend-node-alpha".to_string(), bad_offer_id).await.is_err());
+
+        let empty_title = make_test_transfer_payload(
+            "offer-104-eeeeeeee",
+            "friend-node-alpha",
+            "Alice",
+            "local-src",
+            "hades",
+            "   \n\t  ",
+            "1.0.0",
+            None,
+        );
+        assert!((handler)("friend-node-alpha".to_string(), empty_title).await.is_err());
+
+        let js_cover = make_test_transfer_payload(
+            "offer-105-11111111",
+            "FRIEND-NODE-ALPHA",
+            "   ",
+            "local-src",
+            "hades",
+            "Hades",
+            "",
+            Some("javascript:alert(1)"),
+        );
+        assert!((handler)("friend-node-alpha".to_string(), js_cover).await.is_ok());
+
+        let data_cover = make_test_transfer_payload(
+            "offer-106-22222222",
+            "circle-node-beta",
+            "Bob",
+            "local-src",
+            "celeste",
+            "Celeste",
+            "1.4.0",
+            Some("data:image/png;base64,iVBORw0KGgo="),
+        );
+        assert!((handler)("circle-node-beta".to_string(), data_cover).await.is_ok());
+
+        let lan_peer_valid = make_test_transfer_payload(
+            "offer-107-33333333",
+            "lan-neighbor-77",
+            "Living Room Deck",
+            "local-lan-src",
+            "hollow-knight",
+            "Hollow Knight",
+            "1.5.78",
+            Some("https://cdn.example.org/hk-cover.jpg"),
+        );
+        assert!(
+            process_incoming_transfer_offer(
+                "lan-neighbor-77",
+                &lan_peer_valid,
+                true,
+                &social_store,
+                &pending,
+                "local-self-node",
+                &app_handle,
+                Utc::now(),
+            )
+            .await
+            .is_ok()
+        );
+
+        let guard = pending.lock().await;
+        assert_eq!(guard.len(), 3);
+        let hades_offer = guard.iter().find(|o| o.game_id == "hades").unwrap();
+        assert_eq!(hades_offer.sender_name, "Nearby PC");
+        assert_eq!(hades_offer.version, "1.0.0");
+        assert_eq!(hades_offer.cover_url, None);
+
+        let celeste_offer = guard.iter().find(|o| o.game_id == "celeste").unwrap();
+        assert_eq!(celeste_offer.cover_url, None);
+
+        let hk_offer = guard.iter().find(|o| o.game_id == "hollow-knight").unwrap();
+        assert_eq!(hk_offer.sender_name, "Living Room Deck");
+        assert_eq!(
+            hk_offer.cover_url.as_deref(),
+            Some("https://cdn.example.org/hk-cover.jpg")
+        );
+        drop(guard);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn transfer_offer_channel_deduplicates_caps_queue_and_prunes_expired() {
+        let root = unique_temp_dir("transfer-offer-queue");
+        let social_path = root.join("social.json");
+        let mut social = SocialStore::load_or_init(&social_path, "local-self-node", "Host").unwrap();
+        social.add_friend("friend-node-alpha", "Alice", None).unwrap();
+
+        let social_store = Arc::new(AsyncMutex::new(social));
+        let lan_discovery = Arc::new(LanDiscoveryService::new(
+            "local-self-node".to_string(),
+            "Host".to_string(),
+            "macos".to_string(),
+            0,
+        ));
+        let pending = Arc::new(AsyncMutex::new(Vec::<TransferOfferView>::new()));
+        let app_handle = Arc::new(StdMutex::new(None));
+
+        let handler = make_transfer_offer_channel_handler(
+            Arc::clone(&social_store),
+            Arc::clone(&lan_discovery),
+            Arc::clone(&pending),
+            "local-self-node".to_string(),
+            Arc::clone(&app_handle),
+        );
+
+        let first = make_test_transfer_payload(
+            "offer-dup-1",
+            "friend-node-alpha",
+            "Alice",
+            "local-src",
+            "dup-game",
+            "Dup Game Old",
+            "1.0.0",
+            Some("http://192.168.1.50:19420/assets/cover.png"),
+        );
+        assert!((handler)("friend-node-alpha".to_string(), first).await.is_ok());
+
+        let replacement = make_test_transfer_payload(
+            "offer-dup-2",
+            "FRIEND-NODE-ALPHA",
+            "Alice Updated",
+            "local-src",
+            "dup-game",
+            "Dup Game New",
+            "1.1.0",
+            Some("https://cdn.example.org/new.png"),
+        );
+        assert!((handler)("friend-node-alpha".to_string(), replacement).await.is_ok());
+
+        {
+            let guard = pending.lock().await;
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].offer_id, "offer-dup-2");
+            assert_eq!(guard[0].title, "Dup Game New");
+            assert_eq!(guard[0].version, "1.1.0");
+        }
+
+        for idx in 0..25usize {
+            let payload = make_test_transfer_payload(
+                &format!("offer-cap-{idx}"),
+                "friend-node-alpha",
+                "Alice",
+                "local-src",
+                &format!("game-{idx}"),
+                &format!("Game {idx}"),
+                "1.0.0",
+                None,
+            );
+            assert!((handler)("friend-node-alpha".to_string(), payload).await.is_ok());
+        }
+
+        {
+            let guard = pending.lock().await;
+            assert_eq!(guard.len(), MAX_PENDING_TRANSFER_OFFERS);
+            assert_eq!(guard.first().unwrap().game_id, "game-5");
+            assert_eq!(guard.last().unwrap().game_id, "game-24");
+        }
+
+        let future = Utc::now() + chrono::Duration::seconds(TRANSFER_OFFER_TTL_SECS + 120);
+        let fresh_payload = make_test_transfer_payload(
+            "offer-fresh-after-ttl",
+            "friend-node-alpha",
+            "Alice",
+            "local-src",
+            "fresh-game",
+            "Fresh Game",
+            "2.0.0",
+            None,
+        );
+        assert!(
+            process_incoming_transfer_offer(
+                "friend-node-alpha",
+                &fresh_payload,
+                false,
+                &social_store,
+                &pending,
+                "local-self-node",
+                &app_handle,
+                future,
+            )
+            .await
+            .is_ok()
+        );
+
+        let guard = pending.lock().await;
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].offer_id, "offer-fresh-after-ttl");
+        drop(guard);
 
         let _ = fs::remove_dir_all(&root);
     }

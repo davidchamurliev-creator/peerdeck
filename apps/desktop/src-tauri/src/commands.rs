@@ -687,13 +687,24 @@ pub async fn install_game(
     game_id: String,
     target_folder_id: Option<String>,
 ) -> Result<DownloadView, String> {
+    start_game_install_internal(&app, &state, source_id, game_id, target_folder_id, None).await
+}
+
+pub(crate) async fn start_game_install_internal(
+    app: &AppHandle,
+    state: &AppState,
+    source_id: String,
+    game_id: String,
+    target_folder_id: Option<String>,
+    preferred_iroh_peer: Option<String>,
+) -> Result<DownloadView, String> {
     let stored_source = state
         .store
         .get_source(&source_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("source not found: {source_id}"))?;
 
-    let catalog_entry = find_catalog_entry(&state, &source_id, &game_id)?;
+    let catalog_entry = find_catalog_entry(state, &source_id, &game_id)?;
     let manifest = state
         .store
         .get_manifest(
@@ -767,7 +778,7 @@ pub async fn install_game(
         cfg.install_dir.clone()
     };
     let install_root = resolve_target_install_root(
-        &state,
+        state,
         &default_install_dir,
         target_folder_id.as_deref(),
     );
@@ -788,21 +799,19 @@ pub async fn install_game(
     let mirrors = &stored_source.document.payload.transports.https_mirrors;
     let source_used_iroh =
         is_iroh_transport_label(stored_source.sync_state.transport_used.as_deref());
-    let iroh_target = manifest
-        .payload
-        .distribution
-        .iroh_node_id
-        .clone()
+    let force_iroh = preferred_iroh_peer.is_some();
+    let iroh_target = preferred_iroh_peer
+        .or_else(|| manifest.payload.distribution.iroh_node_id.clone())
         .or_else(|| stored_source.document.payload.transports.iroh_node_id.clone());
 
-    let initial_peers = if source_used_iroh || mirrors.is_empty() {
+    let initial_peers = if force_iroh || source_used_iroh || mirrors.is_empty() {
         Vec::new()
     } else {
         probe_lan_peers(mirrors).await
     };
 
     if let Some(node_id) = iroh_target
-        && (source_used_iroh || initial_peers.is_empty())
+        && (force_iroh || source_used_iroh || initial_peers.is_empty())
     {
         let iroh_node = state.ensure_iroh_node().await?;
         let candidate_peers = state
@@ -874,7 +883,7 @@ pub async fn install_game(
         .await;
 
         let all_views = state.build_download_views().await;
-        emit_if_window_exists(&app, "downloads-updated", all_views);
+        emit_if_window_exists(app, "downloads-updated", all_views);
 
         return Ok(view);
     }
@@ -948,7 +957,7 @@ pub async fn install_game(
     }
 
     let all_views = state.build_download_views().await;
-    emit_if_window_exists(&app, "downloads-updated", all_views);
+    emit_if_window_exists(app, "downloads-updated", all_views);
 
     Ok(view)
 }

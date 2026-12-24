@@ -8091,6 +8091,7 @@ button.ps-hub-card,
 
 .ps-store-sheet,
 .ps-save-conflict-modal,
+.ps-transfer-offer-modal,
 .ps-deeplink-modal,
 .ps-power-countdown-modal,
 .ps-safety-gate-modal,
@@ -11261,6 +11262,324 @@ button.ps-hub-card,
   }
 }
 
+.ps-transfer-offer-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.ps-transfer-offer-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  color: var(--ps-white);
+}
+
+.ps-transfer-offer-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--ps-white);
+}
+
+.ps-transfer-offer-head-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ps-transfer-offer-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ps-transfer-offer-counter {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--ps-white);
+  color: #0a0b0e;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ps-transfer-offer-sender {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ps-text-secondary);
+  line-height: 1.45;
+}
+
+.ps-transfer-offer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ps-transfer-offer-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.ps-transfer-offer-cover {
+  width: 72px;
+  height: 72px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--ps-tile-bg);
+  flex-shrink: 0;
+}
+
+.ps-transfer-offer-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ps-transfer-offer-game-title {
+  font-size: 17px;
+  font-weight: 500;
+  color: var(--ps-white);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-transfer-offer-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ps-transfer-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--ps-text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-transfer-meta-chip.strong {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--ps-white);
+  font-weight: 500;
+}
+
+.ps-transfer-offer-origin {
+  font-size: 12px;
+  color: var(--ps-text-muted);
+}
+
+.ps-transfer-folder-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ps-transfer-folder-heading {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ps-text-muted);
+}
+
+.ps-transfer-folder-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ps-transfer-folder-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--ps-white);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.ps-transfer-folder-pill:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.ps-transfer-folder-pill.selected {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.ps-transfer-folder-pill.focused,
+.ps-transfer-folder-pill:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.ps-transfer-folder-pill.low-space {
+  opacity: 0.65;
+}
+
+.ps-transfer-folder-pill-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ps-transfer-folder-pill-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-transfer-folder-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #0a0b0e;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.ps-transfer-folder-pill-free {
+  font-size: 12px;
+  color: var(--ps-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-transfer-offer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ps-transfer-offer-footer .ps-btn.focused {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.ps-host-shared-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ps-lan-send-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.ps-lan-send-picker-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ps-text-secondary);
+  white-space: nowrap;
+}
+
+.ps-lan-send-picker-peers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.ps-lan-send-peer-btn {
+  gap: 7px;
+}
+
+.ps-lan-send-peer-os {
+  font-size: 11px;
+  color: var(--ps-text-muted);
+}
+
+.ps-lan-send-picker-close {
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+}
+
+.ps-context-lan-peer-row {
+  align-items: center;
+}
+
+.ps-context-lan-peer-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.ps-context-lan-peer-name {
+  font-size: 13.5px;
+  color: var(--ps-white);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-context-lan-peer-sub {
+  font-size: 11.5px;
+  color: var(--ps-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .ps-transfer-folder-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @keyframes ps-modal-rise {
   from {
     opacity: 0;
@@ -11312,7 +11631,8 @@ button.ps-hub-card,
   .ps-mod-profile-pill,
   .ps-mod-profile-apply-btn,
   .ps-mod-profile-del-btn,
-  .ps-mod-order-btn {
+  .ps-mod-order-btn,
+  .ps-transfer-folder-pill {
     transition: none;
   }
 }

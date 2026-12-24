@@ -115,6 +115,11 @@ const StoreGameSheet = lazy(() =>
 const StoreView = lazy(() =>
   import("./components/StoreView").then((m) => ({ default: m.StoreView }))
 );
+const TransferOfferModal = lazy(() =>
+  import("./components/TransferOfferModal").then((m) => ({
+    default: m.TransferOfferModal
+  }))
+);
 const TrophiesShowcaseModal = lazy(() =>
   import("./components/TrophiesShowcaseModal").then((m) => ({
     default: m.TrophiesShowcaseModal
@@ -134,6 +139,7 @@ import type {
   GameUpdateNoticeView,
   GameUpdateProgressEvent,
   InstalledGameView,
+  LanPeerView,
   LibraryFolderView,
   MoonlightStatusView,
   NavSection,
@@ -147,6 +153,7 @@ import type {
   SourceView,
   StoreGameGroupView,
   SystemPowerStatusView,
+  TransferOfferView,
   TrayLaunchGameEvent,
   TrophyView,
   UnreadChatCountsView,
@@ -305,6 +312,10 @@ export function App() {
   const [speedHistory, setSpeedHistory] = useState<SpeedSample[]>([]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [uploadPeers, setUploadPeers] = useState<UploadPeerView[]>([]);
+  const [lanPeers, setLanPeers] = useState<LanPeerView[]>([]);
+  const [pendingTransferOffers, setPendingTransferOffers] = useState<
+    TransferOfferView[]
+  >([]);
   const [libraryFolders, setLibraryFolders] = useState<LibraryFolderView[]>([]);
   const [social, setSocial] = useState<SocialStateView | null>(null);
   const [unreadChatCounts, setUnreadChatCounts] = useState<UnreadChatCountsView>({
@@ -461,7 +472,9 @@ export function App() {
       nextSaveConflicts,
       nextDownloadSchedule,
       nextPowerStatus,
-      nextMoonlightStatus
+      nextMoonlightStatus,
+      nextLanPeers,
+      nextPendingTransferOffers
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -483,7 +496,9 @@ export function App() {
       api.listPendingSaveConflicts().catch(() => []),
       api.getDownloadSchedule().catch(() => DEFAULT_DOWNLOAD_SCHEDULE),
       api.getSystemPowerStatus().catch(() => null),
-      api.getMoonlightStatus().catch(() => null)
+      api.getMoonlightStatus().catch(() => null),
+      api.listLanPeers().catch(() => []),
+      api.listPendingTransferOffers().catch(() => [])
     ]);
 
     setSources(nextSources);
@@ -494,6 +509,8 @@ export function App() {
     setDownloadSchedule(nextDownloadSchedule);
     setPowerStatus(nextPowerStatus);
     setMoonlightStatus(nextMoonlightStatus);
+    setLanPeers(nextLanPeers);
+    setPendingTransferOffers(nextPendingTransferOffers);
     if (
       nextPowerStatus &&
       nextPowerStatus.pending_countdown_secs !== null &&
@@ -748,6 +765,25 @@ export function App() {
           }
         })
       );
+      register(
+        await api.subscribeIncomingTransferOffer((offer) => {
+          if (!active) {
+            return;
+          }
+          playFocusTick();
+          setPendingTransferOffers((prev) => [
+            offer,
+            ...prev.filter((item) => item.offer_id !== offer.offer_id)
+          ]);
+        })
+      );
+      register(
+        await api.subscribeTransferOffersUpdated((offers) => {
+          if (active) {
+            setPendingTransferOffers(offers);
+          }
+        })
+      );
     };
 
     bind().catch(() => {});
@@ -773,6 +809,17 @@ export function App() {
   }, [showTrophyToast, refreshStoreSummary]);
 
   useEffect(() => {
+    const refreshLanPeers = () => {
+      api
+        .listLanPeers()
+        .then(setLanPeers)
+        .catch(() => {});
+    };
+    const id = window.setInterval(refreshLanPeers, 10000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
     if (section !== "host") {
       return;
     }
@@ -784,6 +831,10 @@ export function App() {
       api
         .getShareInfo()
         .then(setShareInfo)
+        .catch(() => {});
+      api
+        .listLanPeers()
+        .then(setLanPeers)
         .catch(() => {});
     };
     refreshHost();
@@ -2195,6 +2246,110 @@ export function App() {
     [moonlightStatus, pushToast]
   );
 
+  const handleSendGameToLanPeer = useCallback(
+    async (
+      sourceId: string,
+      gameId: string,
+      title: string,
+      peer: LanPeerView
+    ) => {
+      const lang = getUiLanguage();
+      try {
+        const result = await api.sendGameToLanPeer(
+          sourceId,
+          gameId,
+          peer.node_id
+        );
+        playConfirmChime();
+        triggerGamepadHaptic("confirm");
+        pushToast(
+          "success",
+          translate(lang, "transfer.sentToast")
+            .replace("{title}", result.title || title)
+            .replace("{peer}", result.target_name || peer.display_name)
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : translate(lang, "transfer.sendFailedToast")
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleAcceptTransferOffer = useCallback(
+    async (offer: TransferOfferView, targetDir?: string) => {
+      const lang = getUiLanguage();
+      try {
+        await api.acceptTransferOffer(offer.offer_id, targetDir);
+        setPendingTransferOffers((prev) =>
+          prev.filter((item) => item.offer_id !== offer.offer_id)
+        );
+        const [nextDownloads, nextFolders] = await Promise.all([
+          api.listDownloads().catch(() => null),
+          api.listLibraryFolders().catch(() => null)
+        ]);
+        if (nextDownloads) {
+          setDownloads(nextDownloads);
+        }
+        if (nextFolders) {
+          setLibraryFolders(nextFolders);
+        }
+        triggerGamepadHaptic("confirm");
+        pushToast(
+          "success",
+          translate(lang, "transfer.acceptedToast")
+            .replace("{title}", offer.title)
+            .replace("{sender}", offer.sender_name)
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : translate(lang, "transfer.acceptFailedToast")
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleDeclineTransferOffer = useCallback(
+    async (offer: TransferOfferView) => {
+      const lang = getUiLanguage();
+      try {
+        const remaining = await api.declineTransferOffer(offer.offer_id);
+        setPendingTransferOffers(remaining);
+        pushToast(
+          "info",
+          translate(lang, "transfer.declinedToast").replace(
+            "{title}",
+            offer.title
+          )
+        );
+      } catch (error) {
+        setPendingTransferOffers((prev) =>
+          prev.filter((item) => item.offer_id !== offer.offer_id)
+        );
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : translate(lang, "transfer.declinedToast").replace(
+                "{title}",
+                offer.title
+              )
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const activeTransferOffer = pendingTransferOffers[0] ?? null;
+
   const moonlightReady = Boolean(
     moonlightStatus?.installed && moonlightStatus.default_host.trim()
   );
@@ -2205,6 +2360,7 @@ export function App() {
     onboardingOpen ||
     powerCountdown !== null ||
     launchWarningTarget !== null ||
+    activeTransferOffer !== null ||
     activeSaveConflict !== null ||
     pendingDeepLink !== null ||
     commandPaletteOpen ||
@@ -2243,6 +2399,9 @@ export function App() {
     } else if (launchWarningTarget) {
       playBackTick();
       setLaunchWarningTarget(null);
+    } else if (activeTransferOffer) {
+      playBackTick();
+      handleDeclineTransferOffer(activeTransferOffer).catch(() => {});
     } else if (activeSaveConflict) {
       playBackTick();
       setActiveSaveConflict(null);
@@ -2306,6 +2465,8 @@ export function App() {
     powerCountdown,
     handleCancelPowerCountdown,
     launchWarningTarget,
+    activeTransferOffer,
+    handleDeclineTransferOffer,
     activeSaveConflict,
     pendingDeepLink,
     commandPaletteOpen,
@@ -3321,6 +3482,7 @@ export function App() {
             downloads={downloads}
             gameUpdates={gameUpdates}
             uploadPeers={uploadPeers}
+            lanPeers={lanPeers}
             social={social}
             updater={updater}
             gamepadStatus={gamepadStatus}
@@ -3347,6 +3509,7 @@ export function App() {
             }}
             onLaunchGame={handleLaunch}
             onStreamGame={handleStreamMoonlight}
+            onSendToLanPeer={handleSendGameToLanPeer}
             onDownloadGame={handleDownloadUnified}
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
@@ -3374,6 +3537,7 @@ export function App() {
               shareInfo={shareInfo}
               installedGames={installedGames}
               uploadPeers={uploadPeers}
+              lanPeers={lanPeers}
               lang={uiLang}
               onStartSharing={handleStartSharing}
               onOpenAddGame={(mode) => {
@@ -3399,6 +3563,7 @@ export function App() {
                 }
               }}
               onUnshareGame={handleUnshareGame}
+              onSendToLanPeer={handleSendGameToLanPeer}
             />
           </Suspense>
         )}
@@ -3415,6 +3580,7 @@ export function App() {
               !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
+              !activeTransferOffer &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -3470,6 +3636,7 @@ export function App() {
               !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
+              !activeTransferOffer &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -3536,6 +3703,7 @@ export function App() {
               !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
+              !activeTransferOffer &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -3741,6 +3909,7 @@ export function App() {
               !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
+              !activeTransferOffer &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -3980,6 +4149,17 @@ export function App() {
             }}
             onTriggerTrophyToast={showTrophyToast}
             onNotify={pushToast}
+          />
+        )}
+
+        {pendingTransferOffers.length > 0 && (
+          <TransferOfferModal
+            offers={pendingTransferOffers}
+            libraryFolders={libraryFolders}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onAccept={handleAcceptTransferOffer}
+            onDecline={handleDeclineTransferOffer}
           />
         )}
 

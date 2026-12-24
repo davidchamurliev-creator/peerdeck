@@ -9,12 +9,16 @@ import {
   Plus,
   QrCode,
   Radio,
-  Trash2
+  Send,
+  Trash2,
+  Wifi,
+  X
 } from "lucide-react";
 import * as api from "../api/client";
 import type {
   GameSwarmStatusView,
   InstalledGameView,
+  LanPeerView,
   PropertiesTab,
   ShareInfo,
   UploadPeerView
@@ -34,12 +38,19 @@ interface HostViewProps {
   shareInfo: ShareInfo | null;
   installedGames: InstalledGameView[];
   uploadPeers: UploadPeerView[];
+  lanPeers?: LanPeerView[];
   lang?: ResolvedUiLanguage;
   onStartSharing: () => Promise<void>;
   onOpenAddGame: (mode: "single" | "bulk" | "autodiscover") => void;
   onEditGame: (game: InstalledGameView, tab: PropertiesTab) => void;
   onStopLocalSeed: (game: InstalledGameView) => Promise<void>;
   onUnshareGame: (game: InstalledGameView) => Promise<void>;
+  onSendToLanPeer?: (
+    sourceId: string,
+    gameId: string,
+    title: string,
+    peer: LanPeerView
+  ) => Promise<void>;
 }
 
 function detectSharedLauncherSource(installPath: string): string | null {
@@ -66,17 +77,21 @@ export function HostView({
   shareInfo,
   installedGames,
   uploadPeers,
+  lanPeers = [],
   lang = "en",
   onStartSharing,
   onOpenAddGame,
   onEditGame,
   onStopLocalSeed,
-  onUnshareGame
+  onUnshareGame,
+  onSendToLanPeer
 }: HostViewProps) {
   const t = createTranslator(lang);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [swarmMap, setSwarmMap] = useState<Record<string, GameSwarmStatusView>>({});
+  const [pickerGameKey, setPickerGameKey] = useState<string | null>(null);
+  const [sendingTargetKey, setSendingTargetKey] = useState<string | null>(null);
 
   const sharedGames = useMemo(
     () => installedGames.filter((game) => Boolean(game.is_local_share)),
@@ -125,6 +140,20 @@ export function HostView({
       window.setTimeout(() => setCopiedKey(null), 1800);
     } catch {
       setCopiedKey(null);
+    }
+  };
+
+  const handleSendToPeer = async (game: InstalledGameView, peer: LanPeerView) => {
+    if (!onSendToLanPeer || sendingTargetKey) {
+      return;
+    }
+    const targetKey = `${game.source_id}::${game.game_id}::${peer.node_id}`;
+    setSendingTargetKey(targetKey);
+    try {
+      await onSendToLanPeer(game.source_id, game.game_id, game.title, peer);
+      setPickerGameKey(null);
+    } finally {
+      setSendingTargetKey(null);
     }
   };
 
@@ -260,108 +289,186 @@ export function HostView({
           ) : (
             <div className="ps-row-list">
               {sharedGames.map((game) => {
+                const gameKey = `${game.source_id}::${game.game_id}`;
                 const gradient = getCoverGradient(game.title);
-                const swarm = swarmMap[`${game.source_id}::${game.game_id}`];
+                const swarm = swarmMap[gameKey];
                 const remoteSeeders = swarm ? swarm.peer_node_ids.length : 0;
                 const localSeeding = swarm ? swarm.local_host_seeding : true;
+                const isSendingThisGame =
+                  sendingTargetKey?.startsWith(`${gameKey}::`) ?? false;
+                const pickerOpen = pickerGameKey === gameKey && lanPeers.length > 1;
                 return (
-                  <div key={`${game.source_id}::${game.game_id}`} className="ps-row-item">
-                    <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
-                      <div
-                        style={{
-                          width: 48,
-                          height: 48,
-                          borderRadius: 10,
-                          overflow: "hidden",
-                          background: "var(--ps-tile-bg)",
-                          flexShrink: 0
-                        }}
-                      >
-                        <SafeImage
-                          src={game.cover_url}
-                          alt={game.title}
-                          className="ps-tile-art"
-                          fallback={
-                            <div
-                              className="ps-tile-monogram"
-                              style={{ background: gradient.background, fontSize: 15 }}
-                            >
-                              {gradient.monogram}
-                            </div>
-                          }
-                        />
-                      </div>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <span style={{ fontSize: 15, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {game.title}
-                          </span>
-                          {(() => {
-                            const launcher = detectSharedLauncherSource(game.install_path);
-                            return launcher ? (
-                              <span className="ps-launcher-badge">{launcher}</span>
-                            ) : null;
-                          })()}
+                  <div key={gameKey} className="ps-host-shared-entry">
+                    <div className="ps-row-item">
+                      <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
+                        <div
+                          style={{
+                            width: 48,
+                            height: 48,
+                            borderRadius: 10,
+                            overflow: "hidden",
+                            background: "var(--ps-tile-bg)",
+                            flexShrink: 0
+                          }}
+                        >
+                          <SafeImage
+                            src={game.cover_url}
+                            alt={game.title}
+                            className="ps-tile-art"
+                            fallback={
+                              <div
+                                className="ps-tile-monogram"
+                                style={{ background: gradient.background, fontSize: 15 }}
+                              >
+                                {gradient.monogram}
+                              </div>
+                            }
+                          />
                         </div>
-                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                          v{game.version}, {formatBytes(game.size_bytes)}
-                          {remoteSeeders > 0
-                            ? `, ${formatCountLabel(
-                                remoteSeeders,
-                                lang,
-                                "swarm peer",
-                                "swarm peers",
-                                "пир роя",
-                                "пира роя",
-                                "пиров роя"
-                              )}`
-                            : ""}
-                          {!localSeeding ? `, ${t("host.swarmHostedOnly")}` : ""}
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                            <span style={{ fontSize: 15, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {game.title}
+                            </span>
+                            {(() => {
+                              const launcher = detectSharedLauncherSource(game.install_path);
+                              return launcher ? (
+                                <span className="ps-launcher-badge">{launcher}</span>
+                              ) : null;
+                            })()}
+                          </div>
+                          <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                            v{game.version}, {formatBytes(game.size_bytes)}
+                            {remoteSeeders > 0
+                              ? `, ${formatCountLabel(
+                                  remoteSeeders,
+                                  lang,
+                                  "swarm peer",
+                                  "swarm peers",
+                                  "пир роя",
+                                  "пира роя",
+                                  "пиров роя"
+                                )}`
+                              : ""}
+                            {!localSeeding ? `, ${t("host.swarmHostedOnly")}` : ""}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="ps-btn ps-btn-sm"
-                        onClick={() => onEditGame(game, "artwork")}
-                      >
-                        <Image size={14} />
-                        <span>{t("host.artwork")}</span>
-                      </button>
-                      {localSeeding && remoteSeeders > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                        {lanPeers.length > 0 && onSendToLanPeer && (
+                          <button
+                            type="button"
+                            className={`ps-btn ps-btn-sm ${pickerOpen ? "ps-btn-primary" : ""}`}
+                            disabled={sendingTargetKey !== null}
+                            aria-expanded={lanPeers.length > 1 ? pickerOpen : undefined}
+                            onClick={() => {
+                              if (lanPeers.length === 1) {
+                                handleSendToPeer(game, lanPeers[0]).catch(() => {});
+                              } else {
+                                setPickerGameKey((prev) =>
+                                  prev === gameKey ? null : gameKey
+                                );
+                              }
+                            }}
+                          >
+                            <Send size={14} />
+                            <span>
+                              {isSendingThisGame
+                                ? t("transfer.sending")
+                                : t("transfer.sendToPc")}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ps-btn ps-btn-sm"
+                          onClick={() => onEditGame(game, "artwork")}
+                        >
+                          <Image size={14} />
+                          <span>{t("host.artwork")}</span>
+                        </button>
+                        {localSeeding && remoteSeeders > 0 && (
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-ghost ps-btn-sm"
+                            onClick={async () => {
+                              await onStopLocalSeed(game);
+                              const next = await api
+                                .getGameSwarmStatus(game.source_id, game.game_id)
+                                .catch(() => null);
+                              if (next) {
+                                setSwarmMap((prev) => ({
+                                  ...prev,
+                                  [gameKey]: next
+                                }));
+                              }
+                            }}
+                            title={t("host.stopLocalSeed")}
+                          >
+                            <PauseCircle size={14} />
+                            <span>{t("host.stopLocalSeed")}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="ps-btn ps-btn-ghost ps-btn-sm"
-                          onClick={async () => {
-                            await onStopLocalSeed(game);
-                            const next = await api
-                              .getGameSwarmStatus(game.source_id, game.game_id)
-                              .catch(() => null);
-                            if (next) {
-                              setSwarmMap((prev) => ({
-                                ...prev,
-                                [`${game.source_id}::${game.game_id}`]: next
-                              }));
-                            }
-                          }}
-                          title={t("host.stopLocalSeed")}
+                          onClick={() => onUnshareGame(game)}
+                          title={t("host.unshare")}
                         >
-                          <PauseCircle size={14} />
-                          <span>{t("host.stopLocalSeed")}</span>
+                          <Trash2 size={14} />
+                          <span>{t("host.unshare")}</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="ps-btn ps-btn-ghost ps-btn-sm"
-                        onClick={() => onUnshareGame(game)}
-                        title={t("host.unshare")}
-                      >
-                        <Trash2 size={14} />
-                        <span>{t("host.unshare")}</span>
-                      </button>
+                      </div>
                     </div>
+
+                    {pickerOpen && (
+                      <div
+                        className="ps-lan-send-picker"
+                        role="region"
+                        aria-label={t("transfer.chooseTargetPc")}
+                      >
+                        <span className="ps-lan-send-picker-label">
+                          <Wifi size={13} strokeWidth={1.8} />
+                          <span>{t("transfer.chooseTargetPc")}</span>
+                        </span>
+                        <div className="ps-lan-send-picker-peers">
+                          {lanPeers.map((peer) => {
+                            const peerBusy =
+                              sendingTargetKey === `${gameKey}::${peer.node_id}`;
+                            return (
+                              <button
+                                key={peer.node_id}
+                                type="button"
+                                className="ps-btn ps-btn-sm ps-lan-send-peer-btn"
+                                disabled={sendingTargetKey !== null}
+                                onClick={() => {
+                                  handleSendToPeer(game, peer).catch(() => {});
+                                }}
+                              >
+                                <Send size={12} />
+                                <span>
+                                  {peerBusy
+                                    ? t("transfer.sending")
+                                    : peer.display_name}
+                                </span>
+                                <span className="ps-lan-send-peer-os">
+                                  {peer.device_os}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          className="ps-icon-btn ps-lan-send-picker-close"
+                          onClick={() => setPickerGameKey(null)}
+                          aria-label={t("common.close")}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}

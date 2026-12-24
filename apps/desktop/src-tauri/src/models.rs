@@ -1172,4 +1172,27 @@ pub struct TrayLaunchGameEvent {
     pub game_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferOfferView {
+    pub offer_id: String,
+    pub sender_node_id: String,
+    pub sender_name: String,
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub version: String,
+    pub size_bytes: u64,
+    pub cover_url: Option<String>,
+    pub received_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendTransferOfferResult {
+    pub offer_id: String,
+    pub target_node_id: String,
+    pub target_name: String,
+    pub game_id: String,
+    pub title: String,
+}
+
 pub use crate::deep_links::DeepLinkPayloadView;

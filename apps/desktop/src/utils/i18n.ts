@@ -1245,7 +1245,27 @@ const EN_MESSAGES = {
   "controller.group.dpad": "D-Pad",
   "controller.group.face": "Face",
   "controller.group.shoulders": "Shoulders and Triggers",
-  "controller.group.system": "Options and Sticks"
+  "controller.group.system": "Options and Sticks",
+  "transfer.incomingTitle": "Incoming LAN Transfer",
+  "transfer.senderPrompt": "{sender} wants to send {title} over local network",
+  "transfer.offerCounter": "{current} of {total}",
+  "transfer.lanDirectBadge": "LAN Direct",
+  "transfer.chooseDrive": "Install Destination",
+  "transfer.freeSpace": "free",
+  "transfer.insufficientSpace": "Not enough free space on this drive.",
+  "transfer.acceptInstall": "Accept & Install",
+  "transfer.accepting": "Starting transfer...",
+  "transfer.decline": "Decline",
+  "transfer.declining": "Declining...",
+  "transfer.sendToNearbyPc": "Send to Nearby PC",
+  "transfer.sendToPc": "Send to PC",
+  "transfer.sending": "Sending...",
+  "transfer.chooseTargetPc": "Select nearby PC",
+  "transfer.sentToast": "Transfer offer for {title} sent to {peer}.",
+  "transfer.sendFailedToast": "Failed to send game to nearby PC.",
+  "transfer.acceptedToast": "LAN transfer started for {title} from {sender}.",
+  "transfer.acceptFailedToast": "Failed to accept LAN transfer.",
+  "transfer.declinedToast": "Declined transfer offer for {title}."
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;
@@ -2494,7 +2514,27 @@ const RU_MESSAGES: Record<I18nKey, string> = {
   "controller.group.dpad": "Крестовина",
   "controller.group.face": "Основные кнопки",
   "controller.group.shoulders": "Бамперы и триггеры",
-  "controller.group.system": "Меню и стики"
+  "controller.group.system": "Меню и стики",
+  "transfer.incomingTitle": "Входящая передача по LAN",
+  "transfer.senderPrompt": "{sender} хочет передать {title} по локальной сети",
+  "transfer.offerCounter": "{current} из {total}",
+  "transfer.lanDirectBadge": "Прямой LAN",
+  "transfer.chooseDrive": "Папка установки",
+  "transfer.freeSpace": "свободно",
+  "transfer.insufficientSpace": "Недостаточно свободного места на этом диске.",
+  "transfer.acceptInstall": "Принять и установить",
+  "transfer.accepting": "Запуск передачи...",
+  "transfer.decline": "Отклонить",
+  "transfer.declining": "Отклонение...",
+  "transfer.sendToNearbyPc": "Отправить на ПК рядом",
+  "transfer.sendToPc": "На ПК рядом",
+  "transfer.sending": "Отправка...",
+  "transfer.chooseTargetPc": "Выберите ПК в локальной сети",
+  "transfer.sentToast": "Запрос передачи {title} отправлен на {peer}.",
+  "transfer.sendFailedToast": "Не удалось отправить игру на локальный ПК.",
+  "transfer.acceptedToast": "Начата загрузка {title} по LAN от {sender}.",
+  "transfer.acceptFailedToast": "Не удалось принять передачу по LAN.",
+  "transfer.declinedToast": "Передача {title} отклонена."
 };
 
 let activeUiLanguage: ResolvedUiLanguage = resolveUiLanguage("auto");

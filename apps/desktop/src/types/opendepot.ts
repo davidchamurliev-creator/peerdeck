@@ -852,6 +852,27 @@ export interface LanConnectResult {
   synced_games: number;
 }
 
+export interface TransferOfferView {
+  offer_id: string;
+  sender_node_id: string;
+  sender_name: string;
+  source_id: string;
+  game_id: string;
+  title: string;
+  version: string;
+  size_bytes: number;
+  cover_url: string | null;
+  received_at: string;
+}
+
+export interface SendTransferOfferResult {
+  offer_id: string;
+  target_node_id: string;
+  target_name: string;
+  game_id: string;
+  title: string;
+}
+
 export interface SystemHardwareSpecsView {
   cpu_brand: string;
   cpu_cores: number;

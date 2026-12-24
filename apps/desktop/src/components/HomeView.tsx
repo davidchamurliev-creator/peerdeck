@@ -20,11 +20,13 @@ import {
   Play,
   Plus,
   Puzzle,
+  Send,
   Settings2,
   ShieldCheck,
   ShoppingBag,
   Star,
   Trash2,
+  Wifi,
   X
 } from "lucide-react";
 import type { GamepadStatus } from "../hooks/useGamepad";
@@ -34,6 +36,7 @@ import type {
   DownloadView,
   GameUpdateNoticeView,
   InstalledGameView,
+  LanPeerView,
   LibraryFolderView,
   PropertiesTab,
   SocialStateView,
@@ -256,6 +259,7 @@ interface HomeViewProps {
   downloads: DownloadView[];
   gameUpdates?: GameUpdateNoticeView[];
   uploadPeers: UploadPeerView[];
+  lanPeers?: LanPeerView[];
   social: SocialStateView | null;
   updater: UpdaterController;
   gamepadStatus: GamepadStatus;
@@ -277,6 +281,12 @@ interface HomeViewProps {
   onOpenMediaGallery?: () => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onStreamGame?: (gameId: string, title?: string) => Promise<void>;
+  onSendToLanPeer?: (
+    sourceId: string,
+    gameId: string,
+    title: string,
+    peer: LanPeerView
+  ) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
@@ -320,6 +330,7 @@ export function HomeView({
   downloads,
   gameUpdates = [],
   uploadPeers,
+  lanPeers = [],
   social,
   updater,
   gamepadStatus,
@@ -341,6 +352,7 @@ export function HomeView({
   onOpenMediaGallery,
   onLaunchGame,
   onStreamGame,
+  onSendToLanPeer,
   onDownloadGame,
   onPauseDownload,
   onResumeDownload,
@@ -360,6 +372,9 @@ export function HomeView({
   const t = createTranslator(lang);
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor>(null);
   const [collectionsSubmenuOpen, setCollectionsSubmenuOpen] = useState(false);
+  const [sendLanSubmenuOpen, setSendLanSubmenuOpen] = useState(false);
+  const [lanSubmenuFocusIdx, setLanSubmenuFocusIdx] = useState(0);
+  const [sendingLanPeerId, setSendingLanPeerId] = useState<string | null>(null);
   const [newCollectionName, setNewCollectionName] = useState("");
   const [savingCollections, setSavingCollections] = useState(false);
   const [menuFocusIdx, setMenuFocusIdx] = useState(0);
@@ -519,6 +534,8 @@ export function HomeView({
 
     setMenuAnchor(null);
     setCollectionsSubmenuOpen(false);
+    setSendLanSubmenuOpen(false);
+    setLanSubmenuFocusIdx(0);
     setNewCollectionName("");
     setMenuFocusIdx(0);
     setActionFocusIdx(0);
@@ -696,6 +713,28 @@ export function HomeView({
     [newCollectionName, onUpdateGameCollections, savingCollections]
   );
 
+  const handleTriggerSendLanPeer = useCallback(
+    async (record: InstalledGameView, peer: LanPeerView) => {
+      if (!onSendToLanPeer || sendingLanPeerId) {
+        return;
+      }
+      setSendingLanPeerId(peer.node_id);
+      try {
+        await onSendToLanPeer(
+          record.source_id,
+          record.game_id,
+          record.title,
+          peer
+        );
+      } finally {
+        setSendingLanPeerId(null);
+        setSendLanSubmenuOpen(false);
+        setMenuAnchor(null);
+      }
+    },
+    [onSendToLanPeer, sendingLanPeerId]
+  );
+
   const menuItems = useMemo<HomeContextMenuItem[]>(() => {
     if (!activeGame) {
       return [];
@@ -712,6 +751,32 @@ export function HomeView({
             onStreamGame(activeGame.gameId, activeGame.title).catch(() => {});
           }
         });
+      }
+      if (lanPeers.length > 0 && onSendToLanPeer && !activeGame.revoked) {
+        if (lanPeers.length === 1) {
+          const singlePeer = lanPeers[0];
+          items.push({
+            id: "send-lan",
+            label: `${t("transfer.sendToNearbyPc")} (${singlePeer.display_name})`,
+            icon: Send,
+            onSelect: () => {
+              handleTriggerSendLanPeer(record, singlePeer).catch(() => {});
+            }
+          });
+        } else {
+          items.push({
+            id: "send-lan",
+            label: t("transfer.sendToNearbyPc"),
+            icon: Send,
+            keepMenuOpen: true,
+            submenu: true,
+            trailingCount: lanPeers.length,
+            onSelect: () => {
+              setLanSubmenuFocusIdx(0);
+              setSendLanSubmenuOpen(true);
+            }
+          });
+        }
       }
       if (onToggleFavoriteGame) {
         items.push({
@@ -876,7 +941,10 @@ export function HomeView({
     onPauseDownload,
     onDownloadGame,
     moonlightReady,
-    onStreamGame
+    onStreamGame,
+    lanPeers,
+    onSendToLanPeer,
+    handleTriggerSendLanPeer
   ]);
 
   useEffect(() => {
@@ -884,6 +952,8 @@ export function HomeView({
       setMenuFocusIdx(0);
     } else {
       setCollectionsSubmenuOpen(false);
+      setSendLanSubmenuOpen(false);
+      setLanSubmenuFocusIdx(0);
       setNewCollectionName("");
     }
   }, [menuOpen]);
@@ -909,6 +979,16 @@ export function HomeView({
   });
   menuActionsRef.current = {
     onUp: () => {
+      if (sendLanSubmenuOpen) {
+        setLanSubmenuFocusIdx((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
+        return;
+      }
       setMenuFocusIdx((prev) => {
         const next = Math.max(0, prev - 1);
         if (next !== prev) {
@@ -918,6 +998,16 @@ export function HomeView({
       });
     },
     onDown: () => {
+      if (sendLanSubmenuOpen) {
+        setLanSubmenuFocusIdx((prev) => {
+          const next = Math.min(Math.max(0, lanPeers.length - 1), prev + 1);
+          if (next !== prev) {
+            playFocusTick();
+          }
+          return next;
+        });
+        return;
+      }
       setMenuFocusIdx((prev) => {
         const next = Math.min(Math.max(0, menuItems.length - 1), prev + 1);
         if (next !== prev) {
@@ -927,6 +1017,16 @@ export function HomeView({
       });
     },
     onConfirm: () => {
+      if (sendLanSubmenuOpen) {
+        const peer = lanPeers[lanSubmenuFocusIdx];
+        if (peer && activeGame?.installedRecord) {
+          playConfirmChime();
+          handleTriggerSendLanPeer(activeGame.installedRecord, peer).catch(
+            () => {}
+          );
+        }
+        return;
+      }
       const target = menuItems[menuFocusIdx];
       if (target) {
         playConfirmChime();
@@ -947,6 +1047,8 @@ export function HomeView({
         playBackTick();
         if (collectionsSubmenuOpen) {
           setCollectionsSubmenuOpen(false);
+        } else if (sendLanSubmenuOpen) {
+          setSendLanSubmenuOpen(false);
         } else {
           setMenuAnchor(null);
         }
@@ -991,6 +1093,8 @@ export function HomeView({
         playBackTick();
         if (collectionsSubmenuOpen) {
           setCollectionsSubmenuOpen(false);
+        } else if (sendLanSubmenuOpen) {
+          setSendLanSubmenuOpen(false);
         } else {
           setMenuAnchor(null);
         }
@@ -1007,6 +1111,14 @@ export function HomeView({
           playBackTick();
           setCollectionsSubmenuOpen(false);
         }
+        return;
+      }
+
+      if (sendLanSubmenuOpen && event.key === "ArrowLeft") {
+        event.preventDefault();
+        event.stopPropagation();
+        playBackTick();
+        setSendLanSubmenuOpen(false);
         return;
       }
 
@@ -1034,7 +1146,13 @@ export function HomeView({
       window.removeEventListener("keydown", handleMenuKey, true);
       onRegisterLocalOverlay(null);
     };
-  }, [menuOpen, menuAnchor, collectionsSubmenuOpen, onRegisterLocalOverlay]);
+  }, [
+    menuOpen,
+    menuAnchor,
+    collectionsSubmenuOpen,
+    sendLanSubmenuOpen,
+    onRegisterLocalOverlay
+  ]);
 
   const activateTile = useCallback(
     (tile: HomeTile) => {
@@ -1467,6 +1585,55 @@ export function HomeView({
                 <Plus size={14} strokeWidth={2} />
               </button>
             </form>
+          </div>
+        ) : sendLanSubmenuOpen && activeGame.installedRecord ? (
+          <div className="ps-context-collections">
+            <button
+              type="button"
+              className="ps-context-item ps-context-back-item"
+              onClick={() => {
+                playBackTick();
+                setSendLanSubmenuOpen(false);
+              }}
+            >
+              <ChevronLeft size={15} strokeWidth={1.8} />
+              <span>{t("transfer.sendToNearbyPc")}</span>
+            </button>
+            <div className="ps-context-divider" />
+            <div className="ps-context-collections-list">
+              {lanPeers.map((peer, idx) => {
+                const isSending = sendingLanPeerId === peer.node_id;
+                return (
+                  <button
+                    key={peer.node_id}
+                    type="button"
+                    role="menuitem"
+                    disabled={sendingLanPeerId !== null}
+                    className={`ps-context-item ps-context-lan-peer-row ${lanSubmenuFocusIdx === idx ? "focused" : ""}`}
+                    onMouseEnter={() => setLanSubmenuFocusIdx(idx)}
+                    onClick={() => {
+                      if (activeGame.installedRecord) {
+                        playConfirmChime();
+                        handleTriggerSendLanPeer(
+                          activeGame.installedRecord,
+                          peer
+                        ).catch(() => {});
+                      }
+                    }}
+                  >
+                    <Wifi size={15} strokeWidth={1.8} />
+                    <span className="ps-context-lan-peer-meta">
+                      <span className="ps-context-lan-peer-name">
+                        {isSending ? t("transfer.sending") : peer.display_name}
+                      </span>
+                      <span className="ps-context-lan-peer-sub">
+                        {peer.device_os}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         ) : (
           menuItems.map((item, idx) => {

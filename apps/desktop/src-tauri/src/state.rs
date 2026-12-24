@@ -38,13 +38,15 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{error, info, warn};
 
 use crate::commands_social_saves::{
-    CHANNEL_CHAT, CHANNEL_PRESENCE, CHANNEL_SAVES, make_chat_channel_handler,
-    make_presence_channel_handler, make_saves_channel_handler,
+    CHANNEL_CHAT, CHANNEL_PRESENCE, CHANNEL_SAVES, CHANNEL_TRANSFER_OFFER,
+    make_chat_channel_handler, make_presence_channel_handler, make_saves_channel_handler,
+    make_transfer_offer_channel_handler,
 };
 use crate::local_host::LocalHost;
 use crate::models::{
     AppSettings, CatalogEntryView, DeepLinkPayloadView, DownloadView, GameUpdateProgressEvent,
     InstalledGameView, LibraryFolderView, PowerActionCountdownEvent, SourceView, SyncResult,
+    TransferOfferView,
 };
 use crate::swarm::{
     CHANNEL_SWARM, SwarmRpcRequest, announce_to_peers, collect_social_peer_ids,
@@ -138,6 +140,7 @@ pub struct AppState {
     pub social_signing_key: opendepot_social::SigningKey,
     pub current_activity: Arc<RwLock<PresenceActivity>>,
     pub pending_save_conflicts: Arc<RwLock<HashMap<String, PendingSaveConflict>>>,
+    pub pending_transfer_offers: Arc<AsyncMutex<Vec<TransferOfferView>>>,
     pub pending_game_updates: StdMutex<HashMap<String, PendingGameUpdate>>,
     pub pending_deep_links: StdMutex<Vec<DeepLinkPayloadView>>,
     pub paused_for_gameplay: RwLock<Vec<String>>,
@@ -249,6 +252,7 @@ impl AppState {
             social_signing_key,
             current_activity: Arc::new(RwLock::new(PresenceActivity::Online)),
             pending_save_conflicts: Arc::new(RwLock::new(HashMap::new())),
+            pending_transfer_offers: Arc::new(AsyncMutex::new(Vec::new())),
             pending_game_updates: StdMutex::new(HashMap::new()),
             pending_deep_links: StdMutex::new(Vec::new()),
             paused_for_gameplay: RwLock::new(Vec::new()),
@@ -549,6 +553,19 @@ impl AppState {
         );
         node.register_channel_handler(CHANNEL_CHAT.to_string(), chat_handler)
             .await;
+
+        let transfer_offer_handler = make_transfer_offer_channel_handler(
+            Arc::clone(&self.social_store),
+            Arc::clone(&self.lan_discovery),
+            Arc::clone(&self.pending_transfer_offers),
+            node_id.clone(),
+            Arc::clone(&self.app_handle),
+        );
+        node.register_channel_handler(
+            CHANNEL_TRANSFER_OFFER.to_string(),
+            transfer_offer_handler,
+        )
+        .await;
 
         for (sid, origin, dir) in restore_replicated_bundles_from_disk(&self.catalog_cache_dir) {
             node.register_replicated_source(sid, origin, dir).await;

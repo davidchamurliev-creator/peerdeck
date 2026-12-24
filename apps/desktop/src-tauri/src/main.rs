@@ -289,6 +289,10 @@ fn main() {
             commands_social_saves::get_unread_chat_counts,
             commands_social_saves::list_lan_peers,
             commands_social_saves::connect_lan_peer,
+            commands_social_saves::send_game_to_lan_peer,
+            commands_social_saves::list_pending_transfer_offers,
+            commands_social_saves::accept_transfer_offer,
+            commands_social_saves::decline_transfer_offer,
             gamepad::get_gamepad_status,
         ])
         .build(tauri::generate_context!())
