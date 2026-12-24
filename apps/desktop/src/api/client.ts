@@ -2706,10 +2706,24 @@ export async function moveDownloadInQueue(
     });
   }
   const store = getDemoStore();
+  const bucketOf = (item: DownloadView): string | null => {
+    const isHigh = (item.priority ?? 0) > 0;
+    if (item.state === "downloading" || item.state === "queued") {
+      return isHigh ? "activeHigh" : "activeNormal";
+    }
+    if (item.state === "paused") {
+      return isHigh ? "pausedHigh" : "pausedNormal";
+    }
+    return null;
+  };
+  const target = store.downloads.find((item) => item.download_id === downloadId);
+  const targetBucket = target ? bucketOf(target) : null;
+  if (!targetBucket) {
+    return store.downloads.map((item) => ({ ...item }));
+  }
   const queueableIndices: number[] = [];
   for (let i = 0; i < store.downloads.length; i += 1) {
-    const state = store.downloads[i].state;
-    if (state === "downloading" || state === "queued" || state === "paused") {
+    if (bucketOf(store.downloads[i]) === targetBucket) {
       queueableIndices.push(i);
     }
   }
@@ -2728,6 +2742,12 @@ export async function moveDownloadInQueue(
   const temp = store.downloads[idxA];
   store.downloads[idxA] = store.downloads[idxB];
   store.downloads[idxB] = temp;
+  const isHighTier = targetBucket.endsWith("High");
+  queueableIndices.forEach((dlIdx, orderPos) => {
+    store.downloads[dlIdx].priority = isHighTier
+      ? (queueableIndices.length - orderPos) * 10
+      : -orderPos;
+  });
   return store.downloads.map((item) => ({ ...item }));
 }
 

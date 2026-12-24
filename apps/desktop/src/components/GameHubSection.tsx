@@ -72,6 +72,7 @@ import { SafeImage } from "./SafeImage";
 interface GameHubSectionProps {
   game: UnifiedGameItem;
   isFocused: boolean;
+  suspended?: boolean;
   activeVisualRow: number;
   hubScrolled: boolean;
   updateNotice?: GameUpdateNoticeView | null;
@@ -208,6 +209,7 @@ function formatPlayStatusLabel(
 export function GameHubSection({
   game,
   isFocused,
+  suspended = false,
   activeVisualRow,
   hubScrolled,
   updateNotice = null,
@@ -571,7 +573,7 @@ export function GameHubSection({
         onRegisterLocalOverlay(null);
       };
     }
-    if (editingQuickNote) {
+    if (editingQuickNote && !suspended && activeNewsItem === null && lightboxIndex === null) {
       onRegisterLocalOverlay({
         dismiss: () => setEditingQuickNote(false)
       });
@@ -584,15 +586,19 @@ export function GameHubSection({
     activeNewsItem,
     lightboxIndex,
     editingQuickNote,
+    suspended,
     screenshots.length,
     onRegisterLocalOverlay
   ]);
 
   useEffect(() => {
-    if (!editingQuickNote) {
+    if (!editingQuickNote || suspended || activeNewsItem !== null || lightboxIndex !== null) {
       return;
     }
     const handleEditEscape = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -601,7 +607,7 @@ export function GameHubSection({
     };
     window.addEventListener("keydown", handleEditEscape, true);
     return () => window.removeEventListener("keydown", handleEditEscape, true);
-  }, [editingQuickNote]);
+  }, [editingQuickNote, suspended, activeNewsItem, lightboxIndex]);
 
   useEffect(() => {
     if (activeNewsItem === null) {

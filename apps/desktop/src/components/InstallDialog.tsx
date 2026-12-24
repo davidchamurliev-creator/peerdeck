@@ -14,6 +14,7 @@ export interface InstallDialogTarget {
   title: string;
   version: string;
   sizeBytes: number;
+  needsExtractionHeadroom?: boolean;
 }
 
 interface InstallDialogProps {
@@ -57,7 +58,11 @@ export function InstallDialog({
     const targetDir = targetFolder?.path ?? "";
     let active = true;
     api
-      .checkInstallDiskSpace(targetDir, target.sizeBytes, false)
+      .checkInstallDiskSpace(
+        targetDir,
+        target.sizeBytes,
+        Boolean(target.needsExtractionHeadroom)
+      )
       .then((res) => {
         if (active) {
           setDiskCheck(res);

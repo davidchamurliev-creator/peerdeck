@@ -1994,9 +1994,17 @@ fn maybe_run_silent_repack_installer(
             c
         }
         SilentInstallerKind::InstallShield => {
+            let target_str = target.to_string_lossy();
+            if target_str.contains('"')
+                || target_str.contains('\r')
+                || target_str.contains('\n')
+                || target_str.contains('\0')
+            {
+                return None;
+            }
             let mut c = Command::new(&full_exe);
-            let v_arg = OsString::from("/v/qn /norestart");
-            c.arg("/s").arg(v_arg);
+            c.arg("/s");
+            c.raw_arg(format!("/v\"/qn /norestart INSTALLDIR=\\\"{target_str}\\\"\""));
             c
         }
         SilentInstallerKind::Unknown => return None,

@@ -29,6 +29,7 @@ import {
   TrophyToast,
   type TrophyNotification
 } from "./components/TrophyToast";
+import { classifyReleaseDelivery } from "./utils/releaseRanker";
 import { useGamepad } from "./hooks/useGamepad";
 import { useUpdater } from "./hooks/useUpdater";
 
@@ -980,7 +981,8 @@ export function App() {
           gameId: option.game_id,
           title: group.title,
           version: "latest",
-          sizeBytes: option.file_size_bytes || group.best_size_bytes
+          sizeBytes: option.file_size_bytes || group.best_size_bytes,
+          needsExtractionHeadroom: false
         },
         targetFolderId
       );
@@ -1007,7 +1009,10 @@ export function App() {
           onlyFiles: onlyFiles ?? null,
           title: group.title,
           version: "external",
-          sizeBytes: option?.file_size_bytes ?? group.best_size_bytes
+          sizeBytes: option?.file_size_bytes ?? group.best_size_bytes,
+          needsExtractionHeadroom: option
+            ? classifyReleaseDelivery(option) !== "instant"
+            : !group.has_instant_play
         },
         targetFolderId
       );

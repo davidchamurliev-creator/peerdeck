@@ -2194,6 +2194,7 @@ export function HomeView({
           <GameHubSection
             game={activeGame}
             isFocused={focusZone === "hub"}
+            suspended={!keyboardEnabled}
             activeVisualRow={activeVisualRow}
             hubScrolled={hubScrolled}
             updateNotice={activeUpdateNotice}

@@ -149,16 +149,36 @@ export function DownloadsDrawer({
     emaSpeedRef.current = pruned;
   }, [downloads, smoothedSpeedById]);
 
-  const queueableDownloads = useMemo(
-    () =>
-      downloads.filter(
-        (item) =>
-          item.state === "downloading" ||
-          item.state === "queued" ||
-          item.state === "paused"
-      ),
-    [downloads]
-  );
+  const queueBoundsById = useMemo(() => {
+    const buckets: Record<string, string[]> = {
+      activeHigh: [],
+      activeNormal: [],
+      pausedHigh: [],
+      pausedNormal: []
+    };
+    for (const item of downloads) {
+      const isHigh = (item.priority ?? 0) > 0;
+      if (item.state === "downloading" || item.state === "queued") {
+        buckets[isHigh ? "activeHigh" : "activeNormal"].push(item.download_id);
+      } else if (item.state === "paused") {
+        buckets[isHigh ? "pausedHigh" : "pausedNormal"].push(item.download_id);
+      }
+    }
+    const map: Record<string, { show: boolean; canUp: boolean; canDown: boolean }> = {};
+    for (const ids of Object.values(buckets)) {
+      if (ids.length < 2) {
+        continue;
+      }
+      ids.forEach((id, idx) => {
+        map[id] = {
+          show: true,
+          canUp: idx > 0,
+          canDown: idx < ids.length - 1
+        };
+      });
+    }
+    return map;
+  }, [downloads]);
 
   useEffect(() => {
     if (!open) {
@@ -727,14 +747,10 @@ export function DownloadsDrawer({
                 const isMirrorExpanded = expandedMirrorId === item.download_id;
                 const isLoadingMirrors = loadingMirrorsId === item.download_id;
                 const mirrorOptions = mirrorsByDownloadId[item.download_id] ?? [];
-                const queueIdx = queueableDownloads.findIndex(
-                  (dl) => dl.download_id === item.download_id
-                );
-                const showQueueOrder =
-                  queueableDownloads.length >= 2 && queueIdx !== -1;
-                const canMoveUp = showQueueOrder && queueIdx > 0;
-                const canMoveDown =
-                  showQueueOrder && queueIdx < queueableDownloads.length - 1;
+                const queueBounds = queueBoundsById[item.download_id];
+                const showQueueOrder = Boolean(queueBounds?.show);
+                const canMoveUp = Boolean(queueBounds?.canUp);
+                const canMoveDown = Boolean(queueBounds?.canDown);
                 const remainingBytes = Math.max(
                   0,
                   item.total_bytes - item.downloaded_bytes

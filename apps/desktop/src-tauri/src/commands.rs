@@ -1760,28 +1760,43 @@ pub async fn set_download_priority(
     download_id: String,
     priority: String,
 ) -> Result<Vec<DownloadView>, String> {
-    let level = parse_download_priority_level(&priority)?;
+    let base_level = parse_download_priority_level(&priority)?;
     let exists = state.downloads.read().await.contains_key(&download_id);
     if !exists {
         return Err(format!("download not found: {download_id}"));
     }
+    let level = if base_level > 0 {
+        let current_views = state.build_download_views().await;
+        let max_prio = current_views
+            .iter()
+            .filter(|v| v.download_id != download_id)
+            .map(|v| v.priority)
+            .max()
+            .unwrap_or(0);
+        max_prio.max(0).saturating_add(10)
+    } else {
+        0
+    };
     state.set_download_priority_value(&download_id, level);
     let all_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", all_views.clone());
     Ok(all_views)
 }
 
-fn is_queue_reorderable_state(state: &str) -> bool {
-    matches!(
-        state,
-        "downloading" | "queued" | "verifying" | "installing" | "paused"
-    )
+fn download_queue_bucket(view: &DownloadView) -> Option<(bool, bool)> {
+    let is_active = match view.state.as_str() {
+        "downloading" | "queued" => true,
+        "paused" => false,
+        _ => return None,
+    };
+    Some((is_active, view.priority > 0))
 }
 
 pub fn compute_reordered_download_queue(
     ordered_ids: &[String],
     download_id: &str,
     direction: &str,
+    is_high_tier: bool,
 ) -> Result<Vec<(String, i32)>, String> {
     let normalized_dir = direction.trim().to_ascii_lowercase();
     let move_up = match normalized_dir.as_str() {
@@ -1812,7 +1827,11 @@ pub fn compute_reordered_download_queue(
         .into_iter()
         .enumerate()
         .map(|(pos, id)| {
-            let prio = i32::try_from((total - pos).saturating_mul(10)).unwrap_or(i32::MAX);
+            let prio = if is_high_tier {
+                i32::try_from((total - pos).saturating_mul(10)).unwrap_or(i32::MAX)
+            } else {
+                -(i32::try_from(pos).unwrap_or(i32::MAX - 1))
+            };
             (id, prio)
         })
         .collect();
@@ -2158,12 +2177,18 @@ pub async fn move_download_in_queue(
     direction: String,
 ) -> Result<Vec<DownloadView>, String> {
     let current_views = state.build_download_views().await;
+    let target_bucket = current_views
+        .iter()
+        .find(|v| v.download_id == download_id)
+        .and_then(download_queue_bucket)
+        .ok_or_else(|| format!("download is not reorderable in queue: {download_id}"))?;
     let queue_ids: Vec<String> = current_views
         .into_iter()
-        .filter(|v| is_queue_reorderable_state(&v.state))
+        .filter(|v| download_queue_bucket(v) == Some(target_bucket))
         .map(|v| v.download_id)
         .collect();
-    let reordered = compute_reordered_download_queue(&queue_ids, &download_id, &direction)?;
+    let reordered =
+        compute_reordered_download_queue(&queue_ids, &download_id, &direction, target_bucket.1)?;
     for (id, prio) in reordered {
         state.set_download_priority_value(&id, prio);
     }
@@ -6656,6 +6681,13 @@ pub async fn rescan_installed_game_executable(
     .await
     .map_err(|e| format!("executable scan task failed: {e}"))?;
 
+    if detected.is_installer {
+        return Err(
+            "Only an installer executable was found instead of the game. Choose a Portable or Pre-installed release via Switch Mirror, or set the game executable in Properties."
+                .to_string(),
+        );
+    }
+
     let rel_exec = detected
         .relative_path
         .ok_or_else(|| "no game executable found in install folder".to_string())?;
@@ -9587,11 +9619,11 @@ mod tests {
             "dl-3".to_string(),
         ];
 
-        assert!(compute_reordered_download_queue(&initial, "dl-2", "left").is_err());
-        assert!(compute_reordered_download_queue(&initial, "dl-2", "").is_err());
-        assert!(compute_reordered_download_queue(&initial, "dl-missing", "up").is_err());
+        assert!(compute_reordered_download_queue(&initial, "dl-2", "left", true).is_err());
+        assert!(compute_reordered_download_queue(&initial, "dl-2", "", true).is_err());
+        assert!(compute_reordered_download_queue(&initial, "dl-missing", "up", true).is_err());
 
-        let top_clamped = compute_reordered_download_queue(&initial, "dl-1", "up").unwrap();
+        let top_clamped = compute_reordered_download_queue(&initial, "dl-1", "up", true).unwrap();
         assert_eq!(
             top_clamped,
             vec![
@@ -9601,7 +9633,8 @@ mod tests {
             ]
         );
 
-        let bottom_clamped = compute_reordered_download_queue(&initial, "dl-3", "down").unwrap();
+        let bottom_clamped =
+            compute_reordered_download_queue(&initial, "dl-3", "down", true).unwrap();
         assert_eq!(
             bottom_clamped,
             vec![
@@ -9611,7 +9644,7 @@ mod tests {
             ]
         );
 
-        let moved_up = compute_reordered_download_queue(&initial, "dl-2", " UP ").unwrap();
+        let moved_up = compute_reordered_download_queue(&initial, "dl-2", " UP ", true).unwrap();
         assert_eq!(
             moved_up,
             vec![
@@ -9621,13 +9654,24 @@ mod tests {
             ]
         );
 
-        let moved_down = compute_reordered_download_queue(&initial, "dl-2", "down").unwrap();
+        let moved_down = compute_reordered_download_queue(&initial, "dl-2", "down", true).unwrap();
         assert_eq!(
             moved_down,
             vec![
                 ("dl-1".to_string(), 30),
                 ("dl-3".to_string(), 20),
                 ("dl-2".to_string(), 10),
+            ]
+        );
+
+        let normal_moved_up =
+            compute_reordered_download_queue(&initial, "dl-2", "up", false).unwrap();
+        assert_eq!(
+            normal_moved_up,
+            vec![
+                ("dl-2".to_string(), 0),
+                ("dl-1".to_string(), -1),
+                ("dl-3".to_string(), -2),
             ]
         );
 
