@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDownToLine,
+  Bookmark,
   Check,
   ChevronLeft,
   FileDown,
@@ -12,7 +13,11 @@ import {
   X
 } from "lucide-react";
 import * as api from "../api/client";
-import type { SourceView, StoreGameGroupView } from "../types/opendepot";
+import type {
+  SourceView,
+  StoreGameGroupView,
+  WishlistEntryView
+} from "../types/opendepot";
 import { getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
@@ -52,6 +57,9 @@ interface StoreViewProps {
   open: boolean;
   navActive?: boolean;
   sources: SourceView[];
+  wishlist?: WishlistEntryView[];
+  initialSearchQuery?: string;
+  initialSearchNonce?: number;
   catalogVersion: number;
   syncingAll: boolean;
   hydratedGroup?: StoreGameGroupView | null;
@@ -83,6 +91,9 @@ export function StoreView({
   open,
   navActive = open,
   sources,
+  wishlist = [],
+  initialSearchQuery = "",
+  initialSearchNonce = 0,
   catalogVersion,
   syncingAll,
   hydratedGroup,
@@ -112,9 +123,12 @@ export function StoreView({
   const [trustFilter, setTrustFilter] = useState<StoreTrustFilter>("");
   const [sizeFilter, setSizeFilter] = useState<StoreSizeFilter>("");
   const [controllerOnly, setControllerOnly] = useState(false);
+  const [wishlistOnly, setWishlistOnly] = useState(false);
   const [sortBy, setSortBy] = useState<StoreSortMode>("recent");
-  const [searchFilter, setSearchFilter] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchFilter, setSearchFilter] = useState(() => initialSearchQuery);
+  const [debouncedQuery, setDebouncedQuery] = useState(() =>
+    initialSearchQuery.trim()
+  );
   const [copiedSourceId, setCopiedSourceId] = useState<string | null>(null);
   const [focusedIdx, setFocusedIdx] = useState(0);
 
@@ -155,6 +169,15 @@ export function StoreView({
     }, 150);
     return () => window.clearTimeout(timer);
   }, [searchFilter]);
+
+  useEffect(() => {
+    if (!open || initialSearchNonce === 0) {
+      return;
+    }
+    setWishlistOnly(false);
+    setSearchFilter(initialSearchQuery);
+    setDebouncedQuery(initialSearchQuery.trim());
+  }, [open, initialSearchNonce, initialSearchQuery]);
 
   useEffect(() => {
     if (!open) {
@@ -241,6 +264,89 @@ export function StoreView({
 
     const sizeBounds = resolveSizeBounds(sizeFilter);
 
+    if (wishlistOnly) {
+      const qLower = debouncedQuery.toLowerCase();
+      const targetEntries = wishlist.filter(
+        (entry) =>
+          !qLower ||
+          entry.title.toLowerCase().includes(qLower) ||
+          entry.normalized_title.toLowerCase().includes(qLower)
+      );
+      if (targetEntries.length === 0) {
+        loadedTitlesRef.current = new Set();
+        setItems([]);
+        setTotalCount(0);
+        setExhausted(true);
+        setFocusedIdx(0);
+        setLoadingInitial(false);
+        return;
+      }
+
+      const wishlistKeySet = new Set(
+        targetEntries.map((entry) => entry.normalized_title.trim().toLowerCase())
+      );
+
+      Promise.all(
+        targetEntries.map((entry) =>
+          api
+            .searchStoreCatalog({
+              query: entry.title,
+              sourceId: effectiveSourceId,
+              genre: activeGenre,
+              sort: sortBy,
+              limit: 20,
+              offset: 0,
+              min_size_bytes: sizeBounds.min_size_bytes,
+              max_size_bytes: sizeBounds.max_size_bytes,
+              controller_only: controllerOnly || undefined,
+              trust_filter: trustFilter || null
+            })
+            .catch(() => ({ total_count: 0, items: [] as StoreGameGroupView[] }))
+        )
+      )
+        .then((pages) => {
+          if (queryRequestIdRef.current !== reqId) {
+            return;
+          }
+          const matchedByNorm = new Map<string, StoreGameGroupView>();
+          for (const page of pages) {
+            for (const item of page.items) {
+              const key = item.normalized_title.trim().toLowerCase();
+              if (wishlistKeySet.has(key) && !matchedByNorm.has(key)) {
+                matchedByNorm.set(key, item);
+              }
+            }
+          }
+          const matched = Array.from(matchedByNorm.values());
+          if (sortBy === "title") {
+            matched.sort((a, b) => a.title.localeCompare(b.title));
+          } else if (sortBy === "sources") {
+            matched.sort(
+              (a, b) => b.option_count - a.option_count || a.title.localeCompare(b.title)
+            );
+          } else if (sortBy === "size") {
+            matched.sort(
+              (a, b) =>
+                b.best_size_bytes - a.best_size_bytes || a.title.localeCompare(b.title)
+            );
+          }
+          loadedTitlesRef.current = new Set(
+            matched.map((item) => item.normalized_title)
+          );
+          setItems(matched);
+          setTotalCount(matched.length);
+          setExhausted(true);
+          setFocusedIdx(0);
+          mergeGenres(matched);
+        })
+        .finally(() => {
+          if (queryRequestIdRef.current === reqId) {
+            setLoadingInitial(false);
+          }
+        });
+      return;
+    }
+
     api
       .searchStoreCatalog({
         query: debouncedQuery || undefined,
@@ -295,6 +401,8 @@ export function StoreView({
     trustFilter,
     sizeFilter,
     controllerOnly,
+    wishlistOnly,
+    wishlist,
     sortBy,
     catalogVersion,
     sources.length,
@@ -1052,6 +1160,22 @@ export function StoreView({
               <span>{t("store.filterController")}</span>
             </button>
 
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${wishlistOnly ? "active" : ""}`}
+              aria-pressed={wishlistOnly}
+              onClick={() => setWishlistOnly((prev) => !prev)}
+            >
+              <Bookmark
+                size={13}
+                strokeWidth={1.8}
+                fill={wishlistOnly ? "currentColor" : "none"}
+              />
+              <span>
+                {t("store.wishlist")} ({wishlist.length})
+              </span>
+            </button>
+
             {knownGenres.length > 0 && (
               <select
                 className="ps-store-select"
@@ -1091,9 +1215,11 @@ export function StoreView({
             <div className="ps-store-empty">{t("store.loadingCatalog")}</div>
           ) : items.length === 0 ? (
             <div className="ps-store-empty">
-              {sources.length === 0
-                ? t("store.emptyNoSources")
-                : t("store.emptyNoMatch")}
+              {wishlistOnly && wishlist.length === 0
+                ? t("store.wishlistEmpty")
+                : sources.length === 0
+                  ? t("store.emptyNoSources")
+                  : t("store.emptyNoMatch")}
             </div>
           ) : (
             <>

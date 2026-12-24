@@ -6,7 +6,7 @@ pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_comp
 pub use mods::{InstalledModManifest, install_mod_from_path, set_mod_enabled, uninstall_mod};
 pub use steam_vdf::{
     SteamLibraryApp, discover_steam_installed_apps, discover_steam_playtime_seconds,
-    parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,
+    find_local_steam_artwork, parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,
     parse_steam_localconfig_playtime_minutes,
 };
 

@@ -769,3 +769,35 @@ pub struct LocalTorrentInspectView {
     pub total_size_bytes: u64,
     pub files: Vec<opendepot_p2p::TorrentFileEntry>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WishlistEntryView {
+    pub normalized_title: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub steam_app_id: Option<u64>,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameUpdateNoticeView {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub installed_at: String,
+    pub latest_source_name: String,
+    pub latest_raw_title: String,
+    pub latest_upload_date: String,
+    pub normalized_title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameNewsItemView {
+    pub gid: String,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub feed_label: String,
+    pub contents: String,
+    pub date_unix: i64,
+}

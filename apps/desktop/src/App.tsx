@@ -39,6 +39,11 @@ const AddGameModal = lazy(() =>
 const AllGamesView = lazy(() =>
   import("./components/AllGamesView").then((m) => ({ default: m.AllGamesView }))
 );
+const CommandPaletteModal = lazy(() =>
+  import("./components/CommandPaletteModal").then((m) => ({
+    default: m.CommandPaletteModal
+  }))
+);
 const ControlCenter = lazy(() =>
   import("./components/ControlCenter").then((m) => ({ default: m.ControlCenter }))
 );
@@ -86,6 +91,7 @@ import type {
   DownloadOptionView,
   DownloadView,
   GameDetailView,
+  GameUpdateNoticeView,
   InstalledGameView,
   LibraryFolderView,
   NavSection,
@@ -97,7 +103,8 @@ import type {
   StoreGameGroupView,
   TrophyView,
   UnreadChatCountsView,
-  UploadPeerView
+  UploadPeerView,
+  WishlistEntryView
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
 import type { AddGameModalTab } from "./components/AddGameModal";
@@ -217,6 +224,8 @@ export function App() {
   const [storeTotalCount, setStoreTotalCount] = useState<number | null>(null);
   const [featuredStoreGames, setFeaturedStoreGames] = useState<StoreGameGroupView[]>([]);
   const [installedGames, setInstalledGames] = useState<InstalledGameView[]>([]);
+  const [wishlist, setWishlist] = useState<WishlistEntryView[]>([]);
+  const [gameUpdates, setGameUpdates] = useState<GameUpdateNoticeView[]>([]);
   const [downloads, setDownloads] = useState<DownloadView[]>([]);
   const [speedHistory, setSpeedHistory] = useState<SpeedSample[]>([]);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -236,6 +245,8 @@ export function App() {
   const [syncingAll, setSyncingAll] = useState(false);
 
   const [storeOpen, setStoreOpen] = useState(false);
+  const [storeInitialSearch, setStoreInitialSearch] = useState("");
+  const [storeSearchNonce, setStoreSearchNonce] = useState(0);
   const [storeSheetGame, setStoreSheetGame] = useState<StoreGameGroupView | null>(null);
   const [lastHydratedStoreGroup, setLastHydratedStoreGroup] =
     useState<StoreGameGroupView | null>(null);
@@ -248,6 +259,7 @@ export function App() {
   const [localTorrentPath, setLocalTorrentPath] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSection>("storage");
   const [addGameOpen, setAddGameOpen] = useState(false);
@@ -323,7 +335,9 @@ export function App() {
       nextSocial,
       nextAutostart,
       nextStorePage,
-      nextUnreadChat
+      nextUnreadChat,
+      nextWishlist,
+      nextGameUpdates
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -339,7 +353,9 @@ export function App() {
       api
         .searchStoreCatalog({ sort: "recent", limit: 4, offset: 0 })
         .catch(() => null),
-      api.getUnreadChatCounts().catch(() => ({ total: 0, by_peer: {} }))
+      api.getUnreadChatCounts().catch(() => ({ total: 0, by_peer: {} })),
+      api.listWishlist().catch(() => []),
+      api.checkGameUpdates().catch(() => [])
     ]);
 
     setSources(nextSources);
@@ -354,6 +370,8 @@ export function App() {
     setSocial(nextSocial);
     setAutostartEnabled(nextAutostart);
     setUnreadChatCounts(nextUnreadChat);
+    setWishlist(nextWishlist);
+    setGameUpdates(nextGameUpdates);
     if (nextStorePage) {
       setStoreTotalCount(nextStorePage.total_count);
       setFeaturedStoreGames(nextStorePage.items);
@@ -416,6 +434,14 @@ export function App() {
               })
               .catch(() => {});
             refreshStoreSummary().catch(() => {});
+            api
+              .checkGameUpdates()
+              .then((updates) => {
+                if (active) {
+                  setGameUpdates(updates);
+                }
+              })
+              .catch(() => {});
           }
         })
       );
@@ -441,6 +467,14 @@ export function App() {
               })
               .catch(() => {});
             refreshStoreSummary().catch(() => {});
+            api
+              .checkGameUpdates()
+              .then((updates) => {
+                if (active) {
+                  setGameUpdates(updates);
+                }
+              })
+              .catch(() => {});
           }
         })
       );
@@ -1180,7 +1214,125 @@ export function App() {
     [installedGames]
   );
 
+  const handleToggleWishlist = useCallback(
+    async (group: StoreGameGroupView) => {
+      const normKey = group.normalized_title.trim().toLowerCase();
+      const exists = wishlist.some(
+        (entry) => entry.normalized_title.trim().toLowerCase() === normKey
+      );
+      const lang = getUiLanguage();
+      try {
+        if (exists) {
+          const next = await api.removeFromWishlist(group.normalized_title);
+          setWishlist(next);
+          playBackTick();
+          pushToast(
+            "info",
+            `${group.title}: ${translate(lang, "wishlist.removedToast")}`
+          );
+        } else {
+          const next = await api.addToWishlist(
+            group.normalized_title,
+            group.title,
+            group.cover_url,
+            group.steam_app_id
+          );
+          setWishlist(next);
+          playConfirmChime();
+          pushToast(
+            "success",
+            `${group.title}: ${translate(lang, "wishlist.addedToast")}`
+          );
+        }
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Failed to update wishlist."
+        );
+      }
+    },
+    [wishlist, pushToast]
+  );
+
+  const closeAllOverlays = useCallback(() => {
+    setCommandPaletteOpen(false);
+    setStoreSheetGame(null);
+    setStoreOpen(false);
+    setAllGamesOpen(false);
+    setFriendsOpen(false);
+    setTrophiesOpen(false);
+    setSettingsOpen(false);
+    setDownloadsOpen(false);
+    setControlCenterOpen(false);
+    setAddGameOpen(false);
+    setDetailGame(null);
+    setDetailLoading(false);
+    setPropertiesTarget(null);
+    setInstallTarget(null);
+    setLocalTorrentPath(null);
+  }, []);
+
+  const handleOpenStore = useCallback(() => {
+    closeAllOverlays();
+    setStoreInitialSearch("");
+    setStoreSearchNonce((n) => n + 1);
+    setStoreOpen(true);
+  }, [closeAllOverlays]);
+
+  const handleOpenStoreForTitle = useCallback(
+    async (title: string) => {
+      const clean = title.trim();
+      closeAllOverlays();
+      setStoreInitialSearch(clean);
+      setStoreSearchNonce((n) => n + 1);
+      setStoreOpen(true);
+      if (!clean) {
+        return;
+      }
+      try {
+        const page = await api.searchStoreCatalog({
+          query: clean,
+          limit: 12,
+          offset: 0
+        });
+        const lower = clean.toLowerCase();
+        const exact =
+          page.items.find(
+            (item) =>
+              item.title.trim().toLowerCase() === lower ||
+              item.normalized_title.trim().toLowerCase() === lower
+          ) ?? (page.items.length === 1 ? page.items[0] : null);
+        if (exact) {
+          setStoreSheetGame(exact);
+        }
+      } catch {
+        return;
+      }
+    },
+    [closeAllOverlays]
+  );
+
+  const handleJumpToInstalledGame = useCallback((game: InstalledGameView) => {
+    setStoreSheetGame(null);
+    setStoreOpen(false);
+    setAllGamesOpen(false);
+    setFriendsOpen(false);
+    setTrophiesOpen(false);
+    setSettingsOpen(false);
+    setDownloadsOpen(false);
+    setControlCenterOpen(false);
+    setDetailGame(null);
+    setDetailLoading(false);
+    setPropertiesTarget(null);
+    setSection("games");
+    setHubExpanded(false);
+    setSearchQuery("");
+    setSelectedTileId(getGameKey(game.source_id, game.game_id));
+    setFocusZone("actions");
+  }, []);
+
   const anyOverlayOpen =
+    commandPaletteOpen ||
     localTorrentPath !== null ||
     installTarget !== null ||
     propertiesTarget !== null ||
@@ -1196,7 +1348,10 @@ export function App() {
     allGamesOpen;
 
   const closeTopOverlay = useCallback(() => {
-    if (localTorrentPath) {
+    if (commandPaletteOpen) {
+      playBackTick();
+      setCommandPaletteOpen(false);
+    } else if (localTorrentPath) {
       playBackTick();
       setLocalTorrentPath(null);
     } else if (installTarget) {
@@ -1241,6 +1396,7 @@ export function App() {
       handleSetHubExpanded(false);
     }
   }, [
+    commandPaletteOpen,
     localTorrentPath,
     installTarget,
     propertiesTarget,
@@ -1327,6 +1483,30 @@ export function App() {
     },
     [toggleControlCenter, openTrophiesShowcase]
   );
+
+  useEffect(() => {
+    const handleCommandPaletteShortcut = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        (event.key.toLowerCase() === "k" || event.code === "KeyK")
+      ) {
+        event.preventDefault();
+        setCommandPaletteOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            playConfirmChime();
+          } else {
+            playBackTick();
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener("keydown", handleCommandPaletteShortcut);
+    return () =>
+      window.removeEventListener("keydown", handleCommandPaletteShortcut);
+  }, []);
 
   useEffect(() => {
     if (anyOverlayOpen || searchOpen || controlCenterOpen) {
@@ -1762,6 +1942,34 @@ export function App() {
     return uniqueTitles.size;
   }, [storeTotalCount, catalog]);
 
+  const storeSheetWishlisted = useMemo(() => {
+    if (!storeSheetGame) {
+      return false;
+    }
+    const norm = storeSheetGame.normalized_title.trim().toLowerCase();
+    return wishlist.some(
+      (entry) => entry.normalized_title.trim().toLowerCase() === norm
+    );
+  }, [storeSheetGame, wishlist]);
+
+  const storeSheetUpdateNotice = useMemo(() => {
+    if (!storeSheetGame) {
+      return null;
+    }
+    const norm = storeSheetGame.normalized_title.trim().toLowerCase();
+    const titleLower = storeSheetGame.title.trim().toLowerCase();
+    return (
+      gameUpdates.find(
+        (item) =>
+          item.normalized_title.trim().toLowerCase() === norm ||
+          item.title.trim().toLowerCase() === titleLower ||
+          (storeSheetGame.primary_game_id !== null &&
+            item.source_id === storeSheetGame.primary_source_id &&
+            item.game_id === storeSheetGame.primary_game_id)
+      ) ?? null
+    );
+  }, [storeSheetGame, gameUpdates]);
+
   const uiLang = useMemo(
     () => resolveUiLanguage(settings.ui_language),
     [settings.ui_language]
@@ -1910,6 +2118,10 @@ export function App() {
         }}
         controlCenterOpen={controlCenterOpen}
         onToggleControlCenter={toggleControlCenter}
+        onOpenCommandPalette={() => {
+          playConfirmChime();
+          setCommandPaletteOpen(true);
+        }}
         focused={
           !anyOverlayOpen &&
           !searchOpen &&
@@ -1945,6 +2157,7 @@ export function App() {
             installedGames={installedGames}
             libraryFolders={libraryFolders}
             downloads={downloads}
+            gameUpdates={gameUpdates}
             uploadPeers={uploadPeers}
             social={social}
             updater={updater}
@@ -1955,7 +2168,10 @@ export function App() {
             lang={uiLang}
             onWelcomeBackdropChange={setWelcomeBackdrop}
             onCustomWelcomeWallpaperChange={setCustomWelcomeWallpaper}
-            onOpenStore={() => setStoreOpen(true)}
+            onOpenStore={handleOpenStore}
+            onOpenStoreForTitle={(title) => {
+              handleOpenStoreForTitle(title).catch(() => {});
+            }}
             onSelectStoreGroup={(group) => setStoreSheetGame(group)}
             onOpenAllGames={() => setAllGamesOpen(true)}
             onOpenDownloads={() => setDownloadsOpen(true)}
@@ -2025,6 +2241,7 @@ export function App() {
             open={storeOpen}
             navActive={
               storeOpen &&
+              !commandPaletteOpen &&
               !localTorrentPath &&
               !storeSheetGame &&
               !detailGame &&
@@ -2038,6 +2255,9 @@ export function App() {
               !downloadsOpen
             }
             sources={sources}
+            wishlist={wishlist}
+            initialSearchQuery={storeInitialSearch}
+            initialSearchNonce={storeSearchNonce}
             catalogVersion={hubRefreshVersion}
             syncingAll={syncingAll}
             hydratedGroup={lastHydratedStoreGroup}
@@ -2065,6 +2285,7 @@ export function App() {
             group={storeSheetGame}
             navActive={
               storeSheetGame !== null &&
+              !commandPaletteOpen &&
               !localTorrentPath &&
               !detailGame &&
               !detailLoading &&
@@ -2080,10 +2301,13 @@ export function App() {
             installedGames={installedGames}
             smartRepackFilter={settings.smart_repack_filter ?? true}
             preferredRepackLanguages={settings.preferred_repack_languages}
+            isWishlisted={storeSheetWishlisted}
+            updateNotice={storeSheetUpdateNotice}
             lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setStoreSheetGame(null)}
+            onToggleWishlist={handleToggleWishlist}
             onLaunchInstalled={handleLaunch}
             onJumpToHomeGame={(sourceId, gameId) => {
               setStoreSheetGame(null);
@@ -2118,6 +2342,7 @@ export function App() {
             open={allGamesOpen}
             navActive={
               allGamesOpen &&
+              !commandPaletteOpen &&
               !localTorrentPath &&
               !storeOpen &&
               !storeSheetGame &&
@@ -2299,6 +2524,7 @@ export function App() {
             open={trophiesOpen}
             navActive={
               trophiesOpen &&
+              !commandPaletteOpen &&
               !localTorrentPath &&
               !installTarget &&
               !propertiesTarget &&
@@ -2492,6 +2718,59 @@ export function App() {
             onOpenSettings={() => {
               setSettingsInitialSection("storage");
               setSettingsOpen(true);
+            }}
+          />
+        )}
+
+        {commandPaletteOpen && (
+          <CommandPaletteModal
+            open={commandPaletteOpen}
+            installedGames={installedGames}
+            wishlist={wishlist}
+            friends={social?.friends ?? []}
+            isFullscreen={isFullscreen}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setCommandPaletteOpen(false)}
+            onJumpToGame={handleJumpToInstalledGame}
+            onLaunchGame={(sourceId, gameId) => {
+              handleLaunch(sourceId, gameId).catch(() => {});
+            }}
+            onOpenStoreForTitle={(title) => {
+              handleOpenStoreForTitle(title).catch(() => {});
+            }}
+            onOpenStore={handleOpenStore}
+            onOpenAutoDetect={() => {
+              closeAllOverlays();
+              setAddGameInitialTab("autodiscover");
+              setAddGameOpen(true);
+            }}
+            onInstallTorrent={() => {
+              closeAllOverlays();
+              handlePickLocalTorrent().catch(() => {});
+            }}
+            onOpenTrophiesActivity={() => {
+              closeAllOverlays();
+              openTrophiesShowcase("activity");
+            }}
+            onOpenDownloads={() => {
+              closeAllOverlays();
+              setDownloadsOpen(true);
+            }}
+            onOpenFriends={() => {
+              closeAllOverlays();
+              setFriendsOpen(true);
+            }}
+            onOpenSettings={() => {
+              closeAllOverlays();
+              setSettingsInitialSection("storage");
+              setSettingsOpen(true);
+            }}
+            onToggleFullscreen={() => {
+              toggleFullscreen().catch(() => {});
+            }}
+            onSwitchLanguage={() => {
+              handleChangeUiLanguage(uiLang === "ru" ? "en" : "ru").catch(() => {});
             }}
           />
         )}

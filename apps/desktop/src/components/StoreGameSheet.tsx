@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpCircle,
+  Bookmark,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -23,6 +25,7 @@ import * as api from "../api/client";
 import type {
   DownloadOptionView,
   DownloadView,
+  GameUpdateNoticeView,
   HydratedMetadataView,
   InstalledGameView,
   MagnetHealthView,
@@ -47,10 +50,13 @@ interface StoreGameSheetProps {
   installedGames: InstalledGameView[];
   smartRepackFilter?: boolean;
   preferredRepackLanguages?: string[];
+  isWishlisted?: boolean;
+  updateNotice?: GameUpdateNoticeView | null;
   lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
+  onToggleWishlist?: (group: StoreGameGroupView) => Promise<void> | void;
   onLaunchInstalled: (sourceId: string, gameId: string) => Promise<void>;
   onJumpToHomeGame?: (sourceId: string, gameId: string) => void;
   onInstallPeerdeck: (
@@ -78,10 +84,13 @@ export function StoreGameSheet({
   installedGames,
   smartRepackFilter = true,
   preferredRepackLanguages,
+  isWishlisted = false,
+  updateNotice = null,
   lang = "en",
   onRegisterModalNav,
   onRegisterLocalOverlay,
   onClose,
+  onToggleWishlist,
   onLaunchInstalled,
   onJumpToHomeGame,
   onInstallPeerdeck,
@@ -1073,6 +1082,26 @@ export function StoreGameSheet({
                 </button>
               )}
 
+              {onToggleWishlist && (
+                <button
+                  type="button"
+                  className={`ps-btn ps-btn-ghost ps-btn-wishlist ${isWishlisted ? "active" : ""}`}
+                  aria-pressed={isWishlisted}
+                  onClick={() => {
+                    onToggleWishlist(effectiveGroup);
+                  }}
+                >
+                  <Bookmark
+                    size={15}
+                    strokeWidth={1.8}
+                    fill={isWishlisted ? "currentColor" : "none"}
+                  />
+                  <span>
+                    {isWishlisted ? t("sheet.wishlisted") : t("sheet.wishlist")}
+                  </span>
+                </button>
+              )}
+
               {richDetails?.trailer_url && (
                 <button
                   type="button"
@@ -1104,6 +1133,24 @@ export function StoreGameSheet({
         </div>
 
         <div className="ps-modal-body ps-store-sheet-body">
+          {updateNotice && (
+            <div className="ps-update-banner" role="status">
+              <div className="ps-update-banner-icon" aria-hidden="true">
+                <ArrowUpCircle size={18} strokeWidth={1.75} />
+              </div>
+              <div className="ps-update-banner-main">
+                <div className="ps-update-banner-kicker">
+                  <span>{t("updates.available")}</span>
+                  <span>{updateNotice.latest_source_name}</span>
+                  <span>{formatDateOnly(updateNotice.latest_upload_date)}</span>
+                </div>
+                <div className="ps-update-banner-title">
+                  {updateNotice.latest_raw_title}
+                </div>
+              </div>
+            </div>
+          )}
+
           {screenshots.length > 0 && (
             <div className="ps-store-media-section">
               <div className="ps-store-options-head">

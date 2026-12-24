@@ -30,6 +30,7 @@ import type { UpdaterController } from "../hooks/useUpdater";
 import type {
   CatalogEntryView,
   DownloadView,
+  GameUpdateNoticeView,
   InstalledGameView,
   LibraryFolderView,
   PropertiesTab,
@@ -234,6 +235,7 @@ interface HomeViewProps {
   installedGames: InstalledGameView[];
   libraryFolders: LibraryFolderView[];
   downloads: DownloadView[];
+  gameUpdates?: GameUpdateNoticeView[];
   uploadPeers: UploadPeerView[];
   social: SocialStateView | null;
   updater: UpdaterController;
@@ -245,6 +247,7 @@ interface HomeViewProps {
   onWelcomeBackdropChange: (mode: WelcomeBackdropMode) => void;
   onCustomWelcomeWallpaperChange: (dataUrl: string | null) => void;
   onOpenStore: () => void;
+  onOpenStoreForTitle?: (title: string) => void;
   onSelectStoreGroup?: (group: StoreGameGroupView) => void;
   onOpenAllGames: () => void;
   onOpenDownloads: () => void;
@@ -291,6 +294,7 @@ export function HomeView({
   installedGames,
   libraryFolders,
   downloads,
+  gameUpdates = [],
   uploadPeers,
   social,
   updater,
@@ -302,6 +306,7 @@ export function HomeView({
   onWelcomeBackdropChange,
   onCustomWelcomeWallpaperChange,
   onOpenStore,
+  onOpenStoreForTitle,
   onSelectStoreGroup,
   onOpenAllGames,
   onOpenDownloads,
@@ -1761,6 +1766,15 @@ export function HomeView({
             expanded={isHubOpen}
             isFocused={focusZone === "hub"}
             activeDownload={activeGameDownload}
+            updateNotice={
+              gameUpdates.find(
+                (item) =>
+                  (item.source_id === activeGame.sourceId &&
+                    item.game_id === activeGame.gameId) ||
+                  item.title.trim().toLowerCase() ===
+                    activeGame.title.trim().toLowerCase()
+              ) ?? null
+            }
             social={social}
             pinnedNotesGameId={pinnedNotesGameId}
             hubRefreshVersion={hubRefreshVersion}
@@ -1770,6 +1784,7 @@ export function HomeView({
             onRegisterHubNav={registerHubNav}
             onExpand={() => onSetHubExpanded(true)}
             onCollapse={() => onSetHubExpanded(false)}
+            onViewUpdateInStore={onOpenStoreForTitle}
             onLaunchGame={onLaunchGame}
             onDownloadGame={onDownloadGame}
             onPauseDownload={onPauseDownload}

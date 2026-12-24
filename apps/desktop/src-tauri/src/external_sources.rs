@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use opendepot_store::{
@@ -17,7 +17,7 @@ use crate::metadata::{
     ArtworkCandidate, SafePublicDnsResolver, is_disallowed_ip, search_artwork_candidates,
     validate_artwork_url,
 };
-use crate::models::HydratedMetadataView;
+use crate::models::{GameNewsItemView, HydratedMetadataView};
 
 pub const MAX_EXTERNAL_JSON_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_LOCAL_JSON_BYTES: usize = 25 * 1024 * 1024;
@@ -26,10 +26,18 @@ const MAX_HYDRATE_BATCH: usize = 12;
 const MAX_HYDRATE_CONCURRENCY: usize = 4;
 const MAX_STEAM_APPDETAILS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STEAM_APPREVIEWS_BYTES: usize = 512 * 1024;
+const MAX_STEAM_NEWS_BYTES: usize = 256 * 1024;
 const MAX_PROTONDB_BYTES: usize = 32 * 1024;
 const MAX_STEAM_SCREENSHOTS: usize = 8;
 const MAX_REQUIREMENTS_CHARS: usize = 600;
+const MAX_STEAM_NEWS_CONTENT_CHARS: usize = 420;
+const MAX_STEAM_NEWS_CACHE_ENTRIES: usize = 200;
+const STEAM_NEWS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const USER_AGENT: &str = "PeerDeck/0.1";
+
+type SteamNewsCacheMap = HashMap<u64, (Instant, Vec<GameNewsItemView>)>;
+
+static STEAM_NEWS_CACHE: OnceLock<Mutex<SteamNewsCacheMap>> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 pub struct HydraSourceJson {
@@ -145,6 +153,36 @@ struct SteamMetacritic {
 struct ProtonDbSummary {
     #[serde(default)]
     tier: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamNewsEnvelope {
+    #[serde(default)]
+    appnews: Option<SteamAppNews>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamAppNews {
+    #[serde(default)]
+    newsitems: Vec<SteamNewsItemRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamNewsItemRaw {
+    #[serde(default)]
+    gid: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    feedlabel: String,
+    #[serde(default)]
+    contents: String,
+    #[serde(default)]
+    date: i64,
 }
 
 pub fn compute_external_source_id(url: &str) -> String {
@@ -960,6 +998,283 @@ pub async fn fetch_protondb_tier(app_id: u64) -> Option<String> {
     parse_protondb_tier_bytes(&buf)
 }
 
+fn validate_steam_news_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = validate_artwork_url(trimmed) else {
+        return String::new();
+    };
+    if parsed.scheme() == "http" {
+        let _ = parsed.set_scheme("https");
+    }
+    if parsed.scheme() != "https" {
+        return String::new();
+    }
+    if validate_artwork_url(parsed.as_str()).is_err() {
+        return String::new();
+    }
+    parsed.to_string()
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    for start in 0..=(h_bytes.len() - n_bytes.len()) {
+        if h_bytes[start..start + n_bytes.len()].eq_ignore_ascii_case(n_bytes) {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn parse_bbcode_tag_at(slice: &str) -> Option<(usize, String, bool)> {
+    let bytes = slice.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let close_rel = slice.find(']')?;
+    let inner = &slice[1..close_rel];
+    if inner.is_empty() {
+        return None;
+    }
+    let (is_closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r),
+        None => (false, inner),
+    };
+    if rest == "*" && !is_closing {
+        return Some((close_rel + 1, "*".to_string(), false));
+    }
+    let mut name_end = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        if ch.is_ascii_alphabetic() || (idx > 0 && (ch.is_ascii_digit() || ch == '_')) {
+            name_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if name_end == 0 {
+        return None;
+    }
+    let tag_name = rest[..name_end].to_ascii_lowercase();
+    let trailing = &rest[name_end..];
+    if is_closing {
+        if !trailing.trim().is_empty() {
+            return None;
+        }
+    } else if !trailing.is_empty()
+        && !trailing.starts_with('=')
+        && !trailing.starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((close_rel + 1, tag_name, is_closing))
+}
+
+fn sanitize_steam_news_contents(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut idx = 0usize;
+    let len = raw.len();
+
+    while idx < len {
+        let rest = &raw[idx..];
+        if rest.starts_with("{STEAM_CLAN_IMAGE}") || rest.starts_with("{STEAM_CLAN_LOC_IMAGE}") {
+            let mut end = idx;
+            for (rel, ch) in rest.char_indices() {
+                if ch.is_whitespace() || matches!(ch, '[' | ']' | '<' | '>' | '"' | '\'') {
+                    break;
+                }
+                end = idx + rel + ch.len_utf8();
+            }
+            cleaned.push(' ');
+            idx = end.max(idx + 1);
+            continue;
+        }
+
+        if rest.starts_with('[')
+            && let Some((tag_len, tag_name, is_closing)) = parse_bbcode_tag_at(rest)
+        {
+            if !is_closing && (tag_name == "img" || tag_name == "previewyoutube") {
+                let closing_marker = format!("[/{tag_name}]");
+                let after_open = idx + tag_len;
+                if let Some(close_pos) =
+                    find_ascii_case_insensitive(&raw[after_open..], &closing_marker)
+                {
+                    cleaned.push(' ');
+                    idx = after_open + close_pos + closing_marker.len();
+                    continue;
+                }
+            }
+            cleaned.push(' ');
+            idx += tag_len;
+            continue;
+        }
+
+        if rest.starts_with('<') {
+            if let Some(close_rel) = rest.find('>') {
+                cleaned.push(' ');
+                idx += close_rel + 1;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap_or(' ');
+        cleaned.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    let decoded = cleaned
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&reg;", "\u{00AE}")
+        .replace("&trade;", "\u{2122}")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_STEAM_NEWS_CONTENT_CHARS {
+        collapsed
+            .chars()
+            .take(MAX_STEAM_NEWS_CONTENT_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    } else {
+        collapsed
+    }
+}
+
+pub fn parse_steam_news_bytes(bytes: &[u8]) -> Vec<GameNewsItemView> {
+    let Ok(parsed) = serde_json::from_slice::<SteamNewsEnvelope>(bytes) else {
+        return Vec::new();
+    };
+    let Some(appnews) = parsed.appnews else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(appnews.newsitems.len().min(6));
+    for item in appnews.newsitems.into_iter().take(6) {
+        let title = item.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            continue;
+        }
+        let gid = item.gid.trim().to_string();
+        let url = validate_steam_news_url(&item.url);
+        let author = item.author.split_whitespace().collect::<Vec<_>>().join(" ");
+        let feed_label = item
+            .feedlabel
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let contents = sanitize_steam_news_contents(&item.contents);
+        out.push(GameNewsItemView {
+            gid,
+            title,
+            url,
+            author,
+            feed_label,
+            contents,
+            date_unix: item.date,
+        });
+    }
+    out
+}
+
+fn get_cached_steam_news(app_id: u64) -> Option<Vec<GameNewsItemView>> {
+    let cache = STEAM_NEWS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    let now = Instant::now();
+    if let Some((fetched_at, items)) = guard.get(&app_id) {
+        if now.saturating_duration_since(*fetched_at) < STEAM_NEWS_CACHE_TTL {
+            return Some(items.clone());
+        }
+        guard.remove(&app_id);
+    }
+    None
+}
+
+fn store_cached_steam_news(app_id: u64, items: &[GameNewsItemView]) {
+    let cache = STEAM_NEWS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    if guard.len() >= MAX_STEAM_NEWS_CACHE_ENTRIES && !guard.contains_key(&app_id) {
+        guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < STEAM_NEWS_CACHE_TTL);
+        if guard.len() >= MAX_STEAM_NEWS_CACHE_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(app_id, (now, items.to_vec()));
+}
+
+pub async fn fetch_steam_game_news(app_id: u64) -> Vec<GameNewsItemView> {
+    if app_id == 0 {
+        return Vec::new();
+    }
+    if let Some(cached) = get_cached_steam_news(app_id) {
+        return cached;
+    }
+
+    let url = format!(
+        "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={app_id}&count=6&maxlength=360&format=json"
+    );
+    let Ok(parsed_url) = validate_artwork_url(&url) else {
+        return Vec::new();
+    };
+    let Ok(client) = build_safe_http_client_with_timeout(Duration::from_secs(4)) else {
+        return Vec::new();
+    };
+    let Ok(mut resp) = client.get(parsed_url).send().await else {
+        return Vec::new();
+    };
+    if let Some(remote) = resp.remote_addr()
+        && is_disallowed_ip(remote.ip())
+    {
+        return Vec::new();
+    }
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_STEAM_NEWS_BYTES as u64
+    {
+        return Vec::new();
+    }
+
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_STEAM_NEWS_BYTES {
+                    return Vec::new();
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return Vec::new(),
+        }
+    }
+
+    let items = parse_steam_news_bytes(&buf);
+    store_cached_steam_news(app_id, &items);
+    items
+}
+
 async fn fetch_steam_app_details(
     client: &reqwest::Client,
     app_id: u64,
@@ -1316,5 +1631,86 @@ mod tests {
         assert_eq!(parse_protondb_tier_bytes(br#"{"tier":"pending"}"#), None);
         assert_eq!(parse_protondb_tier_bytes(br#"{}"#), None);
         assert_eq!(parse_protondb_tier_bytes(b"not-json"), None);
+    }
+
+    #[test]
+    fn parse_steam_news_bytes_strips_bbcode_html_upgrades_https_and_handles_empty() {
+        let payload = br#"{
+            "appnews": {
+                "appid": 367520,
+                "newsitems": [
+                    {
+                        "gid": "1001",
+                        "title": "  Patch 1.5.78  Notes ",
+                        "url": "http://store.steampowered.com/news/app/367520/view/1001",
+                        "author": "Team Cherry",
+                        "feedlabel": "Community Announcements",
+                        "contents": "[b]Highlights[/b] {STEAM_CLAN_IMAGE}/367520/banner.png [img]https://cdn.example.org/shot.jpg[/img] <p>Fixed [url=https://example.org/notes]crash &amp; audio[/url] in [v1.5]!</p><br/>[list][*]Improved FPS[/list]",
+                        "date": 1715000000
+                    },
+                    {
+                        "gid": "1002",
+                        "title": "Bad Link Post",
+                        "url": "http://127.0.0.1/internal",
+                        "author": "Dev",
+                        "feedlabel": "Blog",
+                        "contents": "Plain update",
+                        "date": 1714000000
+                    },
+                    {
+                        "gid": "1003",
+                        "title": "   ",
+                        "url": "https://store.steampowered.com/news/empty",
+                        "author": "Dev",
+                        "feedlabel": "Blog",
+                        "contents": "Skipped empty title",
+                        "date": 1713000000
+                    }
+                ]
+            }
+        }"#;
+
+        let items = parse_steam_news_bytes(payload);
+        assert_eq!(items.len(), 2);
+
+        let first = &items[0];
+        assert_eq!(first.gid, "1001");
+        assert_eq!(first.title, "Patch 1.5.78 Notes");
+        assert_eq!(
+            first.url,
+            "https://store.steampowered.com/news/app/367520/view/1001"
+        );
+        assert_eq!(first.author, "Team Cherry");
+        assert_eq!(first.feed_label, "Community Announcements");
+        assert_eq!(first.date_unix, 1_715_000_000);
+        assert!(!first.contents.contains("[b]"));
+        assert!(!first.contents.contains("[/b]"));
+        assert!(!first.contents.contains("[url="));
+        assert!(!first.contents.contains("[img]"));
+        assert!(!first.contents.contains("shot.jpg"));
+        assert!(!first.contents.contains("STEAM_CLAN_IMAGE"));
+        assert!(!first.contents.contains("<p>"));
+        assert!(first.contents.contains("Highlights"));
+        assert!(first.contents.contains("Fixed crash & audio in [v1.5]!"));
+        assert!(first.contents.contains("Improved FPS"));
+
+        let second = &items[1];
+        assert_eq!(second.gid, "1002");
+        assert_eq!(second.url, "");
+        assert_eq!(second.contents, "Plain update");
+
+        let long_contents = format!(
+            r#"{{"appnews":{{"newsitems":[{{"gid":"2","title":"Long","url":"https://store.steampowered.com/a","author":"A","feedlabel":"F","contents":"{}","date":1}}]}}}}"#,
+            "X".repeat(600)
+        );
+        let long_items = parse_steam_news_bytes(long_contents.as_bytes());
+        assert_eq!(long_items.len(), 1);
+        assert_eq!(
+            long_items[0].contents.chars().count(),
+            MAX_STEAM_NEWS_CONTENT_CHARS
+        );
+
+        assert!(parse_steam_news_bytes(b"{}").is_empty());
+        assert!(parse_steam_news_bytes(b"invalid json").is_empty());
     }
 }

@@ -262,6 +262,27 @@ pub struct StoreSearchFilter {
     pub offset: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WishlistEntryRecord {
+    pub normalized_title: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub steam_app_id: Option<u64>,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameUpdateNoticeRecord {
+    pub source_id: String,
+    pub game_id: String,
+    pub title: String,
+    pub installed_at: DateTime<Utc>,
+    pub latest_source_name: String,
+    pub latest_raw_title: String,
+    pub latest_upload_date: String,
+    pub normalized_title: String,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -527,7 +548,16 @@ impl Store {
                 duration_seconds INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_play_sessions_game ON play_sessions(source_id, game_id, ended_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_play_sessions_ended ON play_sessions(ended_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_play_sessions_ended ON play_sessions(ended_at DESC);
+
+            CREATE TABLE IF NOT EXISTS wishlist (
+                normalized_title TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                cover_url TEXT,
+                steam_app_id INTEGER,
+                added_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_wishlist_added_at ON wishlist(added_at DESC);",
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
         ensure_column_exists(
@@ -2152,6 +2182,216 @@ impl Store {
             top_games,
         })
     }
+
+    pub fn upsert_wishlist(&self, record: &WishlistEntryRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let steam_app_id = record.steam_app_id.map(u64_to_i64);
+        let added_at = format_sortable_timestamp(record.added_at);
+        conn.execute(
+            "INSERT INTO wishlist (
+                normalized_title, title, cover_url, steam_app_id, added_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(normalized_title) DO UPDATE SET
+                title = excluded.title,
+                cover_url = excluded.cover_url,
+                steam_app_id = excluded.steam_app_id,
+                added_at = excluded.added_at",
+            params![
+                record.normalized_title,
+                record.title,
+                record.cover_url,
+                steam_app_id,
+                added_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_wishlist(&self, normalized_title: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM wishlist WHERE normalized_title = ?1",
+            params![normalized_title],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn list_wishlist(&self) -> Result<Vec<WishlistEntryRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT normalized_title, title, cover_url, steam_app_id, added_at
+             FROM wishlist
+             ORDER BY added_at DESC, normalized_title ASC",
+        )?;
+        let rows = stmt.query_map([], map_wishlist_row)?;
+        collect_rows(rows)
+    }
+
+    pub fn detect_installed_game_updates(&self) -> Result<Vec<GameUpdateNoticeRecord>, StoreError> {
+        let installed_games = self.list_installed_games()?;
+        if installed_games.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.lock_conn()?;
+        let mut ext_stmt = conn.prepare(
+            "SELECT source_name, raw_title, upload_date
+             FROM external_downloads
+             WHERE normalized_title = ?1
+               AND upload_date IS NOT NULL
+               AND TRIM(upload_date) != ''",
+        )?;
+        let mut cat_stmt = conn.prepare(
+            "SELECT c.version, c.title, m.manifest_json, COALESCE(s.name, c.source_id)
+             FROM catalog_entries c
+             JOIN manifests m
+               ON m.source_id = c.source_id
+              AND m.game_id = c.game_id
+              AND m.version = c.version
+              AND m.platform = c.platform
+             LEFT JOIN sources s
+               ON s.source_id = c.source_id
+             WHERE c.source_id = ?1
+               AND c.game_id = ?2
+               AND c.version != ?3",
+        )?;
+
+        let mut seen_games: HashSet<(String, String)> = HashSet::new();
+        let mut candidates: Vec<(DateTime<Utc>, GameUpdateNoticeRecord)> = Vec::new();
+
+        for game in installed_games {
+            let norm = normalize_game_title(&game.title);
+            if norm.is_empty() {
+                continue;
+            }
+            if !seen_games.insert((game.source_id.clone(), game.game_id.clone())) {
+                continue;
+            }
+
+            let min_external_dt = game.installed_at + chrono::Duration::hours(24);
+            let mut best: Option<(DateTime<Utc>, String, String, String)> = None;
+
+            let ext_rows = ext_stmt.query_map(params![&norm], |row| {
+                let source_name: String = row.get(0)?;
+                let raw_title: String = row.get(1)?;
+                let upload_date: String = row.get(2)?;
+                Ok((source_name, raw_title, upload_date))
+            })?;
+            for row in ext_rows {
+                let (source_name, raw_title, upload_date) = row?;
+                let trimmed_date = upload_date.trim();
+                let Some(parsed_dt) = parse_upload_or_release_date(trimmed_date) else {
+                    continue;
+                };
+                if parsed_dt < min_external_dt {
+                    continue;
+                }
+                let is_newer = best.as_ref().is_none_or(|(cur_dt, _, _, _)| parsed_dt > *cur_dt);
+                if is_newer {
+                    best = Some((
+                        parsed_dt,
+                        source_name,
+                        raw_title,
+                        trimmed_date.to_string(),
+                    ));
+                }
+            }
+
+            let cat_rows = cat_stmt.query_map(
+                params![&game.source_id, &game.game_id, &game.version],
+                |row| {
+                    let version: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let manifest_json: String = row.get(2)?;
+                    let source_name: String = row.get(3)?;
+                    Ok((version, title, manifest_json, source_name))
+                },
+            )?;
+            for row in cat_rows {
+                let (version, entry_title, manifest_json, source_name) = row?;
+                let Ok(manifest) = serde_json::from_str::<ManifestDocument>(&manifest_json) else {
+                    continue;
+                };
+                let release_dt = manifest.payload.release_date;
+                if release_dt <= game.installed_at {
+                    continue;
+                }
+                let is_newer = best.as_ref().is_none_or(|(cur_dt, _, _, _)| release_dt > *cur_dt);
+                if is_newer {
+                    let display_title = if entry_title.trim().is_empty() {
+                        format!("{} v{}", game.title, version)
+                    } else {
+                        format!("{} v{}", entry_title.trim(), version)
+                    };
+                    best = Some((
+                        release_dt,
+                        source_name,
+                        display_title,
+                        release_dt.to_rfc3339(),
+                    ));
+                }
+            }
+
+            if let Some((latest_dt, latest_source_name, latest_raw_title, latest_upload_date)) = best
+            {
+                candidates.push((
+                    latest_dt,
+                    GameUpdateNoticeRecord {
+                        source_id: game.source_id,
+                        game_id: game.game_id,
+                        title: game.title,
+                        installed_at: game.installed_at,
+                        latest_source_name,
+                        latest_raw_title,
+                        latest_upload_date,
+                        normalized_title: norm,
+                    },
+                ));
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+        });
+        candidates.truncate(50);
+
+        Ok(candidates.into_iter().map(|(_, rec)| rec).collect())
+    }
+}
+
+fn map_wishlist_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<WishlistEntryRecord, StoreError>> {
+    let normalized_title: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let cover_url: Option<String> = row.get(2)?;
+    let steam_app_id: Option<i64> = row.get(3)?;
+    let added_at: String = row.get(4)?;
+
+    Ok((|| {
+        Ok(WishlistEntryRecord {
+            normalized_title,
+            title,
+            cover_url,
+            steam_app_id: steam_app_id.and_then(|v| u64::try_from(v).ok().filter(|&id| id > 0)),
+            added_at: parse_timestamp(&added_at)?,
+        })
+    })())
+}
+
+fn parse_upload_or_release_date(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+    }
+    None
 }
 
 fn compute_play_streaks(descending_dates: &[NaiveDate], today: NaiveDate) -> (u32, u32) {
@@ -5870,5 +6110,267 @@ mod tests {
         assert_eq!(deleted, 1);
         assert!(store.get_cached_metadata("fresh game").unwrap().is_some());
         assert!(store.get_cached_metadata("stale game").unwrap().is_none());
+    }
+
+    #[test]
+    fn wishlist_crud_upserts_lists_desc_and_removes() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.list_wishlist().unwrap().is_empty());
+
+        let base = Utc::now();
+        let older = WishlistEntryRecord {
+            normalized_title: "hollow knight".to_string(),
+            title: "Hollow Knight".to_string(),
+            cover_url: Some("https://cdn.example.org/hk.jpg".to_string()),
+            steam_app_id: Some(367520),
+            added_at: base - Duration::hours(5),
+        };
+        let newer = WishlistEntryRecord {
+            normalized_title: "silksong".to_string(),
+            title: "Hollow Knight: Silksong".to_string(),
+            cover_url: None,
+            steam_app_id: Some(1030300),
+            added_at: base,
+        };
+
+        store.upsert_wishlist(&older).unwrap();
+        store.upsert_wishlist(&newer).unwrap();
+
+        let listed = store.list_wishlist().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].normalized_title, "silksong");
+        assert_eq!(listed[1].normalized_title, "hollow knight");
+        assert_eq!(listed[1].steam_app_id, Some(367520));
+
+        let updated_older = WishlistEntryRecord {
+            normalized_title: "hollow knight".to_string(),
+            title: "Hollow Knight Voidheart".to_string(),
+            cover_url: Some("https://cdn.example.org/hk-v2.jpg".to_string()),
+            steam_app_id: Some(367520),
+            added_at: base + Duration::hours(2),
+        };
+        store.upsert_wishlist(&updated_older).unwrap();
+
+        let after_update = store.list_wishlist().unwrap();
+        assert_eq!(after_update.len(), 2);
+        assert_eq!(after_update[0].normalized_title, "hollow knight");
+        assert_eq!(after_update[0].title, "Hollow Knight Voidheart");
+        assert_eq!(
+            after_update[0].cover_url.as_deref(),
+            Some("https://cdn.example.org/hk-v2.jpg")
+        );
+
+        assert!(store.remove_wishlist("silksong").unwrap());
+        assert!(!store.remove_wishlist("silksong").unwrap());
+        let remaining = store.list_wishlist().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].normalized_title, "hollow knight");
+    }
+
+    #[test]
+    fn detect_installed_game_updates_detects_newer_and_ignores_older_or_same_day() {
+        let store = Store::open_in_memory().unwrap();
+        let installed_at = DateTime::parse_from_rfc3339("2026-03-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-repacks".to_string(),
+                name: "Community Repacks".to_string(),
+                url: "https://example.org/repacks.json".to_string(),
+                entry_count: 0,
+                last_synced_at: installed_at,
+            })
+            .unwrap();
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-gog".to_string(),
+                name: "GOG Releases".to_string(),
+                url: "https://example.org/gog.json".to_string(),
+                entry_count: 0,
+                last_synced_at: installed_at,
+            })
+            .unwrap();
+
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "ext-repacks".to_string(),
+                game_id: "hollow-knight".to_string(),
+                version: "1.4.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight".to_string(),
+                install_path: "/games/hollow-knight".to_string(),
+                size_bytes: 5_000_000_000,
+                playtime_seconds: 1200,
+                last_played_at: None,
+                installed_at,
+            })
+            .unwrap();
+
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "ext-repacks".to_string(),
+                game_id: "celeste".to_string(),
+                version: "1.4.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Celeste".to_string(),
+                install_path: "/games/celeste".to_string(),
+                size_bytes: 1_200_000_000,
+                playtime_seconds: 600,
+                last_played_at: None,
+                installed_at,
+            })
+            .unwrap();
+
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "src-peer".to_string(),
+                game_id: "hades".to_string(),
+                version: "1.0.0".to_string(),
+                platform: "linux-x86_64".to_string(),
+                title: "Hades".to_string(),
+                install_path: "/games/hades".to_string(),
+                size_bytes: 8_000_000_000,
+                playtime_seconds: 300,
+                last_played_at: None,
+                installed_at,
+            })
+            .unwrap();
+
+        store
+            .replace_external_downloads(
+                "ext-repacks",
+                &[
+                    ExternalDownloadRecord {
+                        download_key: "ext-repacks:hk-old".to_string(),
+                        source_id: "ext-repacks".to_string(),
+                        source_name: "Community Repacks".to_string(),
+                        raw_title: "Hollow Knight v1.3".to_string(),
+                        clean_title: "Hollow Knight".to_string(),
+                        normalized_title: normalize_game_title("Hollow Knight"),
+                        file_size_text: "5 GB".to_string(),
+                        file_size_bytes: 5_000_000_000,
+                        uris: vec!["magnet:?xt=urn:btih:1".to_string()],
+                        upload_date: Some("2026-03-01".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                    ExternalDownloadRecord {
+                        download_key: "ext-repacks:hk-mid".to_string(),
+                        source_id: "ext-repacks".to_string(),
+                        source_name: "Community Repacks".to_string(),
+                        raw_title: "Hollow Knight v1.5".to_string(),
+                        clean_title: "Hollow Knight".to_string(),
+                        normalized_title: normalize_game_title("Hollow Knight"),
+                        file_size_text: "5.2 GB".to_string(),
+                        file_size_bytes: 5_200_000_000,
+                        uris: vec!["magnet:?xt=urn:btih:2".to_string()],
+                        upload_date: Some("2026-03-14".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                    ExternalDownloadRecord {
+                        download_key: "ext-repacks:celeste-sameday".to_string(),
+                        source_id: "ext-repacks".to_string(),
+                        source_name: "Community Repacks".to_string(),
+                        raw_title: "Celeste v1.4.1".to_string(),
+                        clean_title: "Celeste".to_string(),
+                        normalized_title: normalize_game_title("Celeste"),
+                        file_size_text: "1.2 GB".to_string(),
+                        file_size_bytes: 1_200_000_000,
+                        uris: vec!["magnet:?xt=urn:btih:3".to_string()],
+                        upload_date: Some("2026-03-10T22:00:00Z".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                    ExternalDownloadRecord {
+                        download_key: "ext-repacks:celeste-within-24h".to_string(),
+                        source_id: "ext-repacks".to_string(),
+                        source_name: "Community Repacks".to_string(),
+                        raw_title: "Celeste v1.4.2".to_string(),
+                        clean_title: "Celeste".to_string(),
+                        normalized_title: normalize_game_title("Celeste"),
+                        file_size_text: "1.2 GB".to_string(),
+                        file_size_bytes: 1_200_000_000,
+                        uris: vec!["magnet:?xt=urn:btih:4".to_string()],
+                        upload_date: Some("2026-03-11T06:00:00Z".to_string()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+
+        store
+            .replace_external_downloads(
+                "ext-gog",
+                &[ExternalDownloadRecord {
+                    download_key: "ext-gog:hk-newest".to_string(),
+                    source_id: "ext-gog".to_string(),
+                    source_name: "GOG Releases".to_string(),
+                    raw_title: "Hollow Knight v1.5.78 [GOG]".to_string(),
+                    clean_title: "Hollow Knight".to_string(),
+                    normalized_title: normalize_game_title("Hollow Knight"),
+                    file_size_text: "5.5 GB".to_string(),
+                    file_size_bytes: 5_500_000_000,
+                    uris: vec!["magnet:?xt=urn:btih:5".to_string()],
+                    upload_date: Some("2026-03-20T08:00:00Z".to_string()),
+                    steam_app_id: None,
+                    cover_url: None,
+                    hero_url: None,
+                    summary: None,
+                    genres: vec![],
+                }],
+            )
+            .unwrap();
+
+        store
+            .upsert_source(&sample_source("src-peer", "Friend Peer Source", 1))
+            .unwrap();
+        let mut hades_cat = sample_catalog_entry("hades", "Hades", "Roguelike", &["Action"]);
+        hades_cat.version = "1.1.0".to_string();
+        store
+            .replace_catalog_entries("src-peer", &[hades_cat])
+            .unwrap();
+        let mut hades_manifest = sample_manifest("src-peer", "hades");
+        hades_manifest.payload.title = "Hades".to_string();
+        hades_manifest.payload.version = "1.1.0".to_string();
+        hades_manifest.payload.release_date = installed_at + Duration::days(3);
+        store.save_manifest(&hades_manifest).unwrap();
+
+        let notices = store.detect_installed_game_updates().unwrap();
+        assert_eq!(notices.len(), 2);
+
+        let hk_notice = notices
+            .iter()
+            .find(|n| n.game_id == "hollow-knight")
+            .expect("hollow knight update detected");
+        assert_eq!(hk_notice.latest_source_name, "GOG Releases");
+        assert_eq!(hk_notice.latest_raw_title, "Hollow Knight v1.5.78 [GOG]");
+        assert_eq!(hk_notice.latest_upload_date, "2026-03-20T08:00:00Z");
+        assert_eq!(hk_notice.normalized_title, "hollow knight");
+
+        let hades_notice = notices
+            .iter()
+            .find(|n| n.game_id == "hades")
+            .expect("hades catalog update detected");
+        assert_eq!(hades_notice.latest_source_name, "Friend Peer Source");
+        assert_eq!(hades_notice.latest_raw_title, "Hades v1.1.0");
+        assert_eq!(hades_notice.normalized_title, "hades");
+
+        assert!(notices.iter().all(|n| n.game_id != "celeste"));
     }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
+  ArrowUpCircle,
   Award,
   Camera,
   CheckCircle2,
@@ -9,9 +10,11 @@ import {
   ChevronUp,
   Clock,
   CloudUpload,
+  ExternalLink,
   FileText,
   HardDrive,
   MoreHorizontal,
+  Newspaper,
   Pause,
   Pin,
   Play,
@@ -30,9 +33,11 @@ import type {
   DownloadView,
   GameDetailView,
   GameModView,
+  GameNewsItemView,
   GameProperties,
   GameSwarmStatusView,
   GameTrophiesView,
+  GameUpdateNoticeView,
   InstalledGameView,
   PlaytimeAnalyticsView,
   PropertiesTab,
@@ -63,6 +68,7 @@ interface GameHubSectionProps {
   expanded: boolean;
   isFocused: boolean;
   activeDownload: DownloadView | undefined;
+  updateNotice?: GameUpdateNoticeView | null;
   social: SocialStateView | null;
   pinnedNotesGameId: string | null;
   hubRefreshVersion: number;
@@ -72,6 +78,7 @@ interface GameHubSectionProps {
   onRegisterHubNav?: (handlers: NavigationHandlers | null) => void;
   onExpand: () => void;
   onCollapse: () => void;
+  onViewUpdateInStore?: (title: string) => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
@@ -109,11 +116,74 @@ function tierClassName(tier: TrophyTier): string {
   }
 }
 
+function sanitizeNewsText(raw: string): string {
+  return raw
+    .replace(/\[img\][\s\S]*?\[\/img\]/gi, " ")
+    .replace(/\[url=[^\]]*\]/gi, "")
+    .replace(/\[\/?[^\]]+\]/g, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n\n")
+    .replace(/<\/li>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "- ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[\u00b7\u2022]/g, ",")
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function buildNewsSnippet(raw: string): string {
+  return sanitizeNewsText(raw).replace(/\s+/g, " ").slice(0, 220);
+}
+
+function buildNewsParagraphs(raw: string): string[] {
+  const cleaned = sanitizeNewsText(raw);
+  if (!cleaned) {
+    return [];
+  }
+  return cleaned
+    .split(/\n{2,}/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function formatUnixRelative(dateUnix: number): string {
+  if (!Number.isFinite(dateUnix) || dateUnix <= 0) {
+    return "";
+  }
+  return formatRelativeDate(new Date(dateUnix * 1000).toISOString());
+}
+
+function formatUnixDateTime(dateUnix: number): string {
+  if (!Number.isFinite(dateUnix) || dateUnix <= 0) {
+    return "";
+  }
+  return formatDateTime(new Date(dateUnix * 1000).toISOString());
+}
+
+function isSafeHttpsUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export function GameHubSection({
   game,
   expanded,
   isFocused,
   activeDownload,
+  updateNotice = null,
   social,
   pinnedNotesGameId,
   hubRefreshVersion,
@@ -123,6 +193,7 @@ export function GameHubSection({
   onRegisterHubNav,
   onExpand,
   onCollapse,
+  onViewUpdateInStore,
   onLaunchGame,
   onDownloadGame,
   onPauseDownload,
@@ -148,6 +219,9 @@ export function GameHubSection({
   const [swarmStatus, setSwarmStatus] = useState<GameSwarmStatusView | null>(null);
   const [playtimeAnalytics, setPlaytimeAnalytics] =
     useState<PlaytimeAnalyticsView | null>(null);
+  const [newsItems, setNewsItems] = useState<GameNewsItemView[]>([]);
+  const [newsLoading, setNewsLoading] = useState(false);
+  const [activeNewsItem, setActiveNewsItem] = useState<GameNewsItemView | null>(null);
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
@@ -162,6 +236,7 @@ export function GameHubSection({
   const cardRefs = useRef<Array<Array<HTMLElement | null>>>([]);
   const topBoundarySinceRef = useRef<number>(Date.now());
   const prevGameKeyRef = useRef<string | null>(null);
+  const newsLoadedKeyRef = useRef<string | null>(null);
   const wasExpandedRef = useRef(false);
   const activeGameKeyRef = useRef<string>(game.key);
   activeGameKeyRef.current = game.key;
@@ -192,6 +267,10 @@ export function GameHubSection({
       setBackups([]);
       setSwarmStatus(null);
       setPlaytimeAnalytics(null);
+      setNewsItems([]);
+      setNewsLoading(false);
+      setActiveNewsItem(null);
+      newsLoadedKeyRef.current = null;
       setSyncingSaves(false);
       setSyncingTrophies(false);
       setTogglingModId(null);
@@ -283,6 +362,41 @@ export function GameHubSection({
   ]);
 
   useEffect(() => {
+    if (!expanded) {
+      return;
+    }
+    const requestGameKey = game.key;
+    if (newsLoadedKeyRef.current === requestGameKey) {
+      return;
+    }
+    let active = true;
+    newsLoadedKeyRef.current = requestGameKey;
+    setNewsLoading(true);
+
+    api
+      .getGameNews(game.sourceId, game.gameId)
+      .then((items) => {
+        if (active && activeGameKeyRef.current === requestGameKey) {
+          setNewsItems(items);
+        }
+      })
+      .catch(() => {
+        if (active && activeGameKeyRef.current === requestGameKey) {
+          setNewsItems([]);
+        }
+      })
+      .finally(() => {
+        if (active && activeGameKeyRef.current === requestGameKey) {
+          setNewsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [expanded, game.key, game.sourceId, game.gameId]);
+
+  useEffect(() => {
     if (expanded && !wasExpandedRef.current) {
       setFocusedSection(0);
       setFocusedCard(0);
@@ -294,6 +408,7 @@ export function GameHubSection({
     } else if (!expanded && wasExpandedRef.current) {
       setMenuOpen(false);
       setLightboxIndex(null);
+      setActiveNewsItem(null);
       if (scrollRef.current) {
         scrollRef.current.scrollTop = 0;
       }
@@ -473,6 +588,14 @@ export function GameHubSection({
     if (!expanded) {
       return;
     }
+    if (activeNewsItem !== null) {
+      onRegisterLocalOverlay({
+        dismiss: () => setActiveNewsItem(null)
+      });
+      return () => {
+        onRegisterLocalOverlay(null);
+      };
+    }
     if (lightboxIndex !== null) {
       onRegisterLocalOverlay({
         dismiss: () => setLightboxIndex(null),
@@ -499,7 +622,47 @@ export function GameHubSection({
       };
     }
     return undefined;
-  }, [expanded, lightboxIndex, menuOpen, screenshots.length, onRegisterLocalOverlay]);
+  }, [
+    expanded,
+    activeNewsItem,
+    lightboxIndex,
+    menuOpen,
+    screenshots.length,
+    onRegisterLocalOverlay
+  ]);
+
+  useEffect(() => {
+    if (!expanded || activeNewsItem === null) {
+      return;
+    }
+    const handleNewsKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setActiveNewsItem(null);
+      } else if (
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight" ||
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+      } else if (event.key === "Enter") {
+        const target = event.target as HTMLElement | null;
+        if (
+          !target ||
+          (target.tagName !== "A" && target.tagName !== "BUTTON") ||
+          !target.closest(".ps-news-reader-modal")
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleNewsKey, true);
+    return () => window.removeEventListener("keydown", handleNewsKey, true);
+  }, [expanded, activeNewsItem]);
 
   useEffect(() => {
     if (!expanded || !menuOpen) {
@@ -589,7 +752,7 @@ export function GameHubSection({
 
   const handleWheel = useCallback(
     (event: React.WheelEvent<HTMLDivElement>) => {
-      if (!expanded || lightboxIndex !== null || menuOpen) {
+      if (!expanded || lightboxIndex !== null || activeNewsItem !== null || menuOpen) {
         return;
       }
       const node = scrollRef.current;
@@ -606,7 +769,7 @@ export function GameHubSection({
         onCollapse();
       }
     },
-    [expanded, lightboxIndex, menuOpen, scrollRef, onCollapse]
+    [expanded, lightboxIndex, activeNewsItem, menuOpen, scrollRef, onCollapse]
   );
 
   const handleSyncSaves = useCallback(async () => {
@@ -803,6 +966,14 @@ export function GameHubSection({
     return { unlocked, total, percent, tiers };
   }, [trophies, game.installedRecord]);
 
+  const showNewsSection = expanded && (newsLoading || newsItems.length > 0);
+  const newsSecIdx = showNewsSection ? 1 : -1;
+  const trophiesSecIdx = showNewsSection ? 2 : 1;
+  const shotsSecIdx = showNewsSection ? 3 : 2;
+  const modsSecIdx = showNewsSection ? 4 : 3;
+  const friendsSecIdx = showNewsSection ? 5 : 4;
+  const notesSecIdx = showNewsSection ? 6 : 5;
+
   const sectionRowCounts = useMemo(() => {
     const trophiesCount =
       (trophies?.trophies.length ?? 0) > 0
@@ -814,8 +985,14 @@ export function GameHubSection({
       friendsPlayingThis.length > 0
         ? matchingFriends.length
         : 1 + Math.min(4, matchingFriends.length);
+    if (showNewsSection) {
+      const newsCount = Math.max(1, newsItems.length);
+      return [5, newsCount, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
+    }
     return [5, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
   }, [
+    showNewsSection,
+    newsItems.length,
     trophies?.trophies.length,
     screenshots.length,
     mods.length,
@@ -824,6 +1001,7 @@ export function GameHubSection({
   ]);
 
   useEffect(() => {
+    setFocusedSection((prev) => Math.min(prev, Math.max(0, sectionRowCounts.length - 1)));
     setFocusedCard((prev) => {
       const maxIdx = Math.max(0, (sectionRowCounts[focusedSection] ?? 1) - 1);
       return Math.min(prev, maxIdx);
@@ -860,14 +1038,22 @@ export function GameHubSection({
       return;
     }
 
-    if (focusedSection === 1) {
+    if (showNewsSection && focusedSection === newsSecIdx) {
+      const targetNews = newsItems[focusedCard];
+      if (targetNews) {
+        setActiveNewsItem(targetNews);
+      }
+      return;
+    }
+
+    if (focusedSection === trophiesSecIdx) {
       if (game.installedRecord) {
         onOpenProperties(game.installedRecord, "trophies");
       }
       return;
     }
 
-    if (focusedSection === 2) {
+    if (focusedSection === shotsSecIdx) {
       if (focusedCard < screenshots.length) {
         setLightboxIndex(focusedCard);
       } else if (game.installedRecord) {
@@ -876,7 +1062,7 @@ export function GameHubSection({
       return;
     }
 
-    if (focusedSection === 3) {
+    if (focusedSection === modsSecIdx) {
       if (focusedCard < mods.length) {
         const mod = mods[focusedCard];
         if (mod) {
@@ -888,12 +1074,12 @@ export function GameHubSection({
       return;
     }
 
-    if (focusedSection === 4) {
+    if (focusedSection === friendsSecIdx) {
       onOpenFriends();
       return;
     }
 
-    if (focusedSection === 5) {
+    if (focusedSection === notesSecIdx) {
       if (focusedCard === 0) {
         if (game.installedRecord) {
           if (properties?.notes?.trim()) {
@@ -913,6 +1099,14 @@ export function GameHubSection({
   }, [
     focusedSection,
     focusedCard,
+    showNewsSection,
+    newsSecIdx,
+    trophiesSecIdx,
+    shotsSecIdx,
+    modsSecIdx,
+    friendsSecIdx,
+    notesSecIdx,
+    newsItems,
     game,
     screenshots.length,
     mods,
@@ -1191,6 +1385,32 @@ export function GameHubSection({
           {expanded && (
             <h2 className="ps-hub-section-title">{t("hub.overviewAndPlaytime")}</h2>
           )}
+          {expanded && updateNotice && (
+            <div className="ps-update-banner ps-hub-update-banner" role="status">
+              <div className="ps-update-banner-icon" aria-hidden="true">
+                <ArrowUpCircle size={18} strokeWidth={1.75} />
+              </div>
+              <div className="ps-update-banner-main">
+                <div className="ps-update-banner-kicker">
+                  <span>{t("updates.available")}</span>
+                  <span>{updateNotice.latest_source_name}</span>
+                  <span>{formatDateOnly(updateNotice.latest_upload_date)}</span>
+                </div>
+                <div className="ps-update-banner-title">
+                  {updateNotice.latest_raw_title}
+                </div>
+              </div>
+              {onViewUpdateInStore && (
+                <button
+                  type="button"
+                  className="ps-cta-primary ps-hub-cta"
+                  onClick={() => onViewUpdateInStore(updateNotice.title)}
+                >
+                  <span>{t("updates.viewInStore")}</span>
+                </button>
+              )}
+            </div>
+          )}
           <div className="ps-hub-row">
             <div
               ref={(el) => setCardRef(0, 0, el)}
@@ -1431,6 +1651,56 @@ export function GameHubSection({
           </div>
         </section>
 
+        {showNewsSection && (
+          <section className="ps-hub-section">
+            <h2 className="ps-hub-section-title">{t("hub.officialNews")}</h2>
+            <div className="ps-hub-row">
+              {newsLoading && newsItems.length === 0 ? (
+                <div
+                  ref={(el) => setCardRef(newsSecIdx, 0, el)}
+                  className={`ps-hub-card ps-hub-news-card ${isCardFocused(newsSecIdx, 0) ? "focused" : ""}`}
+                >
+                  <div className="ps-hub-card-kicker">
+                    <Newspaper size={14} strokeWidth={1.7} />
+                    <span>{t("hub.officialNews")}</span>
+                  </div>
+                  <div className="ps-hub-card-sub">{t("hub.loadingNews")}</div>
+                </div>
+              ) : (
+                newsItems.map((item, idx) => (
+                  <button
+                    key={item.gid || `${item.title}-${idx}`}
+                    ref={(el) => setCardRef(newsSecIdx, idx, el)}
+                    type="button"
+                    className={`ps-hub-card ps-hub-news-card ${isCardFocused(newsSecIdx, idx) ? "focused" : ""}`}
+                    onMouseEnter={() => {
+                      if (expanded && isFocused) {
+                        setFocusedSection(newsSecIdx);
+                        setFocusedCard(idx);
+                      }
+                    }}
+                    onClick={() => setActiveNewsItem(item)}
+                  >
+                    <div className="ps-hub-news-head">
+                      <span className="ps-hub-news-feed">
+                        <Newspaper size={13} strokeWidth={1.75} />
+                        <span>{item.feed_label || t("hub.officialNews")}</span>
+                      </span>
+                      <span className="ps-hub-news-date">
+                        {formatUnixRelative(item.date_unix)}
+                      </span>
+                    </div>
+                    <div className="ps-hub-news-title">{item.title}</div>
+                    <p className="ps-hub-news-snippet">
+                      {buildNewsSnippet(item.contents)}
+                    </p>
+                  </button>
+                ))
+              )}
+            </div>
+          </section>
+        )}
+
         <section className="ps-hub-section">
           <div className="ps-hub-section-head">
             <h2 className="ps-hub-section-title">{t("hub.trophies")}</h2>
@@ -1447,13 +1717,13 @@ export function GameHubSection({
           <div className="ps-hub-row">
             {game.installedRecord ? (
               <div
-                ref={(el) => setCardRef(1, 0, el)}
+                ref={(el) => setCardRef(trophiesSecIdx, 0, el)}
                 role="button"
                 tabIndex={0}
-                className={`ps-hub-card ps-hub-trophy-summary ${isCardFocused(1, 0) ? "focused" : ""}`}
+                className={`ps-hub-card ps-hub-trophy-summary ${isCardFocused(trophiesSecIdx, 0) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(1);
+                    setFocusedSection(trophiesSecIdx);
                     setFocusedCard(0);
                   }
                 }}
@@ -1513,11 +1783,11 @@ export function GameHubSection({
               </div>
             ) : (
               <div
-                ref={(el) => setCardRef(1, 0, el)}
-                className={`ps-hub-card ps-hub-trophy-summary static ${isCardFocused(1, 0) ? "focused" : ""}`}
+                ref={(el) => setCardRef(trophiesSecIdx, 0, el)}
+                className={`ps-hub-card ps-hub-trophy-summary static ${isCardFocused(trophiesSecIdx, 0) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(1);
+                    setFocusedSection(trophiesSecIdx);
                     setFocusedCard(0);
                   }
                 }}
@@ -1555,12 +1825,12 @@ export function GameHubSection({
               return (
                 <button
                   key={trophy.trophy_id}
-                  ref={(el) => setCardRef(1, idx + 1, el)}
+                  ref={(el) => setCardRef(trophiesSecIdx, idx + 1, el)}
                   type="button"
-                  className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(1, idx + 1) ? "focused" : ""}`}
+                  className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(trophiesSecIdx, idx + 1) ? "focused" : ""}`}
                   onMouseEnter={() => {
                     if (expanded && isFocused) {
-                      setFocusedSection(1);
+                      setFocusedSection(trophiesSecIdx);
                       setFocusedCard(idx + 1);
                     }
                   }}
@@ -1600,11 +1870,11 @@ export function GameHubSection({
 
             {(!trophies || trophies.trophies.length === 0) && (
               <div
-                ref={(el) => setCardRef(1, 1, el)}
-                className={`ps-hub-card ps-hub-info-card ${isCardFocused(1, 1) ? "focused" : ""}`}
+                ref={(el) => setCardRef(trophiesSecIdx, 1, el)}
+                className={`ps-hub-card ps-hub-info-card ${isCardFocused(trophiesSecIdx, 1) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(1);
+                    setFocusedSection(trophiesSecIdx);
                     setFocusedCard(1);
                   }
                 }}
@@ -1626,12 +1896,12 @@ export function GameHubSection({
             {screenshots.map((shot, idx) => (
               <button
                 key={shot.screenshot_id}
-                ref={(el) => setCardRef(2, idx, el)}
+                ref={(el) => setCardRef(shotsSecIdx, idx, el)}
                 type="button"
-                className={`ps-hub-card ps-hub-media-card ${isCardFocused(2, idx) ? "focused" : ""}`}
+                className={`ps-hub-card ps-hub-media-card ${isCardFocused(shotsSecIdx, idx) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(2);
+                    setFocusedSection(shotsSecIdx);
                     setFocusedCard(idx);
                   }
                 }}
@@ -1657,12 +1927,12 @@ export function GameHubSection({
 
             {game.installedRecord ? (
               <button
-                ref={(el) => setCardRef(2, screenshots.length, el)}
+                ref={(el) => setCardRef(shotsSecIdx, screenshots.length, el)}
                 type="button"
-                className={`ps-hub-card ps-hub-action-card ${isCardFocused(2, screenshots.length) ? "focused" : ""}`}
+                className={`ps-hub-card ps-hub-action-card ${isCardFocused(shotsSecIdx, screenshots.length) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(2);
+                    setFocusedSection(shotsSecIdx);
                     setFocusedCard(screenshots.length);
                   }
                 }}
@@ -1678,11 +1948,11 @@ export function GameHubSection({
               </button>
             ) : (
               <div
-                ref={(el) => setCardRef(2, screenshots.length, el)}
-                className={`ps-hub-card ps-hub-info-card ${isCardFocused(2, screenshots.length) ? "focused" : ""}`}
+                ref={(el) => setCardRef(shotsSecIdx, screenshots.length, el)}
+                className={`ps-hub-card ps-hub-info-card ${isCardFocused(shotsSecIdx, screenshots.length) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(2);
+                    setFocusedSection(shotsSecIdx);
                     setFocusedCard(screenshots.length);
                   }
                 }}
@@ -1702,11 +1972,11 @@ export function GameHubSection({
               return (
                 <div
                   key={mod.mod_id}
-                  ref={(el) => setCardRef(3, idx, el)}
-                  className={`ps-hub-card ps-hub-addon-card ${isCardFocused(3, idx) ? "focused" : ""}`}
+                  ref={(el) => setCardRef(modsSecIdx, idx, el)}
+                  className={`ps-hub-card ps-hub-addon-card ${isCardFocused(modsSecIdx, idx) ? "focused" : ""}`}
                   onMouseEnter={() => {
                     if (expanded && isFocused) {
-                      setFocusedSection(3);
+                      setFocusedSection(modsSecIdx);
                       setFocusedCard(idx);
                     }
                   }}
@@ -1745,12 +2015,12 @@ export function GameHubSection({
 
             {game.installedRecord ? (
               <button
-                ref={(el) => setCardRef(3, mods.length, el)}
+                ref={(el) => setCardRef(modsSecIdx, mods.length, el)}
                 type="button"
-                className={`ps-hub-card ps-hub-addon-manage ${isCardFocused(3, mods.length) ? "focused" : ""}`}
+                className={`ps-hub-card ps-hub-addon-manage ${isCardFocused(modsSecIdx, mods.length) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(3);
+                    setFocusedSection(modsSecIdx);
                     setFocusedCard(mods.length);
                   }
                 }}
@@ -1766,11 +2036,11 @@ export function GameHubSection({
               </button>
             ) : (
               <div
-                ref={(el) => setCardRef(3, mods.length, el)}
-                className={`ps-hub-card ps-hub-info-card ${isCardFocused(3, mods.length) ? "focused" : ""}`}
+                ref={(el) => setCardRef(modsSecIdx, mods.length, el)}
+                className={`ps-hub-card ps-hub-info-card ${isCardFocused(modsSecIdx, mods.length) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (expanded && isFocused) {
-                    setFocusedSection(3);
+                    setFocusedSection(modsSecIdx);
                     setFocusedCard(mods.length);
                   }
                 }}
@@ -1789,12 +2059,12 @@ export function GameHubSection({
               matchingFriends.map((friend, idx) => (
                 <button
                   key={friend.nodeId}
-                  ref={(el) => setCardRef(4, idx, el)}
+                  ref={(el) => setCardRef(friendsSecIdx, idx, el)}
                   type="button"
-                  className={`ps-hub-card ps-hub-friend-card ${isCardFocused(4, idx) ? "focused" : ""}`}
+                  className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsSecIdx, idx) ? "focused" : ""}`}
                   onMouseEnter={() => {
                     if (expanded && isFocused) {
-                      setFocusedSection(4);
+                      setFocusedSection(friendsSecIdx);
                       setFocusedCard(idx);
                     }
                   }}
@@ -1818,11 +2088,11 @@ export function GameHubSection({
             ) : (
               <>
                 <div
-                  ref={(el) => setCardRef(4, 0, el)}
-                  className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(4, 0) ? "focused" : ""}`}
+                  ref={(el) => setCardRef(friendsSecIdx, 0, el)}
+                  className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(friendsSecIdx, 0) ? "focused" : ""}`}
                   onMouseEnter={() => {
                     if (expanded && isFocused) {
-                      setFocusedSection(4);
+                      setFocusedSection(friendsSecIdx);
                       setFocusedCard(0);
                     }
                   }}
@@ -1858,12 +2128,12 @@ export function GameHubSection({
                 {matchingFriends.slice(0, 4).map((friend, idx) => (
                   <button
                     key={friend.nodeId}
-                    ref={(el) => setCardRef(4, idx + 1, el)}
+                    ref={(el) => setCardRef(friendsSecIdx, idx + 1, el)}
                     type="button"
-                    className={`ps-hub-card ps-hub-friend-card ${isCardFocused(4, idx + 1) ? "focused" : ""}`}
+                    className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsSecIdx, idx + 1) ? "focused" : ""}`}
                     onMouseEnter={() => {
                       if (expanded && isFocused) {
-                        setFocusedSection(4);
+                        setFocusedSection(friendsSecIdx);
                         setFocusedCard(idx + 1);
                       }
                     }}
@@ -1891,11 +2161,11 @@ export function GameHubSection({
           <h2 className="ps-hub-section-title">{t("hub.notesAndVerification")}</h2>
           <div className="ps-hub-row">
             <div
-              ref={(el) => setCardRef(5, 0, el)}
-              className={`ps-hub-card ps-hub-note-card ${isCardFocused(5, 0) ? "focused" : ""}`}
+              ref={(el) => setCardRef(notesSecIdx, 0, el)}
+              className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesSecIdx, 0) ? "focused" : ""}`}
               onMouseEnter={() => {
                 if (expanded && isFocused) {
-                  setFocusedSection(5);
+                  setFocusedSection(notesSecIdx);
                   setFocusedCard(0);
                 }
               }}
@@ -1941,11 +2211,11 @@ export function GameHubSection({
             </div>
 
             <div
-              ref={(el) => setCardRef(5, 1, el)}
-              className={`ps-hub-card ps-hub-note-card ${isCardFocused(5, 1) ? "focused" : ""}`}
+              ref={(el) => setCardRef(notesSecIdx, 1, el)}
+              className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesSecIdx, 1) ? "focused" : ""}`}
               onMouseEnter={() => {
                 if (expanded && isFocused) {
-                  setFocusedSection(5);
+                  setFocusedSection(notesSecIdx);
                   setFocusedCard(1);
                 }
               }}
@@ -2049,6 +2319,77 @@ export function GameHubSection({
                 aria-label="Close preview"
               >
                 <X size={16} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {expanded && activeNewsItem && (
+        <div
+          className="ps-modal-backdrop"
+          role="presentation"
+          onClick={() => setActiveNewsItem(null)}
+        >
+          <div
+            className="ps-modal ps-news-reader-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={activeNewsItem.title}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="ps-modal-header">
+              <div className="ps-news-reader-head-meta">
+                <span className="ps-news-reader-feed">
+                  <Newspaper size={14} strokeWidth={1.75} />
+                  <span>{activeNewsItem.feed_label || t("hub.officialNews")}</span>
+                </span>
+                {activeNewsItem.author && (
+                  <span>
+                    {t("hub.byPrefix")} {activeNewsItem.author}
+                  </span>
+                )}
+                {activeNewsItem.date_unix > 0 && (
+                  <span>{formatUnixDateTime(activeNewsItem.date_unix)}</span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="ps-icon-btn"
+                onClick={() => setActiveNewsItem(null)}
+                aria-label={t("common.close")}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="ps-modal-body ps-news-reader-body">
+              <h2 className="ps-news-reader-title">{activeNewsItem.title}</h2>
+              {buildNewsParagraphs(activeNewsItem.contents).map((para, idx) => (
+                <p key={idx} className="ps-news-reader-para">
+                  {para}
+                </p>
+              ))}
+            </div>
+
+            <div className="ps-news-reader-footer">
+              {isSafeHttpsUrl(activeNewsItem.url) && (
+                <a
+                  href={activeNewsItem.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ps-cta-primary ps-hub-cta"
+                >
+                  <ExternalLink size={14} strokeWidth={1.85} />
+                  <span>{t("hub.readFullPost")}</span>
+                </a>
+              )}
+              <button
+                type="button"
+                className="ps-btn"
+                onClick={() => setActiveNewsItem(null)}
+              >
+                {t("common.close")}
               </button>
             </div>
           </div>

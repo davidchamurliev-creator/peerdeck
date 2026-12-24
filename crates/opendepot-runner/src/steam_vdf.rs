@@ -9,6 +9,7 @@ const MAX_VDF_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ACF_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_LOCALCONFIG_VDF_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STEAM_USERDATA_PROFILES: usize = 16;
+const MAX_STEAM_ARTWORK_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SteamLibraryApp {
@@ -538,6 +539,88 @@ pub fn discover_steam_installed_apps(steam_roots: &[PathBuf]) -> Vec<SteamLibrar
     discovered
 }
 
+fn is_safe_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+fn is_safe_artwork_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| {
+            !m.file_type().is_symlink()
+                && m.file_type().is_file()
+                && m.len() > 0
+                && m.len() <= MAX_STEAM_ARTWORK_BYTES
+        })
+        .unwrap_or(false)
+}
+
+pub fn find_local_steam_artwork(
+    steam_roots: &[PathBuf],
+    app_id: u64,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if app_id == 0 {
+        return (None, None);
+    }
+
+    let mut cover: Option<PathBuf> = None;
+    let mut hero: Option<PathBuf> = None;
+
+    for root in steam_roots {
+        if !is_safe_real_dir(root) {
+            continue;
+        }
+        let appcache_dir = root.join("appcache");
+        if !is_safe_real_dir(&appcache_dir) {
+            continue;
+        }
+        let cache_dir = appcache_dir.join("librarycache");
+        if !is_safe_real_dir(&cache_dir) {
+            continue;
+        }
+
+        let app_subdir = cache_dir.join(app_id.to_string());
+        let subdir_ok = is_safe_real_dir(&app_subdir);
+
+        if cover.is_none() {
+            let mut cover_candidates = vec![
+                cache_dir.join(format!("{app_id}_library_600x900.jpg")),
+                cache_dir.join(format!("{app_id}_library_600x900.png")),
+            ];
+            if subdir_ok {
+                cover_candidates.push(app_subdir.join("library_600x900.jpg"));
+                cover_candidates.push(app_subdir.join("library_capsule.jpg"));
+            }
+            cover_candidates.push(cache_dir.join(format!("{app_id}_header.jpg")));
+
+            cover = cover_candidates
+                .into_iter()
+                .find(|candidate| is_safe_artwork_file(candidate));
+        }
+
+        if hero.is_none() {
+            let mut hero_candidates = vec![
+                cache_dir.join(format!("{app_id}_library_hero.jpg")),
+                cache_dir.join(format!("{app_id}_library_hero.png")),
+            ];
+            if subdir_ok {
+                hero_candidates.push(app_subdir.join("library_hero.jpg"));
+            }
+
+            hero = hero_candidates
+                .into_iter()
+                .find(|candidate| is_safe_artwork_file(candidate));
+        }
+
+        if cover.is_some() && hero.is_some() {
+            break;
+        }
+    }
+
+    (cover, hero)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,5 +989,61 @@ mod tests {
         assert_eq!(apps[0].playtime_seconds, Some(120 * 60));
         assert_eq!(apps[1].app_id, 1_245_620);
         assert_eq!(apps[1].playtime_seconds, Some(300 * 60));
+    }
+
+    #[test]
+    fn finds_local_steam_artwork_in_flat_and_subfolder_layouts_and_rejects_symlinks() {
+        let temp = tempdir().unwrap();
+
+        let flat_root = temp.path().join("steam_flat");
+        let flat_cache = flat_root.join("appcache/librarycache");
+        fs::create_dir_all(&flat_cache).unwrap();
+        let flat_cover = flat_cache.join("367520_library_600x900.jpg");
+        let flat_hero = flat_cache.join("367520_library_hero.png");
+        fs::write(&flat_cover, b"\xFF\xD8\xFF\xE0fakejpg").unwrap();
+        fs::write(&flat_hero, b"\x89PNG\r\n\x1A\nfakepng").unwrap();
+
+        let (found_cover, found_hero) = find_local_steam_artwork(&[flat_root], 367520);
+        assert_eq!(found_cover, Some(flat_cover));
+        assert_eq!(found_hero, Some(flat_hero));
+
+        let sub_root = temp.path().join("steam_sub");
+        let sub_app_dir = sub_root.join("appcache/librarycache/1245620");
+        fs::create_dir_all(&sub_app_dir).unwrap();
+        let sub_cover = sub_app_dir.join("library_capsule.jpg");
+        let sub_hero = sub_app_dir.join("library_hero.jpg");
+        fs::write(&sub_cover, b"\xFF\xD8\xFF\xE0subjpg").unwrap();
+        fs::write(&sub_hero, b"\xFF\xD8\xFF\xE0herojpg").unwrap();
+
+        let (found_sub_cover, found_sub_hero) = find_local_steam_artwork(&[sub_root], 1_245_620);
+        assert_eq!(found_sub_cover, Some(sub_cover));
+        assert_eq!(found_sub_hero, Some(sub_hero));
+
+        let empty_root = temp.path().join("steam_empty");
+        let empty_cache = empty_root.join("appcache/librarycache");
+        fs::create_dir_all(&empty_cache).unwrap();
+        fs::write(empty_cache.join("504230_library_600x900.jpg"), b"").unwrap();
+        let (empty_cover, empty_hero) = find_local_steam_artwork(&[empty_root], 504_230);
+        assert_eq!(empty_cover, None);
+        assert_eq!(empty_hero, None);
+
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside.jpg");
+            fs::write(&outside, b"\xFF\xD8\xFF\xE0secret").unwrap();
+
+            let sym_root = temp.path().join("steam_sym");
+            let sym_cache = sym_root.join("appcache/librarycache");
+            fs::create_dir_all(&sym_cache).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_cache.join("730_library_600x900.jpg"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, sym_cache.join("730_library_hero.jpg")).unwrap();
+
+            let (sym_cover, sym_hero) = find_local_steam_artwork(&[sym_root], 730);
+            assert_eq!(sym_cover, None);
+            assert_eq!(sym_hero, None);
+        }
+
+        assert_eq!(find_local_steam_artwork(&[], 0), (None, None));
     }
 }

@@ -200,3 +200,19 @@
   - `TrophiesShowcaseModal` accepts `initialTab` (`games`, `platinum`, `recent`, `activity`) so clicking the `WelcomeHubPanel` streak and 30-day playtime strip opens directly on the `Activity` tab.
   - `AddGameModal` Auto-Detect displays imported Steam playtime badges (e.g., `14.3 hrs Steam`) when `playtime_seconds > 0` and forwards `playtime_seconds` into `add_local_game`.
   - Demo mode includes `playtime_seconds: 51_420` on `Balatro` and a 3rd Direct HTTPS mirror option on `Hollow Signal` across `peerdeck_swarm`, `magnet`, and `http` to exercise protocol filtering live.
+
+## 14. Wave 23 Command Palette, Wishlist, Update Alerts, and Official Game Hub News
+- **Global PS5 Command Palette (`CommandPaletteModal.tsx`, `TopNavBar.tsx`, `App.tsx`):**
+  - Lazy-loaded monochrome obsidian spotlight modal (`max-width: 640px`) opened from anywhere via `Cmd+K` / `Ctrl+K` (including non-Latin layout `KeyK` fallback) or the quiet monochrome shortcut trigger in `TopNavBar`.
+  - Live instant filtering across 4 sections: **Games** (installed titles jumping directly to Home focus with an inline quick `Play` pill), **Wishlist** (wishlisted titles opening directly in Store), **Friends** (opening Friends directly), and **Quick Actions** (`Open Store`, `Auto-Detect Installed Games`, `Install .torrent File`, `Trophies and Activity`, `Downloads`, `Settings`, `Toggle Fullscreen`, and `Switch Language (EN / RU)`).
+  - Full keyboard (`ArrowUp`, `ArrowDown`, `Enter`, `Escape`) and Gamepad navigation registered via `onRegisterLocalOverlay` so `Escape` and Gamepad Back close only the Command Palette without dismissing underlying views.
+- **Persistent Wishlist (`StoreView.tsx`, `StoreGameSheet.tsx`, `App.tsx`, `api/client.ts`):**
+  - Backed by `list_wishlist`, `add_to_wishlist`, and `remove_from_wishlist` with Demo Mode pre-seeded for `Solstice Vanguard` and `Cinder Tactics`.
+  - `StoreGameSheet` adds a quiet monochrome `Bookmark` pill (`Wishlist` / `Wishlisted`) in the hero action bar with localized toast feedback.
+  - `StoreView` adds a quiet monochrome `Wishlist (N)` filter pill alongside the smart filter strip to filter the catalog grid to wishlisted titles across all connected sources.
+- **Installed Game Update Available Alerts (`StoreGameSheet.tsx`, `GameHubSection.tsx`, `HomeView.tsx`, `App.tsx`):**
+  - Loads update notices via `check_game_updates` on startup and whenever sources or the installed library refresh (Demo Mode pre-seeded with `Starlight Foundry v1.5.0 Build 20261220` from `Libre Arcade Guild`).
+  - Displays a quiet monochrome `Update Available` banner inside `StoreGameSheet` and inside the expanded `GameHubSection` Overview with newest release title, source, upload date, and a `View in Store` action jumping straight to the title in Store.
+- **Official News and Patch Notes (`GameHubSection.tsx`, `api/client.ts`):**
+  - Fetches `get_game_news` when a title's Game Hub expands and renders a horizontal monochrome **Official News and Patch Notes** card row integrated into 2D keyboard and gamepad navigation (feed label, relative date, title, and cleaned plain-text snippet).
+  - Selecting any news card opens a monochrome inline article reader modal registered with `onRegisterLocalOverlay` (`Escape` and Gamepad Back dismiss only the reader) displaying full formatted paragraphs and a verified HTTPS `Read Full Post` external link (`rel="noopener noreferrer"`).

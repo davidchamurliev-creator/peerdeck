@@ -688,6 +688,35 @@ export interface CacheCleanupResultView {
   removed_files: number;
 }
 
+export interface WishlistEntryView {
+  normalized_title: string;
+  title: string;
+  cover_url: string | null;
+  steam_app_id: number | null;
+  added_at: string;
+}
+
+export interface GameUpdateNoticeView {
+  source_id: string;
+  game_id: string;
+  title: string;
+  installed_at: string;
+  latest_source_name: string;
+  latest_raw_title: string;
+  latest_upload_date: string;
+  normalized_title: string;
+}
+
+export interface GameNewsItemView {
+  gid: string;
+  title: string;
+  url: string;
+  author: string;
+  feed_label: string;
+  contents: string;
+  date_unix: number;
+}
+
 export type NavSection = "games" | "host";
 
 export type SettingsSection = "storage" | "downloads" | "updates" | "system";

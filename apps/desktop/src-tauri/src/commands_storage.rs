@@ -916,7 +916,7 @@ fn add_existing_steam_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>
     }
 }
 
-fn collect_steam_vdf_roots(library_folders: &[LibraryFolderRecord]) -> Vec<PathBuf> {
+pub(crate) fn collect_steam_vdf_roots(library_folders: &[LibraryFolderRecord]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 

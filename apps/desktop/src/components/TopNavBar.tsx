@@ -31,6 +31,7 @@ interface TopNavBarProps {
   onOpenSettings: () => void;
   controlCenterOpen: boolean;
   onToggleControlCenter: () => void;
+  onOpenCommandPalette?: () => void;
   focused: boolean;
   focusIndex: number;
   lang?: ResolvedUiLanguage;
@@ -64,11 +65,16 @@ export function TopNavBar({
   onOpenSettings,
   controlCenterOpen,
   onToggleControlCenter,
+  onOpenCommandPalette,
   focused,
   focusIndex,
   lang = "en"
 }: TopNavBarProps) {
   const t = createTranslator(lang);
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+  const cmdShortcutLabel = isMac ? "Cmd+K" : "Ctrl+K";
   const [clockText, setClockText] = useState(() => formatClock(new Date()));
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
@@ -153,13 +159,25 @@ export function TopNavBar({
             </div>
           )}
 
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              className="ps-topbar-cmd-trigger"
+              onClick={onOpenCommandPalette}
+              aria-label={`${t("cmd.triggerHint")} (${cmdShortcutLabel})`}
+              title={`${t("cmd.triggerHint")} (${cmdShortcutLabel})`}
+            >
+              <span>{cmdShortcutLabel}</span>
+            </button>
+          )}
+
           <button
             ref={searchBtnRef}
             type="button"
             className={`ps-topbar-icon-btn ${searchOpen || trimmedQuery ? "active" : ""} ${focused && focusIndex === 2 ? "focused" : ""}`}
             onClick={onToggleSearch}
             aria-label={t("nav.search")}
-            title={t("nav.search")}
+            title={`${t("nav.search")} (${cmdShortcutLabel})`}
           >
             <Search size={19} strokeWidth={1.75} />
           </button>

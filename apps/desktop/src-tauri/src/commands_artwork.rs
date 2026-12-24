@@ -354,25 +354,105 @@ pub async fn add_local_game(
         },
     );
 
-    if resolved_cover.is_none() && normalized_request.auto_fetch_artwork.unwrap_or(true) {
-        let sgdb_key = state.settings.read().await.steamgriddb_api_key.clone();
-        if let Ok(candidates) =
-            search_artwork_candidates(&normalized_request.title, sgdb_key.as_deref()).await
-            && let Some(best) = candidates.first()
+    if normalized_request.auto_fetch_artwork.unwrap_or(true) {
+        let steam_app_id = normalized_request.steam_app_id.filter(|&id| id > 0);
+        if (resolved_cover.is_none() || resolved_hero.is_none())
+            && let Some(app_id) = steam_app_id
         {
-            if let Ok(cached) = download_and_cache_artwork(
-                state.local_host.source_dir(),
-                &slug_id,
-                Some(&best.cover_url),
-                best.hero_url.as_deref(),
-            )
-            .await
+            let library_folders = state.store.list_library_folders().unwrap_or_default();
+            let source_dir = state.local_host.source_dir().to_path_buf();
+            let slug_for_local = slug_id.clone();
+            let need_cover = resolved_cover.is_none();
+            let need_hero = resolved_hero.is_none();
+
+            if let Ok((local_cover_rel, local_hero_rel)) =
+                tokio::task::spawn_blocking(move || {
+                    let steam_roots =
+                        crate::commands_storage::collect_steam_vdf_roots(&library_folders);
+                    let (cover_path, hero_path) =
+                        opendepot_runner::find_local_steam_artwork(&steam_roots, app_id);
+                    let imported_cover = if need_cover {
+                        cover_path.and_then(|path| {
+                            let is_safe = std::fs::symlink_metadata(&path)
+                                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                                .unwrap_or(false);
+                            if !is_safe {
+                                return None;
+                            }
+                            import_custom_artwork(&source_dir, &slug_for_local, "cover", &path)
+                                .ok()
+                        })
+                    } else {
+                        None
+                    };
+                    let imported_hero = if need_hero {
+                        hero_path.and_then(|path| {
+                            let is_safe = std::fs::symlink_metadata(&path)
+                                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                                .unwrap_or(false);
+                            if !is_safe {
+                                return None;
+                            }
+                            import_custom_artwork(&source_dir, &slug_for_local, "hero", &path).ok()
+                        })
+                    } else {
+                        None
+                    };
+                    (imported_cover, imported_hero)
+                })
+                .await
             {
-                resolved_cover = cached.cover_rel_path.or_else(|| Some(best.cover_url.clone()));
-                resolved_hero = cached.hero_rel_path.or_else(|| best.hero_url.clone());
-            } else {
-                resolved_cover = Some(best.cover_url.clone());
-                resolved_hero = best.hero_url.clone();
+                if resolved_cover.is_none() {
+                    resolved_cover = local_cover_rel;
+                }
+                if resolved_hero.is_none() {
+                    resolved_hero = local_hero_rel;
+                }
+            }
+        }
+
+        let needs_online_fetch =
+            resolved_cover.is_none() || (steam_app_id.is_some() && resolved_hero.is_none());
+        if needs_online_fetch {
+            let sgdb_key = state.settings.read().await.steamgriddb_api_key.clone();
+            if let Ok(candidates) =
+                search_artwork_candidates(&normalized_request.title, sgdb_key.as_deref()).await
+                && let Some(best) = candidates.first()
+            {
+                let cover_to_fetch = if resolved_cover.is_none() {
+                    Some(best.cover_url.as_str())
+                } else {
+                    None
+                };
+                let hero_to_fetch = if resolved_hero.is_none() {
+                    best.hero_url.as_deref()
+                } else {
+                    None
+                };
+                if let Ok(cached) = download_and_cache_artwork(
+                    state.local_host.source_dir(),
+                    &slug_id,
+                    cover_to_fetch,
+                    hero_to_fetch,
+                )
+                .await
+                {
+                    if resolved_cover.is_none() {
+                        resolved_cover = cached
+                            .cover_rel_path
+                            .or_else(|| Some(best.cover_url.clone()));
+                    }
+                    if resolved_hero.is_none() {
+                        resolved_hero = cached.hero_rel_path.or_else(|| best.hero_url.clone());
+                    }
+                } else {
+                    if resolved_cover.is_none() {
+                        resolved_cover = Some(best.cover_url.clone());
+                    }
+                    if resolved_hero.is_none() {
+                        resolved_hero = best.hero_url.clone();
+                    }
+                }
             }
         }
     }

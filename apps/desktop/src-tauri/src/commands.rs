@@ -24,7 +24,8 @@ use opendepot_spec::{
 };
 use opendepot_store::{
     DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
-    StoreSearchFilter, SwarmPeerRecord, clean_release_title, normalize_game_title,
+    StoreSearchFilter, SwarmPeerRecord, WishlistEntryRecord, clean_release_title,
+    normalize_game_title,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes};
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ use crate::autostart;
 use crate::commands_social_saves::resolve_save_dir_for_game;
 use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
 use crate::external_sources::{
-    MAX_LOCAL_JSON_BYTES, fetch_hydra_source_json, hydrate_batch_metadata,
+    MAX_LOCAL_JSON_BYTES, fetch_hydra_source_json, fetch_steam_game_news, hydrate_batch_metadata,
     hydrate_rich_game_details, parse_hydra_source_json_bytes,
 };
 use crate::installer::{
@@ -49,10 +50,11 @@ use crate::metadata::validate_artwork_url;
 use crate::models::{
     AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
     CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DownloadOptionView, DownloadView,
-    GameDetailView, GameSwarmStatusView, GamingActivitySummaryView, HydratedMetadataView,
-    InstalledGameView, LaunchResult, LocalTorrentInspectView, MagnetHealthView, PlaySessionView,
-    PlaytimeAnalyticsView, SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult,
-    TopPlayedGameSummaryView, VerifyResult,
+    GameDetailView, GameNewsItemView, GameSwarmStatusView, GameUpdateNoticeView,
+    GamingActivitySummaryView, HydratedMetadataView, InstalledGameView, LaunchResult,
+    LocalTorrentInspectView, MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceView,
+    StoreGameGroupView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult,
+    WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -74,6 +76,8 @@ const MAX_PROBE_MAGNET_CONCURRENCY: usize = 4;
 const MAX_BULK_SOURCE_IMPORT_URLS: usize = 25;
 pub const MAX_TORRENT_FILE_BYTES: usize = 10 * 1024 * 1024;
 const LOCAL_TORRENT_SOURCE_ID: &str = "local-torrent";
+const MAX_WISHLIST_TEXT_CHARS: usize = 256;
+const MAX_WISHLIST_URL_BYTES: usize = 2048;
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
@@ -4528,6 +4532,178 @@ pub async fn rescan_installed_game_executable(
     }
 
     Ok(rel_exec)
+}
+
+fn list_wishlist_views(store: &Store) -> Result<Vec<WishlistEntryView>, String> {
+    let records = store.list_wishlist().map_err(|e| e.to_string())?;
+    Ok(records
+        .into_iter()
+        .map(|rec| WishlistEntryView {
+            normalized_title: rec.normalized_title,
+            title: rec.title,
+            cover_url: rec.cover_url,
+            steam_app_id: rec.steam_app_id,
+            added_at: rec.added_at.to_rfc3339(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn list_wishlist(state: State<'_, AppState>) -> Result<Vec<WishlistEntryView>, String> {
+    list_wishlist_views(&state.store)
+}
+
+#[tauri::command]
+pub async fn add_to_wishlist(
+    state: State<'_, AppState>,
+    normalized_title: String,
+    title: String,
+    cover_url: Option<String>,
+    steam_app_id: Option<u64>,
+) -> Result<Vec<WishlistEntryView>, String> {
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        return Err("wishlist title cannot be empty".to_string());
+    }
+    let clean_title: String = trimmed_title
+        .chars()
+        .take(MAX_WISHLIST_TEXT_CHARS)
+        .collect();
+
+    let norm_raw = normalize_game_title(normalized_title.trim());
+    if norm_raw.is_empty() {
+        return Err("wishlist normalized_title cannot be empty".to_string());
+    }
+    let norm: String = norm_raw.chars().take(MAX_WISHLIST_TEXT_CHARS).collect();
+
+    let safe_cover_url = cover_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_WISHLIST_URL_BYTES)
+        .and_then(|raw| {
+            let parsed = validate_artwork_url(raw).ok()?;
+            if parsed.scheme() == "https" {
+                Some(parsed.to_string())
+            } else {
+                None
+            }
+        });
+
+    let record = WishlistEntryRecord {
+        normalized_title: norm,
+        title: clean_title,
+        cover_url: safe_cover_url,
+        steam_app_id: steam_app_id.filter(|&id| id > 0),
+        added_at: Utc::now(),
+    };
+    state
+        .store
+        .upsert_wishlist(&record)
+        .map_err(|e| e.to_string())?;
+    list_wishlist_views(&state.store)
+}
+
+#[tauri::command]
+pub async fn remove_from_wishlist(
+    state: State<'_, AppState>,
+    normalized_title: String,
+) -> Result<Vec<WishlistEntryView>, String> {
+    let trimmed = normalized_title.trim();
+    if !trimmed.is_empty() {
+        let norm: String = normalize_game_title(trimmed)
+            .chars()
+            .take(MAX_WISHLIST_TEXT_CHARS)
+            .collect();
+        let removed = if !norm.is_empty() {
+            state
+                .store
+                .remove_wishlist(&norm)
+                .map_err(|e| e.to_string())?
+        } else {
+            false
+        };
+        if !removed && trimmed != norm {
+            let _ = state
+                .store
+                .remove_wishlist(trimmed)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    list_wishlist_views(&state.store)
+}
+
+#[tauri::command]
+pub async fn check_game_updates(
+    state: State<'_, AppState>,
+) -> Result<Vec<GameUpdateNoticeView>, String> {
+    let notices = state
+        .store
+        .detect_installed_game_updates()
+        .map_err(|e| e.to_string())?;
+    Ok(notices
+        .into_iter()
+        .map(|rec| GameUpdateNoticeView {
+            source_id: rec.source_id,
+            game_id: rec.game_id,
+            title: rec.title,
+            installed_at: rec.installed_at.to_rfc3339(),
+            latest_source_name: rec.latest_source_name,
+            latest_raw_title: rec.latest_raw_title,
+            latest_upload_date: rec.latest_upload_date,
+            normalized_title: rec.normalized_title,
+        })
+        .collect())
+}
+
+fn resolve_news_steam_app_id(
+    state: &AppState,
+    source_id: &str,
+    game_id: &str,
+) -> Option<u64> {
+    let installed = state
+        .store
+        .get_installed_game(source_id, game_id)
+        .ok()
+        .flatten();
+    let catalog_entry = find_catalog_entry(state, source_id, game_id).ok();
+
+    let title = installed
+        .as_ref()
+        .map(|g| g.title.as_str())
+        .or_else(|| catalog_entry.as_ref().map(|c| c.title.as_str()))
+        .unwrap_or(game_id);
+
+    if let Some(app_id) = resolve_local_steam_app_id(&state.store, source_id, game_id, title) {
+        return Some(app_id);
+    }
+
+    if let Some(cat) = catalog_entry
+        && let Ok(Some(manifest)) = state
+            .store
+            .get_manifest(source_id, game_id, &cat.version, &cat.platform)
+        && let Some(app_id) = manifest.payload.metadata.external_ids.steam
+        && app_id > 0
+    {
+        return Some(app_id);
+    }
+
+    None
+}
+
+#[tauri::command]
+pub async fn get_game_news(
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    steam_app_id: Option<u64>,
+) -> Result<Vec<GameNewsItemView>, String> {
+    let resolved_app_id = steam_app_id
+        .filter(|&id| id > 0)
+        .or_else(|| resolve_news_steam_app_id(&state, &source_id, &game_id));
+    let Some(app_id) = resolved_app_id else {
+        return Ok(Vec::new());
+    };
+    Ok(fetch_steam_game_news(app_id).await)
 }
 
 #[cfg(test)]

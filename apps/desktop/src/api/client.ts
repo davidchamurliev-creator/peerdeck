@@ -22,10 +22,12 @@ import type {
   FriendTrophySummaryView,
   GameDetailView,
   GameModView,
+  GameNewsItemView,
   GameProperties,
   GameSwarmStatusView,
   GameTrophiesView,
   GameTrophyProgressRow,
+  GameUpdateNoticeView,
   GamingActivitySummaryView,
   HydratedMetadataView,
   InstalledGameView,
@@ -56,7 +58,8 @@ import type {
   UnreadChatCountsView,
   UpdateLocalGameRequest,
   UploadPeerView,
-  VerifyResult
+  VerifyResult,
+  WishlistEntryView
 } from "../types/opendepot";
 import { buildDemoArtworkSvg, formatBytes } from "../utils/format";
 
@@ -108,6 +111,8 @@ interface DemoStore {
   social: SocialStateView;
   autostartEnabled: boolean;
   storageDiagnostics: StorageDiagnosticsView;
+  wishlist: WishlistEntryView[];
+  gameUpdates: GameUpdateNoticeView[];
 }
 
 function normalizeDemoTitle(title: string): string {
@@ -1759,6 +1764,45 @@ function createInitialDemoStore(): DemoStore {
     total_overhead_bytes: 808_200_000
   };
 
+  const solsticeCover = buildDemoArtworkSvg(
+    "Solstice Vanguard",
+    "Orbital Megastructure RPG",
+    "#181a24",
+    "#2e3448",
+    "#d4d8e2",
+    false
+  );
+
+  const wishlist: WishlistEntryView[] = [
+    {
+      normalized_title: normalizeDemoTitle("Solstice Vanguard"),
+      title: "Solstice Vanguard",
+      cover_url: solsticeCover,
+      steam_app_id: 2410200,
+      added_at: "2026-12-16T19:30:00Z"
+    },
+    {
+      normalized_title: normalizeDemoTitle("Cinder Tactics"),
+      title: "Cinder Tactics",
+      cover_url: cinderCover,
+      steam_app_id: null,
+      added_at: "2026-12-17T08:15:00Z"
+    }
+  ];
+
+  const gameUpdates: GameUpdateNoticeView[] = [
+    {
+      source_id: "src-indie-commons",
+      game_id: "starlight-foundry",
+      title: "Starlight Foundry",
+      installed_at: "2026-12-10T14:22:00Z",
+      latest_source_name: "Libre Arcade Guild",
+      latest_raw_title: "Starlight Foundry v1.5.0 Build 20261220",
+      latest_upload_date: "2026-12-20T16:40:00Z",
+      normalized_title: normalizeDemoTitle("Starlight Foundry")
+    }
+  ];
+
   return {
     sources,
     games,
@@ -1780,7 +1824,9 @@ function createInitialDemoStore(): DemoStore {
     unreadChatByPeer,
     social,
     autostartEnabled: true,
-    storageDiagnostics
+    storageDiagnostics,
+    wishlist,
+    gameUpdates
   };
 }
 
@@ -5325,4 +5371,143 @@ export async function installLocalTorrentFile(
   };
   store.downloads = [download, ...store.downloads];
   return download;
+}
+
+export async function listWishlist(): Promise<WishlistEntryView[]> {
+  if (isTauriRuntime()) {
+    return invoke<WishlistEntryView[]>("list_wishlist");
+  }
+  const store = getDemoStore();
+  return store.wishlist.map((entry) => ({ ...entry }));
+}
+
+export async function addToWishlist(
+  normalizedTitle: string,
+  title: string,
+  coverUrl?: string | null,
+  steamAppId?: number | null
+): Promise<WishlistEntryView[]> {
+  if (isTauriRuntime()) {
+    const res = await invoke<WishlistEntryView[] | WishlistEntryView | null>(
+      "add_to_wishlist",
+      {
+        normalizedTitle,
+        title,
+        coverUrl: coverUrl ?? null,
+        steamAppId: steamAppId ?? null
+      }
+    );
+    if (Array.isArray(res)) {
+      return res;
+    }
+    return listWishlist();
+  }
+  const store = getDemoStore();
+  const key = normalizedTitle.trim().toLowerCase() || normalizeDemoTitle(title);
+  const existingIdx = store.wishlist.findIndex(
+    (entry) => entry.normalized_title.trim().toLowerCase() === key
+  );
+  const nextEntry: WishlistEntryView = {
+    normalized_title: key,
+    title: title.trim() || normalizedTitle,
+    cover_url: coverUrl ?? null,
+    steam_app_id: steamAppId ?? null,
+    added_at: new Date().toISOString()
+  };
+  if (existingIdx >= 0) {
+    store.wishlist[existingIdx] = nextEntry;
+  } else {
+    store.wishlist = [nextEntry, ...store.wishlist];
+  }
+  return store.wishlist.map((entry) => ({ ...entry }));
+}
+
+export async function removeFromWishlist(
+  normalizedTitle: string
+): Promise<WishlistEntryView[]> {
+  if (isTauriRuntime()) {
+    const res = await invoke<WishlistEntryView[] | boolean | null>(
+      "remove_from_wishlist",
+      {
+        normalizedTitle
+      }
+    );
+    if (Array.isArray(res)) {
+      return res;
+    }
+    return listWishlist();
+  }
+  const store = getDemoStore();
+  const key = normalizedTitle.trim().toLowerCase();
+  store.wishlist = store.wishlist.filter(
+    (entry) => entry.normalized_title.trim().toLowerCase() !== key
+  );
+  return store.wishlist.map((entry) => ({ ...entry }));
+}
+
+export async function checkGameUpdates(): Promise<GameUpdateNoticeView[]> {
+  if (isTauriRuntime()) {
+    return invoke<GameUpdateNoticeView[]>("check_game_updates");
+  }
+  const store = getDemoStore();
+  const installedKeys = new Set(
+    store.installed.map((item) => `${item.source_id}::${item.game_id}`)
+  );
+  return store.gameUpdates
+    .filter((notice) => installedKeys.has(`${notice.source_id}::${notice.game_id}`))
+    .map((notice) => ({ ...notice }));
+}
+
+export async function getGameNews(
+  sourceId: string,
+  gameId: string,
+  steamAppId?: number | null
+): Promise<GameNewsItemView[]> {
+  if (isTauriRuntime()) {
+    return invoke<GameNewsItemView[]>("get_game_news", {
+      sourceId,
+      gameId,
+      steamAppId: steamAppId ?? null
+    });
+  }
+  const store = getDemoStore();
+  const isInstalled = store.installed.some(
+    (item) => item.source_id === sourceId && item.game_id === gameId
+  );
+  if (!isInstalled && !steamAppId) {
+    return [];
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  return [
+    {
+      gid: `news-${gameId}-150`,
+      title: "Update 1.5.0 Orbital Logistics Patch Notes",
+      url: "https://store.steampowered.com/news/",
+      author: "Foundry Core Team",
+      feed_label: "Patch Notes",
+      contents:
+        "Update 1.5.0 introduces multi-belt orbital routing, automatic drone load balancing, and a redesigned telemetry overlay for megabase clusters.\n\nPerformance Improvements:\n- Reduced tick latency by 28% on saves with over 50,000 active belt segments.\n- Added zero-stutter shader warm-up on Vulkan and Metal backends.\n- Fixed an edge case where blueprint rotation misaligned conveyor splitters in co-op sessions.",
+      date_unix: nowSec - 86400 * 2
+    },
+    {
+      gid: `news-${gameId}-devlog`,
+      title: "Developer Devlog: Dedicated P2P Co-op Sync",
+      url: "https://store.steampowered.com/news/",
+      author: "Elena Vance",
+      feed_label: "Devlog",
+      contents:
+        "Over the past six weeks we rebuilt the deterministic lockstep layer to support direct encrypted P2P relays with automatic state checkpoints.\n\nPlayers joining mid-session now stream compressed delta snapshots rather than full world archives, cutting join times from 25 seconds down to under 3 seconds on standard broadband connections.",
+      date_unix: nowSec - 86400 * 6
+    },
+    {
+      gid: `news-${gameId}-community`,
+      title: "Community Blueprint Showcase",
+      url: "https://store.steampowered.com/news/",
+      author: "Community Curators",
+      feed_label: "Community",
+      contents:
+        "This month's community spotlight highlights compact zero-waste smelter arrays, synchronized asteroid harvesters, and modular rail hubs submitted by Peerdeck players.\n\nYou can import featured blueprint books directly from the in-game Library tab and share modified layouts with friends in your Circle.",
+      date_unix: nowSec - 86400 * 13
+    }
+  ];
 }
