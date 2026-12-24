@@ -246,6 +246,12 @@ pub struct StoreGroupSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeaturedStoreCandidate {
+    pub summary: StoreGroupSummary,
+    pub distinct_source_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExternalSearchPage {
     pub total_count: usize,
     pub items: Vec<StoreGroupSummary>,
@@ -1917,6 +1923,142 @@ impl Store {
         )
     }
 
+    pub fn list_featured_external_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<FeaturedStoreCandidate>, StoreError> {
+        self.list_featured_external_candidates_at(limit, Utc::now())
+    }
+
+    pub fn list_featured_external_candidates_at(
+        &self,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<FeaturedStoreCandidate>, StoreError> {
+        let conn = self.lock_conn()?;
+        let clamped_limit = limit.clamp(1, 128);
+        let cutoff_30d = (now - chrono::Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+        let cutoff_180d = (now - chrono::Duration::days(180))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut stmt = conn.prepare(
+            "WITH source_stats AS (
+                SELECT
+                    normalized_title,
+                    COUNT(DISTINCT source_id) AS distinct_source_count
+                FROM external_downloads
+                GROUP BY normalized_title
+            ),
+            ranked AS (
+                SELECT
+                    d.normalized_title,
+                    d.clean_title,
+                    d.download_key,
+                    d.source_id,
+                    d.source_name,
+                    d.cover_url,
+                    d.hero_url,
+                    d.summary,
+                    d.genres_json,
+                    d.steam_app_id,
+                    COUNT(*) OVER (PARTITION BY d.normalized_title) AS option_count,
+                    MAX(d.file_size_bytes) OVER (PARTITION BY d.normalized_title) AS best_size_bytes,
+                    MAX(d.upload_date) OVER (PARTITION BY d.normalized_title) AS latest_upload_date,
+                    MAX(NULLIF(d.cover_url, '')) OVER (PARTITION BY d.normalized_title) AS any_cover_url,
+                    MAX(NULLIF(d.hero_url, '')) OVER (PARTITION BY d.normalized_title) AS any_hero_url,
+                    MAX(NULLIF(d.summary, '')) OVER (PARTITION BY d.normalized_title) AS any_summary,
+                    MAX(d.steam_app_id) OVER (PARTITION BY d.normalized_title) AS any_steam_app_id,
+                    MAX(CASE WHEN d.genres_json != '[]' AND d.genres_json != '' THEN d.genres_json END)
+                        OVER (PARTITION BY d.normalized_title) AS any_genres_json,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY d.normalized_title
+                        ORDER BY
+                            CASE WHEN d.hero_url IS NOT NULL AND TRIM(d.hero_url) != '' THEN 0 ELSE 1 END ASC,
+                            CASE WHEN d.cover_url IS NOT NULL AND TRIM(d.cover_url) != '' THEN 0 ELSE 1 END ASC,
+                            CASE WHEN d.upload_date IS NOT NULL THEN 0 ELSE 1 END ASC,
+                            d.upload_date DESC,
+                            d.file_size_bytes DESC,
+                            d.download_key ASC
+                    ) AS rn
+                FROM external_downloads d
+            ),
+            grouped AS (
+                SELECT
+                    r.normalized_title,
+                    COALESCE(NULLIF(mc.resolved_title, ''), r.clean_title) AS title,
+                    COALESCE(NULLIF(r.cover_url, ''), r.any_cover_url, NULLIF(mc.cover_url, '')) AS cover_url,
+                    COALESCE(NULLIF(r.hero_url, ''), r.any_hero_url, NULLIF(mc.hero_url, '')) AS hero_url,
+                    COALESCE(NULLIF(r.summary, ''), r.any_summary, NULLIF(mc.summary, '')) AS summary,
+                    COALESCE(
+                        CASE WHEN r.genres_json != '[]' AND r.genres_json != '' THEN r.genres_json END,
+                        r.any_genres_json,
+                        CASE WHEN mc.genres_json != '[]' AND mc.genres_json != '' THEN mc.genres_json END,
+                        '[]'
+                    ) AS genres_json,
+                    COALESCE(r.steam_app_id, r.any_steam_app_id, mc.steam_app_id) AS steam_app_id,
+                    r.option_count,
+                    COALESCE(ss.distinct_source_count, 1) AS distinct_source_count,
+                    r.best_size_bytes,
+                    r.latest_upload_date,
+                    r.download_key AS primary_download_key,
+                    r.source_id AS primary_source_id,
+                    r.source_name AS primary_source_name
+                FROM ranked r
+                LEFT JOIN metadata_cache mc ON mc.normalized_title = r.normalized_title
+                LEFT JOIN source_stats ss ON ss.normalized_title = r.normalized_title
+                WHERE r.rn = 1
+            )
+            SELECT
+                normalized_title,
+                title,
+                cover_url,
+                hero_url,
+                summary,
+                genres_json,
+                steam_app_id,
+                option_count,
+                distinct_source_count,
+                best_size_bytes,
+                latest_upload_date,
+                primary_download_key,
+                primary_source_id,
+                primary_source_name
+            FROM grouped
+            ORDER BY
+                (CASE WHEN hero_url IS NOT NULL AND TRIM(hero_url) != '' THEN 400 ELSE 0 END)
+                + (CASE WHEN cover_url IS NOT NULL AND TRIM(cover_url) != '' THEN 200 ELSE 0 END)
+                + (CASE WHEN summary IS NOT NULL AND TRIM(summary) != '' THEN 25 ELSE 0 END)
+                + (CASE
+                    WHEN distinct_source_count > 7 THEN 270
+                    WHEN distinct_source_count > 1 THEN (distinct_source_count - 1) * 45
+                    ELSE 0
+                  END)
+                + (CASE
+                    WHEN option_count > 11 THEN 180
+                    WHEN option_count > 1 THEN (option_count - 1) * 18
+                    ELSE 0
+                  END)
+                + (CASE
+                    WHEN latest_upload_date IS NOT NULL AND latest_upload_date >= ?2 THEN 120
+                    WHEN latest_upload_date IS NOT NULL AND latest_upload_date >= ?3 THEN 60
+                    WHEN latest_upload_date IS NOT NULL AND TRIM(latest_upload_date) != '' THEN 15
+                    ELSE 0
+                  END) DESC,
+                latest_upload_date DESC,
+                option_count DESC,
+                title COLLATE NOCASE ASC,
+                normalized_title ASC
+            LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(
+            params![u64_to_i64(clamped_limit as u64), cutoff_30d, cutoff_180d],
+            map_featured_store_candidate_row,
+        )?;
+        collect_rows(rows)
+    }
+
     pub fn list_external_options_for_title(
         &self,
         normalized_title: &str,
@@ -2690,7 +2832,7 @@ fn map_wishlist_row(
     })())
 }
 
-fn parse_upload_or_release_date(raw: &str) -> Option<DateTime<Utc>> {
+pub fn parse_upload_or_release_date(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2699,6 +2841,12 @@ fn parse_upload_or_release_date(raw: &str) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+    }
+    if trimmed.len() >= 10
+        && trimmed.is_char_boundary(10)
+        && let Ok(date) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d")
+    {
         return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
     }
     None
@@ -4081,6 +4229,47 @@ fn map_store_group_summary_row(
             },
             usize::try_from(total_count).unwrap_or(0),
         ))
+    })())
+}
+
+fn map_featured_store_candidate_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<FeaturedStoreCandidate, StoreError>> {
+    let normalized_title: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let cover_url: Option<String> = row.get(2)?;
+    let hero_url: Option<String> = row.get(3)?;
+    let summary: Option<String> = row.get(4)?;
+    let genres_json: String = row.get(5)?;
+    let steam_app_id: Option<i64> = row.get(6)?;
+    let option_count: i64 = row.get(7)?;
+    let distinct_source_count: i64 = row.get(8)?;
+    let best_size_bytes: i64 = row.get(9)?;
+    let latest_upload_date: Option<String> = row.get(10)?;
+    let primary_download_key: String = row.get(11)?;
+    let primary_source_id: String = row.get(12)?;
+    let primary_source_name: String = row.get(13)?;
+
+    Ok((|| {
+        let genres: Vec<String> = serde_json::from_str(&genres_json)?;
+        Ok(FeaturedStoreCandidate {
+            summary: StoreGroupSummary {
+                normalized_title,
+                title,
+                cover_url,
+                hero_url,
+                summary,
+                genres,
+                steam_app_id: steam_app_id.map(i64_to_u64),
+                option_count: usize::try_from(option_count).unwrap_or(0),
+                best_size_bytes: i64_to_u64(best_size_bytes),
+                latest_upload_date,
+                primary_download_key,
+                primary_source_id,
+                primary_source_name,
+            },
+            distinct_source_count: usize::try_from(distinct_source_count).unwrap_or(1).max(1),
+        })
     })())
 }
 
@@ -6811,5 +7000,117 @@ mod tests {
 
         let default_limit = store_prune.list_activity_events(0).unwrap();
         assert_eq!(default_limit.len(), 30);
+    }
+
+    #[test]
+    fn list_featured_external_candidates_prioritizes_artwork_multi_source_and_recency() {
+        let store = Store::open_in_memory().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-alpha".to_string(),
+                name: "Alpha Feed".to_string(),
+                url: "https://example.org/alpha.json".to_string(),
+                entry_count: 3,
+                last_synced_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-beta".to_string(),
+                name: "Beta Feed".to_string(),
+                url: "https://example.org/beta.json".to_string(),
+                entry_count: 1,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        let make_ext = |key: &str,
+                        source_id: &str,
+                        source_name: &str,
+                        title: &str,
+                        upload_date: &str| ExternalDownloadRecord {
+            download_key: key.to_string(),
+            source_id: source_id.to_string(),
+            source_name: source_name.to_string(),
+            raw_title: title.to_string(),
+            clean_title: title.to_string(),
+            normalized_title: normalize_game_title(title),
+            file_size_text: "10 GB".to_string(),
+            file_size_bytes: 10_000_000_000,
+            uris: vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string()],
+            upload_date: Some(upload_date.to_string()),
+            steam_app_id: None,
+            cover_url: None,
+            hero_url: None,
+            summary: None,
+            genres: Vec::new(),
+        };
+
+        store
+            .replace_external_downloads(
+                "ext-alpha",
+                &[
+                    make_ext("k-art-multi-1", "ext-alpha", "Alpha Feed", "Stellar Odyssey", "2026-12-18"),
+                    make_ext("k-art-old", "ext-alpha", "Alpha Feed", "Ancient Relics", "2025-01-10"),
+                    make_ext("k-noart-new", "ext-alpha", "Alpha Feed", "Plain Recent", "2026-12-19"),
+                ],
+            )
+            .unwrap();
+        store
+            .replace_external_downloads(
+                "ext-beta",
+                &[make_ext(
+                    "k-art-multi-2",
+                    "ext-beta",
+                    "Beta Feed",
+                    "Stellar Odyssey",
+                    "2026-12-19",
+                )],
+            )
+            .unwrap();
+
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: "stellar odyssey".to_string(),
+                steam_app_id: Some(1001),
+                resolved_title: "Stellar Odyssey".to_string(),
+                cover_url: Some("https://cdn.example.org/stellar-cover.jpg".to_string()),
+                hero_url: Some("https://cdn.example.org/stellar-hero.jpg".to_string()),
+                summary: Some("Epic sci-fi RPG".to_string()),
+                genres: vec!["RPG".to_string()],
+                fetched_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: "ancient relics".to_string(),
+                steam_app_id: Some(1002),
+                resolved_title: "Ancient Relics".to_string(),
+                cover_url: Some("https://cdn.example.org/ancient-cover.jpg".to_string()),
+                hero_url: Some("https://cdn.example.org/ancient-hero.jpg".to_string()),
+                summary: None,
+                genres: vec!["Adventure".to_string()],
+                fetched_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let ranked = store.list_featured_external_candidates_at(10, now).unwrap();
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].summary.normalized_title, "stellar odyssey");
+        assert_eq!(ranked[0].summary.option_count, 2);
+        assert_eq!(ranked[0].distinct_source_count, 2);
+        assert_eq!(ranked[1].summary.normalized_title, "ancient relics");
+        assert_eq!(ranked[1].distinct_source_count, 1);
+        assert_eq!(ranked[2].summary.normalized_title, "plain recent");
+
+        let top_one = store.list_featured_external_candidates_at(1, now).unwrap();
+        assert_eq!(top_one.len(), 1);
+        assert_eq!(top_one[0].summary.normalized_title, "stellar odyssey");
     }
 }

@@ -23,6 +23,7 @@ pub const MAX_EXTERNAL_JSON_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_LOCAL_JSON_BYTES: usize = 25 * 1024 * 1024;
 const MAX_EXTERNAL_ENTRIES: usize = 50_000;
 const MAX_HYDRATE_BATCH: usize = 12;
+const MAX_HYDRATE_SCAN: usize = 200;
 const MAX_HYDRATE_CONCURRENCY: usize = 4;
 const MAX_STEAM_APPDETAILS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STEAM_APPREVIEWS_BYTES: usize = 512 * 1024;
@@ -425,8 +426,76 @@ pub async fn fetch_hydra_source_json(
     Ok((source_id, name, records))
 }
 
+pub struct InFlightHydrationGuard<'a> {
+    in_flight: &'a Mutex<HashSet<String>>,
+    keys: HashSet<String>,
+}
+
+impl InFlightHydrationGuard<'_> {
+    pub fn release_key(&mut self, key: &str) {
+        if self.keys.remove(key) {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(key);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn active_count(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+impl Drop for InFlightHydrationGuard<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in self.keys.drain() {
+            guard.remove(&key);
+        }
+    }
+}
+
+pub fn claim_in_flight_hydration_keys<'a>(
+    in_flight: &'a Mutex<HashSet<String>>,
+    candidates: Vec<(String, String)>,
+    max_batch: usize,
+) -> (Vec<(String, String)>, InFlightHydrationGuard<'a>) {
+    let mut claimed = Vec::with_capacity(candidates.len().min(max_batch));
+    let mut claimed_keys = HashSet::with_capacity(candidates.len().min(max_batch));
+    if max_batch > 0 {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (norm, query_title) in candidates {
+            if claimed.len() >= max_batch {
+                break;
+            }
+            if guard.insert(norm.clone()) {
+                claimed_keys.insert(norm.clone());
+                claimed.push((norm, query_title));
+            }
+        }
+    }
+    (
+        claimed,
+        InFlightHydrationGuard {
+            in_flight,
+            keys: claimed_keys,
+        },
+    )
+}
+
 pub async fn hydrate_batch_metadata(
     store: &Arc<Store>,
+    in_flight_keys: &Mutex<HashSet<String>>,
     titles: &[String],
     sgdb_key: Option<&str>,
 ) -> Vec<HydratedMetadataView> {
@@ -444,17 +513,40 @@ pub async fn hydrate_batch_metadata(
             clean
         };
         unique_items.push((norm, query_title));
-        if unique_items.len() >= MAX_HYDRATE_BATCH {
+        if unique_items.len() >= MAX_HYDRATE_SCAN {
             break;
         }
     }
 
     let mut results = Vec::with_capacity(unique_items.len());
-    let mut misses = Vec::new();
+    let mut uncached_candidates = Vec::new();
 
     for (norm, query_title) in unique_items {
         match store.get_cached_metadata(&norm) {
             Ok(Some(cached)) => {
+                results.push(cached_to_view(cached));
+            }
+            _ => {
+                uncached_candidates.push((norm, query_title));
+            }
+        }
+    }
+
+    if uncached_candidates.is_empty() {
+        return results;
+    }
+
+    let (claimed, mut in_flight_guard) =
+        claim_in_flight_hydration_keys(in_flight_keys, uncached_candidates, MAX_HYDRATE_BATCH);
+    if claimed.is_empty() {
+        return results;
+    }
+
+    let mut misses = Vec::with_capacity(claimed.len());
+    for (norm, query_title) in claimed {
+        match store.get_cached_metadata(&norm) {
+            Ok(Some(cached)) => {
+                in_flight_guard.release_key(&norm);
                 results.push(cached_to_view(cached));
             }
             _ => {
@@ -479,7 +571,9 @@ pub async fn hydrate_batch_metadata(
         let client_for_task = http_client.clone();
 
         join_set.spawn(async move {
-            let _permit = sem.acquire_owned().await.ok()?;
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (norm, None);
+            };
             let meta = fetch_and_cache_single_metadata(
                 &store_clone,
                 client_for_task.as_ref(),
@@ -488,13 +582,16 @@ pub async fn hydrate_batch_metadata(
                 sgdb_for_task.as_deref(),
             )
             .await;
-            Some(cached_to_view(meta))
+            (norm, Some(cached_to_view(meta)))
         });
     }
 
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(Some(view)) = joined {
-            results.push(view);
+        if let Ok((norm, maybe_view)) = joined {
+            in_flight_guard.release_key(&norm);
+            if let Some(view) = maybe_view {
+                results.push(view);
+            }
         }
     }
 
@@ -1911,5 +2008,92 @@ mod tests {
 
         assert!(parse_steamspy_completion_time_bytes(b"not valid json").is_none());
         assert!(parse_steamspy_completion_time_bytes(b"").is_none());
+    }
+
+    #[test]
+    fn in_flight_hydration_deduplicates_caps_batch_and_cleans_up_on_drop() {
+        let in_flight = Mutex::new(HashSet::new());
+
+        let batch_one_candidates: Vec<(String, String)> = (0..15)
+            .map(|i| (format!("game {i}"), format!("Game {i}")))
+            .collect();
+        let (claimed_one, mut guard_one) =
+            claim_in_flight_hydration_keys(&in_flight, batch_one_candidates, MAX_HYDRATE_BATCH);
+        assert_eq!(claimed_one.len(), MAX_HYDRATE_BATCH);
+        assert_eq!(guard_one.active_count(), MAX_HYDRATE_BATCH);
+        assert_eq!(in_flight.lock().unwrap().len(), MAX_HYDRATE_BATCH);
+
+        let overlapping_candidates = vec![
+            ("game 0".to_string(), "Game 0".to_string()),
+            ("game 1".to_string(), "Game 1".to_string()),
+            ("game 12".to_string(), "Game 12".to_string()),
+            ("game 13".to_string(), "Game 13".to_string()),
+        ];
+        let (claimed_two, guard_two) =
+            claim_in_flight_hydration_keys(&in_flight, overlapping_candidates, MAX_HYDRATE_BATCH);
+        let claimed_two_keys: Vec<String> = claimed_two.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            claimed_two_keys,
+            vec!["game 12".to_string(), "game 13".to_string()]
+        );
+        assert_eq!(in_flight.lock().unwrap().len(), MAX_HYDRATE_BATCH + 2);
+
+        guard_one.release_key("game 0");
+        assert_eq!(guard_one.active_count(), MAX_HYDRATE_BATCH - 1);
+        assert!(!in_flight.lock().unwrap().contains("game 0"));
+
+        drop(guard_two);
+        assert!(!in_flight.lock().unwrap().contains("game 12"));
+        assert!(!in_flight.lock().unwrap().contains("game 13"));
+        assert_eq!(in_flight.lock().unwrap().len(), MAX_HYDRATE_BATCH - 1);
+
+        drop(guard_one);
+        assert!(in_flight.lock().unwrap().is_empty());
+
+        let (reclaimed, guard_three) = claim_in_flight_hydration_keys(
+            &in_flight,
+            vec![("game 0".to_string(), "Game 0".to_string())],
+            MAX_HYDRATE_BATCH,
+        );
+        assert_eq!(reclaimed.len(), 1);
+        drop(guard_three);
+        assert!(in_flight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hydrate_batch_metadata_returns_cached_entries_and_skips_in_flight_keys() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: "hades".to_string(),
+                steam_app_id: Some(1145360),
+                resolved_title: "Hades".to_string(),
+                cover_url: Some("https://cdn.example.org/hades-cover.jpg".to_string()),
+                hero_url: Some("https://cdn.example.org/hades-hero.jpg".to_string()),
+                summary: Some("God-like rogue-like".to_string()),
+                genres: vec!["Action".to_string()],
+                fetched_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let in_flight = Mutex::new(HashSet::new());
+        in_flight
+            .lock()
+            .unwrap()
+            .insert("hollow knight".to_string());
+
+        let titles = vec![
+            "Hades [FitGirl Repack]".to_string(),
+            "Hades".to_string(),
+            "Hollow Knight".to_string(),
+        ];
+        let results = hydrate_batch_metadata(&store, &in_flight, &titles, None).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].normalized_title, "hades");
+        assert_eq!(results[0].resolved_title, "Hades");
+        assert!(in_flight.lock().unwrap().contains("hollow knight"));
+        assert_eq!(in_flight.lock().unwrap().len(), 1);
     }
 }

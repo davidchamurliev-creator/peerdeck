@@ -22,7 +22,7 @@ import type {
   StoreGameGroupView,
   WishlistEntryView
 } from "../types/opendepot";
-import { getCoverGradient } from "../utils/format";
+import { formatBytes, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
@@ -58,6 +58,9 @@ const PAGE_SIZE = 120;
 const GRID_GAP = 20;
 const ROW_BOTTOM_PAD = 24;
 const CARD_META_HEIGHT = 46;
+const HYDRATE_BATCH_SIZE = 12;
+const HYDRATE_LOOKAHEAD_COUNT = 12;
+const MAX_CONCURRENT_HYDRATION_BATCHES = 2;
 
 interface StoreViewProps {
   open: boolean;
@@ -150,6 +153,9 @@ export function StoreView({
   const [sourcesManagerOpen, setSourcesManagerOpen] = useState(false);
 
   const [items, setItems] = useState<StoreGameGroupView[]>([]);
+  const [spotlightItems, setSpotlightItems] = useState<StoreGameGroupView[]>([]);
+  const [spotlightIndex, setSpotlightIndex] = useState(0);
+  const [spotlightMargin, setSpotlightMargin] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
   const [loadingInitial, setLoadingInitial] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -160,6 +166,7 @@ export function StoreView({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const gridMeasureRef = useRef<HTMLDivElement | null>(null);
+  const spotlightWrapRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
   const isOpenRef = useRef(open);
   isOpenRef.current = open;
@@ -167,13 +174,52 @@ export function StoreView({
   const hydrationGenerationRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const loadedTitlesRef = useRef<Set<string>>(new Set());
-  const hydratedRequestedRef = useRef<Set<string>>(new Set());
+  const hydratedKeysRef = useRef<Set<string>>(new Set());
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const hydrationQueueRef = useRef<string[]>([]);
+  const hydrationRetriesRef = useRef<Map<string, number>>(new Map());
+  const activeHydrationBatchesRef = useRef(0);
+  const hydrationPumpTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       isOpenRef.current = false;
+      if (hydrationPumpTimerRef.current !== null) {
+        window.clearTimeout(hydrationPumpTimerRef.current);
+        hydrationPumpTimerRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!open || sources.length === 0) {
+      setSpotlightItems([]);
+      setSpotlightIndex(0);
+      return;
+    }
+    let active = true;
+    api
+      .getStoreFeaturedHighlights(6)
+      .then((highlights) => {
+        if (!active) {
+          return;
+        }
+        const trimmed = highlights.slice(0, 6);
+        setSpotlightItems(trimmed);
+        setSpotlightIndex((prev) =>
+          trimmed.length === 0 ? 0 : Math.min(prev, trimmed.length - 1)
+        );
+      })
+      .catch(() => {
+        if (active) {
+          setSpotlightItems([]);
+          setSpotlightIndex(0);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, sources.length, catalogVersion]);
 
   useEffect(() => {
     if (!open || sources.length === 0) {
@@ -278,6 +324,44 @@ export function StoreView({
     return Math.round(cardWidth + CARD_META_HEIGHT + ROW_BOTTOM_PAD);
   }, [containerWidth, columns]);
 
+  const isSpotlightIdle =
+    sources.length > 0 &&
+    !searchFilter.trim() &&
+    !debouncedQuery &&
+    effectiveSourceId === null &&
+    activeGenre === null &&
+    trustFilter === "" &&
+    sizeFilter === "" &&
+    !controllerOnly &&
+    !wishlistOnly;
+
+  const showSpotlight = isSpotlightIdle && spotlightItems.length > 0;
+  const activeSpotlight = showSpotlight
+    ? spotlightItems[Math.min(spotlightIndex, spotlightItems.length - 1)] ??
+      spotlightItems[0]
+    : null;
+
+  useEffect(() => {
+    if (!open || !showSpotlight) {
+      setSpotlightMargin(0);
+      return;
+    }
+    const node = spotlightWrapRef.current;
+    if (!node) {
+      return;
+    }
+    const updateMargin = () => {
+      const style = window.getComputedStyle(node);
+      const marginBottom = Number.parseFloat(style.marginBottom) || 0;
+      const next = Math.round(node.offsetHeight + marginBottom);
+      setSpotlightMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+    };
+    updateMargin();
+    const observer = new ResizeObserver(updateMargin);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [open, showSpotlight, spotlightItems.length]);
+
   const rowCount = Math.ceil(items.length / columns);
   const hasMore = !exhausted && items.length < totalCount;
 
@@ -285,12 +369,13 @@ export function StoreView({
     count: rowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowHeight,
-    overscan: 3
+    overscan: 3,
+    scrollMargin: showSpotlight ? spotlightMargin : 0
   });
 
   useEffect(() => {
     rowVirtualizer.measure();
-  }, [rowHeight, columns, rowVirtualizer]);
+  }, [rowHeight, columns, spotlightMargin, showSpotlight, rowVirtualizer]);
 
   const mergeGenres = useCallback((batch: StoreGameGroupView[]) => {
     setKnownGenres((prev) => {
@@ -319,6 +404,7 @@ export function StoreView({
     const reqId = queryRequestIdRef.current + 1;
     queryRequestIdRef.current = reqId;
     hydrationGenerationRef.current += 1;
+    hydrationQueueRef.current = [];
     loadingMoreRef.current = false;
     loadedTitlesRef.current = new Set();
     setExhausted(false);
@@ -572,68 +658,72 @@ export function StoreView({
     loadMore
   ]);
 
-  const visibleMissingTitles = useMemo(() => {
-    if (!open || virtualRows.length === 0 || items.length === 0) {
-      return [];
+  const pumpHydrationQueue = useCallback(() => {
+    if (!isOpenRef.current) {
+      return;
     }
-    const firstRow = Math.max(0, virtualRows[0].index);
-    const lastRow = Math.min(rowCount - 1, virtualRows[virtualRows.length - 1].index + 1);
-    const batch: string[] = [];
-    for (let row = firstRow; row <= lastRow && batch.length < 12; row += 1) {
-      const start = row * columns;
-      const end = Math.min(items.length, start + columns);
-      for (let i = start; i < end && batch.length < 12; i += 1) {
-        const candidate = items[i];
+    while (activeHydrationBatchesRef.current < MAX_CONCURRENT_HYDRATION_BATCHES) {
+      const chunk: string[] = [];
+      while (
+        chunk.length < HYDRATE_BATCH_SIZE &&
+        hydrationQueueRef.current.length > 0
+      ) {
+        const nextTitle = hydrationQueueRef.current.shift();
         if (
-          candidate &&
-          candidate.cover_url === null &&
-          !hydratedRequestedRef.current.has(candidate.normalized_title)
+          !nextTitle ||
+          hydratedKeysRef.current.has(nextTitle) ||
+          inFlightKeysRef.current.has(nextTitle)
         ) {
-          batch.push(candidate.normalized_title);
+          continue;
         }
+        inFlightKeysRef.current.add(nextTitle);
+        chunk.push(nextTitle);
       }
-    }
-    return batch;
-  }, [open, virtualRows, items, rowCount, columns]);
-
-  const visibleMissingKey = visibleMissingTitles.join("\n");
-
-  useEffect(() => {
-    if (!open || !visibleMissingKey) {
-      return;
-    }
-    const batch = visibleMissingKey.split("\n").filter(Boolean);
-    if (batch.length === 0) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      if (!isOpenRef.current) {
+      if (chunk.length === 0) {
         return;
       }
-      const fresh = batch.filter(
-        (title) => !hydratedRequestedRef.current.has(title)
-      );
-      if (fresh.length === 0) {
-        return;
-      }
-      for (const title of fresh) {
-        hydratedRequestedRef.current.add(title);
-      }
+      activeHydrationBatchesRef.current += 1;
       const generation = hydrationGenerationRef.current;
+
       api
-        .hydrateStoreMetadata(fresh)
+        .hydrateStoreMetadata(chunk)
         .then((results) => {
-          if (
-            !isOpenRef.current ||
-            hydrationGenerationRef.current !== generation ||
-            results.length === 0
-          ) {
+          for (const title of chunk) {
+            inFlightKeysRef.current.delete(title);
+            hydratedKeysRef.current.add(title);
+            hydrationRetriesRef.current.delete(title);
+          }
+          if (!isOpenRef.current || results.length === 0) {
             return;
           }
           const byKey = new Map(
             results.map((meta) => [meta.normalized_title, meta])
           );
-          setItems((prev) => {
+          if (hydrationGenerationRef.current === generation) {
+            setItems((prev) => {
+              let changed = false;
+              const next = prev.map((item) => {
+                const meta = byKey.get(item.normalized_title);
+                if (!meta) {
+                  return item;
+                }
+                changed = true;
+                return {
+                  ...item,
+                  cover_url: meta.cover_url ?? item.cover_url,
+                  hero_url: meta.hero_url ?? item.hero_url,
+                  summary: meta.summary ?? item.summary,
+                  genres: meta.genres.length > 0 ? meta.genres : item.genres,
+                  steam_app_id: meta.steam_app_id ?? item.steam_app_id
+                };
+              });
+              return changed ? next : prev;
+            });
+          }
+          setSpotlightItems((prev) => {
+            if (prev.length === 0) {
+              return prev;
+            }
             let changed = false;
             const next = prev.map((item) => {
               const meta = byKey.get(item.normalized_title);
@@ -670,22 +760,122 @@ export function StoreView({
           });
         })
         .catch(() => {
-          for (const title of fresh) {
-            hydratedRequestedRef.current.delete(title);
+          for (const title of chunk) {
+            inFlightKeysRef.current.delete(title);
+            const attempts = (hydrationRetriesRef.current.get(title) ?? 0) + 1;
+            hydrationRetriesRef.current.set(title, attempts);
+            if (attempts >= 2) {
+              hydratedKeysRef.current.add(title);
+            }
+          }
+        })
+        .finally(() => {
+          activeHydrationBatchesRef.current = Math.max(
+            0,
+            activeHydrationBatchesRef.current - 1
+          );
+          if (isOpenRef.current && hydrationQueueRef.current.length > 0) {
+            pumpHydrationQueue();
           }
         });
-    }, 220);
+    }
+  }, []);
+
+  const hydrationWindowTargets = useMemo(() => {
+    if (!open) {
+      return [];
+    }
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+
+    const consider = (group: StoreGameGroupView | undefined) => {
+      if (!group) {
+        return;
+      }
+      const key = group.normalized_title;
+      if (group.cover_url !== null) {
+        hydratedKeysRef.current.add(key);
+        return;
+      }
+      if (
+        seen.has(key) ||
+        hydratedKeysRef.current.has(key) ||
+        inFlightKeysRef.current.has(key)
+      ) {
+        return;
+      }
+      seen.add(key);
+      candidates.push(key);
+    };
+
+    if (showSpotlight) {
+      for (const spot of spotlightItems) {
+        if (!spot.hero_url && !spot.cover_url) {
+          consider(spot);
+        }
+      }
+    }
+
+    if (virtualRows.length > 0 && items.length > 0) {
+      const visibleStart = Math.max(0, virtualRows[0].index * columns);
+      const visibleEnd = Math.min(
+        items.length,
+        (virtualRows[virtualRows.length - 1].index + 1) * columns
+      );
+      const lookaheadEnd = Math.min(
+        items.length,
+        visibleEnd + HYDRATE_LOOKAHEAD_COUNT
+      );
+      for (let i = visibleStart; i < visibleEnd; i += 1) {
+        consider(items[i]);
+      }
+      for (let i = visibleEnd; i < lookaheadEnd; i += 1) {
+        consider(items[i]);
+      }
+    }
+
+    return candidates;
+  }, [open, showSpotlight, spotlightItems, virtualRows, items, columns]);
+
+  const hydrationWindowKey = hydrationWindowTargets.join("\n");
+
+  useEffect(() => {
+    if (!open || !hydrationWindowKey) {
+      return;
+    }
+    const prioritized = hydrationWindowKey.split("\n").filter(Boolean);
+    if (prioritized.length === 0) {
+      return;
+    }
+    hydrationQueueRef.current = prioritized.filter(
+      (title) =>
+        !hydratedKeysRef.current.has(title) && !inFlightKeysRef.current.has(title)
+    );
+    if (hydrationQueueRef.current.length === 0) {
+      return;
+    }
+    if (hydrationPumpTimerRef.current !== null) {
+      window.clearTimeout(hydrationPumpTimerRef.current);
+    }
+    hydrationPumpTimerRef.current = window.setTimeout(() => {
+      hydrationPumpTimerRef.current = null;
+      pumpHydrationQueue();
+    }, 120);
 
     return () => {
-      window.clearTimeout(timer);
+      if (hydrationPumpTimerRef.current !== null) {
+        window.clearTimeout(hydrationPumpTimerRef.current);
+        hydrationPumpTimerRef.current = null;
+      }
     };
-  }, [open, visibleMissingKey]);
+  }, [open, hydrationWindowKey, pumpHydrationQueue]);
 
   useEffect(() => {
     if (!hydratedGroup) {
       return;
     }
-    setItems((prev) => {
+    hydratedKeysRef.current.add(hydratedGroup.normalized_title);
+    const applyPatch = (prev: StoreGameGroupView[]) => {
       let changed = false;
       const next = prev.map((item) => {
         if (item.normalized_title !== hydratedGroup.normalized_title) {
@@ -703,7 +893,9 @@ export function StoreView({
         };
       });
       return changed ? next : prev;
-    });
+    };
+    setItems(applyPatch);
+    setSpotlightItems(applyPatch);
   }, [hydratedGroup]);
 
   useEffect(() => {
@@ -1436,6 +1628,101 @@ export function StoreView({
 
       <div ref={scrollRef} className="ps-overlay-body ps-store-virtual-scroll">
         <div ref={gridMeasureRef} className="ps-store-grid-stage">
+          {activeSpotlight && (() => {
+            const spotlightArt =
+              activeSpotlight.hero_url || activeSpotlight.cover_url || null;
+            const spotlightGradient = getCoverGradient(activeSpotlight.title);
+            const releaseWord =
+              activeSpotlight.option_count === 1
+                ? t("store.spotlightRelease")
+                : t("store.spotlightReleases");
+            return (
+              <section
+                ref={spotlightWrapRef}
+                className="ps-store-spotlight"
+                aria-label={t("store.spotlightKicker")}
+              >
+                <div
+                  className="ps-store-spotlight-media"
+                  style={{ background: spotlightGradient.heroBackground }}
+                  aria-hidden="true"
+                >
+                  <SafeImage
+                    key={activeSpotlight.normalized_title}
+                    src={spotlightArt}
+                    alt=""
+                    className="ps-store-spotlight-art"
+                  />
+                  <div className="ps-store-spotlight-scrim" />
+                </div>
+
+                <div className="ps-store-spotlight-inner">
+                  <div className="ps-store-spotlight-copy">
+                    <span className="ps-store-spotlight-kicker">
+                      {t("store.spotlightKicker")}
+                    </span>
+                    <h2 className="ps-store-spotlight-title">
+                      {activeSpotlight.title}
+                    </h2>
+                    <div className="ps-store-spotlight-meta">
+                      <span className="ps-store-spotlight-pill">
+                        {activeSpotlight.option_count} {releaseWord}
+                      </span>
+                      {activeSpotlight.best_size_bytes > 0 && (
+                        <span className="ps-store-spotlight-stat">
+                          {formatBytes(activeSpotlight.best_size_bytes)}
+                        </span>
+                      )}
+                      {activeSpotlight.primary_source_name && (
+                        <span className="ps-store-spotlight-stat">
+                          {activeSpotlight.primary_source_name}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="ps-store-spotlight-footer">
+                    <button
+                      type="button"
+                      className="ps-cta-primary ps-store-spotlight-cta"
+                      onClick={() => onSelectGame(activeSpotlight)}
+                    >
+                      {t("store.spotlightInspect")}
+                    </button>
+
+                    {spotlightItems.length > 1 && (
+                      <div
+                        className="ps-store-spotlight-switcher"
+                        role="tablist"
+                        aria-label={t("store.spotlightSwitcher")}
+                      >
+                        {spotlightItems.map((entry, idx) => {
+                          const selected =
+                            idx ===
+                            Math.min(spotlightIndex, spotlightItems.length - 1);
+                          return (
+                            <button
+                              key={entry.normalized_title}
+                              type="button"
+                              role="tab"
+                              aria-selected={selected}
+                              aria-label={`${t("store.spotlightSlide")} ${idx + 1}: ${entry.title}`}
+                              title={entry.title}
+                              className={`ps-store-spotlight-dot ${selected ? "active" : ""}`}
+                              onClick={() => setSpotlightIndex(idx)}
+                            >
+                              {idx + 1}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
+
           {loadingInitial && items.length === 0 ? (
             <div className="ps-store-empty">{t("store.loadingCatalog")}</div>
           ) : items.length === 0 ? (
@@ -1461,7 +1748,7 @@ export function StoreView({
                       className="ps-store-virtual-row"
                       style={{
                         gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
-                        transform: `translateY(${virtualRow.start}px)`
+                        transform: `translateY(${virtualRow.start - rowVirtualizer.options.scrollMargin}px)`
                       }}
                     >
                       {rowItems.map((group, colIdx) => {

@@ -1,4 +1,10 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode
+} from "react";
 
 interface SafeImageProps {
   src?: string | null;
@@ -17,10 +23,18 @@ export function SafeImage({
   fallback = null,
   onClick
 }: SafeImageProps) {
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setFailed(false);
+    const el = imgRef.current;
+    if (src && el && el.complete && el.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
   }, [src]);
 
   if (!src || failed) {
@@ -28,13 +42,21 @@ export function SafeImage({
   }
 
   return (
-    <img
-      src={src}
-      alt={alt}
-      className={className}
+    <span
+      className={`ps-safe-img-shell ${className ?? ""}`.trim()}
       style={style}
-      onClick={onClick}
-      onError={() => setFailed(true)}
-    />
+    >
+      {!loaded && <span className="ps-img-skeleton" aria-hidden="true" />}
+      <img
+        ref={imgRef}
+        src={src}
+        alt={alt}
+        className={`ps-safe-img ${loaded ? "loaded" : ""}`.trim()}
+        style={style?.objectFit ? { objectFit: style.objectFit } : undefined}
+        onClick={onClick}
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+      />
+    </span>
   );
 }

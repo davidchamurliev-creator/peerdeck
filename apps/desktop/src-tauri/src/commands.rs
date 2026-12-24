@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use opendepot_p2p::{
     ContentEngine, HttpsCatalogTransport, HybridCatalogSync, IrohDownloadProgress, IrohNode,
     P2pError, TorrentFileEntry, scrape_magnet_health, select_smart_repack_indices,
@@ -26,7 +26,7 @@ use opendepot_spec::{
 use opendepot_store::{
     DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
     StoreSearchFilter, SwarmPeerRecord, WishlistEntryRecord, clean_release_title,
-    normalize_game_title,
+    normalize_game_title, parse_upload_or_release_date,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes, verify_source};
 use serde::{Deserialize, Serialize};
@@ -63,9 +63,9 @@ use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
     AppState, PendingGameUpdate, TrackedDownload, build_dht_config, catalog_entry_to_view,
     current_os_name, emit_game_update_progress, emit_if_window_exists, expand_tilde_path,
-    external_source_to_view, is_external_like_source_id, is_iroh_transport_label,
-    map_connection_type, normalize_dht_public_key, source_to_view, trust_status_to_string,
-    validate_safe_id_segment,
+    external_source_to_view, find_revocation_reason, is_external_like_source_id,
+    is_iroh_transport_label, map_connection_type, normalize_dht_public_key, source_to_view,
+    trust_status_to_string, validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 use crate::trophies_sync::{
@@ -3436,13 +3436,425 @@ pub async fn get_store_game_options(
     Ok(options)
 }
 
+const DEFAULT_FEATURED_HIGHLIGHTS_LIMIT: u32 = 6;
+const MIN_FEATURED_HIGHLIGHTS_LIMIT: u32 = 1;
+const MAX_FEATURED_HIGHLIGHTS_LIMIT: u32 = 12;
+
+#[derive(Debug, Clone)]
+struct FeaturedHighlightCandidate {
+    group: StoreGameGroupView,
+    distinct_source_count: usize,
+    swarm_peer_count: usize,
+}
+
+fn has_non_empty_text(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty())
+}
+
+fn featured_recency_score(latest_upload_date: Option<&str>, now: DateTime<Utc>) -> u64 {
+    let Some(raw) = latest_upload_date else {
+        return 0;
+    };
+    let Some(dt) = parse_upload_or_release_date(raw) else {
+        return 0;
+    };
+    let age_days = now.signed_duration_since(dt).num_days().max(0) as u64;
+    if age_days <= 7 {
+        150u64.saturating_sub(age_days * 3)
+    } else if age_days <= 30 {
+        120u64.saturating_sub((age_days - 8) * 2)
+    } else if age_days <= 90 {
+        75u64.saturating_sub((age_days - 31) / 2)
+    } else if age_days <= 365 {
+        45u64.saturating_sub((age_days - 91) / 9)
+    } else {
+        10
+    }
+}
+
+fn score_featured_highlight(candidate: &FeaturedHighlightCandidate, now: DateTime<Utc>) -> u64 {
+    let mut score = 0u64;
+    if has_non_empty_text(candidate.group.hero_url.as_deref()) {
+        score = score.saturating_add(400);
+    }
+    if has_non_empty_text(candidate.group.cover_url.as_deref()) {
+        score = score.saturating_add(200);
+    }
+    if has_non_empty_text(candidate.group.summary.as_deref()) {
+        score = score.saturating_add(25);
+    }
+    if candidate
+        .group
+        .best_trust_status
+        .eq_ignore_ascii_case("verified")
+    {
+        score = score.saturating_add(220);
+    }
+    score = score.saturating_add((candidate.swarm_peer_count.min(5) as u64) * 10);
+    score = score.saturating_add((candidate.distinct_source_count.saturating_sub(1).min(6) as u64) * 45);
+    score = score.saturating_add((candidate.group.option_count.saturating_sub(1).min(10) as u64) * 18);
+    score = score.saturating_add(featured_recency_score(
+        candidate.group.latest_upload_date.as_deref(),
+        now,
+    ));
+    score
+}
+
+fn rank_featured_highlights(
+    candidates: Vec<FeaturedHighlightCandidate>,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> Vec<StoreGameGroupView> {
+    let mut scored: Vec<(u64, StoreGameGroupView)> = candidates
+        .into_iter()
+        .filter(|c| !c.group.best_trust_status.eq_ignore_ascii_case("revoked"))
+        .map(|c| {
+            let score = score_featured_highlight(&c, now);
+            (score, c.group)
+        })
+        .collect();
+
+    scored.sort_by(|(score_a, a), (score_b, b)| {
+        score_b
+            .cmp(score_a)
+            .then_with(|| b.latest_upload_date.cmp(&a.latest_upload_date))
+            .then_with(|| b.option_count.cmp(&a.option_count))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then_with(|| a.normalized_title.cmp(&b.normalized_title))
+    });
+
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, group)| group)
+        .collect()
+}
+
+fn build_store_featured_highlights_from_store<F>(
+    store: &Store,
+    limit: Option<u32>,
+    now: DateTime<Utc>,
+    resolve_artwork: F,
+) -> Result<Vec<StoreGameGroupView>, String>
+where
+    F: Fn(Option<&str>, &[String]) -> Option<String>,
+{
+    let clamped_limit = limit
+        .unwrap_or(DEFAULT_FEATURED_HIGHLIGHTS_LIMIT)
+        .clamp(MIN_FEATURED_HIGHLIGHTS_LIMIT, MAX_FEATURED_HIGHLIGHTS_LIMIT)
+        as usize;
+
+    let installed = store.list_installed_games().map_err(|e| e.to_string())?;
+    let installed_keys: HashSet<(String, String)> = installed
+        .iter()
+        .map(|g| (g.source_id.clone(), g.game_id.clone()))
+        .collect();
+    let installed_norm_titles: HashSet<String> = installed
+        .iter()
+        .map(|g| normalize_game_title(&g.title))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let entries = store
+        .search_catalog("", None, None)
+        .map_err(|e| e.to_string())?;
+    let sources = store.list_sources().map_err(|e| e.to_string())?;
+    let source_map: HashMap<String, _> = sources
+        .into_iter()
+        .map(|s| (s.source_id.clone(), s))
+        .collect();
+
+    let mut rev_cache = HashMap::new();
+    let mut candidates: HashMap<String, FeaturedHighlightCandidate> = HashMap::new();
+    let mut source_sets: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut revoked_titles: HashSet<String> = HashSet::new();
+    let mut valid_peerdeck_titles: HashSet<String> = HashSet::new();
+
+    for stored_entry in entries {
+        let Some(stored_source) = source_map.get(&stored_entry.source_id) else {
+            continue;
+        };
+        if !rev_cache.contains_key(&stored_entry.source_id) {
+            let rev = store
+                .get_revocations(&stored_entry.source_id)
+                .map_err(|e| e.to_string())?;
+            rev_cache.insert(stored_entry.source_id.clone(), rev);
+        }
+        let revocations = rev_cache
+            .get(&stored_entry.source_id)
+            .and_then(|opt| opt.as_ref());
+        let manifest = store
+            .get_manifest(
+                &stored_entry.source_id,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let trust_status = if let Some(doc) = manifest.as_ref() {
+            evaluate_manifest(&stored_source.document, doc, revocations, now).status
+        } else {
+            let rev_reason = find_revocation_reason(
+                revocations,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+                &stored_entry.entry.platform,
+            );
+            if rev_reason.is_some() || stored_entry.entry.trust_summary.revoked {
+                TrustStatus::Revoked
+            } else if stored_source.document.payload.expires_at <= now {
+                TrustStatus::Expired
+            } else if stored_entry.entry.trust_summary.quorum_met {
+                TrustStatus::Verified
+            } else {
+                TrustStatus::InsufficientQuorum
+            }
+        };
+
+        let norm = normalize_game_title(&stored_entry.entry.title);
+        if norm.is_empty() {
+            continue;
+        }
+        if trust_status == TrustStatus::Revoked {
+            revoked_titles.insert(norm);
+            continue;
+        }
+        valid_peerdeck_titles.insert(norm.clone());
+
+        let trust_str = trust_status_to_string(trust_status);
+        let mirrors = &stored_source.document.payload.transports.https_mirrors;
+        let raw_cover = manifest
+            .as_ref()
+            .and_then(|m| m.payload.metadata.cover_url.as_deref())
+            .or(stored_entry.entry.cover_url.as_deref());
+        let raw_hero = manifest
+            .as_ref()
+            .and_then(|m| m.payload.metadata.hero_url.as_deref())
+            .or(stored_entry.entry.hero_url.as_deref());
+        let cover_url = resolve_artwork(raw_cover, mirrors);
+        let hero_url = resolve_artwork(raw_hero, mirrors);
+        let upload_date = manifest
+            .as_ref()
+            .map(|m| m.payload.release_date.to_rfc3339())
+            .or_else(|| {
+                Some(
+                    stored_source
+                        .sync_state
+                        .last_synced_at
+                        .unwrap_or(stored_source.added_at)
+                        .to_rfc3339(),
+                )
+            });
+        let steam_app_id = manifest
+            .as_ref()
+            .and_then(|m| m.payload.metadata.external_ids.steam);
+        let is_installed = installed_keys
+            .contains(&(stored_entry.source_id.clone(), stored_entry.entry.game_id.clone()))
+            || installed_norm_titles.contains(&norm);
+        let swarm_peers = store
+            .count_swarm_peers_for_game(
+                &stored_entry.source_id,
+                &stored_entry.entry.game_id,
+                &stored_entry.entry.version,
+            )
+            .unwrap_or(0);
+
+        source_sets
+            .entry(norm.clone())
+            .or_default()
+            .insert(stored_entry.source_id.clone());
+
+        match candidates.get_mut(&norm) {
+            Some(existing) => {
+                existing.group.option_count = existing.group.option_count.saturating_add(1);
+                existing.group.installed = existing.group.installed || is_installed;
+                existing.swarm_peer_count = existing.swarm_peer_count.saturating_add(swarm_peers);
+                if !has_non_empty_text(existing.group.cover_url.as_deref())
+                    && has_non_empty_text(cover_url.as_deref())
+                {
+                    existing.group.cover_url = cover_url;
+                }
+                if !has_non_empty_text(existing.group.hero_url.as_deref())
+                    && has_non_empty_text(hero_url.as_deref())
+                {
+                    existing.group.hero_url = hero_url;
+                }
+                if !has_non_empty_text(existing.group.summary.as_deref())
+                    && !stored_entry.entry.summary.trim().is_empty()
+                {
+                    existing.group.summary = Some(stored_entry.entry.summary.clone());
+                }
+                if existing.group.genres.is_empty() && !stored_entry.entry.genres.is_empty() {
+                    existing.group.genres = stored_entry.entry.genres.clone();
+                }
+                if existing.group.steam_app_id.is_none() && steam_app_id.is_some() {
+                    existing.group.steam_app_id = steam_app_id;
+                }
+                if upload_date > existing.group.latest_upload_date {
+                    existing.group.latest_upload_date = upload_date;
+                }
+                if existing.group.best_trust_status != "verified" && trust_str == "verified" {
+                    existing.group.best_trust_status = trust_str;
+                    existing.group.primary_source_id = stored_entry.source_id.clone();
+                    existing.group.primary_game_id = Some(stored_entry.entry.game_id.clone());
+                    existing.group.primary_source_name = stored_source.name.clone();
+                    existing.group.best_size_bytes = stored_entry.entry.total_size_bytes;
+                }
+            }
+            None => {
+                let summary = if stored_entry.entry.summary.trim().is_empty() {
+                    None
+                } else {
+                    Some(stored_entry.entry.summary.clone())
+                };
+                candidates.insert(
+                    norm.clone(),
+                    FeaturedHighlightCandidate {
+                        group: StoreGameGroupView {
+                            normalized_title: norm,
+                            title: stored_entry.entry.title.clone(),
+                            cover_url,
+                            hero_url,
+                            summary,
+                            genres: stored_entry.entry.genres.clone(),
+                            steam_app_id,
+                            installed: is_installed,
+                            best_trust_status: trust_str,
+                            option_count: 1,
+                            best_size_bytes: stored_entry.entry.total_size_bytes,
+                            latest_upload_date: upload_date,
+                            primary_source_id: stored_entry.source_id.clone(),
+                            primary_game_id: Some(stored_entry.entry.game_id.clone()),
+                            primary_download_key: None,
+                            primary_source_name: stored_source.name.clone(),
+                        },
+                        distinct_source_count: 1,
+                        swarm_peer_count: swarm_peers,
+                    },
+                );
+            }
+        }
+    }
+
+    for (norm, candidate) in &mut candidates {
+        if let Ok(Some(cached)) = store.get_cached_metadata(norm) {
+            if !has_non_empty_text(candidate.group.cover_url.as_deref())
+                && has_non_empty_text(cached.cover_url.as_deref())
+            {
+                candidate.group.cover_url = cached.cover_url;
+            }
+            if !has_non_empty_text(candidate.group.hero_url.as_deref())
+                && has_non_empty_text(cached.hero_url.as_deref())
+            {
+                candidate.group.hero_url = cached.hero_url;
+            }
+            if !has_non_empty_text(candidate.group.summary.as_deref())
+                && has_non_empty_text(cached.summary.as_deref())
+            {
+                candidate.group.summary = cached.summary;
+            }
+            if candidate.group.genres.is_empty() && !cached.genres.is_empty() {
+                candidate.group.genres = cached.genres;
+            }
+            if candidate.group.steam_app_id.is_none() && cached.steam_app_id.is_some() {
+                candidate.group.steam_app_id = cached.steam_app_id;
+            }
+        }
+        if let Ok(ext_opts) = store.list_external_options_for_title(norm)
+            && !ext_opts.is_empty()
+        {
+            candidate.group.option_count =
+                candidate.group.option_count.saturating_add(ext_opts.len());
+            if candidate.group.primary_download_key.is_none() {
+                candidate.group.primary_download_key = Some(ext_opts[0].download_key.clone());
+            }
+            let src_set = source_sets.entry(norm.clone()).or_default();
+            for opt in ext_opts {
+                src_set.insert(opt.source_id);
+                if !has_non_empty_text(candidate.group.cover_url.as_deref())
+                    && has_non_empty_text(opt.cover_url.as_deref())
+                {
+                    candidate.group.cover_url = opt.cover_url;
+                }
+                if !has_non_empty_text(candidate.group.hero_url.as_deref())
+                    && has_non_empty_text(opt.hero_url.as_deref())
+                {
+                    candidate.group.hero_url = opt.hero_url;
+                }
+                if !has_non_empty_text(candidate.group.summary.as_deref())
+                    && has_non_empty_text(opt.summary.as_deref())
+                {
+                    candidate.group.summary = opt.summary;
+                }
+                if candidate.group.genres.is_empty() && !opt.genres.is_empty() {
+                    candidate.group.genres = opt.genres;
+                }
+                if candidate.group.steam_app_id.is_none() && opt.steam_app_id.is_some() {
+                    candidate.group.steam_app_id = opt.steam_app_id;
+                }
+                if opt.upload_date > candidate.group.latest_upload_date {
+                    candidate.group.latest_upload_date = opt.upload_date;
+                }
+            }
+        }
+        candidate.distinct_source_count = source_sets.get(norm).map_or(1, HashSet::len).max(1);
+    }
+
+    let strictly_revoked_titles: HashSet<String> = revoked_titles
+        .into_iter()
+        .filter(|norm| !valid_peerdeck_titles.contains(norm))
+        .collect();
+
+    let ext_fetch_limit = (clamped_limit * 6).clamp(36, 72);
+    let ext_candidates = store
+        .list_featured_external_candidates_at(ext_fetch_limit, now)
+        .map_err(|e| e.to_string())?;
+    for ext in ext_candidates {
+        let norm = ext.summary.normalized_title.clone();
+        if strictly_revoked_titles.contains(&norm) || candidates.contains_key(&norm) {
+            continue;
+        }
+        candidates.insert(
+            norm,
+            FeaturedHighlightCandidate {
+                group: external_group_to_view(ext.summary, &installed_norm_titles),
+                distinct_source_count: ext.distinct_source_count.max(1),
+                swarm_peer_count: 0,
+            },
+        );
+    }
+
+    Ok(rank_featured_highlights(
+        candidates.into_values().collect(),
+        clamped_limit,
+        now,
+    ))
+}
+
+#[tauri::command]
+pub async fn get_store_featured_highlights(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<StoreGameGroupView>, String> {
+    build_store_featured_highlights_from_store(&state.store, limit, Utc::now(), |raw, mirrors| {
+        state.resolve_artwork_display_url_with_mirrors(raw, mirrors)
+    })
+}
+
 #[tauri::command]
 pub async fn hydrate_store_metadata(
     state: State<'_, AppState>,
     titles: Vec<String>,
 ) -> Result<Vec<HydratedMetadataView>, String> {
     let sgdb_key = state.settings.read().await.steamgriddb_api_key.clone();
-    Ok(hydrate_batch_metadata(&state.store, &titles, sgdb_key.as_deref()).await)
+    Ok(hydrate_batch_metadata(
+        &state.store,
+        &state.hydrating_store_keys,
+        &titles,
+        sgdb_key.as_deref(),
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -6276,5 +6688,388 @@ mod tests {
         let empty = report.iter().find(|r| r.source_id == "ext-empty").unwrap();
         assert_eq!(empty.total_releases, 0);
         assert_eq!(empty.badge, "unverified");
+    }
+
+    #[test]
+    fn featured_highlights_ranking_prioritizes_artwork_verified_multi_source_recency_and_skips_revoked() {
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make_candidate = |norm: &str,
+                              title: &str,
+                              hero: Option<&str>,
+                              cover: Option<&str>,
+                              trust: &str,
+                              options: usize,
+                              sources: usize,
+                              peers: usize,
+                              date: Option<&str>| FeaturedHighlightCandidate {
+            group: StoreGameGroupView {
+                normalized_title: norm.to_string(),
+                title: title.to_string(),
+                cover_url: cover.map(str::to_string),
+                hero_url: hero.map(str::to_string),
+                summary: Some("Summary".to_string()),
+                genres: vec!["Action".to_string()],
+                steam_app_id: Some(123),
+                installed: false,
+                best_trust_status: trust.to_string(),
+                option_count: options,
+                best_size_bytes: 10_000_000_000,
+                latest_upload_date: date.map(str::to_string),
+                primary_source_id: "src".to_string(),
+                primary_game_id: None,
+                primary_download_key: Some("k".to_string()),
+                primary_source_name: "Source".to_string(),
+            },
+            distinct_source_count: sources,
+            swarm_peer_count: peers,
+        };
+
+        let candidates = vec![
+            make_candidate(
+                "revoked-hero",
+                "Revoked Hero",
+                Some("https://cdn.example.org/rev-hero.jpg"),
+                Some("https://cdn.example.org/rev-cover.jpg"),
+                "revoked",
+                8,
+                4,
+                5,
+                Some("2026-12-20T11:00:00Z"),
+            ),
+            make_candidate(
+                "plain-no-art",
+                "Plain No Art",
+                None,
+                None,
+                "external",
+                3,
+                2,
+                0,
+                Some("2026-12-19"),
+            ),
+            make_candidate(
+                "art-single-old",
+                "Art Single Old",
+                Some("https://cdn.example.org/old-hero.jpg"),
+                Some("https://cdn.example.org/old-cover.jpg"),
+                "external",
+                1,
+                1,
+                0,
+                Some("2025-02-01"),
+            ),
+            make_candidate(
+                "art-single-recent",
+                "Art Single Recent",
+                Some("https://cdn.example.org/recent-hero.jpg"),
+                Some("https://cdn.example.org/recent-cover.jpg"),
+                "external",
+                1,
+                1,
+                0,
+                Some("2026-12-19"),
+            ),
+            make_candidate(
+                "art-multi-source",
+                "Art Multi Source",
+                Some("https://cdn.example.org/multi-hero.jpg"),
+                Some("https://cdn.example.org/multi-cover.jpg"),
+                "external",
+                4,
+                3,
+                0,
+                Some("2026-12-19"),
+            ),
+            make_candidate(
+                "verified-swarm",
+                "Verified Swarm",
+                Some("https://cdn.example.org/swarm-hero.jpg"),
+                Some("https://cdn.example.org/swarm-cover.jpg"),
+                "verified",
+                2,
+                2,
+                3,
+                Some("2026-12-19T08:00:00Z"),
+            ),
+        ];
+
+        let ranked = rank_featured_highlights(candidates, 6, now);
+        let titles: Vec<&str> = ranked.iter().map(|g| g.normalized_title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "verified-swarm",
+                "art-multi-source",
+                "art-single-recent",
+                "art-single-old",
+                "plain-no-art",
+            ]
+        );
+        assert!(!titles.contains(&"revoked-hero"));
+    }
+
+    #[test]
+    fn build_store_featured_highlights_from_store_merges_p2p_and_external_skips_revoked_and_clamps_limit() {
+        let store = Store::open_in_memory().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let root_kp = opendepot_trust::generate_keypair("root-1", "root");
+        let root_sk = opendepot_trust::signing_key_from_hex(&root_kp.secret_key).unwrap();
+        let root_pub_hex = root_kp.public_key;
+        let source_payload = opendepot_spec::SourcePayload {
+            schema_version: SCHEMA_VERSION,
+            source_id: "peerdeck-featured".to_string(),
+            name: "Featured Swarm".to_string(),
+            description: "Signed P2P source".to_string(),
+            seq: 1,
+            expires_at: now + chrono::Duration::days(30),
+            quorum: opendepot_spec::QuorumPolicy {
+                manifest_required: 1,
+                revocation_required: 1,
+                catalog_required: 1,
+            },
+            root_keys: vec![opendepot_spec::RootKey {
+                key_id: "root-1".to_string(),
+                algorithm: opendepot_trust::ALGORITHM_ED25519.to_string(),
+                public_key: root_pub_hex.clone(),
+            }],
+            curator_keys: vec![opendepot_spec::CuratorKey {
+                key_id: "cur-1".to_string(),
+                label: "Curator".to_string(),
+                algorithm: opendepot_trust::ALGORITHM_ED25519.to_string(),
+                public_key: root_pub_hex,
+            }],
+            transports: opendepot_spec::TransportsConfig {
+                https_mirrors: Vec::new(),
+                dht_bep44: None,
+                iroh_node_id: Some("peer-node-1".to_string()),
+            },
+        };
+        let signed_doc =
+            opendepot_trust::sign_source(source_payload, "root-1", &root_sk).unwrap();
+        store.upsert_source(&signed_doc).unwrap();
+        store
+            .update_source_state(
+                "peerdeck-featured",
+                &opendepot_store::SourceSyncState {
+                    max_source_seq: 1,
+                    max_catalog_seq: 1,
+                    max_revocation_seq: 1,
+                    last_synced_at: Some(now),
+                    transport_used: Some("Internet P2P".to_string()),
+                },
+            )
+            .unwrap();
+
+        let make_catalog_entry = |game_id: &str,
+                                  title: &str,
+                                  hero: Option<&str>,
+                                  cover: Option<&str>,
+                                  revoked: bool| CatalogEntry {
+            game_id: game_id.to_string(),
+            title: title.to_string(),
+            version: "1.0.0".to_string(),
+            platform: "windows".to_string(),
+            summary: format!("{title} summary"),
+            genres: vec!["Action".to_string()],
+            license: "MIT".to_string(),
+            cover_url: cover.map(str::to_string),
+            hero_url: hero.map(str::to_string),
+            total_size_bytes: 5_000_000_000,
+            manifest_path: format!("manifests/{game_id}.json"),
+            manifest_sha256: "a".repeat(64),
+            trust_summary: TrustSummary {
+                quorum_met: true,
+                valid_attestations: 1,
+                required_attestations: 1,
+                revoked,
+                curators: vec!["Curator".to_string()],
+            },
+        };
+
+        store
+            .replace_catalog_entries(
+                "peerdeck-featured",
+                &[
+                    make_catalog_entry(
+                        "hades-2",
+                        "Hades II",
+                        Some("https://cdn.example.org/hades2-hero.jpg"),
+                        Some("https://cdn.example.org/hades2-cover.jpg"),
+                        false,
+                    ),
+                    make_catalog_entry(
+                        "bad-release",
+                        "Bad Release",
+                        Some("https://cdn.example.org/bad-hero.jpg"),
+                        Some("https://cdn.example.org/bad-cover.jpg"),
+                        true,
+                    ),
+                ],
+            )
+            .unwrap();
+
+        store
+            .upsert_swarm_peer(&SwarmPeerRecord {
+                source_id: "peerdeck-featured".to_string(),
+                game_id: "hades-2".to_string(),
+                version: "1.0.0".to_string(),
+                peer_node_id: "peer-1".to_string(),
+                has_catalog: true,
+                has_game: true,
+                last_seen_at: now,
+            })
+            .unwrap();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-hydra-a".to_string(),
+                name: "Hydra A".to_string(),
+                url: "https://example.org/hydra-a.json".to_string(),
+                entry_count: 15,
+                last_synced_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-hydra-b".to_string(),
+                name: "Hydra B".to_string(),
+                url: "https://example.org/hydra-b.json".to_string(),
+                entry_count: 2,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        let make_ext = |key: &str,
+                        source_id: &str,
+                        source_name: &str,
+                        title: &str,
+                        date: &str,
+                        hero: Option<&str>,
+                        cover: Option<&str>| opendepot_store::ExternalDownloadRecord {
+            download_key: key.to_string(),
+            source_id: source_id.to_string(),
+            source_name: source_name.to_string(),
+            raw_title: title.to_string(),
+            clean_title: title.to_string(),
+            normalized_title: normalize_game_title(title),
+            file_size_text: "8 GB".to_string(),
+            file_size_bytes: 8_000_000_000,
+            uris: vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string()],
+            upload_date: Some(date.to_string()),
+            steam_app_id: None,
+            cover_url: cover.map(str::to_string),
+            hero_url: hero.map(str::to_string),
+            summary: None,
+            genres: vec!["RPG".to_string()],
+        };
+
+        let mut ext_a_records = vec![
+            make_ext(
+                "k-hades-ext",
+                "ext-hydra-a",
+                "Hydra A",
+                "Hades II",
+                "2026-12-19",
+                None,
+                None,
+            ),
+            make_ext(
+                "k-bad-ext",
+                "ext-hydra-a",
+                "Hydra A",
+                "Bad Release",
+                "2026-12-20",
+                Some("https://cdn.example.org/bad-hero.jpg"),
+                Some("https://cdn.example.org/bad-cover.jpg"),
+            ),
+            make_ext(
+                "k-multi-a",
+                "ext-hydra-a",
+                "Hydra A",
+                "Cyber Runner",
+                "2026-12-18",
+                Some("https://cdn.example.org/cyber-hero.jpg"),
+                Some("https://cdn.example.org/cyber-cover.jpg"),
+            ),
+            make_ext(
+                "k-old-art",
+                "ext-hydra-a",
+                "Hydra A",
+                "Old Classic",
+                "2024-05-01",
+                Some("https://cdn.example.org/old-hero.jpg"),
+                Some("https://cdn.example.org/old-cover.jpg"),
+            ),
+        ];
+        for idx in 0..12 {
+            ext_a_records.push(make_ext(
+                &format!("k-filler-{idx}"),
+                "ext-hydra-a",
+                "Hydra A",
+                &format!("Filler Game {idx:02}"),
+                "2026-11-01",
+                None,
+                None,
+            ));
+        }
+        store
+            .replace_external_downloads("ext-hydra-a", &ext_a_records)
+            .unwrap();
+        store
+            .replace_external_downloads(
+                "ext-hydra-b",
+                &[make_ext(
+                    "k-multi-b",
+                    "ext-hydra-b",
+                    "Hydra B",
+                    "Cyber Runner",
+                    "2026-12-19",
+                    None,
+                    None,
+                )],
+            )
+            .unwrap();
+
+        let default_res = build_store_featured_highlights_from_store(
+            &store,
+            None,
+            now,
+            |raw, _| raw.map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(default_res.len(), 6);
+        assert_eq!(default_res[0].normalized_title, "hades ii");
+        assert_eq!(default_res[0].best_trust_status, "verified");
+        assert_eq!(default_res[0].option_count, 2);
+        assert_eq!(default_res[1].normalized_title, "cyber runner");
+        assert_eq!(default_res[1].option_count, 2);
+        assert_eq!(default_res[2].normalized_title, "old classic");
+        assert!(default_res.iter().all(|g| g.normalized_title != "bad release"));
+
+        let clamped_min = build_store_featured_highlights_from_store(
+            &store,
+            Some(0),
+            now,
+            |raw, _| raw.map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(clamped_min.len(), 1);
+        assert_eq!(clamped_min[0].normalized_title, "hades ii");
+
+        let clamped_max = build_store_featured_highlights_from_store(
+            &store,
+            Some(99),
+            now,
+            |raw, _| raw.map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(clamped_max.len(), 12);
+        assert!(clamped_max.iter().all(|g| g.normalized_title != "bad release"));
     }
 }

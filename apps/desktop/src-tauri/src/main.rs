@@ -177,6 +177,7 @@ fn main() {
             commands::get_source_swarm_link,
             commands::get_game_swarm_status,
             commands::search_store_catalog,
+            commands::get_store_featured_highlights,
             commands::get_store_game_options,
             commands::hydrate_store_metadata,
             commands::get_store_game_rich_details,

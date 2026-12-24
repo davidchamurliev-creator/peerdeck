@@ -24,7 +24,6 @@ import {
   type InstallDialogTarget
 } from "./components/InstallDialog";
 import { PSPromptBar } from "./components/PSPromptBar";
-import { SafeImage } from "./components/SafeImage";
 import { TopNavBar } from "./components/TopNavBar";
 import {
   TrophyToast,
@@ -2802,22 +2801,127 @@ export function App() {
       ? backdropTargetGame.heroUrl || backdropTargetGame.coverUrl || null
       : null;
   const fallbackHero = getCoverGradient(backdropTargetGame?.title ?? "Peerdeck");
+  const targetBackdropFallback = backdropTargetGame
+    ? fallbackHero.heroBackground
+    : null;
+
+  const [backdropSlots, setBackdropSlots] = useState<
+    [
+      { url: string | null; fallbackBg: string | null },
+      { url: string | null; fallbackBg: string | null }
+    ]
+  >(() => [
+    { url: heroArtUrl, fallbackBg: targetBackdropFallback },
+    { url: null, fallbackBg: null }
+  ]);
+  const [activeBackdropSlot, setActiveBackdropSlot] = useState<0 | 1>(0);
+  const activeBackdropSlotRef = useRef<0 | 1>(0);
+  const backdropSlotsRef = useRef(backdropSlots);
+  const backdropLoadSeqRef = useRef(0);
+  backdropSlotsRef.current = backdropSlots;
+
+  useEffect(() => {
+    const current = backdropSlotsRef.current[activeBackdropSlotRef.current];
+    if (
+      current.url === heroArtUrl &&
+      current.fallbackBg === targetBackdropFallback
+    ) {
+      return;
+    }
+
+    backdropLoadSeqRef.current += 1;
+    const seq = backdropLoadSeqRef.current;
+
+    const commitSlot = (resolvedUrl: string | null) => {
+      if (backdropLoadSeqRef.current !== seq) {
+        return;
+      }
+      const curIdx = activeBackdropSlotRef.current;
+      const curSlot = backdropSlotsRef.current[curIdx];
+      if (
+        curSlot.url === resolvedUrl &&
+        curSlot.fallbackBg === targetBackdropFallback
+      ) {
+        return;
+      }
+      const nextIdx: 0 | 1 = curIdx === 0 ? 1 : 0;
+      activeBackdropSlotRef.current = nextIdx;
+      setBackdropSlots((prev) =>
+        nextIdx === 0
+          ? [{ url: resolvedUrl, fallbackBg: targetBackdropFallback }, prev[1]]
+          : [prev[0], { url: resolvedUrl, fallbackBg: targetBackdropFallback }]
+      );
+      setActiveBackdropSlot(nextIdx);
+    };
+
+    if (!heroArtUrl) {
+      commitSlot(null);
+      return;
+    }
+
+    let settled = false;
+    const finish = (resolvedUrl: string | null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timeoutId);
+      commitSlot(resolvedUrl);
+    };
+
+    const preloader = new Image();
+    const timeoutId = window.setTimeout(() => {
+      finish(heroArtUrl);
+    }, 650);
+
+    preloader.onload = () => {
+      finish(heroArtUrl);
+    };
+    preloader.onerror = () => {
+      finish(null);
+    };
+    preloader.src = heroArtUrl;
+
+    if (preloader.complete && preloader.naturalWidth > 0) {
+      finish(heroArtUrl);
+    }
+
+    return () => {
+      settled = true;
+      window.clearTimeout(timeoutId);
+      preloader.onload = null;
+      preloader.onerror = null;
+    };
+  }, [heroArtUrl, targetBackdropFallback]);
+
   return (
     <div ref={shellRef} className="ps-shell">
       <div
         className={`ps-backdrop-layer ${showGameBackdrop ? "game-backdrop" : ""} ${showWelcomeGameArt || showWelcomeCustom ? "welcome-art" : ""}`}
         aria-hidden="true"
       >
-        {backdropTargetGame && (
-          <div
-            className="ps-backdrop-image"
-            style={{ background: fallbackHero.heroBackground }}
-          />
-        )}
-        <SafeImage src={heroArtUrl} alt="" className="ps-backdrop-image" />
         {showWelcomeMidnight && <div className="ps-backdrop-midnight" />}
         {showWelcomeMist && <div className="ps-backdrop-mist" />}
         {isStoreTile && <div className="ps-backdrop-mist" />}
+        <div className="ps-backdrop-stage">
+          {backdropSlots.map((slot, idx) => (
+            <div
+              key={idx}
+              className={`ps-backdrop-slot ${activeBackdropSlot === idx ? "active" : ""}`}
+              style={
+                slot.fallbackBg ? { background: slot.fallbackBg } : undefined
+              }
+            >
+              {slot.url && (
+                <img
+                  src={slot.url}
+                  alt=""
+                  className="ps-backdrop-slot-img"
+                />
+              )}
+            </div>
+          ))}
+        </div>
         <div className="ps-backdrop-scrim-side" />
         <div className="ps-backdrop-scrim-bottom" />
       </div>

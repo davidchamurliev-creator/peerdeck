@@ -3994,6 +3994,44 @@ export async function searchStoreCatalog(
   };
 }
 
+export async function getStoreFeaturedHighlights(
+  limit = 6
+): Promise<StoreGameGroupView[]> {
+  const safeLimit = Math.max(1, Math.min(24, Math.floor(limit || 6)));
+  if (isTauriRuntime()) {
+    return invoke<StoreGameGroupView[]>("get_store_featured_highlights", {
+      limit: safeLimit
+    });
+  }
+  const page = await searchStoreCatalog({
+    sort: "recent",
+    limit: Math.max(safeLimit * 3, 24),
+    offset: 0
+  });
+  const ranked = [...page.items].sort((a, b) => {
+    const aArt = a.hero_url ? 2 : a.cover_url ? 1 : 0;
+    const bArt = b.hero_url ? 2 : b.cover_url ? 1 : 0;
+    if (bArt !== aArt) {
+      return bArt - aArt;
+    }
+    if (b.option_count !== a.option_count) {
+      return b.option_count - a.option_count;
+    }
+    const aVerified = a.best_trust_status === "verified" ? 1 : 0;
+    const bVerified = b.best_trust_status === "verified" ? 1 : 0;
+    if (bVerified !== aVerified) {
+      return bVerified - aVerified;
+    }
+    const aDate = a.latest_upload_date ? Date.parse(a.latest_upload_date) : 0;
+    const bDate = b.latest_upload_date ? Date.parse(b.latest_upload_date) : 0;
+    if (bDate !== aDate) {
+      return bDate - aDate;
+    }
+    return a.title.localeCompare(b.title);
+  });
+  return ranked.slice(0, safeLimit);
+}
+
 export async function getStoreGameOptions(
   normalizedTitle: string
 ): Promise<DownloadOptionView[]> {

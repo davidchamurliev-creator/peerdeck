@@ -70,6 +70,18 @@ export function smoothScrollContainerTo(
   activeVerticalRaf.set(container, firstId);
 }
 
+export function cancelSmoothHorizontalScroll(container: HTMLElement | null): void {
+  if (!container) {
+    return;
+  }
+  const prevId = activeHorizontalRaf.get(container);
+  if (prevId !== undefined) {
+    window.cancelAnimationFrame(prevId);
+    activeHorizontalRaf.delete(container);
+    container.style.scrollBehavior = "";
+  }
+}
+
 export function smoothScrollHorizontalTo(
   container: HTMLElement | null,
   targetLeft: number,
@@ -78,11 +90,7 @@ export function smoothScrollHorizontalTo(
   if (!container) {
     return;
   }
-  const prevId = activeHorizontalRaf.get(container);
-  if (prevId !== undefined) {
-    window.cancelAnimationFrame(prevId);
-    activeHorizontalRaf.delete(container);
-  }
+  cancelSmoothHorizontalScroll(container);
 
   const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
   const clampedTarget = Math.min(maxScroll, Math.max(0, Math.round(targetLeft)));
@@ -90,10 +98,13 @@ export function smoothScrollHorizontalTo(
   const delta = clampedTarget - startLeft;
 
   if (Math.abs(delta) < 1 || durationMs <= 0 || prefersReducedMotion()) {
+    container.style.scrollBehavior = "auto";
     container.scrollLeft = clampedTarget;
+    container.style.scrollBehavior = "";
     return;
   }
 
+  container.style.scrollBehavior = "auto";
   const startTime = performance.now();
 
   const step = (now: number) => {
@@ -108,6 +119,7 @@ export function smoothScrollHorizontalTo(
     } else {
       container.scrollLeft = clampedTarget;
       activeHorizontalRaf.delete(container);
+      container.style.scrollBehavior = "";
     }
   };
 

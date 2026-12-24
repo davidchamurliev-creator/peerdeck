@@ -44,8 +44,10 @@ import type {
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import {
+  cancelSmoothHorizontalScroll,
   cancelSmoothScroll,
-  smoothScrollContainerTo
+  smoothScrollContainerTo,
+  smoothScrollHorizontalTo
 } from "../utils/smoothScroll";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import { connectSmartSource } from "../utils/sources";
@@ -368,6 +370,7 @@ export function HomeView({
   const menuOpen = menuAnchor !== null;
 
   const homeSectionRef = useRef<HTMLElement | null>(null);
+  const tileRailRef = useRef<HTMLDivElement | null>(null);
   const tileRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const heroMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const miniMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -578,14 +581,26 @@ export function HomeView({
     if (focusZone === "hub" || miniBarVisible) {
       return;
     }
-    const node = tileRefs.current[activeTile?.id];
-    if (node) {
-      node.scrollIntoView({
-        behavior: "smooth",
-        inline: "nearest",
-        block: "nearest"
-      });
+    const tileId = activeTile?.id;
+    if (!tileId) {
+      return;
     }
+    const rafId = window.requestAnimationFrame(() => {
+      const rail = tileRailRef.current;
+      const node = tileRefs.current[tileId];
+      if (!rail || !node) {
+        return;
+      }
+      const railRect = rail.getBoundingClientRect();
+      const nodeRect = node.getBoundingClientRect();
+      const nodeLeftInRail = nodeRect.left - railRect.left + rail.scrollLeft;
+      const anchorOffset = Math.min(180, Math.round(rail.clientWidth * 0.14));
+      const targetLeft = Math.max(0, nodeLeftInRail - anchorOffset);
+      smoothScrollHorizontalTo(rail, targetLeft, 340);
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
   }, [activeTile?.id, focusZone, miniBarVisible]);
 
   const findActiveDownload = useCallback(
@@ -1495,7 +1510,14 @@ export function HomeView({
 
   const renderTileRail = () => (
     <div className="ps-rail-wrap">
-      <div className="ps-tile-rail" role="listbox" aria-label="Game strip">
+      <div
+        ref={tileRailRef}
+        className="ps-tile-rail"
+        role="listbox"
+        aria-label="Game strip"
+        onWheel={() => cancelSmoothHorizontalScroll(tileRailRef.current)}
+        onPointerDown={() => cancelSmoothHorizontalScroll(tileRailRef.current)}
+      >
         {tiles.map((tile) => {
           const isSelected = tile.id === activeTile?.id;
           const isRailFocused = isSelected && focusZone === "rail";
