@@ -74,8 +74,10 @@ import type {
   PowerActionCountdownEvent,
   RecentTrophyUnlockView,
   RuntimeMetricsView,
+  SaveBackupDiffView,
   SaveBackupView,
   SaveConflictView,
+  SaveDiffFileView,
   SaveSyncResult,
   ScreenshotView,
   SendTransferOfferResult,
@@ -149,6 +151,7 @@ interface DemoStore {
   propertiesByGame: Record<string, GameProperties>;
   uploadPeers: UploadPeerView[];
   saveBackupsByGame: Record<string, SaveBackupView[]>;
+  lastRestoredBackupByGame: Record<string, string>;
   trophiesByGame: Record<string, GameTrophiesView>;
   screenshotsByGame: Record<string, ScreenshotView[]>;
   modsByGame: Record<string, GameModView[]>;
@@ -2007,6 +2010,7 @@ function createInitialDemoStore(): DemoStore {
     propertiesByGame,
     uploadPeers,
     saveBackupsByGame,
+    lastRestoredBackupByGame: {},
     trophiesByGame,
     screenshotsByGame,
     modsByGame,
@@ -3784,13 +3788,138 @@ export async function restoreSaveBackup(
   if (isTauriRuntime()) {
     return invoke<SaveSyncResult>("restore_save_backup", { gameId, backupId });
   }
-  const backups = getDemoStore().saveBackupsByGame[gameId] ?? [];
+  const store = getDemoStore();
+  store.lastRestoredBackupByGame[gameId] = backupId;
+  const backups = store.saveBackupsByGame[gameId] ?? [];
   return {
     game_id: gameId,
     status: "synced",
     message: `Restored backup snapshot ${backupId}.`,
     conflict: null,
     backups
+  };
+}
+
+export async function inspectSaveBackupDiff(
+  gameId: string,
+  backupId: string
+): Promise<SaveBackupDiffView> {
+  if (isTauriRuntime()) {
+    return invoke<SaveBackupDiffView>("inspect_save_backup_diff", {
+      gameId,
+      backupId
+    });
+  }
+  const store = getDemoStore();
+  const backups = store.saveBackupsByGame[gameId] ?? [];
+  const backup = backups.find((item) => item.backup_id === backupId) ?? {
+    backup_id: backupId,
+    game_id: gameId,
+    created_at: new Date().toISOString(),
+    size_bytes: 18_420_000,
+    device_name: "Main Desktop",
+    file_count: 14
+  };
+
+  const unchangedBaseFiles: SaveDiffFileView[] = [
+    { rel_path: "slot01/profile.cfg", status: "unchanged", backup_size_bytes: 42_100, current_size_bytes: 42_100 },
+    { rel_path: "slot01/keybinds.json", status: "unchanged", backup_size_bytes: 18_400, current_size_bytes: 18_400 },
+    { rel_path: "slot01/blueprint_lib.dat", status: "unchanged", backup_size_bytes: 1_240_000, current_size_bytes: 1_240_000 },
+    { rel_path: "slot01/stats.bin", status: "unchanged", backup_size_bytes: 96_500, current_size_bytes: 96_500 },
+    { rel_path: "slot01/sector_01.dat", status: "unchanged", backup_size_bytes: 1_015_000, current_size_bytes: 1_015_000 },
+    { rel_path: "slot01/sector_02.dat", status: "unchanged", backup_size_bytes: 980_000, current_size_bytes: 980_000 },
+    { rel_path: "slot01/sector_03.dat", status: "unchanged", backup_size_bytes: 1_120_000, current_size_bytes: 1_120_000 },
+    { rel_path: "slot01/sector_04.dat", status: "unchanged", backup_size_bytes: 1_048_000, current_size_bytes: 1_048_000 },
+    { rel_path: "slot01/sector_05.dat", status: "unchanged", backup_size_bytes: 930_000, current_size_bytes: 930_000 },
+    { rel_path: "slot01/sector_06.dat", status: "unchanged", backup_size_bytes: 890_000, current_size_bytes: 890_000 },
+    { rel_path: "slot01/sector_07.dat", status: "unchanged", backup_size_bytes: 1_060_000, current_size_bytes: 1_060_000 },
+    { rel_path: "slot01/sector_08.dat", status: "unchanged", backup_size_bytes: 960_000, current_size_bytes: 960_000 }
+  ];
+  const unchangedBytes = unchangedBaseFiles.reduce(
+    (sum, item) => sum + item.backup_size_bytes,
+    0
+  );
+
+  if (store.lastRestoredBackupByGame[gameId] === backupId) {
+    const restoredCampaignBytes = 6_180_000;
+    const restoredAutoBytes = 2_840_000;
+    const totalBytes = unchangedBytes + restoredCampaignBytes + restoredAutoBytes;
+    const files: SaveDiffFileView[] = [
+      {
+        rel_path: "slot01/campaign.sav",
+        status: "unchanged",
+        backup_size_bytes: restoredCampaignBytes,
+        current_size_bytes: restoredCampaignBytes
+      },
+      {
+        rel_path: "slot01/autosave_04.sav",
+        status: "unchanged",
+        backup_size_bytes: restoredAutoBytes,
+        current_size_bytes: restoredAutoBytes
+      },
+      ...unchangedBaseFiles
+    ];
+    return {
+      game_id: gameId,
+      backup_id: backup.backup_id,
+      backup_created_at: backup.created_at,
+      backup_device_name: backup.device_name,
+      backup_files_count: files.length,
+      current_files_count: files.length,
+      backup_total_bytes: totalBytes,
+      current_total_bytes: totalBytes,
+      added_count: 0,
+      modified_count: 0,
+      removed_count: 0,
+      unchanged_count: files.length,
+      files
+    };
+  }
+
+  const changedFiles: SaveDiffFileView[] = [
+    {
+      rel_path: "slot01/campaign.sav",
+      status: "modified",
+      backup_size_bytes: 6_180_000,
+      current_size_bytes: 6_420_000
+    },
+    {
+      rel_path: "slot01/autosave_04.sav",
+      status: "added",
+      backup_size_bytes: 2_840_000,
+      current_size_bytes: 0
+    },
+    {
+      rel_path: "slot01/temp_cache.bin",
+      status: "removed",
+      backup_size_bytes: 0,
+      current_size_bytes: 1_150_000
+    }
+  ];
+  const allFiles: SaveDiffFileView[] = [...changedFiles, ...unchangedBaseFiles];
+  const backupTotalBytes = allFiles.reduce(
+    (sum, item) => sum + item.backup_size_bytes,
+    0
+  );
+  const currentTotalBytes = allFiles.reduce(
+    (sum, item) => sum + item.current_size_bytes,
+    0
+  );
+
+  return {
+    game_id: gameId,
+    backup_id: backup.backup_id,
+    backup_created_at: backup.created_at,
+    backup_device_name: backup.device_name,
+    backup_files_count: unchangedBaseFiles.length + 2,
+    current_files_count: unchangedBaseFiles.length + 2,
+    backup_total_bytes: backupTotalBytes,
+    current_total_bytes: currentTotalBytes,
+    added_count: 1,
+    modified_count: 1,
+    removed_count: 1,
+    unchanged_count: unchangedBaseFiles.length,
+    files: allFiles
   };
 }
 

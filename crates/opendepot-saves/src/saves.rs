@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use opendepot_spec::{SpecError, validate_safe_relative_path};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -14,6 +14,9 @@ use walkdir::WalkDir;
 pub const DEFAULT_MAX_BACKUPS: usize = 5;
 pub const MAX_SNAPSHOT_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SNAPSHOT_FILES: usize = 10_000;
+const MAX_DIFF_FILES: usize = 5_000;
+const MAX_DIFF_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DIFF_REPORTED_FILES: usize = 200;
 const MAX_GAME_ID_LEN: usize = 128;
 const MAX_ZSTD_WINDOW_LOG: u32 = 27;
 const MAX_LOCALLOW_DEV_FOLDERS: usize = 150;
@@ -95,6 +98,36 @@ pub struct BackupEntry {
     pub file_path: PathBuf,
     pub size_bytes: u64,
     pub blake3: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveDiffStatus {
+    Added,
+    Modified,
+    Removed,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaveDiffFile {
+    pub rel_path: String,
+    pub status: SaveDiffStatus,
+    pub backup_size_bytes: u64,
+    pub current_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaveBackupDiff {
+    pub backup_files_count: usize,
+    pub current_files_count: usize,
+    pub backup_total_bytes: u64,
+    pub current_total_bytes: u64,
+    pub added_count: usize,
+    pub modified_count: usize,
+    pub removed_count: usize,
+    pub unchanged_count: usize,
+    pub files: Vec<SaveDiffFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,6 +824,291 @@ pub fn restore_save_snapshot(
         MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
         MAX_SNAPSHOT_FILES,
     )
+}
+
+fn diff_status_rank(status: SaveDiffStatus) -> u8 {
+    match status {
+        SaveDiffStatus::Modified => 0,
+        SaveDiffStatus::Added => 1,
+        SaveDiffStatus::Removed => 2,
+        SaveDiffStatus::Unchanged => 3,
+    }
+}
+
+fn should_descend_current_save_entry(entry: &walkdir::DirEntry, root: &Path) -> bool {
+    if entry.path() == root {
+        return true;
+    }
+    if entry.path_is_symlink() {
+        return false;
+    }
+    if entry.file_type().is_dir()
+        && let Some(name) = entry.file_name().to_str()
+        && name.starts_with(".peerdeck")
+    {
+        return false;
+    }
+    true
+}
+
+type IndexedSaveFiles = BTreeMap<String, (u64, [u8; 32])>;
+
+fn index_backup_archive(
+    bundle: &SaveSnapshotBundle,
+    max_total_bytes: u64,
+    max_files: usize,
+) -> Result<(IndexedSaveFiles, u64), SavesError> {
+    validate_game_id(&bundle.meta.game_id)?;
+    let tar_bytes = decode_zstd_bounded(bundle.archive_tar_zst.as_slice(), max_total_bytes)?;
+    let actual_hash = blake3::hash(&tar_bytes).to_hex().to_string();
+    if actual_hash != bundle.meta.blake3 {
+        return Err(SavesError::HashMismatch {
+            expected: bundle.meta.blake3.clone(),
+            actual: actual_hash,
+        });
+    }
+
+    let mut archive = Archive::new(tar_bytes.as_slice());
+    let mut files: IndexedSaveFiles = BTreeMap::new();
+    let mut dir_prefixes: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 16 * 1024];
+
+    for entry_res in archive.entries()? {
+        let entry = entry_res?;
+        let raw_bytes = entry.path_bytes();
+        let raw_path = std::str::from_utf8(raw_bytes.as_ref())
+            .map_err(|_| SavesError::UnsafeArchivePath("<non-utf8>".to_string()))?
+            .to_string();
+
+        if entry.link_name_bytes().is_some() {
+            return Err(SavesError::SymlinkRejected(raw_path));
+        }
+
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(SavesError::SymlinkRejected(raw_path));
+        }
+
+        match entry_type {
+            EntryType::Directory => {
+                validate_tar_dir_path(&raw_path)?;
+                continue;
+            }
+            EntryType::Regular => {
+                if files.len() >= max_files {
+                    return Err(SavesError::TooManyArchiveEntries { limit: max_files });
+                }
+                let (_, canonical_key) = validate_tar_file_path(&raw_path)?;
+                if dir_prefixes.contains(&canonical_key) || files.contains_key(&canonical_key) {
+                    return Err(SavesError::UnsafeArchivePath(raw_path));
+                }
+                let mut prefix = String::new();
+                let mut segments = canonical_key.split('/').peekable();
+                while let Some(seg) = segments.next() {
+                    if segments.peek().is_none() {
+                        break;
+                    }
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(seg);
+                    if files.contains_key(&prefix) {
+                        return Err(SavesError::UnsafeArchivePath(raw_path));
+                    }
+                    dir_prefixes.insert(prefix.clone());
+                }
+
+                let remaining = max_total_bytes.saturating_sub(total_bytes);
+                let declared_size = entry.header().size()?;
+                if declared_size > remaining {
+                    return Err(SavesError::ArchiveTooLarge {
+                        limit_bytes: max_total_bytes,
+                    });
+                }
+
+                let mut hasher = blake3::Hasher::new();
+                let mut entry_bytes: u64 = 0;
+                let mut bounded_entry = entry.take(remaining.saturating_add(1));
+                loop {
+                    let read_len = bounded_entry.read(&mut buf)?;
+                    if read_len == 0 {
+                        break;
+                    }
+                    entry_bytes = entry_bytes.saturating_add(read_len as u64);
+                    total_bytes = total_bytes.saturating_add(read_len as u64);
+                    if total_bytes > max_total_bytes {
+                        return Err(SavesError::ArchiveTooLarge {
+                            limit_bytes: max_total_bytes,
+                        });
+                    }
+                    hasher.update(&buf[..read_len]);
+                }
+                files.insert(canonical_key, (entry_bytes, *hasher.finalize().as_bytes()));
+            }
+            _ => {
+                return Err(SavesError::UnsupportedArchiveEntry(raw_path));
+            }
+        }
+    }
+
+    Ok((files, total_bytes))
+}
+
+fn index_current_save_dir(
+    current_save_dir: &Path,
+    max_total_bytes: u64,
+    max_files: usize,
+) -> Result<(IndexedSaveFiles, u64), SavesError> {
+    let mut files: IndexedSaveFiles = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+
+    let root_meta = match fs::symlink_metadata(current_save_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((files, total_bytes)),
+        Err(err) => return Err(SavesError::Io(err)),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok((files, total_bytes));
+    }
+
+    let mut buf = [0u8; 16 * 1024];
+    for entry_res in WalkDir::new(current_save_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| should_descend_current_save_entry(entry, current_save_dir))
+    {
+        let entry = entry_res?;
+        if entry.path() == current_save_dir || entry.path_is_symlink() || !entry.file_type().is_file()
+        {
+            continue;
+        }
+        let Ok(file_meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            continue;
+        }
+        if files.len() >= max_files {
+            return Err(SavesError::TooManyArchiveEntries { limit: max_files });
+        }
+
+        let rel = entry
+            .path()
+            .strip_prefix(current_save_dir)
+            .map_err(|_| SavesError::UnsafeArchivePath(entry.path().display().to_string()))?;
+        let normalized = normalize_relative_path(rel)?;
+
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        if file_meta.len() > remaining {
+            return Err(SavesError::ArchiveTooLarge {
+                limit_bytes: max_total_bytes,
+            });
+        }
+
+        let file = fs::File::open(entry.path())?;
+        let mut bounded = file.take(remaining.saturating_add(1));
+        let mut hasher = blake3::Hasher::new();
+        let mut entry_bytes: u64 = 0;
+        loop {
+            let read_len = bounded.read(&mut buf)?;
+            if read_len == 0 {
+                break;
+            }
+            entry_bytes = entry_bytes.saturating_add(read_len as u64);
+            total_bytes = total_bytes.saturating_add(read_len as u64);
+            if total_bytes > max_total_bytes {
+                return Err(SavesError::ArchiveTooLarge {
+                    limit_bytes: max_total_bytes,
+                });
+            }
+            hasher.update(&buf[..read_len]);
+        }
+
+        files.insert(normalized, (entry_bytes, *hasher.finalize().as_bytes()));
+    }
+
+    Ok((files, total_bytes))
+}
+
+pub fn diff_save_bundle_against_dir(
+    bundle: &SaveSnapshotBundle,
+    current_save_dir: &Path,
+) -> Result<SaveBackupDiff, SavesError> {
+    let (backup_map, backup_total_bytes) =
+        index_backup_archive(bundle, MAX_DIFF_TOTAL_BYTES, MAX_DIFF_FILES)?;
+    let (current_map, current_total_bytes) =
+        index_current_save_dir(current_save_dir, MAX_DIFF_TOTAL_BYTES, MAX_DIFF_FILES)?;
+
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    for key in backup_map.keys() {
+        all_paths.insert(key.as_str());
+    }
+    for key in current_map.keys() {
+        all_paths.insert(key.as_str());
+    }
+
+    let mut added_count: usize = 0;
+    let mut modified_count: usize = 0;
+    let mut removed_count: usize = 0;
+    let mut unchanged_count: usize = 0;
+    let mut files: Vec<SaveDiffFile> = Vec::new();
+
+    for rel_path in all_paths {
+        match (backup_map.get(rel_path), current_map.get(rel_path)) {
+            (Some(&(b_size, _)), None) => {
+                added_count += 1;
+                files.push(SaveDiffFile {
+                    rel_path: rel_path.to_string(),
+                    status: SaveDiffStatus::Added,
+                    backup_size_bytes: b_size,
+                    current_size_bytes: 0,
+                });
+            }
+            (None, Some(&(c_size, _))) => {
+                removed_count += 1;
+                files.push(SaveDiffFile {
+                    rel_path: rel_path.to_string(),
+                    status: SaveDiffStatus::Removed,
+                    backup_size_bytes: 0,
+                    current_size_bytes: c_size,
+                });
+            }
+            (Some(&(b_size, b_hash)), Some(&(c_size, c_hash))) => {
+                if b_hash == c_hash {
+                    unchanged_count += 1;
+                } else {
+                    modified_count += 1;
+                    files.push(SaveDiffFile {
+                        rel_path: rel_path.to_string(),
+                        status: SaveDiffStatus::Modified,
+                        backup_size_bytes: b_size,
+                        current_size_bytes: c_size,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    files.sort_by(|a, b| {
+        diff_status_rank(a.status)
+            .cmp(&diff_status_rank(b.status))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    files.truncate(MAX_DIFF_REPORTED_FILES);
+
+    Ok(SaveBackupDiff {
+        backup_files_count: backup_map.len(),
+        current_files_count: current_map.len(),
+        backup_total_bytes,
+        current_total_bytes,
+        added_count,
+        modified_count,
+        removed_count,
+        unchanged_count,
+        files,
+    })
 }
 
 pub fn compare_snapshots(
@@ -1870,5 +2188,180 @@ mod tests {
                 remote: b,
             }
         );
+    }
+
+    #[test]
+    fn diff_save_bundle_detects_added_modified_removed_unchanged_and_totals() {
+        let dir = tempdir().unwrap();
+        let backup_src = dir.path().join("backup_src");
+        let current_dir = dir.path().join("current");
+        fs::create_dir_all(backup_src.join("slots")).unwrap();
+        fs::create_dir_all(current_dir.join("slots")).unwrap();
+        fs::create_dir_all(current_dir.join(".peerdeck-meta")).unwrap();
+
+        fs::write(backup_src.join("unchanged.dat"), b"same-content").unwrap();
+        fs::write(backup_src.join("modified.sav"), b"old-save-v1").unwrap();
+        fs::write(backup_src.join("slots/added_only.sav"), b"backup-only-slot").unwrap();
+
+        let bundle = create_save_snapshot("hollow", &backup_src, "dev-1", "Deck").unwrap();
+
+        fs::write(current_dir.join("unchanged.dat"), b"same-content").unwrap();
+        fs::write(current_dir.join("modified.sav"), b"newer-save-version-2").unwrap();
+        fs::write(current_dir.join("removed_only.sav"), b"local-extra").unwrap();
+        fs::write(
+            current_dir.join(".peerdeck-meta/internal.json"),
+            b"should-be-skipped",
+        )
+        .unwrap();
+
+        let diff = diff_save_bundle_against_dir(&bundle, &current_dir).unwrap();
+        assert_eq!(diff.backup_files_count, 3);
+        assert_eq!(diff.current_files_count, 3);
+        assert_eq!(
+            diff.backup_total_bytes,
+            (b"same-content".len() + b"old-save-v1".len() + b"backup-only-slot".len()) as u64
+        );
+        assert_eq!(
+            diff.current_total_bytes,
+            (b"same-content".len() + b"newer-save-version-2".len() + b"local-extra".len()) as u64
+        );
+        assert_eq!(diff.added_count, 1);
+        assert_eq!(diff.modified_count, 1);
+        assert_eq!(diff.removed_count, 1);
+        assert_eq!(diff.unchanged_count, 1);
+        assert_eq!(diff.files.len(), 3);
+
+        assert_eq!(
+            diff.files[0],
+            SaveDiffFile {
+                rel_path: "modified.sav".to_string(),
+                status: SaveDiffStatus::Modified,
+                backup_size_bytes: b"old-save-v1".len() as u64,
+                current_size_bytes: b"newer-save-version-2".len() as u64,
+            }
+        );
+        assert_eq!(
+            diff.files[1],
+            SaveDiffFile {
+                rel_path: "slots/added_only.sav".to_string(),
+                status: SaveDiffStatus::Added,
+                backup_size_bytes: b"backup-only-slot".len() as u64,
+                current_size_bytes: 0,
+            }
+        );
+        assert_eq!(
+            diff.files[2],
+            SaveDiffFile {
+                rel_path: "removed_only.sav".to_string(),
+                status: SaveDiffStatus::Removed,
+                backup_size_bytes: 0,
+                current_size_bytes: b"local-extra".len() as u64,
+            }
+        );
+    }
+
+    #[test]
+    fn diff_save_bundle_handles_missing_current_dir_and_caps_reported_files() {
+        let dir = tempdir().unwrap();
+        let backup_src = dir.path().join("backup_src");
+        fs::create_dir_all(&backup_src).unwrap();
+        for idx in 0..210usize {
+            fs::write(
+                backup_src.join(format!("slot_{idx:03}.sav")),
+                format!("payload-{idx:03}"),
+            )
+            .unwrap();
+        }
+        let bundle = create_save_snapshot("celeste", &backup_src, "dev-1", "PC").unwrap();
+
+        let missing_dir = dir.path().join("does-not-exist");
+        let diff = diff_save_bundle_against_dir(&bundle, &missing_dir).unwrap();
+        assert_eq!(diff.backup_files_count, 210);
+        assert_eq!(diff.current_files_count, 0);
+        assert_eq!(diff.current_total_bytes, 0);
+        assert_eq!(diff.backup_total_bytes, bundle.meta.uncompressed_bytes);
+        assert_eq!(diff.added_count, 210);
+        assert_eq!(diff.modified_count, 0);
+        assert_eq!(diff.removed_count, 0);
+        assert_eq!(diff.unchanged_count, 0);
+        assert_eq!(diff.files.len(), 200);
+        assert_eq!(diff.files[0].rel_path, "slot_000.sav");
+        assert_eq!(diff.files[0].status, SaveDiffStatus::Added);
+        assert_eq!(diff.files[199].rel_path, "slot_199.sav");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_save_bundle_skips_symlinks_in_current_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let backup_src = dir.path().join("backup_src");
+        let current_dir = dir.path().join("current");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&backup_src).unwrap();
+        fs::create_dir_all(&current_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        fs::write(backup_src.join("profile.sav"), b"same-data").unwrap();
+        let bundle = create_save_snapshot("sym-diff", &backup_src, "dev-1", "PC").unwrap();
+
+        fs::write(current_dir.join("profile.sav"), b"same-data").unwrap();
+        let secret_file = outside_dir.join("secret.txt");
+        fs::write(&secret_file, b"outside-secret").unwrap();
+        symlink(&secret_file, current_dir.join("escape_file.sav")).unwrap();
+        symlink(&outside_dir, current_dir.join("escape_dir")).unwrap();
+
+        let diff = diff_save_bundle_against_dir(&bundle, &current_dir).unwrap();
+        assert_eq!(diff.backup_files_count, 1);
+        assert_eq!(diff.current_files_count, 1);
+        assert_eq!(diff.unchanged_count, 1);
+        assert_eq!(diff.removed_count, 0);
+        assert_eq!(diff.added_count, 0);
+        assert_eq!(diff.modified_count, 0);
+        assert!(diff.files.is_empty());
+
+        let symlink_root = dir.path().join("symlink_root");
+        symlink(&current_dir, &symlink_root).unwrap();
+        let root_sym_diff = diff_save_bundle_against_dir(&bundle, &symlink_root).unwrap();
+        assert_eq!(root_sym_diff.current_files_count, 0);
+        assert_eq!(root_sym_diff.added_count, 1);
+    }
+
+    #[test]
+    fn diff_save_bundle_rejects_unsafe_paths_and_symlinks_in_archive() {
+        let dir = tempdir().unwrap();
+        let current_dir = dir.path().join("current");
+        fs::create_dir_all(&current_dir).unwrap();
+
+        let raw_tar = build_raw_tar_with_path("../escape.sav", b"evil");
+        let hash = blake3::hash(&raw_tar).to_hex().to_string();
+        let compressed = zstd::stream::encode_all(raw_tar.as_slice(), 1).unwrap();
+        let bad_bundle = SaveSnapshotBundle {
+            meta: make_meta("game-sec", &hash),
+            archive_tar_zst: compressed,
+        };
+        let err = diff_save_bundle_against_dir(&bad_bundle, &current_dir).unwrap_err();
+        assert!(matches!(err, SavesError::UnsafeArchivePath(_)));
+
+        let mut builder = Builder::new(Vec::new());
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder
+            .append_link(&mut header, "evil_link", "/etc/passwd")
+            .unwrap();
+        let sym_tar = builder.into_inner().unwrap();
+        let sym_hash = blake3::hash(&sym_tar).to_hex().to_string();
+        let sym_compressed = zstd::stream::encode_all(sym_tar.as_slice(), 1).unwrap();
+        let sym_bundle = SaveSnapshotBundle {
+            meta: make_meta("game-sym", &sym_hash),
+            archive_tar_zst: sym_compressed,
+        };
+        let sym_err = diff_save_bundle_against_dir(&sym_bundle, &current_dir).unwrap_err();
+        assert!(matches!(sym_err, SavesError::SymlinkRejected(_)));
     }
 }

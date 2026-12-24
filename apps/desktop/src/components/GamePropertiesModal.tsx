@@ -17,6 +17,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileDiff,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -52,8 +53,10 @@ import type {
   MoonlightStatusView,
   PlayStatus,
   PropertiesTab,
+  SaveBackupDiffView,
   SaveBackupView,
   SaveConflictView,
+  SaveDiffStatus,
   ScreenshotView,
   TrophyView
 } from "../types/opendepot";
@@ -300,6 +303,16 @@ export function GamePropertiesModal({
   const [backups, setBackups] = useState<SaveBackupView[]>([]);
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [restoringBackupId, setRestoringBackupId] = useState<string | null>(null);
+  const [expandedDiffBackupId, setExpandedDiffBackupId] = useState<string | null>(
+    null
+  );
+  const [diffByBackupId, setDiffByBackupId] = useState<
+    Record<string, SaveBackupDiffView>
+  >({});
+  const [loadingDiffBackupId, setLoadingDiffBackupId] = useState<string | null>(null);
+  const [diffErrorByBackupId, setDiffErrorByBackupId] = useState<
+    Record<string, string>
+  >({});
   const [detectingSaveFolder, setDetectingSaveFolder] = useState(false);
   const [openingSaveFolder, setOpeningSaveFolder] = useState(false);
   const [saveConflict, setSaveConflict] = useState<SaveConflictView | null>(null);
@@ -430,6 +443,10 @@ export function GamePropertiesModal({
     setShaCopied(false);
     setConflictsExpanded(false);
     setProfileNameInput("");
+    setExpandedDiffBackupId(null);
+    setDiffByBackupId({});
+    setLoadingDiffBackupId(null);
+    setDiffErrorByBackupId({});
     if (game) {
       loadAllForGame(game);
     } else {
@@ -832,6 +849,9 @@ export function GamePropertiesModal({
     try {
       const res = await api.syncGameSaves(game.source_id, game.game_id);
       setBackups(res.backups);
+      setDiffByBackupId({});
+      setDiffErrorByBackupId({});
+      setExpandedDiffBackupId(null);
       if (res.status === "conflict" && res.conflict) {
         const enriched: SaveConflictView = {
           ...res.conflict,
@@ -879,12 +899,63 @@ export function GamePropertiesModal({
       const res = await api.resolveSaveConflict(game.game_id, choice);
       setSaveConflict(null);
       setBackups(res.backups);
+      setDiffByBackupId({});
+      setDiffErrorByBackupId({});
+      setExpandedDiffBackupId(null);
       onNotify("success", res.message);
     } catch (error) {
       onNotify(
         "error",
         error instanceof Error ? error.message : "Conflict resolution failed."
       );
+    }
+  };
+
+  const handleToggleCompareBackup = async (backupId: string) => {
+    if (expandedDiffBackupId === backupId) {
+      setExpandedDiffBackupId(null);
+      return;
+    }
+    setExpandedDiffBackupId(backupId);
+    if (diffByBackupId[backupId] || loadingDiffBackupId === backupId) {
+      return;
+    }
+    setLoadingDiffBackupId(backupId);
+    setDiffErrorByBackupId((prev) => {
+      if (!(backupId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[backupId];
+      return next;
+    });
+    try {
+      const diff = await api.inspectSaveBackupDiff(game.game_id, backupId);
+      setDiffByBackupId((prev) => ({
+        ...prev,
+        [backupId]: diff
+      }));
+    } catch (error) {
+      setDiffErrorByBackupId((prev) => ({
+        ...prev,
+        [backupId]:
+          error instanceof Error ? error.message : t("saves.diffError")
+      }));
+    } finally {
+      setLoadingDiffBackupId((prev) => (prev === backupId ? null : prev));
+    }
+  };
+
+  const formatDiffStatusTag = (status: SaveDiffStatus): string => {
+    switch (status) {
+      case "added":
+        return "ADD";
+      case "modified":
+        return "MOD";
+      case "removed":
+        return "DEL";
+      default:
+        return "EQ";
     }
   };
 
@@ -896,6 +967,9 @@ export function GamePropertiesModal({
     try {
       const res = await api.restoreSaveBackup(game.game_id, backupId);
       setBackups(res.backups);
+      setDiffByBackupId({});
+      setDiffErrorByBackupId({});
+      setExpandedDiffBackupId(null);
       onNotify("success", res.message);
     } catch (error) {
       onNotify(
@@ -1945,46 +2019,175 @@ export function GamePropertiesModal({
                       </div>
                     ) : (
                       <div className="ps-row-list">
-                        {backups.slice(0, 5).map((bak, index) => (
-                          <div key={bak.backup_id} className="ps-row-item">
-                            <div>
-                              <div style={{ fontWeight: 500, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
-                                <span>{formatDateTime(bak.created_at, lang)}</span>
-                                <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)", fontWeight: 400 }}>
-                                  #{index + 1}
-                                </span>
-                              </div>
-                              <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                                {bak.device_name},{" "}
-                                {formatCountLabel(
-                                  bak.file_count,
-                                  lang,
-                                  "file",
-                                  "files",
-                                  "файл",
-                                  "файла",
-                                  "файлов"
-                                )}
-                                , {formatBytes(bak.size_bytes)}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="ps-btn ps-btn-sm"
-                              disabled={restoringBackupId !== null}
-                              onClick={() => {
-                                handleRestoreBackup(bak.backup_id).catch(() => {});
-                              }}
+                        {backups.slice(0, 5).map((bak, index) => {
+                          const isDiffExpanded = expandedDiffBackupId === bak.backup_id;
+                          const isDiffLoading = loadingDiffBackupId === bak.backup_id;
+                          const diff = diffByBackupId[bak.backup_id] ?? null;
+                          const diffError = diffErrorByBackupId[bak.backup_id] ?? null;
+                          const changedFiles = diff
+                            ? diff.files.filter((file) => file.status !== "unchanged")
+                            : [];
+                          const hasDiffChanges = diff
+                            ? diff.added_count + diff.modified_count + diff.removed_count > 0
+                            : false;
+
+                          return (
+                            <div
+                              key={bak.backup_id}
+                              className="ps-save-backup-entry"
                             >
-                              <RotateCcw size={13} />
-                              <span>
-                                {restoringBackupId === bak.backup_id
-                                  ? t("saves.restoringBtn")
-                                  : t("saves.restoreBtn")}
-                              </span>
-                            </button>
-                          </div>
-                        ))}
+                              <div className="ps-save-backup-row">
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 500, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
+                                    <span>{formatDateTime(bak.created_at, lang)}</span>
+                                    <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)", fontWeight: 400 }}>
+                                      #{index + 1}
+                                    </span>
+                                  </div>
+                                  <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                                    {bak.device_name},{" "}
+                                    {formatCountLabel(
+                                      bak.file_count,
+                                      lang,
+                                      "file",
+                                      "files",
+                                      "файл",
+                                      "файла",
+                                      "файлов"
+                                    )}
+                                    , {formatBytes(bak.size_bytes)}
+                                  </div>
+                                </div>
+                                <div className="ps-save-backup-actions">
+                                  <button
+                                    type="button"
+                                    className={`ps-btn ps-btn-ghost ps-btn-sm ${isDiffExpanded ? "active" : ""}`}
+                                    aria-expanded={isDiffExpanded}
+                                    disabled={restoringBackupId !== null}
+                                    onClick={() => {
+                                      handleToggleCompareBackup(bak.backup_id).catch(() => {});
+                                    }}
+                                  >
+                                    <FileDiff size={13} />
+                                    <span>
+                                      {isDiffExpanded
+                                        ? t("saves.hideDiffBtn")
+                                        : t("saves.compareBtn")}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ps-btn ps-btn-sm"
+                                    disabled={restoringBackupId !== null}
+                                    onClick={() => {
+                                      handleRestoreBackup(bak.backup_id).catch(() => {});
+                                    }}
+                                  >
+                                    <RotateCcw size={13} />
+                                    <span>
+                                      {restoringBackupId === bak.backup_id
+                                        ? t("saves.restoringBtn")
+                                        : t("saves.restoreBtn")}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              {isDiffExpanded && (
+                                <div className="ps-save-diff-panel">
+                                  {isDiffLoading ? (
+                                    <div className="ps-save-diff-status-msg">
+                                      {t("saves.diffLoading")}
+                                    </div>
+                                  ) : diffError ? (
+                                    <div className="ps-save-diff-status-msg error">
+                                      {diffError}
+                                    </div>
+                                  ) : diff ? (
+                                    <>
+                                      <div className="ps-save-diff-summary">
+                                        <span className="ps-save-diff-pill added">
+                                          +{diff.added_count} {t("saves.diffAdded")}
+                                        </span>
+                                        <span className="ps-save-diff-pill modified">
+                                          ~{diff.modified_count} {t("saves.diffModified")}
+                                        </span>
+                                        <span className="ps-save-diff-pill removed">
+                                          -{diff.removed_count} {t("saves.diffRemoved")}
+                                        </span>
+                                        <span className="ps-save-diff-pill unchanged">
+                                          {diff.unchanged_count} {t("saves.diffUnchanged")}
+                                        </span>
+                                        <span className="ps-save-diff-size ps-mono">
+                                          {t("saves.diffSizeLabel")}:{" "}
+                                          {formatBytes(diff.current_total_bytes)} -&gt;{" "}
+                                          {formatBytes(diff.backup_total_bytes)}
+                                        </span>
+                                      </div>
+
+                                      {!hasDiffChanges ? (
+                                        <div className="ps-save-diff-match">
+                                          <CheckCircle2 size={14} strokeWidth={1.8} />
+                                          <span>{t("saves.diffMatchesCurrent")}</span>
+                                        </div>
+                                      ) : (
+                                        <div className="ps-save-diff-list">
+                                          {changedFiles.map((file) => (
+                                            <div
+                                              key={`${file.status}-${file.rel_path}`}
+                                              className="ps-save-diff-row"
+                                            >
+                                              <span
+                                                className={`ps-save-diff-tag tag-${file.status}`}
+                                              >
+                                                {formatDiffStatusTag(file.status)}
+                                              </span>
+                                              <span
+                                                className="ps-save-diff-path ps-mono"
+                                                title={file.rel_path}
+                                              >
+                                                {file.rel_path}
+                                              </span>
+                                              <span className="ps-save-diff-bytes ps-mono">
+                                                {file.status === "modified"
+                                                  ? `${formatBytes(file.current_size_bytes)} -> ${formatBytes(file.backup_size_bytes)}`
+                                                  : file.status === "added"
+                                                    ? `+${formatBytes(file.backup_size_bytes)}`
+                                                    : `-${formatBytes(file.current_size_bytes)}`}
+                                              </span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+
+                                      <div className="ps-save-diff-footer">
+                                        <div className="ps-save-diff-safety">
+                                          <ShieldCheck size={14} strokeWidth={1.8} />
+                                          <span>{t("saves.diffSafetyNote")}</span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="ps-btn ps-btn-primary ps-btn-sm"
+                                          disabled={restoringBackupId !== null}
+                                          onClick={() => {
+                                            handleRestoreBackup(bak.backup_id).catch(() => {});
+                                          }}
+                                        >
+                                          <RotateCcw size={13} />
+                                          <span>
+                                            {restoringBackupId === bak.backup_id
+                                              ? t("saves.restoringBtn")
+                                              : t("saves.confirmRestoreBtn")}
+                                          </span>
+                                        </button>
+                                      </div>
+                                    </>
+                                  ) : null}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

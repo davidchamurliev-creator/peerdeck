@@ -1277,7 +1277,26 @@ const EN_MESSAGES = {
   "transfer.sendFailedToast": "Failed to send game to nearby PC.",
   "transfer.acceptedToast": "LAN transfer started for {title} from {sender}.",
   "transfer.acceptFailedToast": "Failed to accept LAN transfer.",
-  "transfer.declinedToast": "Declined transfer offer for {title}."
+  "transfer.declinedToast": "Declined transfer offer for {title}.",
+  "saves.compareBtn": "Compare",
+  "saves.hideDiffBtn": "Hide Diff",
+  "saves.diffLoading": "Comparing save files...",
+  "saves.diffError": "Unable to inspect backup differences.",
+  "saves.diffAdded": "added",
+  "saves.diffModified": "modified",
+  "saves.diffRemoved": "removed",
+  "saves.diffUnchanged": "unchanged",
+  "saves.diffSizeLabel": "Size",
+  "saves.diffMatchesCurrent": "Matches your current saves",
+  "saves.diffSafetyNote": "Your current save files are automatically backed up before restoring.",
+  "saves.confirmRestoreBtn": "Confirm Restore",
+  "hub.quickNotes": "Quick Notes",
+  "hub.quickNotesPlaceholder": "Add personal notes, controls, or build reminders...",
+  "hub.editNote": "Edit Note",
+  "hub.saveNote": "Save Note",
+  "hub.savingNote": "Saving...",
+  "hub.noteSavedToast": "Note saved.",
+  "hub.noteSaveFailedToast": "Failed to save note."
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;
@@ -2558,7 +2577,26 @@ const RU_MESSAGES: Record<I18nKey, string> = {
   "transfer.sendFailedToast": "Не удалось отправить игру на локальный ПК.",
   "transfer.acceptedToast": "Начата загрузка {title} по LAN от {sender}.",
   "transfer.acceptFailedToast": "Не удалось принять передачу по LAN.",
-  "transfer.declinedToast": "Передача {title} отклонена."
+  "transfer.declinedToast": "Передача {title} отклонена.",
+  "saves.compareBtn": "Сравнить",
+  "saves.hideDiffBtn": "Скрыть",
+  "saves.diffLoading": "Сравнение файлов сохранений...",
+  "saves.diffError": "Не удалось сравнить резервную копию.",
+  "saves.diffAdded": "добавлено",
+  "saves.diffModified": "изменено",
+  "saves.diffRemoved": "удалено",
+  "saves.diffUnchanged": "без изменений",
+  "saves.diffSizeLabel": "Размер",
+  "saves.diffMatchesCurrent": "Совпадает с текущими сохранениями",
+  "saves.diffSafetyNote": "Текущие сохранения автоматически копируются перед восстановлением.",
+  "saves.confirmRestoreBtn": "Подтвердить восстановление",
+  "hub.quickNotes": "Быстрые заметки",
+  "hub.quickNotesPlaceholder": "Добавьте личные заметки, управление или напоминания...",
+  "hub.editNote": "Изменить",
+  "hub.saveNote": "Сохранить",
+  "hub.savingNote": "Сохранение...",
+  "hub.noteSavedToast": "Заметка сохранена.",
+  "hub.noteSaveFailedToast": "Не удалось сохранить заметку."
 };
 
 let activeUiLanguage: ResolvedUiLanguage = resolveUiLanguage("auto");

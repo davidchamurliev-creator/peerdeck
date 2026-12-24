@@ -3537,6 +3537,11 @@ export function App() {
             onToggleFavoriteGame={handleToggleFavorite}
             onUpdateGameCollections={handleUpdateGameCollections}
             onTogglePinNotes={handleTogglePinNotes}
+            onNotesSaved={(gameId, nextNotes) => {
+              setPinnedNotes((prev) =>
+                prev && prev.gameId === gameId ? { ...prev, notes: nextNotes } : prev
+              );
+            }}
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}

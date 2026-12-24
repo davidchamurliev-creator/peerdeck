@@ -15,10 +15,12 @@ import {
   Film,
   History,
   Newspaper,
+  Pencil,
   Pin,
   Plus,
   Puzzle,
   RefreshCw,
+  Save,
   ShieldAlert,
   ShieldCheck,
   Star,
@@ -90,6 +92,7 @@ interface GameHubSectionProps {
   onVerifyGame: (game: InstalledGameView) => Promise<void>;
   onOpenTrustDetail: (sourceId: string, gameId: string) => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
+  onNotesSaved?: (gameId: string, notes: string) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -225,6 +228,7 @@ export function GameHubSection({
   onVerifyGame,
   onOpenTrustDetail,
   onTogglePinNotes,
+  onNotesSaved,
   onNotify
 }: GameHubSectionProps) {
   const t = createTranslator(lang);
@@ -253,6 +257,9 @@ export function GameHubSection({
   const [updatingNow, setUpdatingNow] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [editingQuickNote, setEditingQuickNote] = useState(false);
+  const [quickNoteDraft, setQuickNoteDraft] = useState("");
+  const [savingQuickNote, setSavingQuickNote] = useState(false);
   const [focusedRow, setFocusedRow] = useState(0);
   const [focusedCard, setFocusedCard] = useState(0);
 
@@ -260,6 +267,7 @@ export function GameHubSection({
   const railRefs = useRef<Array<HTMLDivElement | null>>([]);
   const cardRefs = useRef<Array<Array<HTMLElement | null>>>([]);
   const hubTrailerVideoRef = useRef<HTMLVideoElement | null>(null);
+  const quickNoteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevGameKeyRef = useRef<string | null>(null);
   const newsLoadedKeyRef = useRef<string | null>(null);
   const wasFocusedRef = useRef(false);
@@ -373,6 +381,9 @@ export function GameHubSection({
       setSyncingTrophies(false);
       setTogglingModId(null);
       setLightboxIndex(null);
+      setEditingQuickNote(false);
+      setQuickNoteDraft("");
+      setSavingQuickNote(false);
       setFocusedRow(0);
       setFocusedCard(0);
       rowRefs.current = [];
@@ -560,8 +571,37 @@ export function GameHubSection({
         onRegisterLocalOverlay(null);
       };
     }
+    if (editingQuickNote) {
+      onRegisterLocalOverlay({
+        dismiss: () => setEditingQuickNote(false)
+      });
+      return () => {
+        onRegisterLocalOverlay(null);
+      };
+    }
     return undefined;
-  }, [activeNewsItem, lightboxIndex, screenshots.length, onRegisterLocalOverlay]);
+  }, [
+    activeNewsItem,
+    lightboxIndex,
+    editingQuickNote,
+    screenshots.length,
+    onRegisterLocalOverlay
+  ]);
+
+  useEffect(() => {
+    if (!editingQuickNote) {
+      return;
+    }
+    const handleEditEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setEditingQuickNote(false);
+      }
+    };
+    window.addEventListener("keydown", handleEditEscape, true);
+    return () => window.removeEventListener("keydown", handleEditEscape, true);
+  }, [editingQuickNote]);
 
   useEffect(() => {
     if (activeNewsItem === null) {
@@ -698,6 +738,68 @@ export function GameHubSection({
       }
     }
   }, [game.installed, game.key, game.sourceId, game.gameId, syncingTrophies, onNotify]);
+
+  const handleStartQuickNoteEdit = useCallback(() => {
+    if (!game.installedRecord) {
+      return;
+    }
+    setQuickNoteDraft(properties?.notes ?? "");
+    setEditingQuickNote(true);
+    window.requestAnimationFrame(() => {
+      quickNoteTextareaRef.current?.focus();
+    });
+  }, [game.installedRecord, properties?.notes]);
+
+  const handleCancelQuickNoteEdit = useCallback(() => {
+    setEditingQuickNote(false);
+    setQuickNoteDraft(properties?.notes ?? "");
+  }, [properties?.notes]);
+
+  const handleSaveQuickNote = useCallback(async () => {
+    if (!game.installedRecord || savingQuickNote) {
+      return;
+    }
+    const requestGameKey = game.key;
+    setSavingQuickNote(true);
+    try {
+      const baseProps =
+        properties ??
+        (await api.getGameProperties(game.sourceId, game.gameId));
+      const saved = await api.updateGameProperties({
+        ...baseProps,
+        notes: quickNoteDraft
+      });
+      if (activeGameKeyRef.current !== requestGameKey) {
+        return;
+      }
+      setProperties(saved);
+      setEditingQuickNote(false);
+      onNotesSaved?.(saved.game_id, saved.notes);
+      onNotify("success", t("hub.noteSavedToast"));
+    } catch (error) {
+      if (activeGameKeyRef.current === requestGameKey) {
+        onNotify(
+          "error",
+          error instanceof Error ? error.message : t("hub.noteSaveFailedToast")
+        );
+      }
+    } finally {
+      if (activeGameKeyRef.current === requestGameKey) {
+        setSavingQuickNote(false);
+      }
+    }
+  }, [
+    game.installedRecord,
+    game.key,
+    game.sourceId,
+    game.gameId,
+    savingQuickNote,
+    properties,
+    quickNoteDraft,
+    onNotesSaved,
+    onNotify,
+    t
+  ]);
 
   const handleToggleMod = useCallback(
     async (mod: GameModView) => {
@@ -940,12 +1042,8 @@ export function GameHubSection({
           handleSyncSaves();
         }
       } else if (focusedCard === 1) {
-        if (game.installedRecord) {
-          if (properties?.notes?.trim()) {
-            onTogglePinNotes(game.installedRecord, properties.notes);
-          } else {
-            onOpenProperties(game.installedRecord, "notes");
-          }
+        if (game.installedRecord && !editingQuickNote) {
+          handleStartQuickNoteEdit();
         }
       } else if (focusedCard - 2 < mods.length) {
         const mod = mods[focusedCard - 2];
@@ -991,8 +1089,8 @@ export function GameHubSection({
     newsItems,
     notesRowIdx,
     handleSyncSaves,
-    properties?.notes,
-    onTogglePinNotes,
+    editingQuickNote,
+    handleStartQuickNoteEdit,
     mods,
     handleToggleMod,
     friendsRowIdx,
@@ -1051,6 +1149,10 @@ export function GameHubSection({
       activateFocusedCard();
     },
     onBack: () => {
+      if (editingQuickNote) {
+        handleCancelQuickNoteEdit();
+        return;
+      }
       onExitToHero();
     }
   };
@@ -1844,47 +1946,104 @@ export function GameHubSection({
 
           <div
             ref={(el) => setCardRef(notesRowIdx, 1, el)}
-            className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesRowIdx, 1) ? "focused" : ""}`}
+            className={`ps-hub-card ps-hub-note-card ps-hub-quick-notes ${editingQuickNote ? "is-editing" : ""} ${isCardFocused(notesRowIdx, 1) ? "focused" : ""}`}
             onMouseEnter={() => handleCardHover(notesRowIdx, 1)}
             onClickCapture={() => glideCardIfClipped(notesRowIdx, 1)}
           >
             <div className="ps-hub-card-kicker">
               <FileText size={14} strokeWidth={1.7} />
-              <span>{t("hub.pinnedNote")}</span>
+              <span>{t("hub.quickNotes")}</span>
             </div>
-            {notePreviewLines.length > 0 ? (
-              <div className="ps-hub-note-lines">
-                {notePreviewLines.map((line, i) => (
-                  <p key={i} className="ps-hub-note-line">
-                    {line}
-                  </p>
-                ))}
-              </div>
+            {editingQuickNote ? (
+              <>
+                <textarea
+                  ref={quickNoteTextareaRef}
+                  className="ps-textarea ps-hub-quick-notes-textarea"
+                  rows={4}
+                  value={quickNoteDraft}
+                  disabled={savingQuickNote}
+                  placeholder={t("hub.quickNotesPlaceholder")}
+                  aria-label={t("hub.quickNotes")}
+                  onChange={(event) => setQuickNoteDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      handleCancelQuickNoteEdit();
+                    } else if (
+                      (event.metaKey || event.ctrlKey) &&
+                      event.key === "Enter"
+                    ) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      handleSaveQuickNote().catch(() => {});
+                    }
+                  }}
+                />
+                <div className="ps-hub-card-actions">
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-primary ps-btn-sm"
+                    disabled={savingQuickNote}
+                    onClick={() => {
+                      handleSaveQuickNote().catch(() => {});
+                    }}
+                  >
+                    <Save size={13} strokeWidth={1.7} />
+                    <span>
+                      {savingQuickNote ? t("hub.savingNote") : t("hub.saveNote")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-ghost ps-btn-sm"
+                    disabled={savingQuickNote}
+                    onClick={handleCancelQuickNoteEdit}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              </>
             ) : (
-              <div className="ps-hub-card-sub">
-                {game.installed ? t("hub.notesEmptyHint") : t("hub.installForNotes")}
-              </div>
-            )}
-            {game.installedRecord && (
-              <div className="ps-hub-card-actions">
-                <button
-                  type="button"
-                  className="ps-btn ps-btn-sm"
-                  onClick={() =>
-                    onTogglePinNotes(game.installedRecord!, properties?.notes)
-                  }
-                >
-                  <Pin size={13} strokeWidth={1.7} />
-                  <span>{isPinned ? t("hub.unpinNote") : t("hub.pinOverlay")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ps-btn ps-btn-ghost ps-btn-sm"
-                  onClick={() => onOpenProperties(game.installedRecord!, "notes")}
-                >
-                  {t("hub.editNotes")}
-                </button>
-              </div>
+              <>
+                {notePreviewLines.length > 0 ? (
+                  <div className="ps-hub-note-lines">
+                    {notePreviewLines.map((line, i) => (
+                      <p key={i} className="ps-hub-note-line">
+                        {line}
+                      </p>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="ps-hub-card-sub">
+                    {game.installed
+                      ? t("hub.quickNotesPlaceholder")
+                      : t("hub.installForNotes")}
+                  </div>
+                )}
+                {game.installedRecord && (
+                  <div className="ps-hub-card-actions">
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-sm"
+                      onClick={handleStartQuickNoteEdit}
+                    >
+                      <Pencil size={13} strokeWidth={1.7} />
+                      <span>{t("hub.editNote")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-ghost ps-btn-sm"
+                      onClick={() =>
+                        onTogglePinNotes(game.installedRecord!, properties?.notes)
+                      }
+                    >
+                      <Pin size={13} strokeWidth={1.7} />
+                      <span>{isPinned ? t("hub.unpinNote") : t("hub.pinOverlay")}</span>
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
 

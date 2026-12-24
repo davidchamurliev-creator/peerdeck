@@ -263,6 +263,7 @@ fn main() {
             commands_social_saves::list_pending_save_conflicts,
             commands_social_saves::resolve_save_conflict,
             commands_social_saves::restore_save_backup,
+            commands_social_saves::inspect_save_backup_diff,
             commands_social_saves::auto_detect_save_folder,
             commands_social_saves::get_game_trophies,
             commands_social_saves::sync_game_trophies,

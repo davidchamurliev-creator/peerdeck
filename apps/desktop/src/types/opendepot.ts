@@ -478,6 +478,31 @@ export interface SaveBackupView {
   file_count: number;
 }
 
+export type SaveDiffStatus = "added" | "modified" | "removed" | "unchanged";
+
+export interface SaveDiffFileView {
+  rel_path: string;
+  status: SaveDiffStatus;
+  backup_size_bytes: number;
+  current_size_bytes: number;
+}
+
+export interface SaveBackupDiffView {
+  game_id: string;
+  backup_id: string;
+  backup_created_at: string;
+  backup_device_name: string;
+  backup_files_count: number;
+  current_files_count: number;
+  backup_total_bytes: number;
+  current_total_bytes: number;
+  added_count: number;
+  modified_count: number;
+  removed_count: number;
+  unchanged_count: number;
+  files: SaveDiffFileView[];
+}
+
 export interface SaveConflictView {
   game_id: string;
   game_title?: string;

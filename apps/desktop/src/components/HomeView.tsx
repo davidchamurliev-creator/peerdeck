@@ -302,6 +302,7 @@ interface HomeViewProps {
     nextCollections: string[]
   ) => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
+  onNotesSaved?: (gameId: string, notes: string) => void;
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
@@ -365,6 +366,7 @@ export function HomeView({
   onToggleFavoriteGame,
   onUpdateGameCollections,
   onTogglePinNotes,
+  onNotesSaved,
   onAddIroh,
   onAddHttps,
   onAddDht,
@@ -2212,6 +2214,7 @@ export function HomeView({
             onVerifyGame={onVerifyGame}
             onOpenTrustDetail={onOpenTrustDetail}
             onTogglePinNotes={onTogglePinNotes}
+            onNotesSaved={onNotesSaved}
             onNotify={onNotify}
           />
         </div>

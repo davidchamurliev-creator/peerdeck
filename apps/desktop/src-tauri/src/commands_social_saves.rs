@@ -8,10 +8,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use opendepot_p2p::{AppChannelHandler, FetchedSourceBundle, IrohNode, LanDiscoveryService};
 use opendepot_saves::{
-    DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, SavesError,
-    auto_detect_save_folder as detect_engine_save_folder, compare_snapshots, create_save_snapshot,
-    delete_screenshot as saves_delete_screenshot, detect_known_save_dir,
-    import_screenshot as saves_import_screenshot, list_backups,
+    DEFAULT_MAX_BACKUPS, SaveDiffStatus, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision,
+    SavesError, auto_detect_save_folder as detect_engine_save_folder, compare_snapshots,
+    create_save_snapshot, delete_screenshot as saves_delete_screenshot, detect_known_save_dir,
+    diff_save_bundle_against_dir, import_screenshot as saves_import_screenshot, list_backups,
     list_screenshots as saves_list_screenshots, load_game_trophies, restore_save_snapshot,
     save_cached_trophy_definitions, store_rolling_backup, sync_local_emulator_trophies,
 };
@@ -32,9 +32,9 @@ use crate::commands::start_game_install_internal;
 use crate::models::{
     ChatGameCardView, ChatMessageView, CircleMemberView, DownloadView, FriendTrophySummaryView,
     FriendView, GameModView, GameTrophiesView, LanConnectResult, LanPeerView,
-    MediaGalleryItemView, PeerdeckCircleView, SaveBackupView, SaveConflictView, SaveSyncResult,
-    ScreenshotView, SendTransferOfferResult, SocialStateView, TransferOfferView,
-    TrophyShowcaseView, UnreadChatCountsView,
+    MediaGalleryItemView, PeerdeckCircleView, SaveBackupDiffView, SaveBackupView,
+    SaveConflictView, SaveDiffFileView, SaveSyncResult, ScreenshotView, SendTransferOfferResult,
+    SocialStateView, TransferOfferView, TrophyShowcaseView, UnreadChatCountsView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
@@ -1273,6 +1273,74 @@ pub async fn restore_save_backup(
         conflict: None,
         backups,
     })
+}
+
+fn save_diff_status_label(status: SaveDiffStatus) -> &'static str {
+    match status {
+        SaveDiffStatus::Added => "added",
+        SaveDiffStatus::Modified => "modified",
+        SaveDiffStatus::Removed => "removed",
+        SaveDiffStatus::Unchanged => "unchanged",
+    }
+}
+
+fn inspect_save_backup_diff_blocking(
+    backup_root: &Path,
+    game_id: &str,
+    backup_id: &str,
+    save_dir: &Path,
+) -> Result<SaveBackupDiffView, String> {
+    validate_safe_id_segment(game_id)?;
+    validate_safe_id_segment(backup_id)?;
+    let bundle = load_backup_bundle_by_id(backup_root, game_id, backup_id)?;
+    let diff = diff_save_bundle_against_dir(&bundle, save_dir)
+        .map_err(|e| format!("failed to inspect save backup diff: {e}"))?;
+    let files = diff
+        .files
+        .into_iter()
+        .map(|entry| SaveDiffFileView {
+            rel_path: entry.rel_path,
+            status: save_diff_status_label(entry.status).to_string(),
+            backup_size_bytes: entry.backup_size_bytes,
+            current_size_bytes: entry.current_size_bytes,
+        })
+        .collect();
+    Ok(SaveBackupDiffView {
+        game_id: game_id.to_string(),
+        backup_id: backup_id.to_string(),
+        backup_created_at: bundle.meta.updated_at.to_rfc3339(),
+        backup_device_name: bundle.meta.device_name,
+        backup_files_count: diff.backup_files_count,
+        current_files_count: diff.current_files_count,
+        backup_total_bytes: diff.backup_total_bytes,
+        current_total_bytes: diff.current_total_bytes,
+        added_count: diff.added_count,
+        modified_count: diff.modified_count,
+        removed_count: diff.removed_count,
+        unchanged_count: diff.unchanged_count,
+        files,
+    })
+}
+
+#[tauri::command]
+pub async fn inspect_save_backup_diff(
+    state: State<'_, AppState>,
+    game_id: String,
+    backup_id: String,
+) -> Result<SaveBackupDiffView, String> {
+    validate_safe_id_segment(&game_id)?;
+    validate_safe_id_segment(&backup_id)?;
+    let save_dir = resolve_save_dir_by_game_id(&state.store, &game_id)
+        .ok_or_else(|| "save folder not configured for this game".to_string())?;
+    let backup_root = state.saves_backup_dir.clone();
+    let gid = game_id.clone();
+    let bid = backup_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        inspect_save_backup_diff_blocking(&backup_root, &gid, &bid, &save_dir)
+    })
+    .await
+    .map_err(|e| format!("inspect save backup diff task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4220,6 +4288,83 @@ mod tests {
         assert_eq!(guard.len(), 1);
         assert_eq!(guard[0].offer_id, "offer-fresh-after-ttl");
         drop(guard);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_save_backup_diff_maps_view_and_rejects_unsafe_ids() {
+        let root = unique_temp_dir("save-backup-diff");
+        let backup_root = root.join("backups");
+        let save_dir = root.join("saves");
+        fs::create_dir_all(&backup_root).unwrap();
+        fs::create_dir_all(save_dir.join("slots")).unwrap();
+
+        fs::write(save_dir.join("profile.sav"), b"v1-profile").unwrap();
+        fs::write(save_dir.join("slots/slot1.sav"), b"v1-slot1").unwrap();
+        fs::write(save_dir.join("same.cfg"), b"unchanged-config").unwrap();
+
+        let snap = create_save_snapshot("hades", &save_dir, "dev-deck", "Living Room Deck")
+            .unwrap();
+        let stored = store_rolling_backup(&backup_root, "hades", &snap, DEFAULT_MAX_BACKUPS)
+            .unwrap();
+
+        fs::write(save_dir.join("profile.sav"), b"v2-profile-longer").unwrap();
+        fs::remove_file(save_dir.join("slots/slot1.sav")).unwrap();
+        fs::write(save_dir.join("extra_local.sav"), b"local-only").unwrap();
+
+        let view = inspect_save_backup_diff_blocking(
+            &backup_root,
+            "hades",
+            &stored.backup_id,
+            &save_dir,
+        )
+        .unwrap();
+
+        assert_eq!(view.game_id, "hades");
+        assert_eq!(view.backup_id, stored.backup_id);
+        assert_eq!(view.backup_device_name, "Living Room Deck");
+        assert!(!view.backup_created_at.is_empty());
+        assert_eq!(view.backup_files_count, 3);
+        assert_eq!(view.current_files_count, 3);
+        assert_eq!(view.modified_count, 1);
+        assert_eq!(view.added_count, 1);
+        assert_eq!(view.removed_count, 1);
+        assert_eq!(view.unchanged_count, 1);
+        assert_eq!(view.files.len(), 3);
+        assert_eq!(view.files[0].rel_path, "profile.sav");
+        assert_eq!(view.files[0].status, "modified");
+        assert_eq!(view.files[0].backup_size_bytes, b"v1-profile".len() as u64);
+        assert_eq!(
+            view.files[0].current_size_bytes,
+            b"v2-profile-longer".len() as u64
+        );
+        assert_eq!(view.files[1].rel_path, "slots/slot1.sav");
+        assert_eq!(view.files[1].status, "added");
+        assert_eq!(view.files[2].rel_path, "extra_local.sav");
+        assert_eq!(view.files[2].status, "removed");
+
+        assert!(
+            inspect_save_backup_diff_blocking(
+                &backup_root,
+                "../escape",
+                &stored.backup_id,
+                &save_dir,
+            )
+            .is_err()
+        );
+        assert!(
+            inspect_save_backup_diff_blocking(&backup_root, "hades", "../bad-backup", &save_dir)
+                .is_err()
+        );
+        assert!(
+            inspect_save_backup_diff_blocking(&backup_root, "", &stored.backup_id, &save_dir)
+                .is_err()
+        );
+        assert!(
+            inspect_save_backup_diff_blocking(&backup_root, "hades", "missing-backup-id", &save_dir)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -441,6 +441,31 @@ pub struct SaveSyncResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveDiffFileView {
+    pub rel_path: String,
+    pub status: String,
+    pub backup_size_bytes: u64,
+    pub current_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveBackupDiffView {
+    pub game_id: String,
+    pub backup_id: String,
+    pub backup_created_at: String,
+    pub backup_device_name: String,
+    pub backup_files_count: usize,
+    pub current_files_count: usize,
+    pub backup_total_bytes: u64,
+    pub current_total_bytes: u64,
+    pub added_count: usize,
+    pub modified_count: usize,
+    pub removed_count: usize,
+    pub unchanged_count: usize,
+    pub files: Vec<SaveDiffFileView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrophyView {
     pub trophy_id: String,
     pub title: String,
