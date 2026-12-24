@@ -4173,6 +4173,21 @@ button.ps-hub-card,
   border-top: 1px solid var(--ps-hairline);
 }
 
+.ps-backup-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ps-text-secondary);
+  line-height: 1.4;
+}
+
 .ps-backup-actions {
   display: flex;
   align-items: center;

@@ -590,15 +590,55 @@ pub async fn list_save_backups(
         .map_err(|e| format!("list backups task failed: {e}"))?
 }
 
-#[tauri::command]
-pub async fn sync_game_saves(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    source_id: String,
-    game_id: String,
+const MAX_ONLINE_SAVE_SYNC_PEERS: usize = 6;
+
+pub async fn collect_online_social_peers(state: &AppState) -> Vec<String> {
+    let local_node_id = state.local_host.iroh_node_id().unwrap_or_default();
+    let guard = state.social_store.lock().await;
+    let profile_node_id = guard.self_profile().node_id.clone();
+    let mut candidates = Vec::new();
+
+    for friend in guard.list_friends() {
+        if !matches!(friend.activity, PresenceActivity::Offline) {
+            candidates.push(friend.node_id);
+        }
+    }
+
+    for circle in guard.list_circles() {
+        candidates.push(circle.owner_node_id);
+        for member in circle.members {
+            candidates.push(member.node_id);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in candidates {
+        let Ok(clean) = IrohNode::parse_node_id(&raw) else {
+            continue;
+        };
+        if (!local_node_id.is_empty() && clean.eq_ignore_ascii_case(&local_node_id))
+            || clean.eq_ignore_ascii_case(&profile_node_id)
+            || !seen.insert(clean.clone())
+        {
+            continue;
+        }
+        out.push(clean);
+        if out.len() >= MAX_ONLINE_SAVE_SYNC_PEERS {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn sync_game_saves_inner(
+    app: &AppHandle,
+    state: &AppState,
+    source_id: &str,
+    game_id: &str,
     remote_node_id: Option<String>,
 ) -> Result<SaveSyncResult, String> {
-    let save_dir = resolve_save_dir_for_game(&state.store, &source_id, &game_id);
+    let save_dir = resolve_save_dir_for_game(&state.store, source_id, game_id);
     let device_id = state
         .local_host
         .iroh_node_id()
@@ -612,7 +652,7 @@ pub async fn sync_game_saves(
         && dir.is_dir()
     {
         let dir_clone = dir.clone();
-        let gid = game_id.clone();
+        let gid = game_id.to_string();
         let did = device_id.clone();
         let dname = device_name.clone();
         let snap = tokio::task::spawn_blocking(move || {
@@ -637,7 +677,7 @@ pub async fn sync_game_saves(
     if let Some(remote_code) = target_remote {
         let iroh_node = state.ensure_iroh_node().await?;
         let req_bytes = serde_json::to_vec(&SaveRpcRequest::GetLatestSave {
-            game_id: game_id.clone(),
+            game_id: game_id.to_string(),
         })
         .map_err(|e| e.to_string())?;
         let resp_bytes = iroh_node
@@ -651,7 +691,7 @@ pub async fn sync_game_saves(
             SaveRpcResponse::PushAck { .. } => None,
         };
 
-        let last_hash = get_last_synced_hash(&state.store, &game_id);
+        let last_hash = get_last_synced_hash(&state.store, game_id);
         let decision = compare_snapshots(
             local_bundle.as_ref().map(|b| &b.meta),
             remote_bundle.as_ref().map(|b| &b.meta),
@@ -663,17 +703,17 @@ pub async fn sync_game_saves(
             SaveSyncDecision::UpToDate => {
                 if let Some(ref local) = local_bundle {
                     let b_root = backup_root.clone();
-                    let gid = game_id.clone();
+                    let gid = game_id.to_string();
                     let b = local.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         store_rolling_backup(&b_root, &gid, &b, DEFAULT_MAX_BACKUPS)
                     })
                     .await;
-                    let _ = set_last_synced_hash(&state.store, &game_id, &local.meta.blake3);
+                    let _ = set_last_synced_hash(&state.store, game_id, &local.meta.blake3);
                 }
-                let backups = build_backup_views(&backup_root, &game_id)?;
+                let backups = build_backup_views(&backup_root, game_id)?;
                 SaveSyncResult {
-                    game_id: game_id.clone(),
+                    game_id: game_id.to_string(),
                     status: "no_changes".to_string(),
                     message: "Saves are already up to date with peer.".to_string(),
                     conflict: None,
@@ -692,16 +732,16 @@ pub async fn sync_game_saves(
                     .await
                     .map_err(|e| format!("failed to push save to peer: {e}"))?;
                 let b_root = backup_root.clone();
-                let gid = game_id.clone();
+                let gid = game_id.to_string();
                 let b = local.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     store_rolling_backup(&b_root, &gid, &b, DEFAULT_MAX_BACKUPS)
                 })
                 .await;
-                set_last_synced_hash(&state.store, &game_id, &local.meta.blake3)?;
-                let backups = build_backup_views(&backup_root, &game_id)?;
+                set_last_synced_hash(&state.store, game_id, &local.meta.blake3)?;
+                let backups = build_backup_views(&backup_root, game_id)?;
                 SaveSyncResult {
-                    game_id: game_id.clone(),
+                    game_id: game_id.to_string(),
                     status: "synced".to_string(),
                     message: "Uploaded newer local saves to peer.".to_string(),
                     conflict: None,
@@ -725,10 +765,10 @@ pub async fn sync_game_saves(
                 .await
                 .map_err(|e| format!("restore task failed: {e}"))?
                 .map_err(|e| format!("failed to restore remote save: {e}"))?;
-                set_last_synced_hash(&state.store, &game_id, &remote.meta.blake3)?;
-                let backups = build_backup_views(&backup_root, &game_id)?;
+                set_last_synced_hash(&state.store, game_id, &remote.meta.blake3)?;
+                let backups = build_backup_views(&backup_root, game_id)?;
                 SaveSyncResult {
-                    game_id: game_id.clone(),
+                    game_id: game_id.to_string(),
                     status: "synced".to_string(),
                     message: format!(
                         "Downloaded and applied saves from {}.",
@@ -746,13 +786,13 @@ pub async fn sync_game_saves(
                 let target_dir = save_dir.ok_or_else(|| {
                     "save folder path is required to resolve conflict".to_string()
                 })?;
-                let game_title = resolve_game_title_for_saves(&state.store, &source_id, &game_id);
+                let game_title = resolve_game_title_for_saves(&state.store, source_id, game_id);
                 let conflict_view =
-                    build_save_conflict_view(&game_id, &game_title, &local, &remote);
+                    build_save_conflict_view(game_id, &game_title, &local, &remote);
                 {
                     let mut guard = state.pending_save_conflicts.write().await;
                     guard.insert(
-                        game_id.clone(),
+                        game_id.to_string(),
                         PendingSaveConflict {
                             game_title,
                             save_dir: target_dir,
@@ -762,10 +802,10 @@ pub async fn sync_game_saves(
                         },
                     );
                 }
-                emit_if_window_exists(&app, "save-conflict-detected", conflict_view.clone());
-                let backups = build_backup_views(&backup_root, &game_id)?;
+                emit_if_window_exists(app, "save-conflict-detected", conflict_view.clone());
+                let backups = build_backup_views(&backup_root, game_id)?;
                 SaveSyncResult {
-                    game_id: game_id.clone(),
+                    game_id: game_id.to_string(),
                     status: "conflict".to_string(),
                     message: "Both local and remote saves changed since last sync.".to_string(),
                     conflict: Some(conflict_view),
@@ -778,9 +818,9 @@ pub async fn sync_game_saves(
     }
 
     let Some(local) = local_bundle else {
-        let backups = build_backup_views(&state.saves_backup_dir, &game_id)?;
+        let backups = build_backup_views(&state.saves_backup_dir, game_id)?;
         return Ok(SaveSyncResult {
-            game_id,
+            game_id: game_id.to_string(),
             status: "no_changes".to_string(),
             message: "No save files found yet for this game.".to_string(),
             conflict: None,
@@ -789,7 +829,7 @@ pub async fn sync_game_saves(
     };
 
     let backup_root = state.saves_backup_dir.clone();
-    let gid = game_id.clone();
+    let gid = game_id.to_string();
     let local_clone = local.clone();
     tokio::task::spawn_blocking(move || {
         store_rolling_backup(&backup_root, &gid, &local_clone, DEFAULT_MAX_BACKUPS)
@@ -798,11 +838,11 @@ pub async fn sync_game_saves(
     .map_err(|e| format!("backup task failed: {e}"))?
     .map_err(|e| format!("failed to store save backup: {e}"))?;
 
-    set_last_synced_hash(&state.store, &game_id, &local.meta.blake3)?;
-    let backups = build_backup_views(&state.saves_backup_dir, &game_id)?;
+    set_last_synced_hash(&state.store, game_id, &local.meta.blake3)?;
+    let backups = build_backup_views(&state.saves_backup_dir, game_id)?;
 
     Ok(SaveSyncResult {
-        game_id,
+        game_id: game_id.to_string(),
         status: "synced".to_string(),
         message: format!(
             "Created local save backup ({} files).",
@@ -811,6 +851,17 @@ pub async fn sync_game_saves(
         conflict: None,
         backups,
     })
+}
+
+#[tauri::command]
+pub async fn sync_game_saves(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    game_id: String,
+    remote_node_id: Option<String>,
+) -> Result<SaveSyncResult, String> {
+    sync_game_saves_inner(&app, &state, &source_id, &game_id, remote_node_id).await
 }
 
 fn resolve_game_title_for_saves(store: &Store, source_id: &str, game_id: &str) -> String {

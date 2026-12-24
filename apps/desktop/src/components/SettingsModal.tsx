@@ -1567,6 +1567,28 @@ export function SettingsModal({
                   <div className="ps-setting-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("settings.autoSyncSavesOnExitTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.autoSyncSavesOnExitDesc")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${(draft.auto_sync_saves_on_exit ?? true) ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          auto_sync_saves_on_exit: !(draft.auto_sync_saves_on_exit ?? true)
+                        })
+                      }
+                      aria-label={t("settings.autoSyncSavesOnExitTitle")}
+                    />
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
                         {t("settings.autostartTitle")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
@@ -2155,6 +2177,9 @@ export function SettingsModal({
                     <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                       {t("settings.portableBackupDesc")}
                     </div>
+                  </div>
+                  <div className="ps-backup-scope-pill">
+                    {t("settings.backupV2ScopePill")}
                   </div>
                   <div className="ps-backup-actions">
                     <button

@@ -549,6 +549,7 @@ pub async fn add_local_game(
     if let Ok(installed_views) = state.build_installed_views() {
         emit_if_window_exists(&app, "library-updated", installed_views);
     }
+    crate::tray::refresh_tray_recent_games(&app);
     let dl_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", dl_views);
 

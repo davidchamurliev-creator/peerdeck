@@ -137,6 +137,7 @@ import type {
   LibraryFolderView,
   MoonlightStatusView,
   NavSection,
+  PostExitSyncStatusEvent,
   PowerActionCountdownEvent,
   PropertiesTab,
   SaveConflictView,
@@ -146,6 +147,7 @@ import type {
   SourceView,
   StoreGameGroupView,
   SystemPowerStatusView,
+  TrayLaunchGameEvent,
   TrophyView,
   UnreadChatCountsView,
   UploadPeerView,
@@ -197,7 +199,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   smart_repack_filter: true,
   preferred_repack_languages: ["english", "russian"],
   ui_language: "auto",
-  auto_sync_external_sources: true
+  auto_sync_external_sources: true,
+  auto_sync_saves_on_exit: true
 };
 
 const DEFAULT_DAEMON: DaemonStatus = {
@@ -398,6 +401,12 @@ export function App() {
     () => {}
   );
   const deepLinkHandlerRef = useRef<(payload: DeepLinkPayloadView) => void>(
+    () => {}
+  );
+  const postExitSyncHandlerRef = useRef<(event: PostExitSyncStatusEvent) => void>(
+    () => {}
+  );
+  const trayLaunchHandlerRef = useRef<(event: TrayLaunchGameEvent) => void>(
     () => {}
   );
 
@@ -719,6 +728,20 @@ export function App() {
             setPowerCountdown(payload);
           } else {
             setPowerCountdown(null);
+          }
+        })
+      );
+      register(
+        await api.subscribePostExitSyncStatus((event) => {
+          if (active) {
+            postExitSyncHandlerRef.current(event);
+          }
+        })
+      );
+      register(
+        await api.subscribeTrayLaunchGame((payload) => {
+          if (active) {
+            trayLaunchHandlerRef.current(payload);
           }
         })
       );
@@ -1648,7 +1671,7 @@ export function App() {
   const handleExportBackup = useCallback(async (): Promise<string | null> => {
     try {
       const json = await api.exportPeerdeckBackup();
-      pushToast("success", "Backup exported.");
+      pushToast("success", translate(getUiLanguage(), "backup.exportedToast"));
       return json;
     } catch (error) {
       pushToast(
@@ -1664,11 +1687,33 @@ export function App() {
       try {
         const summary = await api.importPeerdeckBackup(backupJson);
         await refreshAll();
-        const totalSources =
-          summary.sources_restored + summary.external_sources_restored;
+        const lang = getUiLanguage();
+        const externalSources = Math.max(
+          summary.external_sources_restored ?? 0,
+          summary.external_sources_imported ?? 0
+        );
+        const totalSources = (summary.sources_restored ?? 0) + externalSources;
+        const wishlistCount = summary.wishlist_imported ?? 0;
+        const parts: string[] = [];
+        if (totalSources > 0) {
+          parts.push(
+            `${totalSources} ${translate(lang, totalSources === 1 ? "common.source" : "common.sources")}`
+          );
+        }
+        if (summary.properties_restored > 0) {
+          parts.push(
+            `${summary.properties_restored} ${translate(lang, summary.properties_restored === 1 ? "backup.profileSingular" : "backup.profilePlural")}`
+          );
+        }
+        if (wishlistCount > 0) {
+          parts.push(
+            `${wishlistCount} ${translate(lang, wishlistCount === 1 ? "backup.wishlistSingular" : "backup.wishlistPlural")}`
+          );
+        }
+        const detail = parts.length > 0 ? ` (${parts.join(", ")})` : "";
         pushToast(
           "success",
-          `Backup restored (${totalSources} ${totalSources === 1 ? "source" : "sources"}, ${summary.properties_restored} ${summary.properties_restored === 1 ? "profile" : "profiles"}).`
+          `${translate(lang, "backup.restoredToast")}${detail}.`
         );
       } catch (error) {
         pushToast(
@@ -1991,6 +2036,88 @@ export function App() {
         setPendingDeepLink(payload);
       }
     }
+  };
+
+  postExitSyncHandlerRef.current = (event: PostExitSyncStatusEvent) => {
+    const lang = getUiLanguage();
+    const matched = installedGamesRef.current.find(
+      (item) => item.game_id === event.game_id
+    );
+    const title = event.game_title.trim() || matched?.title || event.game_id;
+    setHubRefreshVersion((v) => v + 1);
+
+    if (event.trophies_synced) {
+      api
+        .listInstalledGames()
+        .then(setInstalledGames)
+        .catch(() => {});
+    }
+
+    if (event.conflict_detected) {
+      api
+        .listPendingSaveConflicts()
+        .then((conflicts) => {
+          setPendingSaveConflicts(conflicts);
+          const matchedConflict =
+            conflicts.find((c) => c.game_id === event.game_id) ?? conflicts[0];
+          if (matchedConflict) {
+            setActiveSaveConflict((prev) => prev ?? matchedConflict);
+          }
+        })
+        .catch(() => {});
+      pushToast(
+        "info",
+        `${title}: ${translate(lang, "postExitSync.conflictToast")}`
+      );
+      return;
+    }
+
+    if (event.saves_synced && event.trophies_synced) {
+      playFocusTick();
+      pushToast(
+        "success",
+        `${title}: ${translate(lang, "postExitSync.bothSyncedToast")}`
+      );
+    } else if (event.saves_synced) {
+      playFocusTick();
+      pushToast(
+        "success",
+        `${title}: ${translate(lang, "postExitSync.savesSyncedToast")}`
+      );
+    } else if (event.trophies_synced) {
+      playFocusTick();
+      pushToast(
+        "success",
+        `${title}: ${translate(lang, "postExitSync.trophiesSyncedToast")}`
+      );
+    } else if (event.message && event.message.trim()) {
+      pushToast("info", `${title}: ${event.message.trim()}`);
+    }
+  };
+
+  trayLaunchHandlerRef.current = (payload: TrayLaunchGameEvent) => {
+    const gameId = payload.game_id.trim();
+    if (!gameId) {
+      return;
+    }
+    const matched = installedGamesRef.current.find(
+      (item) =>
+        item.game_id === gameId &&
+        (!payload.source_id.trim() || item.source_id === payload.source_id.trim())
+    );
+    const resolvedSourceId = payload.source_id.trim() || matched?.source_id || "";
+    if (!resolvedSourceId) {
+      return;
+    }
+    closeAllOverlays();
+    setVirtualKeyboard(null);
+    setLaunchWarningTarget(null);
+    setSearchOpen(false);
+    setHubExpanded(false);
+    setSection("games");
+    setFocusZone("rail");
+    setSelectedTileId(getGameKey(resolvedSourceId, gameId));
+    handleLaunch(resolvedSourceId, gameId).catch(() => {});
   };
 
   const handleJumpToInstalledGame = useCallback((game: InstalledGameView) => {

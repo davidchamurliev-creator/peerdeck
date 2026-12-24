@@ -1081,19 +1081,31 @@ pub async fn sync_trophies_with_social_peers(
     trophies_dir: &Path,
     game_id: &str,
 ) -> Vec<TrophyUnlockedEvent> {
+    sync_trophies_with_social_peers_detailed(iroh_node, social_store, install_dir, trophies_dir, game_id)
+        .await
+        .0
+}
+
+pub async fn sync_trophies_with_social_peers_detailed(
+    iroh_node: &IrohNode,
+    social_store: &Arc<AsyncMutex<SocialStore>>,
+    install_dir: &Path,
+    trophies_dir: &Path,
+    game_id: &str,
+) -> (Vec<TrophyUnlockedEvent>, bool) {
     if validate_safe_id_segment(game_id).is_err() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let peers = collect_trophy_sync_peers(social_store, &iroh_node.node_id()).await;
     if peers.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let Ok(pull_payload) = serde_json::to_vec(&TrophyRpcRequest::Pull {
         game_id: game_id.to_string(),
     }) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
 
     let mut pull_set = JoinSet::new();
@@ -1133,6 +1145,7 @@ pub async fn sync_trophies_with_social_peers(
         }
     }
 
+    let pulled_any = !remote_blobs.is_empty();
     let mut newly_unlocked = Vec::new();
     if !remote_blobs.is_empty() {
         let install = install_dir.to_path_buf();
@@ -1153,8 +1166,8 @@ pub async fn sync_trophies_with_social_peers(
         }
     }
 
-    push_trophies_to_peers_inner(iroh_node, &peers, trophies_dir, game_id).await;
-    newly_unlocked
+    let pushed_count = push_trophies_to_peers_inner(iroh_node, &peers, trophies_dir, game_id).await;
+    (newly_unlocked, pulled_any || pushed_count > 0)
 }
 
 pub async fn push_trophies_to_social_peers(
@@ -1170,7 +1183,7 @@ pub async fn push_trophies_to_social_peers(
     if peers.is_empty() {
         return;
     }
-    push_trophies_to_peers_inner(&iroh_node, &peers, &trophies_dir, &game_id).await;
+    let _ = push_trophies_to_peers_inner(&iroh_node, &peers, &trophies_dir, &game_id).await;
 }
 
 async fn push_trophies_to_peers_inner(
@@ -1178,23 +1191,23 @@ async fn push_trophies_to_peers_inner(
     peers: &[String],
     trophies_dir: &Path,
     game_id: &str,
-) {
+) -> usize {
     let tdir = trophies_dir.to_path_buf();
     let gid = game_id.to_string();
     let Ok(Ok(local_bytes)) =
         tokio::task::spawn_blocking(move || export_trophy_progress_bytes(&tdir, &gid)).await
     else {
-        return;
+        return 0;
     };
     if local_bytes.is_empty() || local_bytes.len() > MAX_TROPHY_WIRE_BYTES {
-        return;
+        return 0;
     }
 
     let Ok(push_payload) = serde_json::to_vec(&TrophyRpcRequest::Push {
         game_id: game_id.to_string(),
         progress_hex: hex::encode(local_bytes),
     }) else {
-        return;
+        return 0;
     };
 
     let mut push_set = JoinSet::new();
@@ -1203,14 +1216,21 @@ async fn push_trophies_to_peers_inner(
         let peer = peer_id.clone();
         let req = push_payload.clone();
         push_set.spawn(async move {
-            let _ = tokio::time::timeout(
+            let res = tokio::time::timeout(
                 TROPHY_RPC_TIMEOUT,
                 node.send_channel_rpc(&peer, CHANNEL_TROPHIES, req),
             )
             .await;
+            matches!(res, Ok(Ok(_)))
         });
     }
-    while push_set.join_next().await.is_some() {}
+    let mut succeeded = 0usize;
+    while let Some(joined) = push_set.join_next().await {
+        if matches!(joined, Ok(true)) {
+            succeeded += 1;
+        }
+    }
+    succeeded
 }
 
 pub fn compute_ps5_trophy_level(

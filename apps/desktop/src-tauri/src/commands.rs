@@ -11,8 +11,10 @@ use opendepot_p2p::{
     P2pError, TorrentFileEntry, scrape_magnet_health, select_smart_repack_indices,
 };
 use opendepot_runner::{
-    CompatRunnerInfo, LaunchOverrides, RunnerError, detect_installed_compat_runners,
-    launch_and_track_with_overrides, resolve_safe_path, uninstall_game_dir, verify_installed_files,
+    CompatRunnerInfo, DownloadScheduleSettings, LaunchOverrides, RunnerError,
+    detect_installed_compat_runners, launch_and_track_with_overrides, resolve_safe_path,
+    uninstall_game_dir, validate_moonlight_app_name, validate_moonlight_host,
+    verify_installed_files,
 };
 use opendepot_saves::{
     DEFAULT_MAX_BACKUPS, TrophyUnlockedEvent, create_save_snapshot, store_rolling_backup,
@@ -25,8 +27,8 @@ use opendepot_spec::{
 };
 use opendepot_store::{
     DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
-    StoreSearchFilter, SwarmPeerRecord, WishlistEntryRecord, clean_release_title,
-    normalize_game_title, parse_upload_or_release_date,
+    StoreSearchFilter, SwarmPeerRecord, WishlistEntryRecord, clamp_personal_rating,
+    clean_release_title, normalize_game_title, parse_upload_or_release_date, validate_play_status,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes, verify_source};
 use serde::{Deserialize, Serialize};
@@ -36,8 +38,12 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::autostart;
-use crate::commands_social_saves::resolve_save_dir_for_game;
-use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
+use crate::commands_social_saves::{
+    collect_online_social_peers, resolve_save_dir_for_game, sync_game_saves_inner,
+};
+use crate::commands_storage::{
+    parse_launch_args, resolve_target_install_root, validate_and_normalize_schedule,
+};
 use crate::external_sources::{
     MAX_LOCAL_JSON_BYTES, fetch_game_completion_time, fetch_hydra_source_json,
     fetch_steam_game_news, hydrate_batch_metadata, hydrate_rich_game_details,
@@ -57,8 +63,9 @@ use crate::models::{
     GameUpdateStartResult, GamingActivitySummaryView, HydratedMetadataView, InstalledGameView,
     LaunchResult, LocalTorrentInspectView, MagnetHealthView, NetworkDiagnosticsView,
     NetworkProbeResultView, PlaySessionRecordView, PlaySessionView, PlaytimeAnalyticsView,
-    SourceReputationView, SourceView, StoreGameGroupView, StoreReleaseOptionView,
-    StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
+    PostExitSyncStatusEvent, SourceReputationView, SourceView, StoreGameGroupView,
+    StoreReleaseOptionView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView,
+    VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -71,10 +78,14 @@ use crate::state::{
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 use crate::trophies_sync::{
     emit_trophy_unlocked_events, push_trophies_to_social_peers, resolve_local_steam_app_id,
+    sync_trophies_with_social_peers_detailed,
 };
 
 const MAX_BACKUP_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BACKUP_SOURCES: usize = 100;
+const MAX_BACKUP_EXTERNAL_SOURCE_URLS: usize = 50;
+const MAX_BACKUP_WISHLIST_ENTRIES: usize = 2_000;
+const POST_EXIT_SAVE_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const SOUVENIR_COOLDOWN_SECS: i64 = 10;
 const MAX_PROBE_MAGNET_URIS: usize = 8;
 const MAX_PROBE_MAGNET_CONCURRENCY: usize = 4;
@@ -1056,6 +1067,7 @@ pub async fn uninstall_game(
     if let Ok(views) = state.build_installed_views() {
         emit_if_window_exists(&app, "library-updated", views);
     }
+    crate::tray::refresh_tray_recent_games(&app);
     let dl_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", dl_views);
     Ok(())
@@ -1290,6 +1302,7 @@ pub async fn launch_game(
     if let Ok(views) = state.build_installed_views() {
         emit_if_window_exists(&app, "library-updated", views);
     }
+    crate::tray::refresh_tray_recent_games(&app);
 
     let session_started_at = Utc::now();
     let app_handle = app.clone();
@@ -1394,7 +1407,11 @@ pub async fn launch_game(
             unlocked_on_exit = true;
         }
 
-        if let Some(iroh_node) = st.iroh.lock().await.clone() {
+        let auto_sync_enabled = st.settings.read().await.auto_sync_saves_on_exit;
+
+        if !auto_sync_enabled
+            && let Some(iroh_node) = st.iroh.lock().await.clone()
+        {
             let social_bg = Arc::clone(&st.social_store);
             let tdir_bg = st.trophies_dir.clone();
             let gid_bg = game_for_task.clone();
@@ -1445,12 +1462,31 @@ pub async fn launch_game(
                 if let Ok(views) = st.build_installed_views() {
                     emit_if_window_exists(&app_handle, "library-updated", views);
                 }
+                crate::tray::refresh_tray_recent_games(&app_handle);
                 info!(
                     game_id = %game_for_task,
                     elapsed_secs,
                     "game session ended and playtime recorded"
                 );
-                auto_backup_game_saves(&st, &src_for_task, &game_for_task, "post-gameplay").await;
+                if auto_sync_enabled {
+                    let sync_app = app_handle.clone();
+                    let sync_src = src_for_task.clone();
+                    let sync_gid = game_for_task.clone();
+                    let sync_title = title_for_session.clone();
+                    let sync_install_dir = install_path.clone();
+                    tokio::spawn(async move {
+                        run_post_exit_auto_sync(
+                            sync_app,
+                            sync_src,
+                            sync_gid,
+                            sync_title,
+                            sync_install_dir,
+                        )
+                        .await;
+                    });
+                } else {
+                    auto_backup_game_saves(&st, &src_for_task, &game_for_task, "post-gameplay").await;
+                }
             }
             Err(err) => {
                 if unlocked_on_exit && let Ok(views) = st.build_installed_views() {
@@ -1470,6 +1506,128 @@ pub async fn launch_game(
         pid: None,
         message: format!("Launched {title_for_msg} ({version_for_msg})"),
     })
+}
+
+async fn run_post_exit_auto_sync(
+    app: AppHandle,
+    source_id: String,
+    game_id: String,
+    game_title: String,
+    install_dir: PathBuf,
+) {
+    let st = app.state::<AppState>();
+    let mut saves_synced = false;
+    let mut conflict_detected = false;
+    let mut synced_with_peer = false;
+    let mut trophies_synced = false;
+
+    let maybe_iroh = st.iroh.lock().await.clone();
+    let online_peers = if maybe_iroh.is_some() {
+        collect_online_social_peers(&st).await
+    } else {
+        Vec::new()
+    };
+
+    if maybe_iroh.is_some() && !online_peers.is_empty() {
+        let mut any_peer_reached = false;
+        for peer_id in &online_peers {
+            match tokio::time::timeout(
+                POST_EXIT_SAVE_SYNC_TIMEOUT,
+                sync_game_saves_inner(&app, &st, &source_id, &game_id, Some(peer_id.clone())),
+            )
+            .await
+            {
+                Ok(Ok(res)) => {
+                    any_peer_reached = true;
+                    if res.status == "conflict" {
+                        conflict_detected = true;
+                        break;
+                    }
+                    if res.status == "synced" {
+                        saves_synced = true;
+                        synced_with_peer = true;
+                    }
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        game_id = %game_id,
+                        peer_id = %peer_id,
+                        error = %err,
+                        "post-exit peer save sync skipped"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        game_id = %game_id,
+                        peer_id = %peer_id,
+                        "post-exit peer save sync timed out"
+                    );
+                }
+            }
+        }
+        if !any_peer_reached
+            && !conflict_detected
+            && let Ok(res) = sync_game_saves_inner(&app, &st, &source_id, &game_id, None).await
+            && res.status == "synced"
+        {
+            saves_synced = true;
+        }
+    } else if let Ok(res) = sync_game_saves_inner(&app, &st, &source_id, &game_id, None).await
+        && res.status == "synced"
+    {
+        saves_synced = true;
+    }
+
+    if let Some(iroh_node) = maybe_iroh {
+        let (remote_events, synced_any) = sync_trophies_with_social_peers_detailed(
+            &iroh_node,
+            &st.social_store,
+            &install_dir,
+            &st.trophies_dir,
+            &game_id,
+        )
+        .await;
+        if !remote_events.is_empty() {
+            emit_trophy_unlocked_events(&app, &game_title, &remote_events);
+            if let Ok(views) = st.build_installed_views() {
+                emit_if_window_exists(&app, "library-updated", views);
+            }
+        }
+        if synced_any || !remote_events.is_empty() {
+            trophies_synced = true;
+        }
+    }
+
+    if saves_synced || trophies_synced || conflict_detected {
+        let message = if conflict_detected {
+            format!(
+                "Save conflict detected for {game_title}. Choose which version to keep."
+            )
+        } else if saves_synced && trophies_synced {
+            format!("Synced saves and trophies for {game_title}.")
+        } else if saves_synced {
+            if synced_with_peer {
+                format!("Synced saves with peers for {game_title}.")
+            } else {
+                format!("Backed up local saves for {game_title}.")
+            }
+        } else {
+            format!("Synced trophies with peers for {game_title}.")
+        };
+
+        emit_if_window_exists(
+            &app,
+            "post-exit-sync-status",
+            PostExitSyncStatusEvent {
+                game_id,
+                game_title,
+                saves_synced,
+                trophies_synced,
+                conflict_detected,
+                message,
+            },
+        );
+    }
 }
 
 #[tauri::command]
@@ -4870,8 +5028,24 @@ struct BackupExternalSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupWishlistEntry {
+    #[serde(alias = "normalized_title")]
+    normalized_key: String,
+    title: String,
+    #[serde(default)]
+    cover_url: Option<String>,
+    #[serde(default)]
+    steam_app_id: Option<u64>,
+    #[serde(default)]
+    added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PeerdeckBackupDocument {
-    version: u32,
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default)]
+    schema_version: Option<u32>,
     exported_at: String,
     #[serde(default)]
     settings: Option<AppSettings>,
@@ -4880,7 +5054,148 @@ struct PeerdeckBackupDocument {
     #[serde(default)]
     external_sources: Vec<BackupExternalSource>,
     #[serde(default)]
+    external_source_urls: Vec<String>,
+    #[serde(default)]
     game_properties: Vec<GamePropertiesRecord>,
+    #[serde(default)]
+    wishlist: Vec<BackupWishlistEntry>,
+    #[serde(default)]
+    download_schedule: Option<DownloadScheduleSettings>,
+    #[serde(default)]
+    default_moonlight_host: Option<String>,
+    #[serde(default)]
+    max_seeding_ratio: Option<f64>,
+    #[serde(default)]
+    auto_sync_saves_on_exit: Option<bool>,
+}
+
+fn resolve_backup_schema_version(doc: &PeerdeckBackupDocument) -> Result<u32, String> {
+    if let (Some(sv), Some(v)) = (doc.schema_version, doc.version)
+        && sv != v
+    {
+        return Err(format!(
+            "conflicting backup version fields: schema_version={sv}, version={v}"
+        ));
+    }
+    let resolved = doc.schema_version.or(doc.version).unwrap_or(0);
+    if matches!(resolved, 1 | 2) {
+        Ok(resolved)
+    } else {
+        Err(format!("unsupported backup version: {resolved}"))
+    }
+}
+
+fn is_http_or_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+fn sanitize_restored_game_properties(prop: &GamePropertiesRecord) -> GamePropertiesRecord {
+    let play_status = validate_play_status(&prop.play_status).unwrap_or_default();
+    let personal_rating = clamp_personal_rating(prop.personal_rating);
+    let moonlight_app_name = prop
+        .moonlight_app_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| validate_moonlight_app_name(s).ok());
+
+    GamePropertiesRecord {
+        source_id: prop.source_id.clone(),
+        game_id: prop.game_id.clone(),
+        launch_args: prop.launch_args.clone(),
+        env: prop.env.clone(),
+        custom_executable: prop.custom_executable.clone(),
+        custom_cover_path: prop.custom_cover_path.clone(),
+        custom_hero_path: prop.custom_hero_path.clone(),
+        proton_version: prop.proton_version.clone(),
+        save_dir_override: prop.save_dir_override.clone(),
+        favorite: prop.favorite,
+        hidden: prop.hidden,
+        collections: prop.collections.clone(),
+        note_markdown: prop.note_markdown.clone(),
+        moonlight_app_name,
+        play_status,
+        personal_rating,
+    }
+}
+
+fn merge_restored_settings(
+    current: &AppSettings,
+    doc: &PeerdeckBackupDocument,
+) -> Option<AppSettings> {
+    let has_any = doc.settings.is_some()
+        || doc.download_schedule.is_some()
+        || doc.default_moonlight_host.is_some()
+        || doc.max_seeding_ratio.is_some()
+        || doc.auto_sync_saves_on_exit.is_some();
+    if !has_any {
+        return None;
+    }
+
+    let mut next = doc.settings.clone().unwrap_or_else(|| current.clone());
+    if next.install_dir.trim().is_empty() {
+        next.install_dir = current.install_dir.clone();
+    }
+    next.steamgriddb_api_key = current.steamgriddb_api_key.clone();
+
+    if let Some(ref sched) = doc.download_schedule {
+        next.download_schedule = sched.clone();
+    }
+    if let Some(ref host) = doc.default_moonlight_host {
+        next.default_moonlight_host = host.clone();
+    }
+    if let Some(ratio) = doc.max_seeding_ratio {
+        next.max_seeding_ratio = ratio;
+    }
+    if let Some(auto_sync) = doc.auto_sync_saves_on_exit {
+        next.auto_sync_saves_on_exit = auto_sync;
+    }
+
+    next.download_schedule = validate_and_normalize_schedule(next.download_schedule)
+        .unwrap_or_else(|_| current.download_schedule.clone());
+
+    let trimmed_host = next.default_moonlight_host.trim().to_string();
+    next.default_moonlight_host = if trimmed_host.is_empty() {
+        String::new()
+    } else {
+        validate_moonlight_host(&trimmed_host)
+            .unwrap_or_else(|_| current.default_moonlight_host.clone())
+    };
+
+    next.max_seeding_ratio = sanitize_max_seeding_ratio(next.max_seeding_ratio)
+        .unwrap_or(current.max_seeding_ratio);
+
+    Some(next)
+}
+
+fn collect_valid_backup_external_urls(
+    doc: &PeerdeckBackupDocument,
+    existing_urls: &HashSet<String>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let candidates = doc
+        .external_source_urls
+        .iter()
+        .map(String::as_str)
+        .chain(doc.external_sources.iter().map(|ext| ext.url.as_str()));
+
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if !is_http_or_https_url(trimmed)
+            || existing_urls.contains(trimmed)
+            || !seen.insert(trimmed.to_string())
+            || validate_artwork_url(trimmed).is_err()
+        {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        if out.len() >= MAX_BACKUP_EXTERNAL_SOURCE_URLS {
+            break;
+        }
+    }
+    out
 }
 
 fn build_backup_json_from_store(
@@ -4935,27 +5250,63 @@ fn build_backup_json_from_store(
         }
     }
 
-    let external_sources: Vec<BackupExternalSource> = store
+    let stored_external_sources = store
         .list_external_sources()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|ext| BackupExternalSource {
+        .map_err(|e| e.to_string())?;
+    let mut external_sources = Vec::new();
+    let mut external_source_urls = Vec::new();
+    let mut seen_ext_urls = HashSet::new();
+    for ext in stored_external_sources {
+        let trimmed_url = ext.url.trim();
+        if !is_http_or_https_url(trimmed_url) {
+            continue;
+        }
+        external_sources.push(BackupExternalSource {
             name: ext.name,
-            url: ext.url,
-        })
-        .collect();
+            url: trimmed_url.to_string(),
+        });
+        if seen_ext_urls.insert(trimmed_url.to_string())
+            && external_source_urls.len() < MAX_BACKUP_EXTERNAL_SOURCE_URLS
+        {
+            external_source_urls.push(trimmed_url.to_string());
+        }
+    }
 
     let game_properties = store
         .list_all_game_properties()
         .map_err(|e| e.to_string())?;
 
+    let wishlist: Vec<BackupWishlistEntry> = store
+        .list_wishlist()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .take(MAX_BACKUP_WISHLIST_ENTRIES)
+        .map(|entry| BackupWishlistEntry {
+            normalized_key: entry.normalized_title,
+            title: entry.title,
+            cover_url: entry.cover_url,
+            steam_app_id: entry.steam_app_id,
+            added_at: entry.added_at.to_rfc3339(),
+        })
+        .collect();
+
+    let mut sanitized_settings = settings.clone();
+    sanitized_settings.steamgriddb_api_key = None;
+
     let doc = PeerdeckBackupDocument {
-        version: 1,
+        version: Some(2),
+        schema_version: Some(2),
         exported_at: Utc::now().to_rfc3339(),
-        settings: Some(settings.clone()),
+        download_schedule: Some(sanitized_settings.download_schedule.clone()),
+        default_moonlight_host: Some(sanitized_settings.default_moonlight_host.clone()),
+        max_seeding_ratio: Some(sanitized_settings.max_seeding_ratio),
+        auto_sync_saves_on_exit: Some(sanitized_settings.auto_sync_saves_on_exit),
+        settings: Some(sanitized_settings),
         peerdeck_sources,
         external_sources,
+        external_source_urls,
         game_properties,
+        wishlist,
     };
 
     serde_json::to_string_pretty(&doc).map_err(|e| format!("failed to serialize backup: {e}"))
@@ -4964,7 +5315,7 @@ fn build_backup_json_from_store(
 fn parse_and_restore_backup_local(
     store: &Store,
     backup_json: &str,
-) -> Result<(PeerdeckBackupDocument, usize), String> {
+) -> Result<(PeerdeckBackupDocument, usize, u32), String> {
     if backup_json.len() > MAX_BACKUP_JSON_BYTES {
         return Err(format!(
             "backup payload exceeds maximum size of {} bytes",
@@ -4974,9 +5325,7 @@ fn parse_and_restore_backup_local(
 
     let doc: PeerdeckBackupDocument = serde_json::from_str(backup_json)
         .map_err(|e| format!("invalid backup JSON format: {e}"))?;
-    if doc.version != 1 {
-        return Err(format!("unsupported backup version: {}", doc.version));
-    }
+    let _version = resolve_backup_schema_version(&doc)?;
 
     let mut properties_restored = 0usize;
     for prop in &doc.game_properties {
@@ -4985,13 +5334,63 @@ fn parse_and_restore_backup_local(
         {
             continue;
         }
+        let sanitized = sanitize_restored_game_properties(prop);
         store
-            .upsert_game_properties(prop)
+            .upsert_game_properties(&sanitized)
             .map_err(|e| format!("failed to restore game properties: {e}"))?;
         properties_restored += 1;
     }
 
-    Ok((doc, properties_restored))
+    let mut wishlist_imported = 0u32;
+    for entry in doc.wishlist.iter().take(MAX_BACKUP_WISHLIST_ENTRIES) {
+        let trimmed_title = entry.title.trim();
+        if trimmed_title.is_empty() {
+            continue;
+        }
+        let clean_title: String = trimmed_title
+            .chars()
+            .take(MAX_WISHLIST_TEXT_CHARS)
+            .collect();
+        let norm_seed = if entry.normalized_key.trim().is_empty() {
+            trimmed_title
+        } else {
+            entry.normalized_key.trim()
+        };
+        let norm_raw = normalize_game_title(norm_seed);
+        if norm_raw.is_empty() {
+            continue;
+        }
+        let norm: String = norm_raw.chars().take(MAX_WISHLIST_TEXT_CHARS).collect();
+        let safe_cover_url = entry
+            .cover_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_WISHLIST_URL_BYTES)
+            .and_then(|raw| {
+                let parsed = validate_artwork_url(raw).ok()?;
+                if parsed.scheme() == "https" {
+                    Some(parsed.to_string())
+                } else {
+                    None
+                }
+            });
+        let added_at = DateTime::parse_from_rfc3339(entry.added_at.trim())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let record = WishlistEntryRecord {
+            normalized_title: norm,
+            title: clean_title,
+            cover_url: safe_cover_url,
+            steam_app_id: entry.steam_app_id.filter(|&id| id > 0),
+            added_at,
+        };
+        store
+            .upsert_wishlist(&record)
+            .map_err(|e| format!("failed to restore wishlist entry: {e}"))?;
+        wishlist_imported = wishlist_imported.saturating_add(1);
+    }
+
+    Ok((doc, properties_restored, wishlist_imported))
 }
 
 #[tauri::command]
@@ -5007,14 +5406,14 @@ pub async fn import_peerdeck_backup(
     state: State<'_, AppState>,
     backup_json: String,
 ) -> Result<BackupImportSummaryView, String> {
-    let (doc, properties_restored) = parse_and_restore_backup_local(&state.store, &backup_json)?;
+    let (doc, properties_restored, wishlist_imported) =
+        parse_and_restore_backup_local(&state.store, &backup_json)?;
 
-    let settings_restored = if let Some(mut incoming_settings) = doc.settings {
-        let current_install_dir = state.settings.read().await.install_dir.clone();
-        if incoming_settings.install_dir.trim().is_empty() {
-            incoming_settings.install_dir = current_install_dir;
-        }
-        state.save_settings(incoming_settings).await?;
+    let current_settings = state.settings.read().await.clone();
+    let settings_restored = if let Some(merged_settings) =
+        merge_restored_settings(&current_settings, &doc)
+    {
+        state.save_settings(merged_settings).await?;
         true
     } else {
         false
@@ -5028,19 +5427,13 @@ pub async fn import_peerdeck_backup(
         .map(|s| s.url.trim().to_string())
         .collect();
 
+    let external_urls_to_add = collect_valid_backup_external_urls(&doc, &existing_ext_urls);
     let mut external_sources_restored = 0usize;
-    for ext in doc.external_sources.into_iter().take(MAX_BACKUP_SOURCES) {
-        let trimmed_url = ext.url.trim();
-        if trimmed_url.is_empty()
-            || existing_ext_urls.contains(trimmed_url)
-            || validate_artwork_url(trimmed_url).is_err()
-        {
-            continue;
-        }
-        match add_external_json_source(&app, &state, trimmed_url).await {
+    for url in external_urls_to_add {
+        match add_external_json_source(&app, &state, &url).await {
             Ok(_) => external_sources_restored += 1,
             Err(err) => {
-                warn!(url = %trimmed_url, error = %err, "failed to restore external source from backup");
+                warn!(url = %url, error = %err, "failed to restore external source from backup");
             }
         }
     }
@@ -5125,6 +5518,8 @@ pub async fn import_peerdeck_backup(
         external_sources_restored,
         properties_restored,
         settings_restored,
+        wishlist_imported,
+        external_sources_imported: u32::try_from(external_sources_restored).unwrap_or(u32::MAX),
     })
 }
 
@@ -7132,6 +7527,15 @@ mod tests {
             })
             .unwrap();
         store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-local001".to_string(),
+                name: "Local Feed".to_string(),
+                url: "local://ext-local001".to_string(),
+                entry_count: 3,
+                last_synced_at: Utc::now(),
+            })
+            .unwrap();
+        store
             .upsert_game_properties(&GamePropertiesRecord {
                 source_id: "src-local".to_string(),
                 game_id: "celeste".to_string(),
@@ -7146,6 +7550,7 @@ mod tests {
         let settings = AppSettings {
             install_dir: "/games".to_string(),
             auto_capture_souvenirs: true,
+            steamgriddb_api_key: Some("super-secret-sgdb-token".to_string()),
             ..AppSettings::default()
         };
 
@@ -7155,7 +7560,9 @@ mod tests {
         assert!(!exported.contains("signing_key"));
         assert!(!exported.contains("secret_key"));
         assert!(!exported.contains("iroh.key"));
-        assert!(exported.contains("\"version\": 1"));
+        assert!(!exported.contains("super-secret-sgdb-token"));
+        assert!(!exported.contains("local://ext-local001"));
+        assert!(exported.contains("\"schema_version\": 2"));
         assert!(exported.contains("https://example.org/feed.json"));
         assert!(exported.contains("celeste"));
 
@@ -7164,10 +7571,11 @@ mod tests {
         assert!(err.contains("exceeds maximum size"));
 
         let target_store = Store::open_in_memory().unwrap();
-        let (parsed_doc, restored_props) =
+        let (parsed_doc, restored_props, wishlist_imported) =
             parse_and_restore_backup_local(&target_store, &exported).unwrap();
-        assert_eq!(parsed_doc.version, 1);
+        assert_eq!(resolve_backup_schema_version(&parsed_doc).unwrap(), 2);
         assert_eq!(restored_props, 1);
+        assert_eq!(wishlist_imported, 0);
         let restored = target_store
             .get_game_properties("src-local", "celeste")
             .unwrap()
@@ -7211,7 +7619,7 @@ mod tests {
         })
         .to_string();
 
-        let (_, restored) = parse_and_restore_backup_local(&store, &malicious).unwrap();
+        let (_, restored, _) = parse_and_restore_backup_local(&store, &malicious).unwrap();
         assert_eq!(restored, 1);
         assert!(
             store
@@ -7224,6 +7632,232 @@ mod tests {
                 .get_game_properties("src-ok", "good-game")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn backup_v2_roundtrip_restores_wishlist_properties_schedule_and_external_urls() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        store
+            .upsert_wishlist(&WishlistEntryRecord {
+                normalized_title: "hollow knight".to_string(),
+                title: "Hollow Knight".to_string(),
+                cover_url: Some("https://cdn.example.com/hk.jpg".to_string()),
+                steam_app_id: Some(367520),
+                added_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_wishlist(&WishlistEntryRecord {
+                normalized_title: "hades".to_string(),
+                title: "Hades".to_string(),
+                cover_url: None,
+                steam_app_id: Some(1145360),
+                added_at: now,
+            })
+            .unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("DXVK_HUD".to_string(), "fps".to_string());
+        store
+            .upsert_game_properties(&GamePropertiesRecord {
+                source_id: "src-curated".to_string(),
+                game_id: "elden-ring".to_string(),
+                launch_args: "--offline".to_string(),
+                env: env_map.clone(),
+                favorite: true,
+                collections: vec!["RPG".to_string(), "Co-op".to_string()],
+                note_markdown: "Finished DLC".to_string(),
+                moonlight_app_name: Some("Elden Ring Desktop".to_string()),
+                play_status: "completed".to_string(),
+                personal_rating: 5,
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-https".to_string(),
+                name: "Curated JSON".to_string(),
+                url: "https://feeds.example.org/games.json".to_string(),
+                entry_count: 50,
+                last_synced_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-local".to_string(),
+                name: "Local Import".to_string(),
+                url: "local://ext-local".to_string(),
+                entry_count: 5,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        let exported_settings = AppSettings {
+            install_dir: "/portable/games".to_string(),
+            steamgriddb_api_key: Some("do-not-export-secret".to_string()),
+            download_schedule: DownloadScheduleSettings {
+                schedule_enabled: true,
+                start_hour: 1,
+                end_hour: 7,
+                off_peak_download_kbps: 2048,
+                pause_on_battery: true,
+                after_queue_action: "sleep".to_string(),
+            },
+            default_moonlight_host: "192.168.1.42".to_string(),
+            max_seeding_ratio: 2.5,
+            auto_sync_saves_on_exit: false,
+            ..AppSettings::default()
+        };
+
+        let exported =
+            build_backup_json_from_store(&store, &exported_settings, Some("node-pub-1")).unwrap();
+        assert!(exported.contains("\"schema_version\": 2"));
+        assert!(exported.contains("\"normalized_key\": \"hollow knight\""));
+        assert!(exported.contains("\"external_source_urls\""));
+        assert!(exported.contains("https://feeds.example.org/games.json"));
+        assert!(!exported.contains("local://ext-local"));
+        assert!(!exported.contains("do-not-export-secret"));
+
+        let target_store = Store::open_in_memory().unwrap();
+        let (doc, props_restored, wishlist_imported) =
+            parse_and_restore_backup_local(&target_store, &exported).unwrap();
+        assert_eq!(resolve_backup_schema_version(&doc).unwrap(), 2);
+        assert_eq!(props_restored, 1);
+        assert_eq!(wishlist_imported, 2);
+
+        let restored_wishlist = target_store.list_wishlist().unwrap();
+        assert_eq!(restored_wishlist.len(), 2);
+        let hk = restored_wishlist
+            .iter()
+            .find(|w| w.normalized_title == "hollow knight")
+            .unwrap();
+        assert_eq!(hk.title, "Hollow Knight");
+        assert_eq!(hk.steam_app_id, Some(367520));
+        assert_eq!(hk.cover_url.as_deref(), Some("https://cdn.example.com/hk.jpg"));
+
+        let restored_prop = target_store
+            .get_game_properties("src-curated", "elden-ring")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored_prop.play_status, "completed");
+        assert_eq!(restored_prop.personal_rating, 5);
+        assert_eq!(
+            restored_prop.moonlight_app_name.as_deref(),
+            Some("Elden Ring Desktop")
+        );
+        assert_eq!(restored_prop.launch_args, "--offline");
+        assert_eq!(restored_prop.env, env_map);
+        assert_eq!(restored_prop.collections, vec!["RPG", "Co-op"]);
+        assert_eq!(restored_prop.note_markdown, "Finished DLC");
+        assert!(restored_prop.favorite);
+
+        let current_settings = AppSettings {
+            install_dir: "/current/games".to_string(),
+            steamgriddb_api_key: Some("existing-local-secret".to_string()),
+            ..AppSettings::default()
+        };
+        let merged = merge_restored_settings(&current_settings, &doc).unwrap();
+        assert_eq!(
+            merged.steamgriddb_api_key.as_deref(),
+            Some("existing-local-secret")
+        );
+        assert!(merged.download_schedule.schedule_enabled);
+        assert_eq!(merged.download_schedule.start_hour, 1);
+        assert_eq!(merged.download_schedule.end_hour, 7);
+        assert_eq!(merged.download_schedule.off_peak_download_kbps, 2048);
+        assert!(merged.download_schedule.pause_on_battery);
+        assert_eq!(merged.download_schedule.after_queue_action, "sleep");
+        assert_eq!(merged.default_moonlight_host, "192.168.1.42");
+        assert_eq!(merged.max_seeding_ratio, 2.5);
+        assert!(!merged.auto_sync_saves_on_exit);
+
+        let mut noisy_doc = doc.clone();
+        noisy_doc.external_source_urls = vec![
+            "http://127.0.0.1/ssrf.json".to_string(),
+            "http://169.254.169.254/latest/meta-data".to_string(),
+            "http://192.168.1.10/lan.json".to_string(),
+            "local://skip-me".to_string(),
+            "file:///etc/passwd".to_string(),
+        ];
+        for idx in 0..65 {
+            noisy_doc
+                .external_source_urls
+                .push(format!("https://mirror{idx}.example.org/feed.json"));
+        }
+        let valid_urls = collect_valid_backup_external_urls(&noisy_doc, &HashSet::new());
+        assert_eq!(valid_urls.len(), MAX_BACKUP_EXTERNAL_SOURCE_URLS);
+        assert!(valid_urls.iter().all(|u| u.starts_with("https://mirror")));
+    }
+
+    #[test]
+    fn backup_v1_legacy_import_compat_and_property_sanitization() {
+        let store = Store::open_in_memory().unwrap();
+        let legacy_v1 = serde_json::json!({
+            "version": 1,
+            "exported_at": "2025-12-01T00:00:00Z",
+            "settings": {
+                "install_dir": "",
+                "seed_after_download": true,
+                "upload_limit_kbps": 2048,
+                "unload_webview_on_close": true,
+                "prefer_dht_fallback": true
+            },
+            "peerdeck_sources": [],
+            "external_sources": [
+                { "name": "Legacy Feed", "url": "https://legacy.example.org/source.json" },
+                { "name": "Unsafe Feed", "url": "http://127.0.0.1:8080/internal.json" }
+            ],
+            "game_properties": [
+                {
+                    "source_id": "src-legacy",
+                    "game_id": "portal-2",
+                    "launch_args": "-console",
+                    "env": {},
+                    "favorite": true,
+                    "hidden": false,
+                    "collections": ["Classics"],
+                    "note_markdown": "Still great",
+                    "play_status": "not-a-valid-status",
+                    "personal_rating": 99,
+                    "moonlight_app_name": "Bad\nName"
+                }
+            ]
+        })
+        .to_string();
+
+        let (doc, restored_props, wishlist_imported) =
+            parse_and_restore_backup_local(&store, &legacy_v1).unwrap();
+        assert_eq!(resolve_backup_schema_version(&doc).unwrap(), 1);
+        assert_eq!(restored_props, 1);
+        assert_eq!(wishlist_imported, 0);
+
+        let prop = store
+            .get_game_properties("src-legacy", "portal-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(prop.play_status, "");
+        assert_eq!(prop.personal_rating, 5);
+        assert_eq!(prop.moonlight_app_name, None);
+        assert!(prop.favorite);
+
+        let current_settings = AppSettings {
+            install_dir: "/keep-existing-dir".to_string(),
+            steamgriddb_api_key: Some("keep-my-key".to_string()),
+            ..AppSettings::default()
+        };
+        let merged = merge_restored_settings(&current_settings, &doc).unwrap();
+        assert_eq!(merged.install_dir, "/keep-existing-dir");
+        assert_eq!(merged.steamgriddb_api_key.as_deref(), Some("keep-my-key"));
+        assert!(merged.auto_sync_saves_on_exit);
+
+        let valid_ext = collect_valid_backup_external_urls(&doc, &HashSet::new());
+        assert_eq!(
+            valid_ext,
+            vec!["https://legacy.example.org/source.json".to_string()]
         );
     }
 

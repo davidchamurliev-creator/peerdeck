@@ -1116,7 +1116,20 @@ const EN_MESSAGES = {
   "shortcuts.media.vkDelete.desc": "Virtual Keyboard Delete",
   "shortcuts.media.vkSpace.keys": "Triangle / Space",
   "shortcuts.media.vkSpace.desc": "Virtual Keyboard Space",
-  "shortcuts.footerHint": "Press Esc or Circle (B) to close"
+  "shortcuts.footerHint": "Press Esc or Circle (B) to close",
+  "settings.autoSyncSavesOnExitTitle": "Auto-Sync Saves and Trophies on Exit",
+  "settings.autoSyncSavesOnExitDesc": "Automatically back up cloud saves and refresh trophies in the background after closing a game.",
+  "settings.backupV2ScopePill": "Backup v2: Settings, Wishlist, Ratings, Schedule, Moonlight, and Sources",
+  "backup.exportedToast": "Backup exported.",
+  "backup.restoredToast": "Backup restored",
+  "backup.profileSingular": "profile",
+  "backup.profilePlural": "profiles",
+  "backup.wishlistSingular": "wishlist item",
+  "backup.wishlistPlural": "wishlist items",
+  "postExitSync.bothSyncedToast": "Saves and trophies synced in the background.",
+  "postExitSync.savesSyncedToast": "Cloud saves synced in the background.",
+  "postExitSync.trophiesSyncedToast": "Trophies synced in the background.",
+  "postExitSync.conflictToast": "Save conflict detected after exit. Review saves to resolve."
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;
@@ -2236,7 +2249,20 @@ const RU_MESSAGES: Record<I18nKey, string> = {
   "shortcuts.media.vkDelete.desc": "Удаление символа на экранной клавиатуре",
   "shortcuts.media.vkSpace.keys": "Треугольник / Пробел",
   "shortcuts.media.vkSpace.desc": "Пробел на экранной клавиатуре",
-  "shortcuts.footerHint": "Нажмите Esc или Круг (B), чтобы закрыть"
+  "shortcuts.footerHint": "Нажмите Esc или Круг (B), чтобы закрыть",
+  "settings.autoSyncSavesOnExitTitle": "Автосинхронизация сохранений и призов при выходе",
+  "settings.autoSyncSavesOnExitDesc": "Автоматически сохранять облачные сейвы и обновлять призы в фоне после выхода из игры.",
+  "settings.backupV2ScopePill": "Бэкап v2: настройки, желаемое, оценки, расписание, Moonlight и источники",
+  "backup.exportedToast": "Резервная копия экспортирована.",
+  "backup.restoredToast": "Резервная копия восстановлена",
+  "backup.profileSingular": "профиль",
+  "backup.profilePlural": "профилей",
+  "backup.wishlistSingular": "игра в желаемом",
+  "backup.wishlistPlural": "игр в желаемом",
+  "postExitSync.bothSyncedToast": "Сохранения и призы синхронизированы в фоне.",
+  "postExitSync.savesSyncedToast": "Облачные сохранения синхронизированы в фоне.",
+  "postExitSync.trophiesSyncedToast": "Призы синхронизированы в фоне.",
+  "postExitSync.conflictToast": "Обнаружен конфликт сохранений после выхода. Проверьте сохранения."
 };
 
 let activeUiLanguage: ResolvedUiLanguage = resolveUiLanguage("auto");

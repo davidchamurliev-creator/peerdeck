@@ -165,6 +165,8 @@ pub struct AppSettings {
     pub default_moonlight_host: String,
     #[serde(default)]
     pub max_seeding_ratio: f64,
+    #[serde(default = "default_true")]
+    pub auto_sync_saves_on_exit: bool,
 }
 
 impl Default for AppSettings {
@@ -187,6 +189,7 @@ impl Default for AppSettings {
             download_schedule: DownloadScheduleSettings::default(),
             default_moonlight_host: String::new(),
             max_seeding_ratio: 0.0,
+            auto_sync_saves_on_exit: true,
         }
     }
 }
@@ -700,6 +703,10 @@ pub struct BackupImportSummaryView {
     pub external_sources_restored: usize,
     pub properties_restored: usize,
     pub settings_restored: bool,
+    #[serde(default)]
+    pub wishlist_imported: u32,
+    #[serde(default)]
+    pub external_sources_imported: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1099,6 +1106,22 @@ pub struct GameSessionHistoryView {
     pub total_sessions: u32,
     pub average_session_seconds: u64,
     pub longest_session_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostExitSyncStatusEvent {
+    pub game_id: String,
+    pub game_title: String,
+    pub saves_synced: bool,
+    pub trophies_synced: bool,
+    pub conflict_detected: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrayLaunchGameEvent {
+    pub source_id: String,
+    pub game_id: String,
 }
 
 pub use crate::deep_links::DeepLinkPayloadView;

@@ -67,6 +67,7 @@ import type {
   PlaySessionView,
   PlayStatus,
   PlaytimeAnalyticsView,
+  PostExitSyncStatusEvent,
   PowerActionCountdownEvent,
   RecentTrophyUnlockView,
   RuntimeMetricsView,
@@ -88,6 +89,7 @@ import type {
   SystemHardwareSpecsView,
   SystemPowerStatusView,
   TorrentFileEntry,
+  TrayLaunchGameEvent,
   TrophyShowcaseView,
   TrophyTier,
   TrophyView,
@@ -1590,7 +1592,8 @@ function createInitialDemoStore(): DemoStore {
     smart_repack_filter: true,
     preferred_repack_languages: ["english", "russian"],
     ui_language: "auto",
-    auto_sync_external_sources: true
+    auto_sync_external_sources: true,
+    auto_sync_saves_on_exit: true
   };
 
   const shareInfo: ShareInfo = {
@@ -5037,15 +5040,21 @@ export async function exportPeerdeckBackup(): Promise<string> {
       favorite: prop.favorite,
       hidden: false,
       collections: [...prop.collections],
-      note_markdown: prop.notes
+      note_markdown: prop.notes,
+      play_status: prop.play_status ?? "",
+      personal_rating: prop.personal_rating ?? 0,
+      moonlight_app_name: prop.moonlight_app_name ?? null
     };
   });
   const payload = {
-    version: 1,
+    version: 2,
     exported_at: new Date().toISOString(),
     settings: store.settings,
+    download_schedule: store.downloadSchedule,
+    default_moonlight_host: store.moonlightStatus.default_host,
     peerdeck_sources: peerdeckSources,
     external_sources: externalSources,
+    wishlist: store.wishlist,
     game_properties: gameProperties
   };
   return JSON.stringify(payload, null, 2);
@@ -5072,7 +5081,7 @@ export async function importPeerdeckBackup(
     );
   }
 
-  if (parsed.version !== 1) {
+  if (parsed.version !== 1 && parsed.version !== 2) {
     throw new Error(`Unsupported backup version: ${String(parsed.version ?? "unknown")}`);
   }
 
@@ -5080,6 +5089,7 @@ export async function importPeerdeckBackup(
   let sourcesRestored = 0;
   let externalSourcesRestored = 0;
   let propertiesRestored = 0;
+  let wishlistImported = 0;
   let settingsRestored = false;
 
   if (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)) {
@@ -5088,6 +5098,53 @@ export async function importPeerdeckBackup(
       ...(parsed.settings as Partial<AppSettings>)
     };
     settingsRestored = true;
+  }
+
+  if (
+    parsed.download_schedule &&
+    typeof parsed.download_schedule === "object" &&
+    !Array.isArray(parsed.download_schedule)
+  ) {
+    store.downloadSchedule = {
+      ...store.downloadSchedule,
+      ...(parsed.download_schedule as Partial<DownloadScheduleSettings>)
+    };
+  }
+
+  if (typeof parsed.default_moonlight_host === "string") {
+    store.moonlightStatus = {
+      ...store.moonlightStatus,
+      default_host: parsed.default_moonlight_host.trim()
+    };
+  }
+
+  if (Array.isArray(parsed.wishlist)) {
+    const existingWishlistKeys = new Set(
+      store.wishlist.map((w) => w.normalized_title.trim().toLowerCase())
+    );
+    for (const rawItem of parsed.wishlist as Array<Record<string, unknown>>) {
+      const title = typeof rawItem?.title === "string" ? rawItem.title.trim() : "";
+      const norm =
+        typeof rawItem?.normalized_title === "string" && rawItem.normalized_title.trim()
+          ? rawItem.normalized_title.trim().toLowerCase()
+          : normalizeDemoTitle(title);
+      if (!title || !norm || existingWishlistKeys.has(norm)) {
+        continue;
+      }
+      existingWishlistKeys.add(norm);
+      store.wishlist.push({
+        normalized_title: norm,
+        title,
+        cover_url: typeof rawItem.cover_url === "string" ? rawItem.cover_url : null,
+        steam_app_id:
+          typeof rawItem.steam_app_id === "number" ? rawItem.steam_app_id : null,
+        added_at:
+          typeof rawItem.added_at === "string"
+            ? rawItem.added_at
+            : new Date().toISOString()
+      });
+      wishlistImported += 1;
+    }
   }
 
   if (Array.isArray(parsed.external_sources)) {
@@ -5203,7 +5260,19 @@ export async function importPeerdeckBackup(
           typeof rawProp.custom_hero_path === "string"
             ? rawProp.custom_hero_path
             : (existing?.hero_url ?? null),
-        is_local_share: existing?.is_local_share ?? false
+        is_local_share: existing?.is_local_share ?? false,
+        play_status:
+          typeof rawProp.play_status === "string"
+            ? (rawProp.play_status as PlayStatus)
+            : (existing?.play_status ?? ""),
+        personal_rating:
+          typeof rawProp.personal_rating === "number"
+            ? rawProp.personal_rating
+            : (existing?.personal_rating ?? 0),
+        moonlight_app_name:
+          typeof rawProp.moonlight_app_name === "string"
+            ? rawProp.moonlight_app_name
+            : (existing?.moonlight_app_name ?? null)
       };
       propertiesRestored += 1;
     }
@@ -5212,8 +5281,10 @@ export async function importPeerdeckBackup(
   return {
     sources_restored: sourcesRestored,
     external_sources_restored: externalSourcesRestored,
+    external_sources_imported: externalSourcesRestored,
     properties_restored: propertiesRestored,
-    settings_restored: settingsRestored
+    settings_restored: settingsRestored,
+    wishlist_imported: wishlistImported
   };
 }
 
@@ -7138,4 +7209,26 @@ export async function listGameSessions(
     average_session_seconds: averageSeconds,
     longest_session_seconds: longestSeconds
   };
+}
+
+export async function subscribePostExitSyncStatus(
+  handler: (event: PostExitSyncStatusEvent) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<PostExitSyncStatusEvent>("post-exit-sync-status", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function subscribeTrayLaunchGame(
+  handler: (event: TrayLaunchGameEvent) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<TrayLaunchGameEvent>("tray-launch-game", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
 }

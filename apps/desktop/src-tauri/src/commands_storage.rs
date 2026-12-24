@@ -2875,7 +2875,7 @@ fn resolve_macos_app_bundle_binary(candidate: &Path) -> PathBuf {
     candidate.to_path_buf()
 }
 
-fn validate_and_normalize_schedule(
+pub(crate) fn validate_and_normalize_schedule(
     schedule: DownloadScheduleSettings,
 ) -> Result<DownloadScheduleSettings, String> {
     if schedule.start_hour > 23 {

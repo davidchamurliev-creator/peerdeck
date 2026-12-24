@@ -48,6 +48,7 @@ fn main() {
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
             tray::setup_tray(app.handle())?;
+            tray::refresh_tray_recent_games(app.handle());
 
             if let Some(main_win) = app.get_webview_window("main") {
                 tray::configure_main_window_chrome(&main_win);

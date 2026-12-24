@@ -116,16 +116,27 @@ pub struct LibraryFolderRecord {
 pub struct GamePropertiesRecord {
     pub source_id: String,
     pub game_id: String,
+    #[serde(default)]
     pub launch_args: String,
+    #[serde(default, alias = "env_vars")]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
     pub custom_executable: Option<String>,
+    #[serde(default)]
     pub custom_cover_path: Option<String>,
+    #[serde(default)]
     pub custom_hero_path: Option<String>,
+    #[serde(default)]
     pub proton_version: Option<String>,
+    #[serde(default)]
     pub save_dir_override: Option<String>,
+    #[serde(default)]
     pub favorite: bool,
+    #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
     pub collections: Vec<String>,
+    #[serde(default, alias = "notes")]
     pub note_markdown: String,
     #[serde(default)]
     pub moonlight_app_name: Option<String>,

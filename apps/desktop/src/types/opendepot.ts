@@ -280,6 +280,7 @@ export interface AppSettings {
   preferred_repack_languages?: string[];
   ui_language?: string;
   auto_sync_external_sources?: boolean;
+  auto_sync_saves_on_exit?: boolean;
   download_schedule?: DownloadScheduleSettings;
   default_moonlight_host?: string;
 }
@@ -733,7 +734,12 @@ export interface BackupImportSummaryView {
   external_sources_restored: number;
   properties_restored: number;
   settings_restored: boolean;
+  wishlist_imported?: number;
+  external_sources_imported?: number;
 }
+
+export type BackupImportSummary = BackupImportSummaryView;
+export type PeerdeckBackupImportResult = BackupImportSummaryView;
 
 export interface TopPlayedGameSummaryView {
   source_id: string;
@@ -1074,6 +1080,20 @@ export interface WindowChromeInfoView {
   platform: string;
   custom_controls: boolean;
   macos_overlay_inset: boolean;
+}
+
+export interface PostExitSyncStatusEvent {
+  game_id: string;
+  game_title: string;
+  saves_synced: boolean;
+  trophies_synced: boolean;
+  conflict_detected: boolean;
+  message: string;
+}
+
+export interface TrayLaunchGameEvent {
+  source_id: string;
+  game_id: string;
 }
 
 export type NavSection = "games" | "host";
