@@ -86,6 +86,11 @@ const MediaGalleryModal = lazy(() =>
     default: m.MediaGalleryModal
   }))
 );
+const OnboardingModal = lazy(() =>
+  import("./components/OnboardingModal").then((m) => ({
+    default: m.OnboardingModal
+  }))
+);
 const PowerCountdownModal = lazy(() =>
   import("./components/PowerCountdownModal").then((m) => ({
     default: m.PowerCountdownModal
@@ -98,6 +103,11 @@ const SaveConflictModal = lazy(() =>
 );
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const ShortcutsModal = lazy(() =>
+  import("./components/ShortcutsModal").then((m) => ({
+    default: m.ShortcutsModal
+  }))
 );
 const StoreGameSheet = lazy(() =>
   import("./components/StoreGameSheet").then((m) => ({ default: m.StoreGameSheet }))
@@ -337,6 +347,9 @@ export function App() {
     null
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const onboardingAutoCheckedRef = useRef(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [virtualKeyboard, setVirtualKeyboard] =
@@ -535,6 +548,22 @@ export function App() {
         setInitialLoaded(true);
       });
   }, [refreshAll, pushToast]);
+
+  useEffect(() => {
+    if (!initialLoaded || onboardingAutoCheckedRef.current) {
+      return;
+    }
+    onboardingAutoCheckedRef.current = true;
+    let done = false;
+    try {
+      done = window.localStorage.getItem("peerdeck_onboarding_done") === "1";
+    } catch {
+      done = false;
+    }
+    if (!done && installedGames.length === 0 && sources.length === 0) {
+      setOnboardingOpen(true);
+    }
+  }, [initialLoaded, installedGames.length, sources.length]);
 
   useEffect(() => {
     let active = true;
@@ -1606,6 +1635,16 @@ export function App() {
     [settings]
   );
 
+  const handleUpdateSettingsLive = useCallback(async (nextSettings: AppSettings) => {
+    setSettings(nextSettings);
+    try {
+      const saved = await api.updateSettings(nextSettings);
+      setSettings(saved);
+    } catch {
+      return;
+    }
+  }, []);
+
   const handleExportBackup = useCallback(async (): Promise<string | null> => {
     try {
       const json = await api.exportPeerdeckBackup();
@@ -1700,6 +1739,8 @@ export function App() {
   );
 
   const closeAllOverlays = useCallback(() => {
+    setShortcutsOpen(false);
+    setOnboardingOpen(false);
     setCommandPaletteOpen(false);
     setStoreSheetGame(null);
     setStoreOpen(false);
@@ -2030,6 +2071,8 @@ export function App() {
 
   const anyOverlayOpen =
     virtualKeyboard !== null ||
+    shortcutsOpen ||
+    onboardingOpen ||
     powerCountdown !== null ||
     launchWarningTarget !== null ||
     activeSaveConflict !== null ||
@@ -2054,6 +2097,17 @@ export function App() {
     if (virtualKeyboard) {
       playBackTick();
       setVirtualKeyboard(null);
+    } else if (shortcutsOpen) {
+      playBackTick();
+      setShortcutsOpen(false);
+    } else if (onboardingOpen) {
+      try {
+        window.localStorage.setItem("peerdeck_onboarding_done", "1");
+      } catch {
+        void 0;
+      }
+      playBackTick();
+      setOnboardingOpen(false);
     } else if (powerCountdown) {
       handleCancelPowerCountdown().catch(() => {});
     } else if (launchWarningTarget) {
@@ -2117,6 +2171,8 @@ export function App() {
     }
   }, [
     virtualKeyboard,
+    shortcutsOpen,
+    onboardingOpen,
     powerCountdown,
     handleCancelPowerCountdown,
     launchWarningTarget,
@@ -2274,6 +2330,44 @@ export function App() {
     window.addEventListener("keydown", handleCompanionShortcut);
     return () => window.removeEventListener("keydown", handleCompanionShortcut);
   }, [handleToggleCompanionOverlay]);
+
+  useEffect(() => {
+    const handleShortcutsGuideKey = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        virtualKeyboard !== null
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key === "?") {
+        event.preventDefault();
+        setShortcutsOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            playConfirmChime();
+          } else {
+            playBackTick();
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener("keydown", handleShortcutsGuideKey);
+    return () => window.removeEventListener("keydown", handleShortcutsGuideKey);
+  }, [virtualKeyboard]);
 
   useEffect(() => {
     if (anyOverlayOpen || searchOpen || controlCenterOpen) {
@@ -3184,6 +3278,8 @@ export function App() {
             navActive={
               storeOpen &&
               !virtualKeyboard &&
+              !shortcutsOpen &&
+              !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -3237,6 +3333,8 @@ export function App() {
             navActive={
               storeSheetGame !== null &&
               !virtualKeyboard &&
+              !shortcutsOpen &&
+              !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -3301,6 +3399,8 @@ export function App() {
             navActive={
               allGamesOpen &&
               !virtualKeyboard &&
+              !shortcutsOpen &&
+              !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -3504,6 +3604,8 @@ export function App() {
             navActive={
               trophiesOpen &&
               !virtualKeyboard &&
+              !shortcutsOpen &&
+              !onboardingOpen &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -3658,6 +3760,13 @@ export function App() {
             }}
             onMoonlightStatusChanged={setMoonlightStatus}
             onOpenVirtualKeyboard={openVirtualKeyboard}
+            onOpenOnboarding={() => {
+              closeAllOverlays();
+              setOnboardingOpen(true);
+            }}
+            onOpenShortcuts={() => {
+              setShortcutsOpen(true);
+            }}
             onNotify={pushToast}
           />
         )}
@@ -3809,6 +3918,7 @@ export function App() {
               handleToggleCompanionOverlay().catch(() => {});
             }}
             onOpenKeyboard={openQuickVirtualKeyboard}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
             onToggleFullscreen={toggleFullscreen}
             onOpenSettings={() => {
               setSettingsInitialSection("storage");
@@ -3866,6 +3976,13 @@ export function App() {
               setSettingsInitialSection("storage");
               setSettingsOpen(true);
             }}
+            onOpenOnboarding={() => {
+              closeAllOverlays();
+              setOnboardingOpen(true);
+            }}
+            onOpenShortcuts={() => {
+              setShortcutsOpen(true);
+            }}
             onToggleFullscreen={() => {
               toggleFullscreen().catch(() => {});
             }}
@@ -3873,6 +3990,35 @@ export function App() {
               handleChangeUiLanguage(uiLang === "ru" ? "en" : "ru").catch(() => {});
             }}
             onOpenVirtualKeyboard={openVirtualKeyboard}
+          />
+        )}
+
+        {onboardingOpen && (
+          <OnboardingModal
+            open={onboardingOpen}
+            suspended={virtualKeyboard !== null || shortcutsOpen}
+            settings={settings}
+            sourcesCount={sources.length}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onUpdateSettings={handleUpdateSettingsLive}
+            onGamesImported={handleGamesAdded}
+            onAddIroh={handleAddIroh}
+            onAddHttps={handleAddHttps}
+            onAddDht={handleAddDht}
+            onSourcesChanged={refreshAll}
+            onOpenVirtualKeyboard={openVirtualKeyboard}
+            onNotify={pushToast}
+            onClose={() => setOnboardingOpen(false)}
+          />
+        )}
+
+        {shortcutsOpen && (
+          <ShortcutsModal
+            open={shortcutsOpen}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setShortcutsOpen(false)}
           />
         )}
 

@@ -7,6 +7,7 @@ import {
   FileDown,
   Globe,
   HardDrive,
+  HelpCircle,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -14,6 +15,7 @@ import {
   Search,
   Settings,
   ShoppingBag,
+  SlidersHorizontal,
   Users,
   X
 } from "lucide-react";
@@ -50,6 +52,8 @@ interface CommandPaletteModalProps {
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
   onOpenSettings: () => void;
+  onOpenOnboarding?: () => void;
+  onOpenShortcuts?: () => void;
   onToggleFullscreen: () => void;
   onSwitchLanguage: () => void;
   onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
@@ -92,6 +96,8 @@ export function CommandPaletteModal({
   onOpenDownloads,
   onOpenFriends,
   onOpenSettings,
+  onOpenOnboarding,
+  onOpenShortcuts,
   onToggleFullscreen,
   onSwitchLanguage,
   onOpenVirtualKeyboard
@@ -286,6 +292,40 @@ export function CommandPaletteModal({
           onOpenSettings();
         }
       },
+      ...(onOpenOnboarding
+        ? [
+            {
+              id: "action:setup-wizard",
+              section: "actions" as const,
+              title: t("cmd.action.setupWizard"),
+              subtitle: t("onboarding.title"),
+              icon: SlidersHorizontal,
+              keywords:
+                "setup wizard onboarding first run welcome guide мастер настройка",
+              onSelect: () => {
+                onClose();
+                onOpenOnboarding();
+              }
+            }
+          ]
+        : []),
+      ...(onOpenShortcuts
+        ? [
+            {
+              id: "action:shortcuts",
+              section: "actions" as const,
+              title: t("cmd.action.shortcuts"),
+              subtitle: "?",
+              icon: HelpCircle,
+              keywords:
+                "shortcuts hotkeys keys gamepad controls help guide горячие клавиши геймпад",
+              onSelect: () => {
+                onClose();
+                onOpenShortcuts();
+              }
+            }
+          ]
+        : []),
       {
         id: "action:toggle-fullscreen",
         section: "actions",
@@ -358,6 +398,8 @@ export function CommandPaletteModal({
     onOpenDownloads,
     onOpenFriends,
     onOpenSettings,
+    onOpenOnboarding,
+    onOpenShortcuts,
     onToggleFullscreen,
     onSwitchLanguage
   ]);

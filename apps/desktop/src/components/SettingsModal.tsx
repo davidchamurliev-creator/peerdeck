@@ -16,11 +16,13 @@ import {
   Gamepad2,
   Globe,
   HardDrive,
+  HelpCircle,
   Keyboard,
   Plus,
   Power,
   RefreshCw,
   Save,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Wifi,
@@ -103,6 +105,8 @@ interface SettingsModalProps {
   ) => void;
   onMoonlightStatusChanged?: (status: MoonlightStatusView) => void;
   onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
+  onOpenOnboarding?: () => void;
+  onOpenShortcuts?: () => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -169,6 +173,8 @@ export function SettingsModal({
   onDownloadScheduleChanged,
   onMoonlightStatusChanged,
   onOpenVirtualKeyboard,
+  onOpenOnboarding,
+  onOpenShortcuts,
   onNotify
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -1752,6 +1758,56 @@ export function SettingsModal({
                       />
                     </div>
                   </div>
+
+                  {onOpenOnboarding && (
+                    <div className="ps-setting-row">
+                      <div>
+                        <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                          {t("settings.setupWizardTitle")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("settings.setupWizardDesc")}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn-sm"
+                        onClick={() => {
+                          playConfirmChime();
+                          onClose();
+                          onOpenOnboarding();
+                        }}
+                      >
+                        <SlidersHorizontal size={14} />
+                        <span>{t("settings.setupWizardBtn")}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {onOpenShortcuts && (
+                    <div className="ps-setting-row">
+                      <div>
+                        <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                          {t("settings.shortcutsTitle")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("settings.shortcutsDesc")}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn-sm"
+                        onClick={() => {
+                          playConfirmChime();
+                          onClose();
+                          onOpenShortcuts();
+                        }}
+                      >
+                        <HelpCircle size={14} />
+                        <span>{t("settings.shortcutsBtn")}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="ps-moonlight-card">

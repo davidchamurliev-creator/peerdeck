@@ -8,6 +8,7 @@ import {
   Cable,
   Camera,
   Gamepad2,
+  HelpCircle,
   Home,
   Keyboard,
   Layers,
@@ -50,6 +51,7 @@ type DockItemId =
   | "sound"
   | "controller"
   | "keyboard"
+  | "shortcuts"
   | "fullscreen"
   | "settings";
 
@@ -74,6 +76,7 @@ interface ControlCenterProps {
   onOpenMediaGallery?: () => void;
   onToggleCompanionOverlay?: () => void;
   onOpenKeyboard?: () => void;
+  onOpenShortcuts?: () => void;
   onToggleFullscreen?: () => Promise<void> | void;
   onOpenSettings: () => void;
 }
@@ -89,6 +92,7 @@ const DOCK_ORDER: readonly DockItemId[] = [
   "sound",
   "controller",
   "keyboard",
+  "shortcuts",
   "fullscreen",
   "settings"
 ];
@@ -122,6 +126,7 @@ export function ControlCenter({
   onOpenMediaGallery,
   onToggleCompanionOverlay,
   onOpenKeyboard,
+  onOpenShortcuts,
   onToggleFullscreen,
   onOpenSettings
 }: ControlCenterProps) {
@@ -289,6 +294,12 @@ export function ControlCenter({
         onOpenKeyboard?.();
         return;
       }
+      if (itemId === "shortcuts") {
+        playConfirmChime();
+        onClose();
+        onOpenShortcuts?.();
+        return;
+      }
       if (itemId === "fullscreen") {
         playConfirmChime();
         onToggleFullscreen?.();
@@ -310,6 +321,7 @@ export function ControlCenter({
       onOpenMediaGallery,
       onToggleCompanionOverlay,
       onOpenKeyboard,
+      onOpenShortcuts,
       soundPrefs.enabled,
       onToggleFullscreen,
       onOpenSettings
@@ -502,6 +514,8 @@ export function ControlCenter({
         return controllerLabel;
       case "keyboard":
         return t("cc.keyboard");
+      case "shortcuts":
+        return t("cc.shortcuts");
       case "fullscreen":
         return isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen");
       case "settings":
@@ -846,6 +860,20 @@ export function ControlCenter({
             title={`${t("cc.keyboard")} (Ctrl/Cmd+Shift+K)`}
           >
             <Keyboard size={20} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("shortcuts") ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(DOCK_ORDER.indexOf("shortcuts"));
+            }}
+            onClick={() => activateDockItem("shortcuts")}
+            aria-label={t("cc.shortcuts")}
+            title={`${t("cc.shortcuts")} (?)`}
+          >
+            <HelpCircle size={19} strokeWidth={1.75} />
           </button>
 
           <button
