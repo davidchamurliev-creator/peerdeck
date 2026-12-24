@@ -2,7 +2,8 @@ use std::sync::atomic::Ordering;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::window::Color;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tracing::{error, info};
 
 use crate::state::{AppState, emit_if_window_exists};
@@ -70,22 +71,52 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+pub fn configure_main_window_chrome(main_win: &WebviewWindow) {
+    let _ = main_win;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = main_win.set_decorations(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = main_win.set_shadow(true);
+    }
+}
+
 pub fn open_or_focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        configure_main_window_chrome(&window);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         return;
     }
 
-    match WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Peerdeck")
         .inner_size(1280.0, 820.0)
         .min_inner_size(960.0, 640.0)
         .resizable(true)
-        .build()
+        .background_color(Color(0x0a, 0x0b, 0x0e, 0xff));
+
+    #[cfg(target_os = "macos")]
     {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.decorations(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.shadow(true);
+    }
+
+    match builder.build() {
         Ok(window) => {
+            configure_main_window_chrome(&window);
             let _ = window.set_focus();
         }
         Err(err) => {

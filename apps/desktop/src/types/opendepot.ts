@@ -1023,6 +1023,12 @@ export interface NetworkProbeResultView {
   checked_at: string;
 }
 
+export interface WindowChromeInfoView {
+  platform: string;
+  custom_controls: boolean;
+  macos_overlay_inset: boolean;
+}
+
 export type NavSection = "games" | "host";
 
 export type SettingsSection = "storage" | "downloads" | "updates" | "system";

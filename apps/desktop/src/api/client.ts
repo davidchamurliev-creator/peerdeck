@@ -90,6 +90,7 @@ import type {
   UpdateLocalGameRequest,
   UploadPeerView,
   VerifyResult,
+  WindowChromeInfoView,
   WishlistEntryView
 } from "../types/opendepot";
 import { buildDemoArtworkSvg, formatBytes } from "../utils/format";
@@ -6680,4 +6681,18 @@ export async function openSaveFolder(gameId: string): Promise<void> {
   if (isTauriRuntime()) {
     return invoke<void>("open_save_folder", { gameId });
   }
+}
+
+export async function getWindowChromeInfo(): Promise<WindowChromeInfoView> {
+  if (isTauriRuntime()) {
+    return invoke<WindowChromeInfoView>("get_window_chrome_info");
+  }
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+  return {
+    platform: isMac ? "macos" : "windows",
+    custom_controls: !isMac,
+    macos_overlay_inset: isMac
+  };
 }

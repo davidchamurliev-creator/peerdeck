@@ -937,7 +937,15 @@ const EN_MESSAGES = {
   "netdiag.ready": "Ready",
   "netdiag.unreachable": "Unreachable",
   "netdiag.checkedAt": "Checked",
-  "netdiag.probeFailed": "Network reachability check failed."
+  "netdiag.probeFailed": "Network reachability check failed.",
+  "win.minimize": "Minimize",
+  "win.maximize": "Maximize",
+  "win.restore": "Restore",
+  "win.close": "Close",
+  "hub.mediaRow": "Media and Captures",
+  "hub.notesSavesMods": "Notes, Saves and Mods",
+  "hub.friendsAndDetails": "Friends and Swarm",
+  "hub.backToTop": "Top"
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;
@@ -1878,7 +1886,15 @@ const RU_MESSAGES: Record<I18nKey, string> = {
   "netdiag.ready": "Готово",
   "netdiag.unreachable": "Недоступно",
   "netdiag.checkedAt": "Проверено",
-  "netdiag.probeFailed": "Не удалось выполнить проверку сети."
+  "netdiag.probeFailed": "Не удалось выполнить проверку сети.",
+  "win.minimize": "Свернуть",
+  "win.maximize": "Развернуть",
+  "win.restore": "Восстановить",
+  "win.close": "Закрыть",
+  "hub.mediaRow": "Медиа и снимки",
+  "hub.notesSavesMods": "Заметки, сохранения и моды",
+  "hub.friendsAndDetails": "Друзья и рой",
+  "hub.backToTop": "Наверх"
 };
 
 let activeUiLanguage: ResolvedUiLanguage = resolveUiLanguage("auto");

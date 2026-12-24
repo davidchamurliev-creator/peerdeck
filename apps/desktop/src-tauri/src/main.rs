@@ -49,14 +49,15 @@ fn main() {
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
             tray::setup_tray(app.handle())?;
 
-            if start_minimized
-                && let Some(main_win) = app.get_webview_window("main")
-            {
-                let state = app.state::<AppState>();
-                if state.unload_webview_on_close.load(Ordering::SeqCst) {
-                    let _ = main_win.close();
-                } else {
-                    let _ = main_win.hide();
+            if let Some(main_win) = app.get_webview_window("main") {
+                tray::configure_main_window_chrome(&main_win);
+                if start_minimized {
+                    let state = app.state::<AppState>();
+                    if state.unload_webview_on_close.load(Ordering::SeqCst) {
+                        let _ = main_win.close();
+                    } else {
+                        let _ = main_win.hide();
+                    }
                 }
             }
 
@@ -243,6 +244,7 @@ fn main() {
             commands_storage::optimize_database,
             commands_storage::get_controller_battery_list,
             commands_storage::open_save_folder,
+            commands_storage::get_window_chrome_info,
             commands_social_saves::list_save_backups,
             commands_social_saves::sync_game_saves,
             commands_social_saves::list_pending_save_conflicts,

@@ -1057,4 +1057,11 @@ pub struct NetworkProbeResultView {
     pub checked_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowChromeInfoView {
+    pub platform: String,
+    pub custom_controls: bool,
+    pub macos_overlay_inset: bool,
+}
+
 pub use crate::deep_links::DeepLinkPayloadView;

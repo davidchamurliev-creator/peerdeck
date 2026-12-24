@@ -3,36 +3,26 @@ import {
   ArrowDownToLine,
   ArrowUpCircle,
   Award,
-  Camera,
-  Cast,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Clock,
   CloudUpload,
   ExternalLink,
   FileText,
   Film,
-  HardDrive,
-  MoreHorizontal,
   Newspaper,
-  Pause,
   Pin,
-  Play,
   Plus,
   Puzzle,
   RefreshCw,
-  Settings2,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
   Users,
   X
 } from "lucide-react";
 import * as api from "../api/client";
 import type {
-  DownloadView,
   GameDetailView,
   GameModView,
   GameNewsItemView,
@@ -57,6 +47,10 @@ import {
   getCoverGradient
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import {
+  smoothScrollContainerTo,
+  smoothScrollHorizontalTo
+} from "../utils/smoothScroll";
 import { playConfirmChime, playFocusTick } from "../utils/sound";
 import type {
   LocalOverlayHandlers,
@@ -67,45 +61,28 @@ import { SafeImage } from "./SafeImage";
 
 interface GameHubSectionProps {
   game: UnifiedGameItem;
-  expanded: boolean;
   isFocused: boolean;
-  activeDownload: DownloadView | undefined;
+  activeVisualRow: number;
+  hubScrolled: boolean;
   updateNotice?: GameUpdateNoticeView | null;
   social: SocialStateView | null;
   pinnedNotesGameId: string | null;
   hubRefreshVersion: number;
-  scrollRef: React.RefObject<HTMLDivElement | null>;
-  moonlightReady?: boolean;
+  canvasRef: React.RefObject<HTMLDivElement | null>;
   lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onRegisterHubNav?: (handlers: NavigationHandlers | null) => void;
-  onExpand: () => void;
-  onCollapse: () => void;
+  onFocusRowChange?: (rowIndex: number) => void;
+  onExitToHero: () => void;
   onViewUpdateInStore?: (title: string) => void;
   onStartGameUpdate?: (notice: GameUpdateNoticeView) => Promise<void> | void;
-  onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
-  onStreamGame?: (gameId: string, title?: string) => Promise<void>;
-  onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
-  onPauseDownload: (downloadId: string) => Promise<void>;
-  onResumeDownload: (downloadId: string) => Promise<void>;
   onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
-  onOpenStorageSettings: () => void;
   onOpenFriends: () => void;
   onOpenTrophiesShowcase?: () => void;
   onVerifyGame: (game: InstalledGameView) => Promise<void>;
   onOpenTrustDetail: (sourceId: string, gameId: string) => Promise<void>;
-  onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes?: string) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
-}
-
-interface HubContextMenuItem {
-  id: string;
-  label: string;
-  icon: typeof Settings2;
-  danger?: boolean;
-  dividerBefore?: boolean;
-  onSelect: () => void;
 }
 
 function tierClassName(tier: TrophyTier): string {
@@ -193,34 +170,26 @@ function normalizeTitleLookup(title: string): string {
 
 export function GameHubSection({
   game,
-  expanded,
   isFocused,
-  activeDownload,
+  activeVisualRow,
+  hubScrolled,
   updateNotice = null,
   social,
   pinnedNotesGameId,
   hubRefreshVersion,
-  scrollRef,
-  moonlightReady = false,
+  canvasRef,
   lang = "en",
   onRegisterLocalOverlay,
   onRegisterHubNav,
-  onExpand,
-  onCollapse,
+  onFocusRowChange,
+  onExitToHero,
   onViewUpdateInStore,
   onStartGameUpdate,
-  onLaunchGame,
-  onStreamGame,
-  onDownloadGame,
-  onPauseDownload,
-  onResumeDownload,
   onOpenProperties,
-  onOpenStorageSettings,
   onOpenFriends,
   onOpenTrophiesShowcase,
   onVerifyGame,
   onOpenTrustDetail,
-  onUninstallGame,
   onTogglePinNotes,
   onNotify
 }: GameHubSectionProps) {
@@ -236,7 +205,6 @@ export function GameHubSection({
   const [playtimeAnalytics, setPlaytimeAnalytics] =
     useState<PlaytimeAnalyticsView | null>(null);
   const [newsItems, setNewsItems] = useState<GameNewsItemView[]>([]);
-  const [newsLoading, setNewsLoading] = useState(false);
   const [activeNewsItem, setActiveNewsItem] = useState<GameNewsItemView | null>(null);
   const [hubTrailerUrl, setHubTrailerUrl] = useState<string | null>(null);
   const [hubTrailerOpen, setHubTrailerOpen] = useState(false);
@@ -245,32 +213,65 @@ export function GameHubSection({
   const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [updatingNow, setUpdatingNow] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [menuFocusIdx, setMenuFocusIdx] = useState(0);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-  const [focusedSection, setFocusedSection] = useState(0);
+  const [focusedRow, setFocusedRow] = useState(0);
   const [focusedCard, setFocusedCard] = useState(0);
 
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
-  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const rowRefs = useRef<Array<HTMLElement | null>>([]);
+  const railRefs = useRef<Array<HTMLDivElement | null>>([]);
   const cardRefs = useRef<Array<Array<HTMLElement | null>>>([]);
   const hubTrailerVideoRef = useRef<HTMLVideoElement | null>(null);
-  const topBoundarySinceRef = useRef<number>(Date.now());
   const prevGameKeyRef = useRef<string | null>(null);
   const newsLoadedKeyRef = useRef<string | null>(null);
-  const wasExpandedRef = useRef(false);
+  const wasFocusedRef = useRef(false);
   const activeGameKeyRef = useRef<string>(game.key);
   activeGameKeyRef.current = game.key;
 
   const setCardRef = useCallback(
-    (sectionIdx: number, cardIdx: number, el: HTMLElement | null) => {
-      if (!cardRefs.current[sectionIdx]) {
-        cardRefs.current[sectionIdx] = [];
+    (rowIdx: number, cardIdx: number, el: HTMLElement | null) => {
+      if (!cardRefs.current[rowIdx]) {
+        cardRefs.current[rowIdx] = [];
       }
-      cardRefs.current[sectionIdx][cardIdx] = el;
+      cardRefs.current[rowIdx][cardIdx] = el;
     },
     []
   );
+
+  const scrollRowIntoFocalZone = useCallback(
+    (rowIdx: number) => {
+      const canvas = canvasRef.current;
+      const rowEl = rowRefs.current[rowIdx];
+      if (!canvas || !rowEl) {
+        return;
+      }
+      const canvasRect = canvas.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const rowTopInCanvas = rowRect.top - canvasRect.top + canvas.scrollTop;
+      const focalOffset = Math.round(
+        Math.min(98, Math.max(82, canvas.clientHeight * 0.11))
+      );
+      smoothScrollContainerTo(canvas, Math.max(0, rowTopInCanvas - focalOffset), 420);
+    },
+    [canvasRef]
+  );
+
+  const scrollCardIntoHorizontalView = useCallback((rowIdx: number, cardIdx: number) => {
+    const rail = railRefs.current[rowIdx];
+    const card = cardRefs.current[rowIdx]?.[cardIdx];
+    if (!rail || !card) {
+      return;
+    }
+    const railRect = rail.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const margin = 36;
+    if (cardRect.left < railRect.left + margin) {
+      const delta = cardRect.left - (railRect.left + margin);
+      smoothScrollHorizontalTo(rail, rail.scrollLeft + delta, 280);
+    } else if (cardRect.right > railRect.right - margin) {
+      const delta = cardRect.right - (railRect.right - margin);
+      smoothScrollHorizontalTo(rail, rail.scrollLeft + delta, 280);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -289,7 +290,6 @@ export function GameHubSection({
       setSwarmStatus(null);
       setPlaytimeAnalytics(null);
       setNewsItems([]);
-      setNewsLoading(false);
       setActiveNewsItem(null);
       if (hubTrailerVideoRef.current) {
         hubTrailerVideoRef.current.pause();
@@ -301,15 +301,12 @@ export function GameHubSection({
       setSyncingSaves(false);
       setSyncingTrophies(false);
       setTogglingModId(null);
-      setMenuOpen(false);
-      setMenuFocusIdx(0);
       setLightboxIndex(null);
-      setFocusedSection(0);
+      setFocusedRow(0);
       setFocusedCard(0);
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = 0;
-      }
-      topBoundarySinceRef.current = Date.now();
+      rowRefs.current = [];
+      railRefs.current = [];
+      cardRefs.current = [];
     }
 
     const load = async () => {
@@ -379,74 +376,69 @@ export function GameHubSection({
     return () => {
       active = false;
     };
-  }, [
-    game.key,
-    game.sourceId,
-    game.gameId,
-    game.installed,
-    hubRefreshVersion,
-    scrollRef
-  ]);
+  }, [game.key, game.sourceId, game.gameId, game.installed, hubRefreshVersion]);
 
   useEffect(() => {
-    if (!expanded) {
-      return;
-    }
     const requestGameKey = game.key;
     if (newsLoadedKeyRef.current === requestGameKey) {
       return;
     }
     let active = true;
-    newsLoadedKeyRef.current = requestGameKey;
-    setNewsLoading(true);
+    const delayMs = hubScrolled || isFocused ? 0 : 320;
 
-    api
-      .getGameNews(game.sourceId, game.gameId)
-      .then((items) => {
-        if (active && activeGameKeyRef.current === requestGameKey) {
-          setNewsItems(items);
-        }
-      })
-      .catch(() => {
-        if (active && activeGameKeyRef.current === requestGameKey) {
-          setNewsItems([]);
-        }
-      })
-      .finally(() => {
-        if (active && activeGameKeyRef.current === requestGameKey) {
-          setNewsLoading(false);
-        }
-      });
+    const timer = window.setTimeout(() => {
+      if (!active || activeGameKeyRef.current !== requestGameKey) {
+        return;
+      }
+      if (newsLoadedKeyRef.current === requestGameKey) {
+        return;
+      }
+      newsLoadedKeyRef.current = requestGameKey;
 
-    api
-      .getStoreGameRichDetails(normalizeTitleLookup(game.title))
-      .then((details) => {
-        if (!active || activeGameKeyRef.current !== requestGameKey) {
-          return;
-        }
-        const rawUrl = details?.trailer_url?.trim() ?? "";
-        if (rawUrl && isSafeHttpsUrl(rawUrl)) {
-          setHubTrailerUrl(rawUrl);
-        } else {
-          setHubTrailerUrl(null);
-        }
-      })
-      .catch(() => {
-        if (active && activeGameKeyRef.current === requestGameKey) {
-          setHubTrailerUrl(null);
-        }
-      });
+      api
+        .getGameNews(game.sourceId, game.gameId)
+        .then((items) => {
+          if (active && activeGameKeyRef.current === requestGameKey) {
+            setNewsItems(items);
+          }
+        })
+        .catch(() => {
+          if (active && activeGameKeyRef.current === requestGameKey) {
+            setNewsItems([]);
+          }
+        });
+
+      api
+        .getStoreGameRichDetails(normalizeTitleLookup(game.title))
+        .then((details) => {
+          if (!active || activeGameKeyRef.current !== requestGameKey) {
+            return;
+          }
+          const rawUrl = details?.trailer_url?.trim() ?? "";
+          if (rawUrl && isSafeHttpsUrl(rawUrl)) {
+            setHubTrailerUrl(rawUrl);
+          } else {
+            setHubTrailerUrl(null);
+          }
+        })
+        .catch(() => {
+          if (active && activeGameKeyRef.current === requestGameKey) {
+            setHubTrailerUrl(null);
+          }
+        });
+    }, delayMs);
 
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, [expanded, game.key, game.sourceId, game.gameId, game.title]);
+  }, [hubScrolled, isFocused, game.key, game.sourceId, game.gameId, game.title]);
 
   useEffect(() => {
-    if ((!hubTrailerOpen || !expanded) && hubTrailerVideoRef.current) {
+    if (!hubTrailerOpen && hubTrailerVideoRef.current) {
       hubTrailerVideoRef.current.pause();
     }
-  }, [hubTrailerOpen, expanded]);
+  }, [hubTrailerOpen]);
 
   useEffect(() => {
     return () => {
@@ -457,221 +449,18 @@ export function GameHubSection({
   }, []);
 
   useEffect(() => {
-    if (expanded && !wasExpandedRef.current) {
-      setFocusedSection(0);
+    if (isFocused && !wasFocusedRef.current) {
+      setFocusedRow(0);
       setFocusedCard(0);
-      setMenuOpen(false);
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = 0;
-      }
-      topBoundarySinceRef.current = Date.now();
-    } else if (!expanded && wasExpandedRef.current) {
-      setMenuOpen(false);
-      setLightboxIndex(null);
-      setActiveNewsItem(null);
-      setHubTrailerOpen(false);
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = 0;
-      }
-    }
-    wasExpandedRef.current = expanded;
-  }, [expanded, scrollRef]);
-
-  const menuItems = useMemo<HubContextMenuItem[]>(() => {
-    if (game.installedRecord) {
-      const record = game.installedRecord;
-      const items: HubContextMenuItem[] = [];
-      if (moonlightReady && onStreamGame && !game.revoked) {
-        items.push({
-          id: "stream",
-          label: t("moonlight.streamAction"),
-          icon: Cast,
-          onSelect: () => {
-            onStreamGame(game.gameId, game.title).catch(() => {});
-          }
-        });
-      }
-      items.push(
-        {
-          id: "properties",
-          label: t("menu.properties"),
-          icon: Settings2,
-          onSelect: () => onOpenProperties(record, "general")
-        },
-        {
-          id: "saves",
-          label: t("menu.saves"),
-          icon: CloudUpload,
-          onSelect: () => onOpenProperties(record, "saves")
-        },
-        {
-          id: "trophies",
-          label: t("menu.trophies"),
-          icon: Award,
-          onSelect: () => onOpenProperties(record, "trophies")
-        },
-        {
-          id: "screenshots",
-          label: t("menu.screenshots"),
-          icon: Camera,
-          onSelect: () => onOpenProperties(record, "screenshots")
-        },
-        {
-          id: "notes",
-          label: t("menu.notes"),
-          icon: FileText,
-          onSelect: () => onOpenProperties(record, "notes")
-        },
-        {
-          id: "mods",
-          label: t("menu.mods"),
-          icon: Puzzle,
-          onSelect: () => onOpenProperties(record, "mods")
-        },
-        {
-          id: "storage",
-          label: t("menu.storageAndMove"),
-          icon: HardDrive,
-          dividerBefore: true,
-          onSelect: () => onOpenStorageSettings()
-        },
-        {
-          id: "verify",
-          label: t("menu.verifyFiles"),
-          icon: CheckCircle2,
-          onSelect: () => {
-            onVerifyGame(record).catch(() => {});
-          }
-        },
-        {
-          id: "trust",
-          label: t("menu.trustAndSecurity"),
-          icon: ShieldCheck,
-          onSelect: () => {
-            onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
-          }
-        },
-        {
-          id: "uninstall",
-          label: t("menu.uninstall"),
-          icon: Trash2,
-          danger: true,
-          dividerBefore: true,
-          onSelect: () => {
-            onUninstallGame(game.sourceId, game.gameId).catch(() => {});
-          }
-        }
-      );
-      return items;
-    }
-
-    const items: HubContextMenuItem[] = [];
-    if (moonlightReady && onStreamGame && !game.revoked) {
-      items.push({
-        id: "stream",
-        label: t("moonlight.streamAction"),
-        icon: Cast,
-        onSelect: () => {
-          onStreamGame(game.gameId, game.title).catch(() => {});
-        }
+      onFocusRowChange?.(0);
+      window.requestAnimationFrame(() => {
+        scrollRowIntoFocalZone(0);
       });
     }
-    items.push({
-      id: "trust",
-      label: t("menu.trustAndSecurity"),
-      icon: ShieldCheck,
-      onSelect: () => {
-        onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
-      }
-    });
-    if (!game.revoked && activeDownload) {
-      items.push({
-        id: "transfer-toggle",
-        label:
-          activeDownload.state === "paused"
-            ? t("menu.resumeDownload")
-            : t("menu.pauseDownload"),
-        icon: activeDownload.state === "paused" ? Play : Pause,
-        onSelect: () => {
-          if (activeDownload.state === "paused") {
-            onResumeDownload(activeDownload.download_id).catch(() => {});
-          } else {
-            onPauseDownload(activeDownload.download_id).catch(() => {});
-          }
-        }
-      });
-    } else if (!game.revoked) {
-      items.push({
-        id: "download",
-        label: t("home.download"),
-        icon: ArrowDownToLine,
-        onSelect: () => {
-          onDownloadGame(game).catch(() => {});
-        }
-      });
-    }
-    return items;
-  }, [
-    lang,
-    game,
-    activeDownload,
-    onOpenProperties,
-    onOpenStorageSettings,
-    onVerifyGame,
-    onOpenTrustDetail,
-    onUninstallGame,
-    onResumeDownload,
-    onPauseDownload,
-    onDownloadGame,
-    moonlightReady,
-    onStreamGame
-  ]);
+    wasFocusedRef.current = isFocused;
+  }, [isFocused, onFocusRowChange, scrollRowIntoFocalZone]);
 
   useEffect(() => {
-    if (menuOpen) {
-      setMenuFocusIdx(0);
-    }
-  }, [menuOpen]);
-
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    const node = menuItemRefs.current[menuFocusIdx];
-    if (node) {
-      node.scrollIntoView({ block: "nearest" });
-    }
-  }, [menuOpen, menuFocusIdx]);
-
-  const menuActionsRef = useRef<{
-    onUp: () => void;
-    onDown: () => void;
-    onConfirm: () => void;
-  }>({
-    onUp: () => {},
-    onDown: () => {},
-    onConfirm: () => {}
-  });
-  menuActionsRef.current = {
-    onUp: () => {
-      setMenuFocusIdx((prev) => Math.max(0, prev - 1));
-    },
-    onDown: () => {
-      setMenuFocusIdx((prev) => Math.min(Math.max(0, menuItems.length - 1), prev + 1));
-    },
-    onConfirm: () => {
-      const target = menuItems[menuFocusIdx];
-      if (target) {
-        setMenuOpen(false);
-        target.onSelect();
-      }
-    }
-  };
-
-  useEffect(() => {
-    if (!expanded) {
-      return;
-    }
     if (activeNewsItem !== null) {
       onRegisterLocalOverlay({
         dismiss: () => setActiveNewsItem(null)
@@ -694,29 +483,11 @@ export function GameHubSection({
         onRegisterLocalOverlay(null);
       };
     }
-    if (menuOpen) {
-      onRegisterLocalOverlay({
-        dismiss: () => setMenuOpen(false),
-        onUp: () => menuActionsRef.current.onUp(),
-        onDown: () => menuActionsRef.current.onDown(),
-        onConfirm: () => menuActionsRef.current.onConfirm()
-      });
-      return () => {
-        onRegisterLocalOverlay(null);
-      };
-    }
     return undefined;
-  }, [
-    expanded,
-    activeNewsItem,
-    lightboxIndex,
-    menuOpen,
-    screenshots.length,
-    onRegisterLocalOverlay
-  ]);
+  }, [activeNewsItem, lightboxIndex, screenshots.length, onRegisterLocalOverlay]);
 
   useEffect(() => {
-    if (!expanded || activeNewsItem === null) {
+    if (activeNewsItem === null) {
       return;
     }
     const handleNewsKey = (event: KeyboardEvent) => {
@@ -746,52 +517,10 @@ export function GameHubSection({
     };
     window.addEventListener("keydown", handleNewsKey, true);
     return () => window.removeEventListener("keydown", handleNewsKey, true);
-  }, [expanded, activeNewsItem]);
+  }, [activeNewsItem]);
 
   useEffect(() => {
-    if (!expanded || !menuOpen) {
-      return;
-    }
-    const handleOutside = (event: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(event.target as Node)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const handleMenuKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setMenuOpen(false);
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        event.stopPropagation();
-        menuActionsRef.current.onUp();
-      } else if (event.key === "ArrowDown") {
-        event.preventDefault();
-        event.stopPropagation();
-        menuActionsRef.current.onDown();
-      } else if (event.key === "Enter") {
-        event.preventDefault();
-        event.stopPropagation();
-        menuActionsRef.current.onConfirm();
-      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    };
-    window.addEventListener("mousedown", handleOutside);
-    window.addEventListener("keydown", handleMenuKey, true);
-    return () => {
-      window.removeEventListener("mousedown", handleOutside);
-      window.removeEventListener("keydown", handleMenuKey, true);
-    };
-  }, [expanded, menuOpen]);
-
-  useEffect(() => {
-    if (!expanded || lightboxIndex === null) {
+    if (lightboxIndex === null) {
       return;
     }
     const handleKey = (event: KeyboardEvent) => {
@@ -818,43 +547,7 @@ export function GameHubSection({
     };
     window.addEventListener("keydown", handleKey, true);
     return () => window.removeEventListener("keydown", handleKey, true);
-  }, [expanded, lightboxIndex, screenshots.length]);
-
-  const handleScroll = useCallback(() => {
-    const node = scrollRef.current;
-    if (!node) {
-      return;
-    }
-    if (node.scrollTop <= 2) {
-      if (topBoundarySinceRef.current === 0) {
-        topBoundarySinceRef.current = Date.now();
-      }
-    } else {
-      topBoundarySinceRef.current = 0;
-    }
-  }, [scrollRef]);
-
-  const handleWheel = useCallback(
-    (event: React.WheelEvent<HTMLDivElement>) => {
-      if (!expanded || lightboxIndex !== null || activeNewsItem !== null || menuOpen) {
-        return;
-      }
-      const node = scrollRef.current;
-      if (!node) {
-        return;
-      }
-      if (
-        node.scrollTop <= 2 &&
-        event.deltaY < -18 &&
-        Math.abs(event.deltaY) >= Math.abs(event.deltaX) &&
-        topBoundarySinceRef.current > 0 &&
-        Date.now() - topBoundarySinceRef.current > 160
-      ) {
-        onCollapse();
-      }
-    },
-    [expanded, lightboxIndex, activeNewsItem, menuOpen, scrollRef, onCollapse]
-  );
+  }, [lightboxIndex, screenshots.length]);
 
   const handleSyncSaves = useCallback(async () => {
     if (!game.installed || syncingSaves) {
@@ -891,7 +584,16 @@ export function GameHubSection({
         setSyncingSaves(false);
       }
     }
-  }, [game.installed, game.key, game.installedRecord, game.sourceId, game.gameId, syncingSaves, onNotify, onOpenProperties]);
+  }, [
+    game.installed,
+    game.key,
+    game.installedRecord,
+    game.sourceId,
+    game.gameId,
+    syncingSaves,
+    onNotify,
+    onOpenProperties
+  ]);
 
   const handleSyncTrophies = useCallback(async () => {
     if (!game.installed || syncingTrophies) {
@@ -1050,94 +752,85 @@ export function GameHubSection({
     return { unlocked, total, percent, tiers };
   }, [trophies, game.installedRecord]);
 
-  const showNewsSection = expanded && (newsLoading || newsItems.length > 0);
-  const newsSecIdx = showNewsSection ? 1 : -1;
-  const trophiesSecIdx = showNewsSection ? 2 : 1;
-  const shotsSecIdx = showNewsSection ? 3 : 2;
-  const modsSecIdx = showNewsSection ? 4 : 3;
-  const friendsSecIdx = showNewsSection ? 5 : 4;
-  const notesSecIdx = showNewsSection ? 6 : 5;
+  const hasUpdateCard = Boolean(updateNotice);
+  const row0Offset = hasUpdateCard ? 1 : 0;
+  const trophyList = trophies?.trophies ?? [];
+
+  const showNewsRow = newsItems.length > 0;
+  const primaryRowIdx = 0;
+  const mediaRowIdx = 1;
+  const newsRowIdx = showNewsRow ? 2 : -1;
+  const notesRowIdx = showNewsRow ? 3 : 2;
+  const friendsRowIdx = showNewsRow ? 4 : 3;
 
   const sectionRowCounts = useMemo(() => {
-    const trophiesCount =
-      (trophies?.trophies.length ?? 0) > 0
-        ? 1 + (trophies?.trophies.length ?? 0)
-        : 2;
-    const screenshotsCount = screenshots.length + 1;
-    const modsCount = mods.length + 1;
+    const row0Count = row0Offset + 4 + trophyList.length;
+    const mediaCount = screenshots.length + 1;
+    const notesCount = 3 + mods.length;
     const friendsCount =
       friendsPlayingThis.length > 0
-        ? matchingFriends.length
-        : 1 + Math.min(4, matchingFriends.length);
-    if (showNewsSection) {
-      const newsCount = Math.max(1, newsItems.length);
-      return [5, newsCount, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
+        ? 1 + matchingFriends.length
+        : 2 + Math.min(4, matchingFriends.length);
+
+    if (showNewsRow) {
+      return [row0Count, mediaCount, newsItems.length, notesCount, friendsCount];
     }
-    return [5, trophiesCount, screenshotsCount, modsCount, friendsCount, 2];
+    return [row0Count, mediaCount, notesCount, friendsCount];
   }, [
-    showNewsSection,
-    newsItems.length,
-    trophies?.trophies.length,
+    row0Offset,
+    trophyList.length,
     screenshots.length,
+    showNewsRow,
+    newsItems.length,
     mods.length,
     friendsPlayingThis.length,
     matchingFriends.length
   ]);
 
   useEffect(() => {
-    setFocusedSection((prev) => Math.min(prev, Math.max(0, sectionRowCounts.length - 1)));
+    setFocusedRow((prev) => Math.min(prev, Math.max(0, sectionRowCounts.length - 1)));
     setFocusedCard((prev) => {
-      const maxIdx = Math.max(0, (sectionRowCounts[focusedSection] ?? 1) - 1);
+      const maxIdx = Math.max(0, (sectionRowCounts[focusedRow] ?? 1) - 1);
       return Math.min(prev, maxIdx);
     });
-  }, [focusedSection, sectionRowCounts]);
+  }, [focusedRow, sectionRowCounts]);
 
   useEffect(() => {
-    if (!expanded || !isFocused) {
+    if (!isFocused) {
       return;
     }
-    const el = cardRefs.current[focusedSection]?.[focusedCard];
-    if (el) {
-      el.scrollIntoView({
-        behavior: "smooth",
-        block: "nearest",
-        inline: "nearest"
-      });
-    }
-  }, [expanded, isFocused, focusedSection, focusedCard]);
+    scrollCardIntoHorizontalView(focusedRow, focusedCard);
+  }, [isFocused, focusedRow, focusedCard, scrollCardIntoHorizontalView]);
 
   const activateFocusedCard = useCallback(() => {
-    if (focusedSection === 0) {
-      if (focusedCard === 0 || focusedCard === 1 || focusedCard === 2) {
+    if (focusedRow === primaryRowIdx) {
+      if (hasUpdateCard && focusedCard === 0 && updateNotice) {
+        if (onStartGameUpdate && !updatingNow) {
+          setUpdatingNow(true);
+          Promise.resolve(onStartGameUpdate(updateNotice)).finally(() => {
+            setUpdatingNow(false);
+          });
+        } else if (onViewUpdateInStore) {
+          onViewUpdateInStore(updateNotice.title);
+        }
+        return;
+      }
+      const idx = focusedCard - row0Offset;
+      if (idx === 0 || idx >= 4) {
+        if (game.installedRecord) {
+          onOpenProperties(game.installedRecord, "trophies");
+        } else if (onOpenTrophiesShowcase) {
+          onOpenTrophiesShowcase();
+        }
+      } else if (idx === 1 || idx === 2 || idx === 3) {
         if (game.installedRecord) {
           onOpenProperties(game.installedRecord, "general");
         }
-      } else if (focusedCard === 3) {
-        onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
-      } else if (focusedCard === 4) {
-        if (game.installed) {
-          handleSyncSaves();
-        }
       }
       return;
     }
 
-    if (showNewsSection && focusedSection === newsSecIdx) {
-      const targetNews = newsItems[focusedCard];
-      if (targetNews) {
-        setActiveNewsItem(targetNews);
-      }
-      return;
-    }
-
-    if (focusedSection === trophiesSecIdx) {
-      if (game.installedRecord) {
-        onOpenProperties(game.installedRecord, "trophies");
-      }
-      return;
-    }
-
-    if (focusedSection === shotsSecIdx) {
+    if (focusedRow === mediaRowIdx) {
       if (focusedCard < screenshots.length) {
         setLightboxIndex(focusedCard);
       } else if (game.installedRecord) {
@@ -1146,9 +839,29 @@ export function GameHubSection({
       return;
     }
 
-    if (focusedSection === modsSecIdx) {
-      if (focusedCard < mods.length) {
-        const mod = mods[focusedCard];
+    if (showNewsRow && focusedRow === newsRowIdx) {
+      const targetNews = newsItems[focusedCard];
+      if (targetNews) {
+        setActiveNewsItem(targetNews);
+      }
+      return;
+    }
+
+    if (focusedRow === notesRowIdx) {
+      if (focusedCard === 0) {
+        if (game.installed) {
+          handleSyncSaves();
+        }
+      } else if (focusedCard === 1) {
+        if (game.installedRecord) {
+          if (properties?.notes?.trim()) {
+            onTogglePinNotes(game.installedRecord, properties.notes);
+          } else {
+            onOpenProperties(game.installedRecord, "notes");
+          }
+        }
+      } else if (focusedCard - 2 < mods.length) {
+        const mod = mods[focusedCard - 2];
         if (mod) {
           handleToggleMod(mod);
         }
@@ -1158,50 +871,45 @@ export function GameHubSection({
       return;
     }
 
-    if (focusedSection === friendsSecIdx) {
-      onOpenFriends();
-      return;
-    }
-
-    if (focusedSection === notesSecIdx) {
+    if (focusedRow === friendsRowIdx) {
       if (focusedCard === 0) {
-        if (game.installedRecord) {
-          if (properties?.notes?.trim()) {
-            onTogglePinNotes(game.installedRecord, properties.notes);
-          } else {
-            onOpenProperties(game.installedRecord, "notes");
-          }
-        }
-      } else if (focusedCard === 1) {
         if (game.installedRecord) {
           onVerifyGame(game.installedRecord).catch(() => {});
         } else {
           onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
         }
+      } else {
+        onOpenFriends();
       }
     }
   }, [
-    focusedSection,
+    focusedRow,
     focusedCard,
-    showNewsSection,
-    newsSecIdx,
-    trophiesSecIdx,
-    shotsSecIdx,
-    modsSecIdx,
-    friendsSecIdx,
-    notesSecIdx,
-    newsItems,
+    primaryRowIdx,
+    hasUpdateCard,
+    updateNotice,
+    updatingNow,
+    onStartGameUpdate,
+    onViewUpdateInStore,
+    row0Offset,
     game,
-    screenshots.length,
-    mods,
-    properties?.notes,
     onOpenProperties,
-    onOpenTrustDetail,
+    onOpenTrophiesShowcase,
+    mediaRowIdx,
+    screenshots.length,
+    showNewsRow,
+    newsRowIdx,
+    newsItems,
+    notesRowIdx,
     handleSyncSaves,
-    handleToggleMod,
-    onOpenFriends,
+    properties?.notes,
     onTogglePinNotes,
-    onVerifyGame
+    mods,
+    handleToggleMod,
+    friendsRowIdx,
+    onVerifyGame,
+    onOpenTrustDetail,
+    onOpenFriends
   ]);
 
   const hubNavRef = useRef<NavigationHandlers>({});
@@ -1216,7 +924,7 @@ export function GameHubSection({
       });
     },
     onRight: () => {
-      const rowLen = sectionRowCounts[focusedSection] ?? 1;
+      const rowLen = sectionRowCounts[focusedRow] ?? 1;
       setFocusedCard((prev) => {
         const next = Math.min(Math.max(0, rowLen - 1), prev + 1);
         if (next !== prev) {
@@ -1226,23 +934,27 @@ export function GameHubSection({
       });
     },
     onDown: () => {
-      if (focusedSection < sectionRowCounts.length - 1) {
-        const nextSection = focusedSection + 1;
-        const nextRowLen = sectionRowCounts[nextSection] ?? 1;
+      if (focusedRow < sectionRowCounts.length - 1) {
+        const nextRow = focusedRow + 1;
+        const nextRowLen = sectionRowCounts[nextRow] ?? 1;
         playFocusTick();
-        setFocusedSection(nextSection);
+        setFocusedRow(nextRow);
         setFocusedCard((prev) => Math.min(prev, Math.max(0, nextRowLen - 1)));
+        onFocusRowChange?.(nextRow);
+        scrollRowIntoFocalZone(nextRow);
       }
     },
     onUp: () => {
-      if (focusedSection > 0) {
-        const nextSection = focusedSection - 1;
-        const nextRowLen = sectionRowCounts[nextSection] ?? 1;
+      if (focusedRow > 0) {
+        const nextRow = focusedRow - 1;
+        const nextRowLen = sectionRowCounts[nextRow] ?? 1;
         playFocusTick();
-        setFocusedSection(nextSection);
+        setFocusedRow(nextRow);
         setFocusedCard((prev) => Math.min(prev, Math.max(0, nextRowLen - 1)));
+        onFocusRowChange?.(nextRow);
+        scrollRowIntoFocalZone(nextRow);
       } else {
-        onCollapse();
+        onExitToHero();
       }
     },
     onConfirm: () => {
@@ -1250,7 +962,7 @@ export function GameHubSection({
       activateFocusedCard();
     },
     onBack: () => {
-      onCollapse();
+      onExitToHero();
     }
   };
 
@@ -1320,190 +1032,79 @@ export function GameHubSection({
     return t("hub.trust.verified");
   })();
 
-  const gradient = getCoverGradient(game.title);
   const activeShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
   const isPinned = pinnedNotesGameId === game.gameId;
+  const effectiveActiveRow = isFocused ? focusedRow : activeVisualRow;
 
-  const isCardFocused = (sIdx: number, cIdx: number) =>
-    expanded && isFocused && focusedSection === sIdx && focusedCard === cIdx;
+  const rowDepthClass = (rowIdx: number) => {
+    const dist = Math.abs(rowIdx - effectiveActiveRow);
+    if (dist === 0) {
+      return "is-focal";
+    }
+    if (dist === 1) {
+      return "is-adjacent";
+    }
+    return "is-distant";
+  };
+
+  const isCardFocused = (rIdx: number, cIdx: number) =>
+    isFocused && focusedRow === rIdx && focusedCard === cIdx;
 
   return (
-    <div
-      ref={scrollRef}
-      className={`ps-hub-scroll ${expanded ? "expanded" : "peeking"}`}
-      onScroll={handleScroll}
-      onWheel={handleWheel}
-      onClick={!expanded ? onExpand : undefined}
-      aria-label={expanded ? `${game.title} Game Hub` : `Expand ${game.title} Game Hub`}
-    >
-      {expanded && (
-        <div className="ps-hub-sticky-header">
-          <div className="ps-hub-sticky-left">
-            <div className="ps-hub-cover-thumb">
-              <SafeImage
-                src={game.coverUrl}
-                alt={game.title}
-                className="ps-tile-art"
-                fallback={
-                  <div
-                    className="ps-tile-monogram"
-                    style={{ background: gradient.background, fontSize: 15 }}
-                  >
-                    {gradient.monogram}
-                  </div>
-                }
-              />
-            </div>
-            <h1 className="ps-hub-sticky-title">{game.title}</h1>
-          </div>
-
-          <div className="ps-hub-sticky-right" ref={menuContainerRef}>
-            {game.revoked ? (
-              <button type="button" className="ps-cta-unavailable ps-hub-cta" disabled>
-                {t("home.unavailable")}
-              </button>
-            ) : activeDownload ? (
-              <button
-                type="button"
-                className="ps-cta-progress ps-hub-cta"
-                onClick={() => {
-                  if (activeDownload.state === "paused") {
-                    onResumeDownload(activeDownload.download_id);
-                  } else {
-                    onPauseDownload(activeDownload.download_id);
-                  }
-                }}
-              >
-                <span
-                  className="ps-cta-progress-fill"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, activeDownload.progress_percent))}%`
-                  }}
-                />
-                <span className="ps-cta-progress-content">
-                  {activeDownload.state === "paused" ? (
-                    <Play size={14} />
-                  ) : (
-                    <Pause size={14} />
-                  )}
-                  <span>
-                    {activeDownload.state === "paused"
-                      ? `${t("home.paused")} ${Math.round(activeDownload.progress_percent)}%`
-                      : `${Math.round(activeDownload.progress_percent)}%`}
-                  </span>
-                </span>
-              </button>
-            ) : game.installed ? (
-              <button
-                type="button"
-                className="ps-cta-primary ps-hub-cta"
-                onClick={() => onLaunchGame(game.sourceId, game.gameId)}
-              >
-                {t("home.play")}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="ps-cta-primary ps-hub-cta"
-                onClick={() => onDownloadGame(game)}
-              >
-                {t("home.download")}
-              </button>
-            )}
-
-            {moonlightReady && onStreamGame && !game.revoked && (
-              <button
-                type="button"
-                className="ps-hub-back-pill ps-hub-stream-pill"
-                onClick={() => {
-                  onStreamGame(game.gameId, game.title).catch(() => {});
-                }}
-                title={t("moonlight.streamBtn")}
-                aria-label={`${t("moonlight.streamAction")} ${game.title}`}
-              >
-                <Cast size={15} strokeWidth={1.8} />
-                <span>{t("moonlight.streamAction")}</span>
-              </button>
-            )}
-
+    <div className="ps-hub-flow" aria-label={`${game.title} Game Hub`}>
+      <section
+        ref={(el) => {
+          rowRefs.current[primaryRowIdx] = el;
+        }}
+        data-hub-row={primaryRowIdx}
+        className={`ps-hub-row ${rowDepthClass(primaryRowIdx)}`}
+      >
+        <div className="ps-hub-section-head">
+          <h2 className="ps-hub-section-title">{t("hub.overviewAndPlaytime")}</h2>
+          {onOpenTrophiesShowcase && (
             <button
               type="button"
-              className="ps-circle-btn ps-hub-circle"
-              onClick={() => setMenuOpen((prev) => !prev)}
-              aria-label={t("home.moreOptions")}
-              aria-expanded={menuOpen}
+              className="ps-hub-section-link"
+              onClick={onOpenTrophiesShowcase}
             >
-              <MoreHorizontal size={18} strokeWidth={1.8} />
+              {t("hub.allTrophies")}
             </button>
-
-            <button
-              type="button"
-              className="ps-hub-back-pill"
-              onClick={onCollapse}
-              aria-label={t("common.back")}
-              title={t("common.back")}
-            >
-              <ChevronUp size={15} strokeWidth={1.8} />
-              <span>{t("common.back")}</span>
-            </button>
-
-            {menuOpen && (
-              <div className="ps-context-menu ps-hub-context-menu" role="menu">
-                {menuItems.map((item, idx) => {
-                  const Icon = item.icon;
-                  return (
-                    <div key={item.id}>
-                      {item.dividerBefore && <div className="ps-context-divider" />}
-                      <button
-                        ref={(el) => {
-                          menuItemRefs.current[idx] = el;
-                        }}
-                        type="button"
-                        role="menuitem"
-                        className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
-                        onMouseEnter={() => setMenuFocusIdx(idx)}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          item.onSelect();
-                        }}
-                      >
-                        <Icon size={16} strokeWidth={1.7} />
-                        <span>{item.label}</span>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      <div className={`ps-hub-content ${expanded ? "" : "peeking"}`}>
-        <section className="ps-hub-section">
-          {expanded && (
-            <h2 className="ps-hub-section-title">{t("hub.overviewAndPlaytime")}</h2>
           )}
-          {expanded && updateNotice && (
-            <div className="ps-update-banner ps-hub-update-banner" role="status">
-              <div className="ps-update-banner-icon" aria-hidden="true">
-                <ArrowUpCircle size={18} strokeWidth={1.75} />
+        </div>
+
+        <div
+          ref={(el) => {
+            railRefs.current[primaryRowIdx] = el;
+          }}
+          className="ps-hub-cards-rail"
+        >
+          {updateNotice && (
+            <div
+              ref={(el) => setCardRef(primaryRowIdx, 0, el)}
+              className={`ps-hub-card ps-hub-update-card ${isCardFocused(primaryRowIdx, 0) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(primaryRowIdx);
+                  setFocusedCard(0);
+                }
+              }}
+            >
+              <div className="ps-hub-card-kicker">
+                <ArrowUpCircle size={14} strokeWidth={1.75} />
+                <span>{t("updates.available")}</span>
               </div>
-              <div className="ps-update-banner-main">
-                <div className="ps-update-banner-kicker">
-                  <span>{t("updates.available")}</span>
-                  <span>{updateNotice.latest_source_name}</span>
-                  <span>{formatDateOnly(updateNotice.latest_upload_date)}</span>
-                </div>
-                <div className="ps-update-banner-title">
-                  {updateNotice.latest_raw_title}
-                </div>
+              <div className="ps-hub-card-value-sm ps-hub-clamp-2">
+                {updateNotice.latest_raw_title}
               </div>
-              <div className="ps-update-banner-actions">
+              <div className="ps-hub-card-sub">
+                {updateNotice.latest_source_name},{" "}
+                {formatDateOnly(updateNotice.latest_upload_date)}
+              </div>
+              <div className="ps-hub-card-actions">
                 {onStartGameUpdate && (
                   <button
                     type="button"
-                    className="ps-cta-primary ps-hub-cta"
+                    className="ps-cta-primary ps-hub-cta-xs"
                     disabled={updatingNow}
                     onClick={async () => {
                       if (updatingNow) {
@@ -1518,7 +1119,7 @@ export function GameHubSection({
                       }
                     }}
                   >
-                    <ArrowDownToLine size={15} />
+                    <ArrowDownToLine size={13} />
                     <span>
                       {updatingNow ? t("updates.updating") : t("updates.updateNow")}
                     </span>
@@ -1530,705 +1131,772 @@ export function GameHubSection({
                     className="ps-btn ps-btn-ghost ps-btn-sm"
                     onClick={() => onViewUpdateInStore(updateNotice.title)}
                   >
-                    <span>{t("updates.viewInStore")}</span>
+                    {t("updates.viewInStore")}
                   </button>
                 )}
               </div>
             </div>
           )}
-          <div className="ps-hub-row">
-            <div
-              ref={(el) => setCardRef(0, 0, el)}
-              className={`ps-hub-card ps-hub-info-card ${isCardFocused(0, 0) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(0);
-                  setFocusedCard(0);
-                }
-              }}
-              onClick={() => {
-                if (!expanded) {
-                  return;
-                }
-                if (game.installedRecord) {
-                  onOpenProperties(game.installedRecord, "general");
-                }
-              }}
-            >
-              <div className="ps-hub-card-kicker">
-                <Clock size={14} strokeWidth={1.7} />
-                <span>{t("hub.playtime")}</span>
-              </div>
-              <div className="ps-hub-card-value">
-                {formatHubPlaytime(game.playtimeSeconds)}
-              </div>
-              <div className="ps-hub-card-sub">
-                {game.installed
-                  ? t("hub.totalSessionTime")
-                  : t("hub.installToTrackPlaytime")}
-              </div>
-            </div>
 
-            <div
-              ref={(el) => setCardRef(0, 1, el)}
-              className={`ps-hub-card ps-hub-info-card ${isCardFocused(0, 1) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(0);
-                  setFocusedCard(1);
-                }
-              }}
-              onClick={() => {
-                if (!expanded) {
-                  return;
-                }
-                if (game.installedRecord) {
-                  onOpenProperties(game.installedRecord, "general");
-                }
-              }}
-            >
-              <div className="ps-hub-card-kicker">
-                <span>{t("hub.lastPlayed")}</span>
-              </div>
-              <div className="ps-hub-card-value">
-                {formatRelativeDate(game.lastPlayedAt)}
-              </div>
-              <div className="ps-hub-card-sub">
-                {game.lastPlayedAt
-                  ? formatDateOnly(game.lastPlayedAt)
-                  : t("hub.noSessionsYet")}
-              </div>
-            </div>
-
-            <div
-              ref={(el) => setCardRef(0, 2, el)}
-              className={`ps-hub-card ps-hub-info-card ps-hub-spark-card ${isCardFocused(0, 2) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(0);
-                  setFocusedCard(2);
-                }
-              }}
-              onClick={() => {
-                if (!expanded) {
-                  return;
-                }
-                if (game.installedRecord) {
-                  onOpenProperties(game.installedRecord, "general");
-                }
-              }}
-            >
-              <div className="ps-hub-card-kicker">
-                <span>{t("hub.activity14d")}</span>
-              </div>
-              <div className="ps-hub-spark-bars" aria-label={t("hub.activity14d")}>
-                {(() => {
-                  const rawDays = playtimeAnalytics?.daily ?? [];
-                  const points =
-                    rawDays.length >= 14
-                      ? rawDays.slice(-14)
-                      : [
-                          ...Array.from({ length: 14 - rawDays.length }, (_, i) => ({
-                            date: `day-${i}`,
-                            seconds: 0,
-                            sessions: 0
-                          })),
-                          ...rawDays
-                        ];
-                  const maxSec = Math.max(
-                    1,
-                    ...points.map((pt) => pt.seconds)
-                  );
-                  return points.map((pt) => {
-                    const heightPct =
-                      pt.seconds > 0
-                        ? Math.max(14, Math.round((pt.seconds / maxSec) * 100))
-                        : 8;
-                    return (
-                      <span
-                        key={pt.date}
-                        className={`ps-hub-spark-bar ${pt.seconds > 0 ? "active" : ""}`}
-                        style={{ height: `${heightPct}%` }}
-                        title={
-                          pt.seconds > 0
-                            ? `${pt.date}, ${formatHubPlaytime(pt.seconds)}`
-                            : `${pt.date}, 0 min`
-                        }
-                      />
-                    );
-                  });
-                })()}
-              </div>
-              <div className="ps-hub-card-footer-row">
-                <span className="ps-hub-card-value-sm">
-                  {playtimeAnalytics && playtimeAnalytics.last_14_days_seconds > 0
-                    ? formatHubPlaytime(playtimeAnalytics.last_14_days_seconds)
-                    : t("hub.noRecentPlay")}
-                </span>
-                <span className="ps-hub-card-sub">
-                  {playtimeAnalytics
-                    ? `${playtimeAnalytics.session_count} ${playtimeAnalytics.session_count === 1 ? t("hub.session") : t("hub.sessions")}`
-                    : t("hub.last14Days")}
-                </span>
-              </div>
-            </div>
-
-            <div
-              ref={(el) => setCardRef(0, 3, el)}
-              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 3) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(0);
-                  setFocusedCard(3);
-                }
-              }}
-              onClick={() => {
-                if (!expanded) {
-                  return;
-                }
-                onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
-              }}
-            >
-              <div className="ps-hub-card-kicker">
-                <span>{t("hub.versionAndStatus")}</span>
-              </div>
-              <div className="ps-hub-card-value-sm">
-                {game.installed
-                  ? `${t("hub.installedVersion")} v${game.version}`
-                  : `${t("hub.availableInStore")}, v${game.version}`}
-              </div>
-              <div className="ps-hub-card-sub ps-hub-clamp-2">
-                {detail?.summary ||
-                  game.catalogRecord?.summary ||
-                  properties?.summary ||
-                  t("hub.readyInLibrary")}
-              </div>
-            </div>
-
-            <div
-              ref={(el) => setCardRef(0, 4, el)}
-              className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(0, 4) ? "focused" : ""}`}
-              tabIndex={game.installedRecord ? 0 : undefined}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(0);
-                  setFocusedCard(4);
-                }
-              }}
-              onClick={
-                expanded && game.installedRecord
-                  ? () => onOpenProperties(game.installedRecord!, "saves")
-                  : undefined
+          <div
+            ref={(el) => setCardRef(primaryRowIdx, row0Offset, el)}
+            className={`ps-hub-card ps-hub-trophy-summary ${game.installedRecord ? "interactive" : "static"} ${isCardFocused(primaryRowIdx, row0Offset) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(primaryRowIdx);
+                setFocusedCard(row0Offset);
               }
-              onKeyDown={
-                expanded && game.installedRecord
-                  ? (e) => {
-                      if (e.target !== e.currentTarget) {
-                        return;
-                      }
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onOpenProperties(game.installedRecord!, "saves");
-                      }
-                    }
-                  : undefined
+            }}
+            onClick={() => {
+              if (game.installedRecord) {
+                onOpenProperties(game.installedRecord, "trophies");
               }
-            >
-              <div className="ps-hub-card-kicker">
-                <CloudUpload size={14} strokeWidth={1.7} />
-                <span>{t("hub.cloudSaves")}</span>
-              </div>
-              <div className="ps-hub-card-value-sm">
-                {!game.installed
-                  ? t("hub.availableAfterInstall")
-                  : backups.length > 0
-                    ? `${backups.length} ${backups.length === 1 ? t("hub.backup") : t("hub.backups")}`
-                    : loading
-                      ? t("hub.loadingSaves")
-                      : t("hub.noBackupsYet")}
-              </div>
-              <div className="ps-hub-card-footer-row">
-                <span className="ps-hub-card-sub">
-                  {backups[0]
-                    ? `${t("hub.latest")} ${formatRelativeDate(backups[0].created_at)}`
-                    : t("hub.encryptedSnapshots")}
-                </span>
-                {game.installed && (
-                  <button
-                    type="button"
-                    className="ps-btn ps-btn-sm"
-                    disabled={syncingSaves}
-                    onClick={(event) => {
-                      if (!expanded) {
-                        return;
-                      }
-                      event.stopPropagation();
-                      handleSyncSaves();
-                    }}
-                  >
-                    <RefreshCw size={13} strokeWidth={1.8} />
-                    <span>{syncingSaves ? t("hub.syncing") : t("hub.syncSaves")}</span>
-                  </button>
-                )}
-              </div>
+            }}
+          >
+            <div className="ps-hub-card-kicker">
+              <Award size={14} strokeWidth={1.7} />
+              <span>{t("hub.trophies")}</span>
             </div>
-          </div>
-        </section>
-
-        {showNewsSection && (
-          <section className="ps-hub-section">
-            <h2 className="ps-hub-section-title">{t("hub.officialNews")}</h2>
-            <div className="ps-hub-row">
-              {newsLoading && newsItems.length === 0 ? (
-                <div
-                  ref={(el) => setCardRef(newsSecIdx, 0, el)}
-                  className={`ps-hub-card ps-hub-news-card ${isCardFocused(newsSecIdx, 0) ? "focused" : ""}`}
+            <div className="ps-hub-card-value">
+              {trophySummary.unlocked} / {trophySummary.total}
+            </div>
+            <div className="ps-progress-track">
+              <div
+                className="ps-progress-fill"
+                style={{ width: `${trophySummary.percent}%` }}
+              />
+            </div>
+            <div className="ps-welcome-tiers">
+              <span className="ps-trophy-platinum">P {trophySummary.tiers.platinum}</span>
+              <span className="ps-trophy-gold">G {trophySummary.tiers.gold}</span>
+              <span className="ps-trophy-silver">S {trophySummary.tiers.silver}</span>
+              <span className="ps-trophy-bronze">B {trophySummary.tiers.bronze}</span>
+            </div>
+            <div className="ps-hub-card-footer-row">
+              <span className="ps-hub-card-sub">
+                {trophySummary.percent}% {t("hub.complete")}
+              </span>
+              {game.installedRecord && (
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-sm"
+                  disabled={syncingTrophies}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleSyncTrophies();
+                  }}
                 >
-                  <div className="ps-hub-card-kicker">
-                    <Newspaper size={14} strokeWidth={1.7} />
-                    <span>{t("hub.officialNews")}</span>
-                  </div>
-                  <div className="ps-hub-card-sub">{t("hub.loadingNews")}</div>
-                </div>
-              ) : (
-                newsItems.map((item, idx) => (
-                  <button
-                    key={item.gid || `${item.title}-${idx}`}
-                    ref={(el) => setCardRef(newsSecIdx, idx, el)}
-                    type="button"
-                    className={`ps-hub-card ps-hub-news-card ${isCardFocused(newsSecIdx, idx) ? "focused" : ""}`}
-                    onMouseEnter={() => {
-                      if (expanded && isFocused) {
-                        setFocusedSection(newsSecIdx);
-                        setFocusedCard(idx);
-                      }
-                    }}
-                    onClick={() => setActiveNewsItem(item)}
-                  >
-                    <div className="ps-hub-news-head">
-                      <span className="ps-hub-news-feed">
-                        <Newspaper size={13} strokeWidth={1.75} />
-                        <span>{item.feed_label || t("hub.officialNews")}</span>
-                      </span>
-                      <span className="ps-hub-news-date">
-                        {formatUnixRelative(item.date_unix)}
-                      </span>
-                    </div>
-                    <div className="ps-hub-news-title">{item.title}</div>
-                    <p className="ps-hub-news-snippet">
-                      {buildNewsSnippet(item.contents)}
-                    </p>
-                  </button>
-                ))
+                  <RefreshCw size={13} strokeWidth={1.8} />
+                  <span>
+                    {syncingTrophies ? t("hub.syncing") : t("hub.syncTrophies")}
+                  </span>
+                </button>
               )}
             </div>
-          </section>
-        )}
-
-        <section className="ps-hub-section">
-          <div className="ps-hub-section-head">
-            <h2 className="ps-hub-section-title">{t("hub.trophies")}</h2>
-            {expanded && onOpenTrophiesShowcase && (
-              <button
-                type="button"
-                className="ps-hub-section-link"
-                onClick={onOpenTrophiesShowcase}
-              >
-                {t("hub.allTrophies")}
-              </button>
-            )}
           </div>
-          <div className="ps-hub-row">
-            {game.installedRecord ? (
-              <div
-                ref={(el) => setCardRef(trophiesSecIdx, 0, el)}
-                role="button"
-                tabIndex={0}
-                className={`ps-hub-card ps-hub-trophy-summary ${isCardFocused(trophiesSecIdx, 0) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(trophiesSecIdx);
-                    setFocusedCard(0);
-                  }
-                }}
-                onClick={() => onOpenProperties(game.installedRecord!, "trophies")}
-                onKeyDown={(e) => {
-                  if (e.target !== e.currentTarget) {
-                    return;
-                  }
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onOpenProperties(game.installedRecord!, "trophies");
-                  }
-                }}
-              >
-                <div className="ps-hub-card-kicker">
-                  <Award size={14} strokeWidth={1.7} />
-                  <span>{t("hub.progress")}</span>
-                </div>
-                <div className="ps-hub-card-value">
-                  {trophySummary.unlocked} / {trophySummary.total}
-                </div>
-                <div className="ps-progress-track">
-                  <div
-                    className="ps-progress-fill"
-                    style={{ width: `${trophySummary.percent}%` }}
-                  />
-                </div>
-                <div className="ps-welcome-tiers">
-                  <span className="ps-trophy-platinum">P {trophySummary.tiers.platinum}</span>
-                  <span className="ps-trophy-gold">G {trophySummary.tiers.gold}</span>
-                  <span className="ps-trophy-silver">S {trophySummary.tiers.silver}</span>
-                  <span className="ps-trophy-bronze">B {trophySummary.tiers.bronze}</span>
-                </div>
-                <div className="ps-hub-card-footer-row">
-                  <span className="ps-hub-card-sub">
-                    {trophySummary.percent}% {t("hub.complete")}
-                  </span>
-                  <button
-                    type="button"
-                    className="ps-btn ps-btn-sm"
-                    disabled={syncingTrophies}
-                    onClick={(event) => {
-                      if (!expanded) {
-                        return;
-                      }
-                      event.stopPropagation();
-                      handleSyncTrophies();
-                    }}
-                  >
-                    <RefreshCw size={13} strokeWidth={1.8} />
-                    <span>
-                      {syncingTrophies ? t("hub.syncing") : t("hub.syncTrophies")}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div
-                ref={(el) => setCardRef(trophiesSecIdx, 0, el)}
-                className={`ps-hub-card ps-hub-trophy-summary static ${isCardFocused(trophiesSecIdx, 0) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(trophiesSecIdx);
-                    setFocusedCard(0);
-                  }
-                }}
-              >
-                <div className="ps-hub-card-kicker">
-                  <Award size={14} strokeWidth={1.7} />
-                  <span>{t("hub.progress")}</span>
-                </div>
-                <div className="ps-hub-card-value">
-                  {trophySummary.unlocked} / {trophySummary.total}
-                </div>
-                <div className="ps-progress-track">
-                  <div
-                    className="ps-progress-fill"
-                    style={{ width: `${trophySummary.percent}%` }}
-                  />
-                </div>
-                <div className="ps-welcome-tiers">
-                  <span className="ps-trophy-platinum">P {trophySummary.tiers.platinum}</span>
-                  <span className="ps-trophy-gold">G {trophySummary.tiers.gold}</span>
-                  <span className="ps-trophy-silver">S {trophySummary.tiers.silver}</span>
-                  <span className="ps-trophy-bronze">B {trophySummary.tiers.bronze}</span>
-                  <span className="ps-hub-card-sub" style={{ marginLeft: "auto" }}>
-                    {trophySummary.percent}%
-                  </span>
-                </div>
-              </div>
-            )}
 
-            {(trophies?.trophies ?? []).map((trophy, idx) => {
-              const iconSrc = trophy.unlocked
-                ? trophy.icon_url
-                : (trophy.icon_gray_url ?? trophy.icon_url);
-              const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
-              return (
-                <button
-                  key={trophy.trophy_id}
-                  ref={(el) => setCardRef(trophiesSecIdx, idx + 1, el)}
-                  type="button"
-                  className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(trophiesSecIdx, idx + 1) ? "focused" : ""}`}
-                  onMouseEnter={() => {
-                    if (expanded && isFocused) {
-                      setFocusedSection(trophiesSecIdx);
-                      setFocusedCard(idx + 1);
-                    }
-                  }}
-                  onClick={() => {
-                    if (game.installedRecord) {
-                      onOpenProperties(game.installedRecord, "trophies");
-                    }
-                  }}
-                >
-                  <div className="ps-hub-trophy-top">
-                    <SafeImage
-                      src={iconSrc}
-                      alt={trophy.title}
-                      className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
-                      fallback={
-                        <span className={`ps-trophy-medal ${tierClassName(trophy.tier)}`}>
-                          <Award size={18} strokeWidth={1.7} />
-                        </span>
+          <button
+            ref={(el) => setCardRef(primaryRowIdx, row0Offset + 1, el)}
+            type="button"
+            className={`ps-hub-card ps-hub-info-card ${isCardFocused(primaryRowIdx, row0Offset + 1) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(primaryRowIdx);
+                setFocusedCard(row0Offset + 1);
+              }
+            }}
+            onClick={() => {
+              if (game.installedRecord) {
+                onOpenProperties(game.installedRecord, "general");
+              }
+            }}
+          >
+            <div className="ps-hub-card-kicker">
+              <Clock size={14} strokeWidth={1.7} />
+              <span>{t("hub.playtime")}</span>
+            </div>
+            <div className="ps-hub-card-value">
+              {formatHubPlaytime(game.playtimeSeconds)}
+            </div>
+            <div className="ps-hub-card-sub">
+              {game.installed
+                ? t("hub.totalSessionTime")
+                : t("hub.installToTrackPlaytime")}
+            </div>
+          </button>
+
+          <button
+            ref={(el) => setCardRef(primaryRowIdx, row0Offset + 2, el)}
+            type="button"
+            className={`ps-hub-card ps-hub-info-card ps-hub-spark-card ${isCardFocused(primaryRowIdx, row0Offset + 2) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(primaryRowIdx);
+                setFocusedCard(row0Offset + 2);
+              }
+            }}
+            onClick={() => {
+              if (game.installedRecord) {
+                onOpenProperties(game.installedRecord, "general");
+              }
+            }}
+          >
+            <div className="ps-hub-card-kicker">
+              <span>{t("hub.activity14d")}</span>
+            </div>
+            <div className="ps-hub-spark-bars" aria-label={t("hub.activity14d")}>
+              {(() => {
+                const rawDays = playtimeAnalytics?.daily ?? [];
+                const points =
+                  rawDays.length >= 14
+                    ? rawDays.slice(-14)
+                    : [
+                        ...Array.from({ length: 14 - rawDays.length }, (_, i) => ({
+                          date: `day-${i}`,
+                          seconds: 0
+                        })),
+                        ...rawDays
+                      ];
+                const maxSec = Math.max(1, ...points.map((pt) => pt.seconds));
+                return points.map((pt) => {
+                  const heightPct =
+                    pt.seconds > 0
+                      ? Math.max(14, Math.round((pt.seconds / maxSec) * 100))
+                      : 8;
+                  return (
+                    <span
+                      key={pt.date}
+                      className={`ps-hub-spark-bar ${pt.seconds > 0 ? "active" : ""}`}
+                      style={{ height: `${heightPct}%` }}
+                      title={
+                        pt.seconds > 0
+                          ? `${pt.date}, ${formatHubPlaytime(pt.seconds)}`
+                          : `${pt.date}, 0 min`
                       }
                     />
-                    <div className="ps-hub-trophy-meta">
-                      <span className="ps-hub-trophy-title">{trophy.title}</span>
-                      <span className="ps-hub-card-sub">
-                        {trophy.unlocked
-                          ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at)}`
-                          : `${t("hub.progress")} ${trophy.progress_current} / ${trophy.progress_target}`}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="ps-hub-trophy-desc">{trophy.description}</p>
-                  {rarityLabel && (
-                    <div className="ps-hub-trophy-rarity">{rarityLabel}</div>
-                  )}
-                </button>
-              );
-            })}
+                  );
+                });
+              })()}
+            </div>
+            <div className="ps-hub-card-footer-row">
+              <span className="ps-hub-card-value-sm">
+                {playtimeAnalytics && playtimeAnalytics.last_14_days_seconds > 0
+                  ? formatHubPlaytime(playtimeAnalytics.last_14_days_seconds)
+                  : t("hub.noRecentPlay")}
+              </span>
+              <span className="ps-hub-card-sub">
+                {playtimeAnalytics
+                  ? `${playtimeAnalytics.session_count} ${playtimeAnalytics.session_count === 1 ? t("hub.session") : t("hub.sessions")}`
+                  : t("hub.last14Days")}
+              </span>
+            </div>
+          </button>
 
-            {(!trophies || trophies.trophies.length === 0) && (
-              <div
-                ref={(el) => setCardRef(trophiesSecIdx, 1, el)}
-                className={`ps-hub-card ps-hub-info-card ${isCardFocused(trophiesSecIdx, 1) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(trophiesSecIdx);
-                    setFocusedCard(1);
-                  }
-                }}
-              >
-                <div className="ps-hub-card-value-sm">
-                  {game.installed
-                    ? t("hub.noTrophiesYet")
-                    : t("hub.installToEarnTrophies")}
-                </div>
-                <div className="ps-hub-card-sub">{t("hub.trophiesTrackHint")}</div>
-              </div>
-            )}
-          </div>
-        </section>
+          <button
+            ref={(el) => setCardRef(primaryRowIdx, row0Offset + 3, el)}
+            type="button"
+            className={`ps-hub-card ps-hub-info-card ${isCardFocused(primaryRowIdx, row0Offset + 3) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(primaryRowIdx);
+                setFocusedCard(row0Offset + 3);
+              }
+            }}
+            onClick={() => {
+              if (game.installedRecord) {
+                onOpenProperties(game.installedRecord, "general");
+              }
+            }}
+          >
+            <div className="ps-hub-card-kicker">
+              <span>{t("hub.lastPlayed")}</span>
+            </div>
+            <div className="ps-hub-card-value">
+              {formatRelativeDate(game.lastPlayedAt)}
+            </div>
+            <div className="ps-hub-card-sub">
+              {game.lastPlayedAt
+                ? formatDateOnly(game.lastPlayedAt)
+                : t("hub.noSessionsYet")}
+            </div>
+          </button>
 
-        <section className="ps-hub-section">
-          <div className="ps-hub-section-head">
-            <h2 className="ps-hub-section-title">{t("hub.screenshots")}</h2>
-            {expanded && hubTrailerUrl && !hubTrailerError && (
+          {trophyList.map((trophy, idx) => {
+            const cardIdx = row0Offset + 4 + idx;
+            const iconSrc = trophy.unlocked
+              ? trophy.icon_url
+              : (trophy.icon_gray_url ?? trophy.icon_url);
+            const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
+            return (
               <button
+                key={trophy.trophy_id}
+                ref={(el) => setCardRef(primaryRowIdx, cardIdx, el)}
                 type="button"
-                className={`ps-hub-section-link ps-hub-trailer-toggle ${hubTrailerOpen ? "active" : ""}`}
-                aria-expanded={hubTrailerOpen}
-                onClick={() => {
-                  if (hubTrailerOpen && hubTrailerVideoRef.current) {
-                    hubTrailerVideoRef.current.pause();
+                className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(primaryRowIdx, cardIdx) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (isFocused) {
+                    setFocusedRow(primaryRowIdx);
+                    setFocusedCard(cardIdx);
                   }
-                  setHubTrailerOpen((prev) => !prev);
+                }}
+                onClick={() => {
+                  if (game.installedRecord) {
+                    onOpenProperties(game.installedRecord, "trophies");
+                  }
                 }}
               >
-                <Film size={13} strokeWidth={1.8} />
-                <span>
-                  {hubTrailerOpen ? t("hub.hideTrailer") : t("hub.watchTrailer")}
-                </span>
+                <div className="ps-hub-trophy-top">
+                  <SafeImage
+                    src={iconSrc}
+                    alt={trophy.title}
+                    className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
+                    fallback={
+                      <span className={`ps-trophy-medal ${tierClassName(trophy.tier)}`}>
+                        <Award size={18} strokeWidth={1.7} />
+                      </span>
+                    }
+                  />
+                  <div className="ps-hub-trophy-meta">
+                    <span className="ps-hub-trophy-title">{trophy.title}</span>
+                    <span className="ps-hub-card-sub">
+                      {trophy.unlocked
+                        ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at)}`
+                        : `${t("hub.progress")} ${trophy.progress_current} / ${trophy.progress_target}`}
+                    </span>
+                  </div>
+                </div>
+                <p className="ps-hub-trophy-desc">{trophy.description}</p>
+                {rarityLabel && (
+                  <div className="ps-hub-trophy-rarity">{rarityLabel}</div>
+                )}
               </button>
-            )}
+            );
+          })}
+        </div>
+      </section>
+
+      <section
+        ref={(el) => {
+          rowRefs.current[mediaRowIdx] = el;
+        }}
+        data-hub-row={mediaRowIdx}
+        className={`ps-hub-row ${rowDepthClass(mediaRowIdx)}`}
+      >
+        <div className="ps-hub-section-head">
+          <h2 className="ps-hub-section-title">{t("hub.mediaRow")}</h2>
+          {hubTrailerUrl && !hubTrailerError && (
+            <button
+              type="button"
+              className={`ps-hub-section-link ps-hub-trailer-toggle ${hubTrailerOpen ? "active" : ""}`}
+              aria-expanded={hubTrailerOpen}
+              onClick={() => {
+                if (hubTrailerOpen && hubTrailerVideoRef.current) {
+                  hubTrailerVideoRef.current.pause();
+                }
+                setHubTrailerOpen((prev) => !prev);
+              }}
+            >
+              <Film size={13} strokeWidth={1.8} />
+              <span>
+                {hubTrailerOpen ? t("hub.hideTrailer") : t("hub.watchTrailer")}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {hubTrailerOpen && hubTrailerUrl && !hubTrailerError && (
+          <div className="ps-inline-trailer-card ps-hub-trailer-card">
+            <div className="ps-inline-trailer-frame">
+              <video
+                ref={hubTrailerVideoRef}
+                className="ps-inline-trailer-video"
+                controls
+                playsInline
+                preload="metadata"
+                src={hubTrailerUrl}
+                onError={() => {
+                  setHubTrailerError(true);
+                  setHubTrailerOpen(false);
+                }}
+              />
+            </div>
           </div>
-          {expanded && hubTrailerOpen && hubTrailerUrl && !hubTrailerError && (
-            <div className="ps-inline-trailer-card ps-hub-trailer-card">
-              <div className="ps-inline-trailer-frame">
-                <video
-                  ref={hubTrailerVideoRef}
-                  className="ps-inline-trailer-video"
-                  controls
-                  playsInline
-                  preload="metadata"
-                  src={hubTrailerUrl}
-                  onError={() => {
-                    setHubTrailerError(true);
-                    setHubTrailerOpen(false);
-                  }}
+        )}
+
+        <div
+          ref={(el) => {
+            railRefs.current[mediaRowIdx] = el;
+          }}
+          className="ps-hub-cards-rail"
+        >
+          {screenshots.map((shot, idx) => (
+            <button
+              key={shot.screenshot_id}
+              ref={(el) => setCardRef(mediaRowIdx, idx, el)}
+              type="button"
+              className={`ps-hub-card ps-hub-media-card ${isCardFocused(mediaRowIdx, idx) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(mediaRowIdx);
+                  setFocusedCard(idx);
+                }
+              }}
+              onClick={() => setLightboxIndex(idx)}
+            >
+              <div className="ps-hub-media-thumb">
+                <SafeImage
+                  src={shot.preview_url}
+                  alt={shot.caption || game.title}
+                  className="ps-tile-art"
                 />
               </div>
+              <div className="ps-hub-media-caption">
+                <span className="ps-hub-media-title">
+                  {shot.caption || `${game.title} ${t("hub.capture")}`}
+                </span>
+                <span className="ps-hub-media-sub">
+                  {formatDateTime(shot.captured_at)}
+                </span>
+              </div>
+            </button>
+          ))}
+
+          {game.installedRecord ? (
+            <button
+              ref={(el) => setCardRef(mediaRowIdx, screenshots.length, el)}
+              type="button"
+              className={`ps-hub-card ps-hub-action-card ${isCardFocused(mediaRowIdx, screenshots.length) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(mediaRowIdx);
+                  setFocusedCard(screenshots.length);
+                }
+              }}
+              onClick={() => onOpenProperties(game.installedRecord!, "screenshots")}
+            >
+              <Plus size={24} strokeWidth={1.6} />
+              <span className="ps-hub-action-title">
+                {screenshots.length > 0
+                  ? t("hub.importOrManage")
+                  : t("hub.importScreenshot")}
+              </span>
+              <span className="ps-hub-card-sub">{t("hub.openGalleryTools")}</span>
+            </button>
+          ) : (
+            <div
+              ref={(el) => setCardRef(mediaRowIdx, screenshots.length, el)}
+              className={`ps-hub-card ps-hub-info-card static ${isCardFocused(mediaRowIdx, screenshots.length) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(mediaRowIdx);
+                  setFocusedCard(screenshots.length);
+                }
+              }}
+            >
+              <div className="ps-hub-card-value-sm">{t("hub.noScreenshotsYet")}</div>
+              <div className="ps-hub-card-sub">{t("hub.capturesAfterInstall")}</div>
             </div>
           )}
-          <div className="ps-hub-row">
-            {screenshots.map((shot, idx) => (
+        </div>
+      </section>
+
+      {showNewsRow && (
+        <section
+          ref={(el) => {
+            rowRefs.current[newsRowIdx] = el;
+          }}
+          data-hub-row={newsRowIdx}
+          className={`ps-hub-row ${rowDepthClass(newsRowIdx)}`}
+        >
+          <div className="ps-hub-section-head">
+            <h2 className="ps-hub-section-title">{t("hub.officialNews")}</h2>
+          </div>
+          <div
+            ref={(el) => {
+              railRefs.current[newsRowIdx] = el;
+            }}
+            className="ps-hub-cards-rail"
+          >
+            {newsItems.map((item, idx) => (
               <button
-                key={shot.screenshot_id}
-                ref={(el) => setCardRef(shotsSecIdx, idx, el)}
+                key={item.gid || `${item.title}-${idx}`}
+                ref={(el) => setCardRef(newsRowIdx, idx, el)}
                 type="button"
-                className={`ps-hub-card ps-hub-media-card ${isCardFocused(shotsSecIdx, idx) ? "focused" : ""}`}
+                className={`ps-hub-card ps-hub-news-card ${isCardFocused(newsRowIdx, idx) ? "focused" : ""}`}
                 onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(shotsSecIdx);
+                  if (isFocused) {
+                    setFocusedRow(newsRowIdx);
                     setFocusedCard(idx);
                   }
                 }}
-                onClick={() => setLightboxIndex(idx)}
+                onClick={() => setActiveNewsItem(item)}
               >
-                <div className="ps-hub-media-thumb">
-                  <SafeImage
-                    src={shot.preview_url}
-                    alt={shot.caption || game.title}
-                    className="ps-tile-art"
-                  />
-                </div>
-                <div className="ps-hub-media-caption">
-                  <span className="ps-hub-media-title">
-                    {shot.caption || `${game.title} ${t("hub.capture")}`}
+                <div className="ps-hub-news-head">
+                  <span className="ps-hub-news-feed">
+                    <Newspaper size={13} strokeWidth={1.75} />
+                    <span>{item.feed_label || t("hub.officialNews")}</span>
                   </span>
-                  <span className="ps-hub-media-sub">
-                    {formatDateTime(shot.captured_at)}
+                  <span className="ps-hub-news-date">
+                    {formatUnixRelative(item.date_unix)}
                   </span>
                 </div>
+                <div className="ps-hub-news-title">{item.title}</div>
+                <p className="ps-hub-news-snippet">
+                  {buildNewsSnippet(item.contents)}
+                </p>
               </button>
             ))}
-
-            {game.installedRecord ? (
-              <button
-                ref={(el) => setCardRef(shotsSecIdx, screenshots.length, el)}
-                type="button"
-                className={`ps-hub-card ps-hub-action-card ${isCardFocused(shotsSecIdx, screenshots.length) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(shotsSecIdx);
-                    setFocusedCard(screenshots.length);
-                  }
-                }}
-                onClick={() => onOpenProperties(game.installedRecord!, "screenshots")}
-              >
-                <Plus size={24} strokeWidth={1.6} />
-                <span className="ps-hub-action-title">
-                  {screenshots.length > 0
-                    ? t("hub.importOrManage")
-                    : t("hub.importScreenshot")}
-                </span>
-                <span className="ps-hub-card-sub">{t("hub.openGalleryTools")}</span>
-              </button>
-            ) : (
-              <div
-                ref={(el) => setCardRef(shotsSecIdx, screenshots.length, el)}
-                className={`ps-hub-card ps-hub-info-card ${isCardFocused(shotsSecIdx, screenshots.length) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(shotsSecIdx);
-                    setFocusedCard(screenshots.length);
-                  }
-                }}
-              >
-                <div className="ps-hub-card-value-sm">{t("hub.noScreenshotsYet")}</div>
-                <div className="ps-hub-card-sub">{t("hub.capturesAfterInstall")}</div>
-              </div>
-            )}
           </div>
         </section>
+      )}
 
-        <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">{t("hub.modsAndAddons")}</h2>
-          <div className="ps-hub-row">
-            {mods.map((mod, idx) => {
-              const modGrad = getCoverGradient(mod.name);
-              return (
-                <div
-                  key={mod.mod_id}
-                  ref={(el) => setCardRef(modsSecIdx, idx, el)}
-                  className={`ps-hub-card ps-hub-addon-card ${isCardFocused(modsSecIdx, idx) ? "focused" : ""}`}
-                  onMouseEnter={() => {
-                    if (expanded && isFocused) {
-                      setFocusedSection(modsSecIdx);
-                      setFocusedCard(idx);
-                    }
+      <section
+        ref={(el) => {
+          rowRefs.current[notesRowIdx] = el;
+        }}
+        data-hub-row={notesRowIdx}
+        className={`ps-hub-row ${rowDepthClass(notesRowIdx)}`}
+      >
+        <div className="ps-hub-section-head">
+          <h2 className="ps-hub-section-title">{t("hub.notesSavesMods")}</h2>
+        </div>
+
+        <div
+          ref={(el) => {
+            railRefs.current[notesRowIdx] = el;
+          }}
+          className="ps-hub-cards-rail"
+        >
+          <div
+            ref={(el) => setCardRef(notesRowIdx, 0, el)}
+            className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${game.installedRecord ? "interactive" : "static"} ${isCardFocused(notesRowIdx, 0) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(notesRowIdx);
+                setFocusedCard(0);
+              }
+            }}
+            onClick={
+              game.installedRecord
+                ? () => onOpenProperties(game.installedRecord!, "saves")
+                : undefined
+            }
+          >
+            <div className="ps-hub-card-kicker">
+              <CloudUpload size={14} strokeWidth={1.7} />
+              <span>{t("hub.cloudSaves")}</span>
+            </div>
+            <div className="ps-hub-card-value-sm">
+              {!game.installed
+                ? t("hub.availableAfterInstall")
+                : backups.length > 0
+                  ? `${backups.length} ${backups.length === 1 ? t("hub.backup") : t("hub.backups")}`
+                  : loading
+                    ? t("hub.loadingSaves")
+                    : t("hub.noBackupsYet")}
+            </div>
+            <div className="ps-hub-card-footer-row">
+              <span className="ps-hub-card-sub">
+                {backups[0]
+                  ? `${t("hub.latest")} ${formatRelativeDate(backups[0].created_at)}`
+                  : t("hub.encryptedSnapshots")}
+              </span>
+              {game.installed && (
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-sm"
+                  disabled={syncingSaves}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleSyncSaves();
                   }}
-                  onClick={() => handleToggleMod(mod)}
                 >
-                  <div
-                    className="ps-hub-addon-art"
-                    style={{ background: modGrad.background }}
-                  >
-                    <Puzzle size={26} strokeWidth={1.5} />
-                    <span className="ps-hub-addon-ver">v{mod.version}</span>
-                  </div>
-                  <div className="ps-hub-addon-caption">
-                    <div className="ps-hub-addon-text">
-                      <span className="ps-hub-media-title">{mod.name}</span>
-                      <span className="ps-hub-media-sub">
-                        {t("hub.byAuthor")} {mod.author}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={mod.enabled}
-                      aria-label={mod.name}
-                      className={`ps-switch ${mod.enabled ? "on" : ""}`}
-                      disabled={togglingModId === mod.mod_id}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        handleToggleMod(mod);
-                      }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
+                  <RefreshCw size={13} strokeWidth={1.8} />
+                  <span>{syncingSaves ? t("hub.syncing") : t("hub.syncSaves")}</span>
+                </button>
+              )}
+            </div>
+          </div>
 
-            {game.installedRecord ? (
-              <button
-                ref={(el) => setCardRef(modsSecIdx, mods.length, el)}
-                type="button"
-                className={`ps-hub-card ps-hub-addon-manage ${isCardFocused(modsSecIdx, mods.length) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(modsSecIdx);
-                    setFocusedCard(mods.length);
-                  }
-                }}
-                onClick={() => onOpenProperties(game.installedRecord!, "mods")}
-              >
-                <Puzzle size={24} strokeWidth={1.6} />
-                <span className="ps-hub-action-title">{t("hub.manageMods")}</span>
-                <span className="ps-hub-card-sub">
-                  {mods.length > 0
-                    ? `${mods.length} ${t("hub.installedCount")}`
-                    : t("hub.addOrConfigure")}
-                </span>
-              </button>
+          <div
+            ref={(el) => setCardRef(notesRowIdx, 1, el)}
+            className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesRowIdx, 1) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(notesRowIdx);
+                setFocusedCard(1);
+              }
+            }}
+          >
+            <div className="ps-hub-card-kicker">
+              <FileText size={14} strokeWidth={1.7} />
+              <span>{t("hub.pinnedNote")}</span>
+            </div>
+            {notePreviewLines.length > 0 ? (
+              <div className="ps-hub-note-lines">
+                {notePreviewLines.map((line, i) => (
+                  <p key={i} className="ps-hub-note-line">
+                    {line}
+                  </p>
+                ))}
+              </div>
             ) : (
-              <div
-                ref={(el) => setCardRef(modsSecIdx, mods.length, el)}
-                className={`ps-hub-card ps-hub-info-card ${isCardFocused(modsSecIdx, mods.length) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (expanded && isFocused) {
-                    setFocusedSection(modsSecIdx);
-                    setFocusedCard(mods.length);
+              <div className="ps-hub-card-sub">
+                {game.installed ? t("hub.notesEmptyHint") : t("hub.installForNotes")}
+              </div>
+            )}
+            {game.installedRecord && (
+              <div className="ps-hub-card-actions">
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-sm"
+                  onClick={() =>
+                    onTogglePinNotes(game.installedRecord!, properties?.notes)
                   }
-                }}
-              >
-                <div className="ps-hub-card-value-sm">{t("hub.modsAfterInstall")}</div>
-                <div className="ps-hub-card-sub">{t("hub.modsAfterInstallDesc")}</div>
+                >
+                  <Pin size={13} strokeWidth={1.7} />
+                  <span>{isPinned ? t("hub.unpinNote") : t("hub.pinOverlay")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-ghost ps-btn-sm"
+                  onClick={() => onOpenProperties(game.installedRecord!, "notes")}
+                >
+                  {t("hub.editNotes")}
+                </button>
               </div>
             )}
           </div>
-        </section>
 
-        <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">{t("hub.friends")}</h2>
-          <div className="ps-hub-row">
-            {friendsPlayingThis.length > 0 ? (
-              matchingFriends.map((friend, idx) => (
+          {mods.map((mod, idx) => {
+            const cardIdx = idx + 2;
+            const modGrad = getCoverGradient(mod.name);
+            return (
+              <div
+                key={mod.mod_id}
+                ref={(el) => setCardRef(notesRowIdx, cardIdx, el)}
+                className={`ps-hub-card ps-hub-addon-card interactive ${isCardFocused(notesRowIdx, cardIdx) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (isFocused) {
+                    setFocusedRow(notesRowIdx);
+                    setFocusedCard(cardIdx);
+                  }
+                }}
+                onClick={() => handleToggleMod(mod)}
+              >
+                <div
+                  className="ps-hub-addon-art"
+                  style={{ background: modGrad.background }}
+                >
+                  <Puzzle size={26} strokeWidth={1.5} />
+                  <span className="ps-hub-addon-ver">v{mod.version}</span>
+                </div>
+                <div className="ps-hub-addon-caption">
+                  <div className="ps-hub-addon-text">
+                    <span className="ps-hub-media-title">{mod.name}</span>
+                    <span className="ps-hub-media-sub">
+                      {t("hub.byAuthor")} {mod.author}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={mod.enabled}
+                    aria-label={mod.name}
+                    className={`ps-switch ${mod.enabled ? "on" : ""}`}
+                    disabled={togglingModId === mod.mod_id}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      handleToggleMod(mod);
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+
+          {game.installedRecord ? (
+            <button
+              ref={(el) => setCardRef(notesRowIdx, mods.length + 2, el)}
+              type="button"
+              className={`ps-hub-card ps-hub-addon-manage ${isCardFocused(notesRowIdx, mods.length + 2) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(notesRowIdx);
+                  setFocusedCard(mods.length + 2);
+                }
+              }}
+              onClick={() => onOpenProperties(game.installedRecord!, "mods")}
+            >
+              <Puzzle size={24} strokeWidth={1.6} />
+              <span className="ps-hub-action-title">{t("hub.manageMods")}</span>
+              <span className="ps-hub-card-sub">
+                {mods.length > 0
+                  ? `${mods.length} ${t("hub.installedCount")}`
+                  : t("hub.addOrConfigure")}
+              </span>
+            </button>
+          ) : (
+            <div
+              ref={(el) => setCardRef(notesRowIdx, mods.length + 2, el)}
+              className={`ps-hub-card ps-hub-info-card static ${isCardFocused(notesRowIdx, mods.length + 2) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(notesRowIdx);
+                  setFocusedCard(mods.length + 2);
+                }
+              }}
+            >
+              <div className="ps-hub-card-value-sm">{t("hub.modsAfterInstall")}</div>
+              <div className="ps-hub-card-sub">{t("hub.modsAfterInstallDesc")}</div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section
+        ref={(el) => {
+          rowRefs.current[friendsRowIdx] = el;
+        }}
+        data-hub-row={friendsRowIdx}
+        className={`ps-hub-row ${rowDepthClass(friendsRowIdx)}`}
+      >
+        <div className="ps-hub-section-head">
+          <h2 className="ps-hub-section-title">{t("hub.friendsAndDetails")}</h2>
+        </div>
+
+        <div
+          ref={(el) => {
+            railRefs.current[friendsRowIdx] = el;
+          }}
+          className="ps-hub-cards-rail"
+        >
+          <div
+            ref={(el) => setCardRef(friendsRowIdx, 0, el)}
+            className={`ps-hub-card ps-hub-note-card ${isCardFocused(friendsRowIdx, 0) ? "focused" : ""}`}
+            onMouseEnter={() => {
+              if (isFocused) {
+                setFocusedRow(friendsRowIdx);
+                setFocusedCard(0);
+              }
+            }}
+          >
+            <div className="ps-hub-card-kicker">
+              {game.revoked ? (
+                <ShieldAlert size={14} strokeWidth={1.7} />
+              ) : (
+                <ShieldCheck size={14} strokeWidth={1.7} />
+              )}
+              <span>{t("hub.trustAndFiles")}</span>
+            </div>
+            <div className="ps-hub-card-value-sm">
+              {trustStatusLabel}, v{game.version}
+            </div>
+            <div className="ps-hub-card-sub ps-hub-clamp-2">
+              {t("hub.curators")}: {curatorsList}
+              {swarmStatus && swarmStatus.swarm_peers_count > 0
+                ? `, ${t("hub.swarm")}: ${swarmStatus.swarm_peers_count} ${swarmStatus.swarm_peers_count === 1 ? t("common.peer") : t("common.peers")}`
+                : ""}
+              {swarmStatus?.self_seeding ? `, ${t("hub.reseedingActive")}` : ""}
+            </div>
+            <div className="ps-hub-card-actions">
+              {game.installedRecord && (
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-sm"
+                  onClick={() => onVerifyGame(game.installedRecord!)}
+                >
+                  <CheckCircle2 size={13} strokeWidth={1.7} />
+                  <span>{t("menu.verifyFiles")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="ps-btn ps-btn-ghost ps-btn-sm"
+                onClick={() => onOpenTrustDetail(game.sourceId, game.gameId)}
+              >
+                {t("hub.trustInfo")}
+              </button>
+            </div>
+          </div>
+
+          {friendsPlayingThis.length > 0 ? (
+            matchingFriends.map((friend, idx) => (
+              <button
+                key={friend.nodeId}
+                ref={(el) => setCardRef(friendsRowIdx, idx + 1, el)}
+                type="button"
+                className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsRowIdx, idx + 1) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (isFocused) {
+                    setFocusedRow(friendsRowIdx);
+                    setFocusedCard(idx + 1);
+                  }
+                }}
+                onClick={onOpenFriends}
+              >
+                <span className="ps-avatar">
+                  {friend.displayName.slice(0, 1).toUpperCase()}
+                </span>
+                <div className="ps-hub-friend-body">
+                  <span className="ps-hub-media-title">{friend.displayName}</span>
+                  <span className="ps-hub-media-sub">
+                    {friend.isPlayingThis
+                      ? t("hub.playingNow")
+                      : friend.currentGame
+                        ? `${t("common.playing")} ${friend.currentGame}`
+                        : t("common.online")}
+                  </span>
+                </div>
+              </button>
+            ))
+          ) : (
+            <>
+              <div
+                ref={(el) => setCardRef(friendsRowIdx, 1, el)}
+                className={`ps-hub-card ps-hub-info-card ps-hub-info-wide interactive ${isCardFocused(friendsRowIdx, 1) ? "focused" : ""}`}
+                onMouseEnter={() => {
+                  if (isFocused) {
+                    setFocusedRow(friendsRowIdx);
+                    setFocusedCard(1);
+                  }
+                }}
+                onClick={onOpenFriends}
+              >
+                <div className="ps-hub-card-kicker">
+                  <Users size={14} strokeWidth={1.7} />
+                  <span>{t("hub.friends")}</span>
+                </div>
+                <div className="ps-hub-card-value-sm">{t("hub.noFriendsPlaying")}</div>
+                <div className="ps-hub-card-footer-row">
+                  <span className="ps-hub-card-sub">
+                    {matchingFriends.length > 0
+                      ? `${matchingFriends.length} ${t("hub.onlineInPeerdeck")}`
+                      : t("hub.connectFriendsHint")}
+                  </span>
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-sm"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onOpenFriends();
+                    }}
+                  >
+                    {t("hub.openFriends")}
+                  </button>
+                </div>
+              </div>
+
+              {matchingFriends.slice(0, 4).map((friend, idx) => (
                 <button
                   key={friend.nodeId}
-                  ref={(el) => setCardRef(friendsSecIdx, idx, el)}
+                  ref={(el) => setCardRef(friendsRowIdx, idx + 2, el)}
                   type="button"
-                  className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsSecIdx, idx) ? "focused" : ""}`}
+                  className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsRowIdx, idx + 2) ? "focused" : ""}`}
                   onMouseEnter={() => {
-                    if (expanded && isFocused) {
-                      setFocusedSection(friendsSecIdx);
-                      setFocusedCard(idx);
+                    if (isFocused) {
+                      setFocusedRow(friendsRowIdx);
+                      setFocusedCard(idx + 2);
                     }
                   }}
                   onClick={onOpenFriends}
@@ -2239,191 +1907,19 @@ export function GameHubSection({
                   <div className="ps-hub-friend-body">
                     <span className="ps-hub-media-title">{friend.displayName}</span>
                     <span className="ps-hub-media-sub">
-                      {friend.isPlayingThis
-                        ? t("hub.playingNow")
-                        : friend.currentGame
-                          ? `${t("common.playing")} ${friend.currentGame}`
-                          : t("common.online")}
+                      {friend.currentGame
+                        ? `${t("common.playing")} ${friend.currentGame}`
+                        : t("common.online")}
                     </span>
                   </div>
                 </button>
-              ))
-            ) : (
-              <>
-                <div
-                  ref={(el) => setCardRef(friendsSecIdx, 0, el)}
-                  className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${isCardFocused(friendsSecIdx, 0) ? "focused" : ""}`}
-                  onMouseEnter={() => {
-                    if (expanded && isFocused) {
-                      setFocusedSection(friendsSecIdx);
-                      setFocusedCard(0);
-                    }
-                  }}
-                  onClick={() => {
-                    if (expanded) {
-                      onOpenFriends();
-                    }
-                  }}
-                >
-                  <div className="ps-hub-card-kicker">
-                    <Users size={14} strokeWidth={1.7} />
-                    <span>{t("hub.activity")}</span>
-                  </div>
-                  <div className="ps-hub-card-value-sm">{t("hub.noFriendsPlaying")}</div>
-                  <div className="ps-hub-card-footer-row">
-                    <span className="ps-hub-card-sub">
-                      {matchingFriends.length > 0
-                        ? `${matchingFriends.length} ${t("hub.onlineInPeerdeck")}`
-                        : t("hub.connectFriendsHint")}
-                    </span>
-                    <button
-                      type="button"
-                      className="ps-btn ps-btn-sm"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onOpenFriends();
-                      }}
-                    >
-                      {t("hub.openFriends")}
-                    </button>
-                  </div>
-                </div>
-                {matchingFriends.slice(0, 4).map((friend, idx) => (
-                  <button
-                    key={friend.nodeId}
-                    ref={(el) => setCardRef(friendsSecIdx, idx + 1, el)}
-                    type="button"
-                    className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsSecIdx, idx + 1) ? "focused" : ""}`}
-                    onMouseEnter={() => {
-                      if (expanded && isFocused) {
-                        setFocusedSection(friendsSecIdx);
-                        setFocusedCard(idx + 1);
-                      }
-                    }}
-                    onClick={onOpenFriends}
-                  >
-                    <span className="ps-avatar">
-                      {friend.displayName.slice(0, 1).toUpperCase()}
-                    </span>
-                    <div className="ps-hub-friend-body">
-                      <span className="ps-hub-media-title">{friend.displayName}</span>
-                      <span className="ps-hub-media-sub">
-                        {friend.currentGame
-                          ? `${t("common.playing")} ${friend.currentGame}`
-                          : t("common.online")}
-                      </span>
-                    </div>
-                  </button>
-                ))}
-              </>
-            )}
-          </div>
-        </section>
+              ))}
+            </>
+          )}
+        </div>
+      </section>
 
-        <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">{t("hub.notesAndVerification")}</h2>
-          <div className="ps-hub-row">
-            <div
-              ref={(el) => setCardRef(notesSecIdx, 0, el)}
-              className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesSecIdx, 0) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(notesSecIdx);
-                  setFocusedCard(0);
-                }
-              }}
-            >
-              <div className="ps-hub-card-kicker">
-                <FileText size={14} strokeWidth={1.7} />
-                <span>{t("hub.pinnedNote")}</span>
-              </div>
-              {notePreviewLines.length > 0 ? (
-                <div className="ps-hub-note-lines">
-                  {notePreviewLines.map((line, i) => (
-                    <p key={i} className="ps-hub-note-line">
-                      {line}
-                    </p>
-                  ))}
-                </div>
-              ) : (
-                <div className="ps-hub-card-sub">
-                  {game.installed ? t("hub.notesEmptyHint") : t("hub.installForNotes")}
-                </div>
-              )}
-              {game.installedRecord && (
-                <div className="ps-hub-card-actions">
-                  <button
-                    type="button"
-                    className="ps-btn ps-btn-sm"
-                    onClick={() =>
-                      onTogglePinNotes(game.installedRecord!, properties?.notes)
-                    }
-                  >
-                    <Pin size={13} strokeWidth={1.7} />
-                    <span>{isPinned ? t("hub.unpinNote") : t("hub.pinOverlay")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="ps-btn ps-btn-ghost ps-btn-sm"
-                    onClick={() => onOpenProperties(game.installedRecord!, "notes")}
-                  >
-                    {t("hub.editNotes")}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div
-              ref={(el) => setCardRef(notesSecIdx, 1, el)}
-              className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesSecIdx, 1) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (expanded && isFocused) {
-                  setFocusedSection(notesSecIdx);
-                  setFocusedCard(1);
-                }
-              }}
-            >
-              <div className="ps-hub-card-kicker">
-                {game.revoked ? (
-                  <ShieldAlert size={14} strokeWidth={1.7} />
-                ) : (
-                  <ShieldCheck size={14} strokeWidth={1.7} />
-                )}
-                <span>{t("hub.trustAndFiles")}</span>
-              </div>
-              <div className="ps-hub-card-value-sm">{trustStatusLabel}</div>
-              <div className="ps-hub-card-sub">
-                {t("hub.curators")}: {curatorsList}
-                {swarmStatus && swarmStatus.swarm_peers_count > 0
-                  ? `, ${t("hub.swarm")}: ${swarmStatus.swarm_peers_count} ${swarmStatus.swarm_peers_count === 1 ? t("common.peer") : t("common.peers")}`
-                  : ""}
-                {swarmStatus?.self_seeding ? `, ${t("hub.reseedingActive")}` : ""}
-              </div>
-              <div className="ps-hub-card-actions">
-                {game.installedRecord && (
-                  <button
-                    type="button"
-                    className="ps-btn ps-btn-sm"
-                    onClick={() => onVerifyGame(game.installedRecord!)}
-                  >
-                    <CheckCircle2 size={13} strokeWidth={1.7} />
-                    <span>{t("menu.verifyFiles")}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="ps-btn ps-btn-ghost ps-btn-sm"
-                  onClick={() => onOpenTrustDetail(game.sourceId, game.gameId)}
-                >
-                  {t("hub.trustInfo")}
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      {expanded && activeShot && (
+      {activeShot && (
         <div
           className="ps-lightbox"
           role="dialog"
@@ -2452,7 +1948,9 @@ export function GameHubSection({
                     className="ps-icon-btn"
                     disabled={lightboxIndex === 0}
                     onClick={() =>
-                      setLightboxIndex((prev) => (prev === null ? null : Math.max(0, prev - 1)))
+                      setLightboxIndex((prev) =>
+                        prev === null ? null : Math.max(0, prev - 1)
+                      )
                     }
                     aria-label="Previous screenshot"
                   >
@@ -2488,7 +1986,7 @@ export function GameHubSection({
         </div>
       )}
 
-      {expanded && activeNewsItem && (
+      {activeNewsItem && (
         <div
           className="ps-modal-backdrop"
           role="presentation"

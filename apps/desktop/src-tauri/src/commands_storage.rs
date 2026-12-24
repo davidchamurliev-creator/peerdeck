@@ -32,6 +32,7 @@ use crate::models::{
     InstalledGameView, InstalledModView, LibraryFolderView, MoonlightLaunchResult,
     MoonlightStatusView, PowerActionCountdownEvent, RuntimeMetricsView, StorageDiagnosticsView,
     SystemHardwareSpecsView, SystemPowerStatusView, UploadPeerView, VerifyResult,
+    WindowChromeInfoView,
 };
 use crate::state::{
     AppState, effective_download_limit_for_settings, emit_if_window_exists, expand_tilde_path,
@@ -3183,6 +3184,31 @@ pub async fn open_save_folder(
     .map_err(|e| format!("save folder open task failed: {e}"))?
 }
 
+pub fn window_chrome_info_for_platform(os: &str) -> WindowChromeInfoView {
+    match os {
+        "macos" => WindowChromeInfoView {
+            platform: "macos".to_string(),
+            custom_controls: false,
+            macos_overlay_inset: true,
+        },
+        "windows" => WindowChromeInfoView {
+            platform: "windows".to_string(),
+            custom_controls: true,
+            macos_overlay_inset: false,
+        },
+        _ => WindowChromeInfoView {
+            platform: "linux".to_string(),
+            custom_controls: true,
+            macos_overlay_inset: false,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn get_window_chrome_info() -> Result<WindowChromeInfoView, String> {
+    Ok(window_chrome_info_for_platform(std::env::consts::OS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3827,5 +3853,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_chrome_info_maps_platforms_consistently() {
+        assert_eq!(
+            window_chrome_info_for_platform("macos"),
+            WindowChromeInfoView {
+                platform: "macos".to_string(),
+                custom_controls: false,
+                macos_overlay_inset: true,
+            }
+        );
+        assert_eq!(
+            window_chrome_info_for_platform("windows"),
+            WindowChromeInfoView {
+                platform: "windows".to_string(),
+                custom_controls: true,
+                macos_overlay_inset: false,
+            }
+        );
+        assert_eq!(
+            window_chrome_info_for_platform("linux"),
+            WindowChromeInfoView {
+                platform: "linux".to_string(),
+                custom_controls: true,
+                macos_overlay_inset: false,
+            }
+        );
+        assert_eq!(
+            window_chrome_info_for_platform("freebsd"),
+            WindowChromeInfoView {
+                platform: "linux".to_string(),
+                custom_controls: true,
+                macos_overlay_inset: false,
+            }
+        );
     }
 }

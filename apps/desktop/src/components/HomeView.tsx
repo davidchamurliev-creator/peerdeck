@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CloudUpload,
   Compass,
   FileText,
@@ -42,6 +43,10 @@ import type {
 } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import {
+  cancelSmoothScroll,
+  smoothScrollContainerTo
+} from "../utils/smoothScroll";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import { connectSmartSource } from "../utils/sources";
 import { GameHubSection } from "./GameHubSection";
@@ -114,6 +119,8 @@ interface HomeContextMenuItem {
   trailingCount?: number;
   onSelect: () => void;
 }
+
+type MenuAnchor = "hero" | "mini" | null;
 
 export function getGameKey(sourceId: string, gameId: string): string {
   return `${sourceId}::${gameId}`;
@@ -229,6 +236,7 @@ interface HomeViewProps {
   onEnterTopBar: () => void;
   hubExpanded: boolean;
   onSetHubExpanded: (expanded: boolean) => void;
+  onHubScrollProgress?: (progress: number) => void;
   hubRefreshVersion: number;
   hubScrollRef: React.RefObject<HTMLDivElement | null>;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
@@ -292,6 +300,7 @@ export function HomeView({
   onEnterTopBar,
   hubExpanded,
   onSetHubExpanded,
+  onHubScrollProgress,
   hubRefreshVersion,
   hubScrollRef,
   onRegisterLocalOverlay,
@@ -343,7 +352,7 @@ export function HomeView({
   onNotify
 }: HomeViewProps) {
   const t = createTranslator(lang);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuAnchor, setMenuAnchor] = useState<MenuAnchor>(null);
   const [collectionsSubmenuOpen, setCollectionsSubmenuOpen] = useState(false);
   const [newCollectionName, setNewCollectionName] = useState("");
   const [savingCollections, setSavingCollections] = useState(false);
@@ -352,13 +361,23 @@ export function HomeView({
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [connectInput, setConnectInput] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [miniBarVisible, setMiniBarVisible] = useState(false);
+  const [hubScrolled, setHubScrolled] = useState(false);
+  const [activeVisualRow, setActiveVisualRow] = useState(0);
 
+  const menuOpen = menuAnchor !== null;
+
+  const homeSectionRef = useRef<HTMLElement | null>(null);
   const tileRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const heroMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const miniMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const connectInputRef = useRef<HTMLInputElement | null>(null);
   const hubNavRef = useRef<NavigationHandlers | null>(null);
   const welcomeNavRef = useRef<NavigationHandlers | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const lastHubExpandedSyncRef = useRef<boolean>(false);
+  const prevTileIdRef = useRef<string>(selectedTileId);
 
   const registerHubNav = useCallback((handlers: NavigationHandlers | null) => {
     hubNavRef.current = handlers;
@@ -374,35 +393,189 @@ export function HomeView({
   );
   const activeTile = tiles[selectedIndex] ?? tiles[0];
   const activeGame = activeTile?.kind === "game" ? activeTile.game : null;
-  const isHubOpen = hubExpanded && activeGame !== null;
   const isWelcomeActive = activeTile?.kind === "welcome";
 
+  const applyScrollProgress = useCallback(
+    (progress: number) => {
+      const clamped = Math.min(1, Math.max(0, progress));
+      homeSectionRef.current?.style.setProperty(
+        "--hub-scroll-progress",
+        clamped.toFixed(4)
+      );
+      onHubScrollProgress?.(clamped);
+    },
+    [onHubScrollProgress]
+  );
+
+  const syncScrollMetrics = useCallback(() => {
+    const canvas = hubScrollRef.current;
+    if (!canvas || !activeGame) {
+      applyScrollProgress(0);
+      setMiniBarVisible(false);
+      setHubScrolled(false);
+      setActiveVisualRow(0);
+      if (lastHubExpandedSyncRef.current) {
+        lastHubExpandedSyncRef.current = false;
+        onSetHubExpanded(false);
+      }
+      return;
+    }
+
+    const scrollTop = canvas.scrollTop;
+    const progress = Math.min(1, Math.max(0, scrollTop / 360));
+    applyScrollProgress(progress);
+
+    const nextMini = scrollTop > 320;
+    setMiniBarVisible((prev) => (prev !== nextMini ? nextMini : prev));
+
+    const nextScrolled = scrollTop > 20;
+    setHubScrolled((prev) => (prev !== nextScrolled ? nextScrolled : prev));
+
+    const nextHubFlag = scrollTop > 180 || focusZone === "hub";
+    if (lastHubExpandedSyncRef.current !== nextHubFlag) {
+      lastHubExpandedSyncRef.current = nextHubFlag;
+      onSetHubExpanded(nextHubFlag);
+    }
+
+    if (focusZone !== "hub") {
+      if (scrollTop < 100) {
+        setActiveVisualRow((prev) => (prev !== 0 ? 0 : prev));
+      } else {
+        const canvasRect = canvas.getBoundingClientRect();
+        const focalY = canvasRect.top + Math.min(168, canvasRect.height * 0.22);
+        const rows = canvas.querySelectorAll<HTMLElement>("[data-hub-row]");
+        let bestIdx = 0;
+        let bestDist = Number.POSITIVE_INFINITY;
+        rows.forEach((row) => {
+          const idx = Number(row.dataset.hubRow);
+          if (!Number.isFinite(idx)) {
+            return;
+          }
+          const rect = row.getBoundingClientRect();
+          const dist = Math.abs(rect.top - focalY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        });
+        setActiveVisualRow((prev) => (prev !== bestIdx ? bestIdx : prev));
+      }
+    }
+  }, [hubScrollRef, activeGame, applyScrollProgress, focusZone, onSetHubExpanded]);
+
+  const handleCanvasScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) {
+      return;
+    }
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      syncScrollMetrics();
+    });
+  }, [syncScrollMetrics]);
+
   useEffect(() => {
-    setMenuOpen(false);
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+      applyScrollProgress(0);
+    };
+  }, [applyScrollProgress]);
+
+  const scrollCanvasToTop = useCallback(
+    (restoreZone: HomeFocusZone = "actions", playSound = false) => {
+      if (playSound) {
+        playBackTick();
+      }
+      setMenuAnchor(null);
+      onSetFocusZone(restoreZone);
+      const canvas = hubScrollRef.current;
+      if (canvas && canvas.scrollTop > 0) {
+        smoothScrollContainerTo(canvas, 0, 420);
+      } else {
+        applyScrollProgress(0);
+        setMiniBarVisible(false);
+        setHubScrolled(false);
+        setActiveVisualRow(0);
+        if (lastHubExpandedSyncRef.current) {
+          lastHubExpandedSyncRef.current = false;
+          onSetHubExpanded(false);
+        }
+      }
+    },
+    [hubScrollRef, onSetFocusZone, applyScrollProgress, onSetHubExpanded]
+  );
+
+  useEffect(() => {
+    const tileChanged = prevTileIdRef.current !== selectedTileId;
+    prevTileIdRef.current = selectedTileId;
+
+    setMenuAnchor(null);
     setCollectionsSubmenuOpen(false);
     setNewCollectionName("");
     setMenuFocusIdx(0);
     setActionFocusIdx(0);
+
     if (activeTile?.kind !== "store") {
       setQuickConnectOpen(false);
-    }
-    if (activeTile?.kind !== "game" && hubExpanded) {
-      onSetHubExpanded(false);
     }
     if (activeTile?.kind !== "welcome" && focusZone === "welcome") {
       onSetFocusZone("rail");
     }
+    if (activeTile?.kind !== "game") {
+      applyScrollProgress(0);
+      setMiniBarVisible(false);
+      setHubScrolled(false);
+      setActiveVisualRow(0);
+      if (lastHubExpandedSyncRef.current) {
+        lastHubExpandedSyncRef.current = false;
+        onSetHubExpanded(false);
+      }
+      if (focusZone === "hub") {
+        onSetFocusZone("rail");
+      }
+      return;
+    }
+
+    if (tileChanged) {
+      const canvas = hubScrollRef.current;
+      if (canvas) {
+        canvas.scrollTop = 0;
+      }
+      applyScrollProgress(0);
+      setMiniBarVisible(false);
+      setHubScrolled(false);
+      setActiveVisualRow(0);
+      if (lastHubExpandedSyncRef.current) {
+        lastHubExpandedSyncRef.current = false;
+        onSetHubExpanded(false);
+      }
+      if (focusZone === "hub") {
+        onSetFocusZone("rail");
+      }
+    }
   }, [
     selectedTileId,
     activeTile?.kind,
-    hubExpanded,
-    onSetHubExpanded,
     focusZone,
-    onSetFocusZone
+    onSetFocusZone,
+    hubScrollRef,
+    applyScrollProgress,
+    onSetHubExpanded
   ]);
 
   useEffect(() => {
-    if (isHubOpen) {
+    if (!hubExpanded && lastHubExpandedSyncRef.current) {
+      lastHubExpandedSyncRef.current = false;
+      const canvas = hubScrollRef.current;
+      if (canvas && canvas.scrollTop > 0) {
+        smoothScrollContainerTo(canvas, 0, 420);
+      }
+    }
+  }, [hubExpanded, hubScrollRef]);
+
+  useEffect(() => {
+    if (focusZone === "hub" || miniBarVisible) {
       return;
     }
     const node = tileRefs.current[activeTile?.id];
@@ -413,7 +586,7 @@ export function HomeView({
         block: "nearest"
       });
     }
-  }, [activeTile?.id, isHubOpen]);
+  }, [activeTile?.id, focusZone, miniBarVisible]);
 
   const findActiveDownload = useCallback(
     (sourceId: string, gameId: string): DownloadView | undefined =>
@@ -432,6 +605,10 @@ export function HomeView({
   const activeGameDownload = activeGame
     ? findActiveDownload(activeGame.sourceId, activeGame.gameId)
     : undefined;
+
+  const showHeroStreamBtn = Boolean(
+    activeGame && moonlightReady && onStreamGame && !activeGame.revoked
+  );
 
   const allCollections = useMemo(() => {
     const unique = new Set<string>();
@@ -735,7 +912,7 @@ export function HomeView({
       if (target) {
         playConfirmChime();
         if (!target.keepMenuOpen) {
-          setMenuOpen(false);
+          setMenuAnchor(null);
         }
         target.onSelect();
       }
@@ -743,7 +920,7 @@ export function HomeView({
   };
 
   useEffect(() => {
-    if (!menuOpen || isHubOpen) {
+    if (!menuOpen) {
       return;
     }
     onRegisterLocalOverlay({
@@ -752,7 +929,7 @@ export function HomeView({
         if (collectionsSubmenuOpen) {
           setCollectionsSubmenuOpen(false);
         } else {
-          setMenuOpen(false);
+          setMenuAnchor(null);
         }
       },
       onUp: () => {
@@ -772,12 +949,13 @@ export function HomeView({
       }
     });
     const handleOutsideClick = (event: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(event.target as Node)
-      ) {
+      const activeContainer =
+        menuAnchor === "mini"
+          ? miniMenuContainerRef.current
+          : heroMenuContainerRef.current;
+      if (activeContainer && !activeContainer.contains(event.target as Node)) {
         playBackTick();
-        setMenuOpen(false);
+        setMenuAnchor(null);
       }
     };
     const handleMenuKey = (event: KeyboardEvent) => {
@@ -795,7 +973,7 @@ export function HomeView({
         if (collectionsSubmenuOpen) {
           setCollectionsSubmenuOpen(false);
         } else {
-          setMenuOpen(false);
+          setMenuAnchor(null);
         }
         return;
       }
@@ -837,7 +1015,7 @@ export function HomeView({
       window.removeEventListener("keydown", handleMenuKey, true);
       onRegisterLocalOverlay(null);
     };
-  }, [menuOpen, isHubOpen, collectionsSubmenuOpen, onRegisterLocalOverlay]);
+  }, [menuOpen, menuAnchor, collectionsSubmenuOpen, onRegisterLocalOverlay]);
 
   const activateTile = useCallback(
     (tile: HomeTile) => {
@@ -894,13 +1072,13 @@ export function HomeView({
       return 0;
     }
     if (activeTile.kind === "game") {
-      return 1;
+      return showHeroStreamBtn ? 2 : 1;
     }
     if (activeTile.kind === "store") {
       return sources.length > 0 && !quickConnectOpen ? 1 : 0;
     }
     return 0;
-  }, [activeTile, sources.length, quickConnectOpen]);
+  }, [activeTile, showHeroStreamBtn, sources.length, quickConnectOpen]);
 
   useEffect(() => {
     setActionFocusIdx((prev) => Math.min(prev, maxActionIdx));
@@ -933,7 +1111,7 @@ export function HomeView({
   const homeNavHandlersRef = useRef<NavigationHandlers>({});
   homeNavHandlersRef.current = {
     onLeft: () => {
-      if (focusZone === "hub" && isHubOpen) {
+      if (focusZone === "hub" && activeGame) {
         hubNavRef.current?.onLeft?.();
         return;
       }
@@ -961,7 +1139,7 @@ export function HomeView({
       }
     },
     onRight: () => {
-      if (focusZone === "hub" && isHubOpen) {
+      if (focusZone === "hub" && activeGame) {
         hubNavRef.current?.onRight?.();
         return;
       }
@@ -989,7 +1167,7 @@ export function HomeView({
       }
     },
     onUp: () => {
-      if (focusZone === "hub" && isHubOpen) {
+      if (focusZone === "hub" && activeGame) {
         hubNavRef.current?.onUp?.();
         return;
       }
@@ -999,6 +1177,9 @@ export function HomeView({
       }
       if (focusZone === "actions") {
         playFocusTick();
+        if (hubScrollRef.current && hubScrollRef.current.scrollTop > 0) {
+          smoothScrollContainerTo(hubScrollRef.current, 0, 360);
+        }
         onSetFocusZone("rail");
         return;
       }
@@ -1008,7 +1189,7 @@ export function HomeView({
       }
     },
     onDown: () => {
-      if (focusZone === "hub" && isHubOpen) {
+      if (focusZone === "hub" && activeGame) {
         hubNavRef.current?.onDown?.();
         return;
       }
@@ -1023,16 +1204,21 @@ export function HomeView({
         } else if (activeTile) {
           playFocusTick();
           setActionFocusIdx(0);
+          if (hubScrollRef.current && hubScrollRef.current.scrollTop > 0) {
+            smoothScrollContainerTo(hubScrollRef.current, 0, 320);
+          }
           onSetFocusZone("actions");
         }
         return;
       }
       if (focusZone === "actions" && activeGame && !menuOpen) {
-        onSetHubExpanded(true);
+        playFocusTick();
+        setActiveVisualRow(0);
+        onSetFocusZone("hub");
       }
     },
     onConfirm: () => {
-      if (focusZone === "hub" && isHubOpen) {
+      if (focusZone === "hub" && activeGame) {
         hubNavRef.current?.onConfirm?.();
         return;
       }
@@ -1048,9 +1234,12 @@ export function HomeView({
         if (activeTile.kind === "game") {
           if (actionFocusIdx === 0) {
             activateTile(activeTile);
+          } else if (showHeroStreamBtn && actionFocusIdx === 1 && onStreamGame) {
+            playConfirmChime();
+            onStreamGame(activeTile.game.gameId, activeTile.game.title).catch(() => {});
           } else {
             playConfirmChime();
-            setMenuOpen(true);
+            setMenuAnchor("hero");
           }
         } else if (activeTile.kind === "store") {
           if (sources.length === 0 || quickConnectOpen) {
@@ -1069,8 +1258,12 @@ export function HomeView({
       }
     },
     onBack: () => {
-      if (focusZone === "hub" && isHubOpen) {
+      if (focusZone === "hub" && activeGame) {
         hubNavRef.current?.onBack?.();
+        return;
+      }
+      if (activeGame && hubScrollRef.current && hubScrollRef.current.scrollTop > 20) {
+        scrollCanvasToTop("actions", true);
         return;
       }
       if (focusZone === "welcome" && isWelcomeActive) {
@@ -1133,7 +1326,16 @@ export function HomeView({
         event.preventDefault();
         homeNavHandlersRef.current.onConfirm?.();
       } else if (event.key === "Escape") {
-        if (focusZone === "actions" || focusZone === "welcome" || focusZone === "hub") {
+        const isScrolled =
+          activeGame !== null &&
+          hubScrollRef.current !== null &&
+          hubScrollRef.current.scrollTop > 20;
+        if (
+          focusZone === "actions" ||
+          focusZone === "welcome" ||
+          focusZone === "hub" ||
+          isScrolled
+        ) {
           event.preventDefault();
           homeNavHandlersRef.current.onBack?.();
         }
@@ -1141,19 +1343,7 @@ export function HomeView({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [keyboardEnabled, focusZone]);
-
-  const handleHomeWheel = useCallback(
-    (event: React.WheelEvent<HTMLElement>) => {
-      if (isHubOpen || menuOpen || !activeGame) {
-        return;
-      }
-      if (event.deltaY > 14 && Math.abs(event.deltaY) >= Math.abs(event.deltaX)) {
-        onSetHubExpanded(true);
-      }
-    },
-    [isHubOpen, menuOpen, activeGame, onSetHubExpanded]
-  );
+  }, [keyboardEnabled, focusZone, activeGame, hubScrollRef]);
 
   const handleQuickConnect = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1167,168 +1357,645 @@ export function HomeView({
       ? Math.round((heroTrophiesUnlocked / heroTrophiesTotal) * 100)
       : 0;
 
-  return (
-    <section
-      className={`ps-home ${isHubOpen ? "hub-expanded" : ""} ${isWelcomeActive ? "welcome-active" : ""}`}
-      aria-label="Games Home"
-      onWheel={handleHomeWheel}
-    >
-      <div className={`ps-home-hero-stage ${isHubOpen ? "collapsed" : ""}`}>
-        <div className={`ps-rail-wrap ${isHubOpen ? "collapsed" : ""}`}>
-          <div className="ps-tile-rail" role="listbox" aria-label="Game strip">
-            {tiles.map((tile) => {
-              const isSelected = tile.id === activeTile?.id;
-              const isRailFocused = isSelected && focusZone === "rail";
-
-              if (tile.kind === "store") {
-                return (
-                  <div key={tile.id} className="ps-rail-slot">
+  const renderContextMenu = (extraClass = "") => {
+    if (!activeGame) {
+      return null;
+    }
+    return (
+      <div className={`ps-context-menu ${extraClass}`} role="menu">
+        {collectionsSubmenuOpen && activeGame.installedRecord ? (
+          <div className="ps-context-collections">
+            <button
+              type="button"
+              className="ps-context-item ps-context-back-item"
+              onClick={() => {
+                playBackTick();
+                setCollectionsSubmenuOpen(false);
+              }}
+            >
+              <ChevronLeft size={15} strokeWidth={1.8} />
+              <span>{t("collections.title")}</span>
+            </button>
+            <div className="ps-context-divider" />
+            {allCollections.length === 0 ? (
+              <div className="ps-context-collections-empty">
+                {t("collections.emptyExisting")}
+              </div>
+            ) : (
+              <div className="ps-context-collections-list">
+                {allCollections.map((name) => {
+                  const member = (
+                    activeGame.installedRecord?.collections ?? []
+                  ).some(
+                    (c) => c.trim().toLowerCase() === name.toLowerCase()
+                  );
+                  return (
                     <button
-                      ref={(el) => {
-                        tileRefs.current[tile.id] = el;
-                      }}
+                      key={name}
                       type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                      role="menuitemcheckbox"
+                      aria-checked={member}
+                      disabled={savingCollections}
+                      className={`ps-context-item ps-context-collection-row ${member ? "active" : ""}`}
                       onClick={() => {
-                        onSetFocusZone("rail");
-                        if (isSelected) {
-                          playConfirmChime();
-                          onOpenStore();
-                        } else {
-                          playFocusTick();
-                          onSelectTileId(tile.id);
+                        if (activeGame.installedRecord) {
+                          handleToggleCollectionMembership(
+                            activeGame.installedRecord,
+                            name
+                          ).catch(() => {});
                         }
                       }}
                     >
-                      <div className="ps-tile-system">
-                        <ShoppingBag size={isSelected ? 40 : 32} strokeWidth={1.6} />
-                      </div>
+                      <span
+                        className={`ps-repack-check ${member ? "checked" : ""}`}
+                        aria-hidden="true"
+                      >
+                        {member && <Check size={11} strokeWidth={2.4} />}
+                      </span>
+                      <span className="ps-context-collection-name">{name}</span>
                     </button>
-                    {isSelected && <span className="ps-tile-caption">{t("home.store")}</span>}
-                  </div>
-                );
-              }
-
-              if (tile.kind === "welcome") {
-                return (
-                  <div key={tile.id} className="ps-rail-slot">
-                    <button
-                      ref={(el) => {
-                        tileRefs.current[tile.id] = el;
-                      }}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
-                      onClick={() => {
-                        onSetFocusZone("rail");
-                        if (!isSelected) {
-                          playFocusTick();
-                        }
-                        onSelectTileId(tile.id);
-                      }}
-                    >
-                      <div className="ps-tile-system">
-                        <Compass size={isSelected ? 40 : 32} strokeWidth={1.6} />
-                      </div>
-                    </button>
-                    {isSelected && <span className="ps-tile-caption">{t("home.welcome")}</span>}
-                  </div>
-                );
-              }
-
-              if (tile.kind === "library") {
-                return (
-                  <div key={tile.id} className="ps-rail-slot">
-                    <button
-                      ref={(el) => {
-                        tileRefs.current[tile.id] = el;
-                      }}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
-                      onClick={() => {
-                        onSetFocusZone("rail");
-                        if (isSelected) {
-                          playConfirmChime();
-                          onOpenAllGames();
-                        } else {
-                          playFocusTick();
-                          onSelectTileId(tile.id);
-                        }
-                      }}
-                    >
-                      <div className="ps-tile-system">
-                        <LayoutGrid size={isSelected ? 38 : 30} strokeWidth={1.6} />
-                      </div>
-                    </button>
-                    {isSelected && <span className="ps-tile-caption">{t("home.library")}</span>}
-                  </div>
-                );
-              }
-
-              const game = tile.game;
-              const gradient = getCoverGradient(game.title);
-              const dl = findActiveDownload(game.sourceId, game.gameId);
-
-              return (
-                <div key={tile.id} className="ps-rail-slot">
-                  <button
-                    ref={(el) => {
-                      tileRefs.current[tile.id] = el;
-                    }}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    aria-label={game.title}
-                    className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
-                    onClick={() => {
-                      onSetFocusZone("rail");
-                      if (isSelected) {
-                        activateTile(tile);
-                      } else {
-                        playFocusTick();
-                        onSelectTileId(tile.id);
-                      }
-                    }}
-                  >
-                    <SafeImage
-                      src={game.coverUrl}
-                      alt={game.title}
-                      className="ps-tile-art"
-                      fallback={
-                        <div
-                          className="ps-tile-monogram"
-                          style={{ background: gradient.background }}
-                        >
-                          {gradient.monogram}
-                        </div>
-                      }
+                  );
+                })}
+              </div>
+            )}
+            <div className="ps-context-divider" />
+            <form
+              className="ps-context-collection-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (activeGame.installedRecord) {
+                  handleAddNewCollection(activeGame.installedRecord).catch(
+                    () => {}
+                  );
+                }
+              }}
+            >
+              <input
+                className="ps-context-collection-input"
+                value={newCollectionName}
+                onChange={(event) => setNewCollectionName(event.target.value)}
+                placeholder={t("collections.newPlaceholder")}
+                aria-label={t("collections.newPlaceholder")}
+                disabled={savingCollections}
+                autoFocus
+              />
+              <button
+                type="submit"
+                className="ps-context-collection-add"
+                disabled={savingCollections || !newCollectionName.trim()}
+                aria-label={t("common.add")}
+              >
+                <Plus size={14} strokeWidth={2} />
+              </button>
+            </form>
+          </div>
+        ) : (
+          menuItems.map((item, idx) => {
+            const Icon = item.icon;
+            return (
+              <div key={item.id}>
+                {item.dividerBefore && <div className="ps-context-divider" />}
+                <button
+                  ref={(el) => {
+                    menuItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
+                  onMouseEnter={() => setMenuFocusIdx(idx)}
+                  onClick={() => {
+                    if (!item.keepMenuOpen) {
+                      setMenuAnchor(null);
+                    }
+                    item.onSelect();
+                  }}
+                >
+                  <Icon size={16} strokeWidth={1.7} />
+                  <span style={{ flex: 1 }}>{item.label}</span>
+                  {item.trailingCount !== undefined && (
+                    <span className="ps-context-count-pill">
+                      {item.trailingCount}
+                    </span>
+                  )}
+                  {item.submenu && (
+                    <ChevronRight
+                      size={14}
+                      strokeWidth={1.8}
+                      style={{ opacity: 0.6 }}
                     />
-                    {!game.installed && !dl && (
-                      <span className="ps-tile-download-glyph" aria-hidden="true">
-                        <ArrowDownToLine size={13} strokeWidth={2} />
-                      </span>
-                    )}
-                    {dl && (
-                      <span className="ps-tile-progress-bar" aria-hidden="true">
-                        <span
-                          className="ps-tile-progress-fill"
-                          style={{
-                            width: `${Math.min(100, Math.max(4, dl.progress_percent))}%`
-                          }}
-                        />
-                      </span>
-                    )}
-                  </button>
-                </div>
-              );
-            })}
+                  )}
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
+    );
+  };
+
+  const renderTileRail = () => (
+    <div className="ps-rail-wrap">
+      <div className="ps-tile-rail" role="listbox" aria-label="Game strip">
+        {tiles.map((tile) => {
+          const isSelected = tile.id === activeTile?.id;
+          const isRailFocused = isSelected && focusZone === "rail";
+
+          if (tile.kind === "store") {
+            return (
+              <div key={tile.id} className="ps-rail-slot">
+                <button
+                  ref={(el) => {
+                    tileRefs.current[tile.id] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                  onClick={() => {
+                    onSetFocusZone("rail");
+                    if (isSelected) {
+                      playConfirmChime();
+                      onOpenStore();
+                    } else {
+                      playFocusTick();
+                      onSelectTileId(tile.id);
+                    }
+                  }}
+                >
+                  <div className="ps-tile-system">
+                    <ShoppingBag size={isSelected ? 40 : 32} strokeWidth={1.6} />
+                  </div>
+                </button>
+                {isSelected && <span className="ps-tile-caption">{t("home.store")}</span>}
+              </div>
+            );
+          }
+
+          if (tile.kind === "welcome") {
+            return (
+              <div key={tile.id} className="ps-rail-slot">
+                <button
+                  ref={(el) => {
+                    tileRefs.current[tile.id] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                  onClick={() => {
+                    onSetFocusZone("rail");
+                    if (!isSelected) {
+                      playFocusTick();
+                    }
+                    onSelectTileId(tile.id);
+                  }}
+                >
+                  <div className="ps-tile-system">
+                    <Compass size={isSelected ? 40 : 32} strokeWidth={1.6} />
+                  </div>
+                </button>
+                {isSelected && <span className="ps-tile-caption">{t("home.welcome")}</span>}
+              </div>
+            );
+          }
+
+          if (tile.kind === "library") {
+            return (
+              <div key={tile.id} className="ps-rail-slot">
+                <button
+                  ref={(el) => {
+                    tileRefs.current[tile.id] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                  onClick={() => {
+                    onSetFocusZone("rail");
+                    if (isSelected) {
+                      playConfirmChime();
+                      onOpenAllGames();
+                    } else {
+                      playFocusTick();
+                      onSelectTileId(tile.id);
+                    }
+                  }}
+                >
+                  <div className="ps-tile-system">
+                    <LayoutGrid size={isSelected ? 38 : 30} strokeWidth={1.6} />
+                  </div>
+                </button>
+                {isSelected && <span className="ps-tile-caption">{t("home.library")}</span>}
+              </div>
+            );
+          }
+
+          const game = tile.game;
+          const gradient = getCoverGradient(game.title);
+          const dl = findActiveDownload(game.sourceId, game.gameId);
+
+          return (
+            <div key={tile.id} className="ps-rail-slot">
+              <button
+                ref={(el) => {
+                  tileRefs.current[tile.id] = el;
+                }}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                aria-label={game.title}
+                className={`ps-tile ${isSelected ? "selected" : ""} ${isRailFocused ? "rail-focused" : ""}`}
+                onClick={() => {
+                  onSetFocusZone("rail");
+                  if (isSelected) {
+                    activateTile(tile);
+                  } else {
+                    playFocusTick();
+                    onSelectTileId(tile.id);
+                  }
+                }}
+              >
+                <SafeImage
+                  src={game.coverUrl}
+                  alt={game.title}
+                  className="ps-tile-art"
+                  fallback={
+                    <div
+                      className="ps-tile-monogram"
+                      style={{ background: gradient.background }}
+                    >
+                      {gradient.monogram}
+                    </div>
+                  }
+                />
+                {!game.installed && !dl && (
+                  <span className="ps-tile-download-glyph" aria-hidden="true">
+                    <ArrowDownToLine size={13} strokeWidth={2} />
+                  </span>
+                )}
+                {dl && (
+                  <span className="ps-tile-progress-bar" aria-hidden="true">
+                    <span
+                      className="ps-tile-progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.max(4, dl.progress_percent))}%`
+                      }}
+                    />
+                  </span>
+                )}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  if (activeGame) {
+    const activeGameGrad = getCoverGradient(activeGame.title);
+    const activeUpdateNotice =
+      gameUpdates.find(
+        (item) =>
+          (item.source_id === activeGame.sourceId &&
+            item.game_id === activeGame.gameId) ||
+          item.title.trim().toLowerCase() ===
+            activeGame.title.trim().toLowerCase()
+      ) ?? null;
+
+    const moreActionIdx = showHeroStreamBtn ? 2 : 1;
+
+    return (
+      <section
+        ref={homeSectionRef}
+        className={`ps-home ps-home-game-mode ${miniBarVisible ? "mini-bar-visible" : ""}`}
+        aria-label="Games Home"
+      >
+        <div
+          className={`ps-hub-mini-bar ${miniBarVisible ? "visible" : ""}`}
+          aria-hidden={!miniBarVisible}
+        >
+          <div className="ps-hub-sticky-left">
+            <div className="ps-hub-cover-thumb">
+              <SafeImage
+                src={activeGame.coverUrl}
+                alt={activeGame.title}
+                className="ps-tile-art"
+                fallback={
+                  <div
+                    className="ps-tile-monogram"
+                    style={{ background: activeGameGrad.background, fontSize: 15 }}
+                  >
+                    {activeGameGrad.monogram}
+                  </div>
+                }
+              />
+            </div>
+            <span className="ps-hub-sticky-title">{activeGame.title}</span>
+          </div>
+
+          <div className="ps-hub-sticky-right" ref={miniMenuContainerRef}>
+            {activeGame.revoked ? (
+              <button
+                type="button"
+                tabIndex={miniBarVisible ? 0 : -1}
+                className="ps-cta-unavailable ps-hub-cta"
+                disabled
+              >
+                {t("home.unavailable")}
+              </button>
+            ) : activeGameDownload ? (
+              <button
+                type="button"
+                tabIndex={miniBarVisible ? 0 : -1}
+                className="ps-cta-progress ps-hub-cta"
+                onClick={() => {
+                  if (activeGameDownload.state === "paused") {
+                    onResumeDownload(activeGameDownload.download_id);
+                  } else {
+                    onPauseDownload(activeGameDownload.download_id);
+                  }
+                }}
+              >
+                <span
+                  className="ps-cta-progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
+                  }}
+                />
+                <span className="ps-cta-progress-content">
+                  {activeGameDownload.state === "paused" ? (
+                    <Play size={14} />
+                  ) : (
+                    <Pause size={14} />
+                  )}
+                  <span>
+                    {activeGameDownload.state === "paused"
+                      ? `${t("home.paused")} ${Math.round(activeGameDownload.progress_percent)}%`
+                      : `${Math.round(activeGameDownload.progress_percent)}%`}
+                  </span>
+                </span>
+              </button>
+            ) : activeGame.installed ? (
+              <button
+                type="button"
+                tabIndex={miniBarVisible ? 0 : -1}
+                className="ps-cta-primary ps-hub-cta"
+                onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
+              >
+                {t("home.play")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                tabIndex={miniBarVisible ? 0 : -1}
+                className="ps-cta-primary ps-hub-cta"
+                onClick={() => onDownloadGame(activeGame)}
+              >
+                {t("home.download")}
+              </button>
+            )}
+
+            {showHeroStreamBtn && onStreamGame && (
+              <button
+                type="button"
+                tabIndex={miniBarVisible ? 0 : -1}
+                className="ps-hub-back-pill ps-hub-stream-pill"
+                onClick={() => {
+                  onStreamGame(activeGame.gameId, activeGame.title).catch(() => {});
+                }}
+                title={t("moonlight.streamBtn")}
+                aria-label={`${t("moonlight.streamAction")} ${activeGame.title}`}
+              >
+                <Cast size={15} strokeWidth={1.8} />
+                <span>{t("moonlight.streamAction")}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              tabIndex={miniBarVisible ? 0 : -1}
+              className="ps-circle-btn ps-hub-circle"
+              onClick={() =>
+                setMenuAnchor((prev) => (prev === "mini" ? null : "mini"))
+              }
+              aria-label={t("home.moreOptions")}
+              aria-expanded={menuAnchor === "mini"}
+            >
+              <MoreHorizontal size={18} strokeWidth={1.8} />
+            </button>
+
+            <button
+              type="button"
+              tabIndex={miniBarVisible ? 0 : -1}
+              className="ps-hub-back-pill"
+              onClick={() => scrollCanvasToTop("actions", true)}
+              aria-label={t("hub.backToTop")}
+              title={t("hub.backToTop")}
+            >
+              <ChevronUp size={15} strokeWidth={1.8} />
+              <span>{t("hub.backToTop")}</span>
+            </button>
+
+            {menuAnchor === "mini" && renderContextMenu("ps-hub-context-menu")}
           </div>
         </div>
+
+        <div
+          ref={hubScrollRef}
+          className="ps-home-canvas"
+          onScroll={handleCanvasScroll}
+          onWheel={() => cancelSmoothScroll(hubScrollRef.current)}
+          onPointerDown={() => cancelSmoothScroll(hubScrollRef.current)}
+        >
+          <div className="ps-home-hero-band">
+            {renderTileRail()}
+
+            <div className="ps-home-lower ps-home-hero-lower">
+              <div className="ps-home-hero-row">
+                <div className="ps-hero-anchor">
+                  <h1 className="ps-hero-title">{activeGame.title}</h1>
+                  <div className="ps-hero-actions" ref={heroMenuContainerRef}>
+                    {activeGame.revoked ? (
+                      <button
+                        type="button"
+                        className={`ps-cta-unavailable ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                        disabled
+                      >
+                        {t("home.unavailable")}
+                      </button>
+                    ) : activeGameDownload ? (
+                      <button
+                        type="button"
+                        className={`ps-cta-progress ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                        onMouseEnter={() => {
+                          if (focusZone === "actions") {
+                            setActionFocusIdx(0);
+                          }
+                        }}
+                        onClick={() => {
+                          if (activeGameDownload.state === "paused") {
+                            onResumeDownload(activeGameDownload.download_id);
+                          } else {
+                            onPauseDownload(activeGameDownload.download_id);
+                          }
+                        }}
+                      >
+                        <span
+                          className="ps-cta-progress-fill"
+                          style={{
+                            width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
+                          }}
+                        />
+                        <span className="ps-cta-progress-content">
+                          {activeGameDownload.state === "paused" ? (
+                            <Play size={16} />
+                          ) : (
+                            <Pause size={16} />
+                          )}
+                          <span>
+                            {activeGameDownload.state === "paused"
+                              ? `${t("home.paused")} ${Math.round(activeGameDownload.progress_percent)}%`
+                              : `${t("home.downloading")} ${Math.round(activeGameDownload.progress_percent)}%`}
+                          </span>
+                        </span>
+                      </button>
+                    ) : activeGame.installed ? (
+                      <button
+                        type="button"
+                        className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                        onMouseEnter={() => {
+                          if (focusZone === "actions") {
+                            setActionFocusIdx(0);
+                          }
+                        }}
+                        onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
+                      >
+                        {t("home.play")}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
+                        onMouseEnter={() => {
+                          if (focusZone === "actions") {
+                            setActionFocusIdx(0);
+                          }
+                        }}
+                        onClick={() => onDownloadGame(activeGame)}
+                      >
+                        {t("home.download")}
+                      </button>
+                    )}
+
+                    {showHeroStreamBtn && onStreamGame && (
+                      <button
+                        type="button"
+                        className={`ps-cta-secondary ${focusZone === "actions" && actionFocusIdx === 1 ? "focused" : ""}`}
+                        onMouseEnter={() => {
+                          if (focusZone === "actions") {
+                            setActionFocusIdx(1);
+                          }
+                        }}
+                        onClick={() => {
+                          onStreamGame(activeGame.gameId, activeGame.title).catch(() => {});
+                        }}
+                        title={t("moonlight.streamBtn")}
+                        aria-label={`${t("moonlight.streamAction")} ${activeGame.title}`}
+                      >
+                        <Cast size={17} strokeWidth={1.8} />
+                        <span>{t("moonlight.streamAction")}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`ps-circle-btn ${focusZone === "actions" && actionFocusIdx === moreActionIdx ? "focused" : ""}`}
+                      onMouseEnter={() => {
+                        if (focusZone === "actions") {
+                          setActionFocusIdx(moreActionIdx);
+                        }
+                      }}
+                      onClick={() =>
+                        setMenuAnchor((prev) => (prev === "hero" ? null : "hero"))
+                      }
+                      aria-label={t("home.moreOptions")}
+                      aria-expanded={menuAnchor === "hero"}
+                    >
+                      <MoreHorizontal size={20} strokeWidth={1.8} />
+                    </button>
+
+                    {menuAnchor === "hero" && renderContextMenu()}
+                  </div>
+                </div>
+
+                {activeGame.installed && (
+                  <div className="ps-hero-stats-hud" aria-label="Game stats">
+                    <div className="ps-hero-stat-block">
+                      <span className="ps-hero-stat-label">{t("home.played")}</span>
+                      <span className="ps-hero-stat-value">
+                        {formatHubPlaytime(activeGame.playtimeSeconds)}
+                      </span>
+                    </div>
+                    {heroTrophiesTotal > 0 && (
+                      <div className="ps-hero-stat-block">
+                        <span className="ps-hero-stat-label">{t("home.trophies")}</span>
+                        <div className="ps-hero-stat-trophy-row">
+                          <span className="ps-hero-stat-value">
+                            {heroTrophiesPercent}%
+                          </span>
+                          <span className="ps-hero-stat-trophy-count">
+                            <Award size={17} strokeWidth={1.6} />
+                            <span>
+                              {heroTrophiesUnlocked} / {heroTrophiesTotal}
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <GameHubSection
+            game={activeGame}
+            isFocused={focusZone === "hub"}
+            activeVisualRow={activeVisualRow}
+            hubScrolled={hubScrolled}
+            updateNotice={activeUpdateNotice}
+            social={social}
+            pinnedNotesGameId={pinnedNotesGameId}
+            hubRefreshVersion={hubRefreshVersion}
+            canvasRef={hubScrollRef}
+            lang={lang}
+            onRegisterLocalOverlay={onRegisterLocalOverlay}
+            onRegisterHubNav={registerHubNav}
+            onFocusRowChange={setActiveVisualRow}
+            onExitToHero={() => scrollCanvasToTop("actions", true)}
+            onViewUpdateInStore={onOpenStoreForTitle}
+            onStartGameUpdate={onStartGameUpdate}
+            onOpenProperties={onOpenProperties}
+            onOpenFriends={onOpenFriends}
+            onOpenTrophiesShowcase={onOpenTrophiesShowcase}
+            onVerifyGame={onVerifyGame}
+            onOpenTrustDetail={onOpenTrustDetail}
+            onTogglePinNotes={onTogglePinNotes}
+            onNotify={onNotify}
+          />
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      ref={homeSectionRef}
+      className={`ps-home ${isWelcomeActive ? "welcome-active" : ""}`}
+      aria-label="Games Home"
+    >
+      <div className="ps-home-hero-stage">
+        {renderTileRail()}
 
         {isWelcomeActive && (
           <WelcomeHubPanel
@@ -1371,8 +2038,8 @@ export function HomeView({
           />
         )}
 
-        {!isWelcomeActive && !isHubOpen && (
-          <div className={`ps-home-lower ${activeGame ? "has-hub-peek" : ""}`}>
+        {!isWelcomeActive && (
+          <div className="ps-home-lower">
             <div className="ps-home-hero-row">
               <div className="ps-hero-anchor">
                 {activeTile?.kind === "store" && (
@@ -1486,242 +2153,6 @@ export function HomeView({
                     </div>
                   </>
                 )}
-
-                {activeGame && (
-                  <>
-                    <h1 className="ps-hero-title">{activeGame.title}</h1>
-                    <div className="ps-hero-actions" ref={menuContainerRef}>
-                      {activeGame.revoked ? (
-                        <button
-                          type="button"
-                          className={`ps-cta-unavailable ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
-                          disabled
-                        >
-                          {t("home.unavailable")}
-                        </button>
-                      ) : activeGameDownload ? (
-                        <button
-                          type="button"
-                          className={`ps-cta-progress ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
-                          onMouseEnter={() => {
-                            if (focusZone === "actions") {
-                              setActionFocusIdx(0);
-                            }
-                          }}
-                          onClick={() => {
-                            if (activeGameDownload.state === "paused") {
-                              onResumeDownload(activeGameDownload.download_id);
-                            } else {
-                              onPauseDownload(activeGameDownload.download_id);
-                            }
-                          }}
-                        >
-                          <span
-                            className="ps-cta-progress-fill"
-                            style={{
-                              width: `${Math.min(100, Math.max(0, activeGameDownload.progress_percent))}%`
-                            }}
-                          />
-                          <span className="ps-cta-progress-content">
-                            {activeGameDownload.state === "paused" ? (
-                              <Play size={16} />
-                            ) : (
-                              <Pause size={16} />
-                            )}
-                            <span>
-                              {activeGameDownload.state === "paused"
-                                ? `${t("home.paused")} ${Math.round(activeGameDownload.progress_percent)}%`
-                                : `${t("home.downloading")} ${Math.round(activeGameDownload.progress_percent)}%`}
-                            </span>
-                          </span>
-                        </button>
-                      ) : activeGame.installed ? (
-                        <button
-                          type="button"
-                          className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
-                          onMouseEnter={() => {
-                            if (focusZone === "actions") {
-                              setActionFocusIdx(0);
-                            }
-                          }}
-                          onClick={() => onLaunchGame(activeGame.sourceId, activeGame.gameId)}
-                        >
-                          {t("home.play")}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className={`ps-cta-primary ${focusZone === "actions" && actionFocusIdx === 0 ? "focused" : ""}`}
-                          onMouseEnter={() => {
-                            if (focusZone === "actions") {
-                              setActionFocusIdx(0);
-                            }
-                          }}
-                          onClick={() => onDownloadGame(activeGame)}
-                        >
-                          {t("home.download")}
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className={`ps-circle-btn ${focusZone === "actions" && actionFocusIdx === 1 ? "focused" : ""}`}
-                        onMouseEnter={() => {
-                          if (focusZone === "actions") {
-                            setActionFocusIdx(1);
-                          }
-                        }}
-                        onClick={() => setMenuOpen((prev) => !prev)}
-                        aria-label="More options"
-                        aria-expanded={menuOpen}
-                      >
-                        <MoreHorizontal size={20} strokeWidth={1.8} />
-                      </button>
-
-                      {menuOpen && (
-                        <div className="ps-context-menu" role="menu">
-                          {collectionsSubmenuOpen && activeGame.installedRecord ? (
-                            <div className="ps-context-collections">
-                              <button
-                                type="button"
-                                className="ps-context-item ps-context-back-item"
-                                onClick={() => {
-                                  playBackTick();
-                                  setCollectionsSubmenuOpen(false);
-                                }}
-                              >
-                                <ChevronLeft size={15} strokeWidth={1.8} />
-                                <span>{t("collections.title")}</span>
-                              </button>
-                              <div className="ps-context-divider" />
-                              {allCollections.length === 0 ? (
-                                <div className="ps-context-collections-empty">
-                                  {t("collections.emptyExisting")}
-                                </div>
-                              ) : (
-                                <div className="ps-context-collections-list">
-                                  {allCollections.map((name) => {
-                                    const member = (
-                                      activeGame.installedRecord?.collections ?? []
-                                    ).some(
-                                      (c) =>
-                                        c.trim().toLowerCase() === name.toLowerCase()
-                                    );
-                                    return (
-                                      <button
-                                        key={name}
-                                        type="button"
-                                        role="menuitemcheckbox"
-                                        aria-checked={member}
-                                        disabled={savingCollections}
-                                        className={`ps-context-item ps-context-collection-row ${member ? "active" : ""}`}
-                                        onClick={() => {
-                                          if (activeGame.installedRecord) {
-                                            handleToggleCollectionMembership(
-                                              activeGame.installedRecord,
-                                              name
-                                            ).catch(() => {});
-                                          }
-                                        }}
-                                      >
-                                        <span
-                                          className={`ps-repack-check ${member ? "checked" : ""}`}
-                                          aria-hidden="true"
-                                        >
-                                          {member && (
-                                            <Check size={11} strokeWidth={2.4} />
-                                          )}
-                                        </span>
-                                        <span className="ps-context-collection-name">
-                                          {name}
-                                        </span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                              <div className="ps-context-divider" />
-                              <form
-                                className="ps-context-collection-form"
-                                onSubmit={(event) => {
-                                  event.preventDefault();
-                                  if (activeGame.installedRecord) {
-                                    handleAddNewCollection(
-                                      activeGame.installedRecord
-                                    ).catch(() => {});
-                                  }
-                                }}
-                              >
-                                <input
-                                  className="ps-context-collection-input"
-                                  value={newCollectionName}
-                                  onChange={(event) =>
-                                    setNewCollectionName(event.target.value)
-                                  }
-                                  placeholder={t("collections.newPlaceholder")}
-                                  aria-label={t("collections.newPlaceholder")}
-                                  disabled={savingCollections}
-                                  autoFocus
-                                />
-                                <button
-                                  type="submit"
-                                  className="ps-context-collection-add"
-                                  disabled={
-                                    savingCollections || !newCollectionName.trim()
-                                  }
-                                  aria-label={t("common.add")}
-                                >
-                                  <Plus size={14} strokeWidth={2} />
-                                </button>
-                              </form>
-                            </div>
-                          ) : (
-                            menuItems.map((item, idx) => {
-                              const Icon = item.icon;
-                              return (
-                                <div key={item.id}>
-                                  {item.dividerBefore && (
-                                    <div className="ps-context-divider" />
-                                  )}
-                                  <button
-                                    ref={(el) => {
-                                      menuItemRefs.current[idx] = el;
-                                    }}
-                                    type="button"
-                                    role="menuitem"
-                                    className={`ps-context-item ${item.danger ? "danger" : ""} ${menuFocusIdx === idx ? "focused" : ""}`}
-                                    onMouseEnter={() => setMenuFocusIdx(idx)}
-                                    onClick={() => {
-                                      if (!item.keepMenuOpen) {
-                                        setMenuOpen(false);
-                                      }
-                                      item.onSelect();
-                                    }}
-                                  >
-                                    <Icon size={16} strokeWidth={1.7} />
-                                    <span style={{ flex: 1 }}>{item.label}</span>
-                                    {item.trailingCount !== undefined && (
-                                      <span className="ps-context-count-pill">
-                                        {item.trailingCount}
-                                      </span>
-                                    )}
-                                    {item.submenu && (
-                                      <ChevronRight
-                                        size={14}
-                                        strokeWidth={1.8}
-                                        style={{ opacity: 0.6 }}
-                                      />
-                                    )}
-                                  </button>
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </>
-                )}
               </div>
 
               {activeTile?.kind === "store" && featuredStoreGames.length > 0 && (
@@ -1769,83 +2200,10 @@ export function HomeView({
                   </div>
                 </div>
               )}
-
-              {activeGame && activeGame.installed && (
-                <div className="ps-hero-stats-hud" aria-label="Game stats">
-                  <div className="ps-hero-stat-block">
-                    <span className="ps-hero-stat-label">{t("home.played")}</span>
-                    <span className="ps-hero-stat-value">
-                      {formatHubPlaytime(activeGame.playtimeSeconds)}
-                    </span>
-                  </div>
-                  {heroTrophiesTotal > 0 && (
-                    <div className="ps-hero-stat-block">
-                      <span className="ps-hero-stat-label">{t("home.trophies")}</span>
-                      <div className="ps-hero-stat-trophy-row">
-                        <span className="ps-hero-stat-value">
-                          {heroTrophiesPercent}%
-                        </span>
-                        <span className="ps-hero-stat-trophy-count">
-                          <Award size={17} strokeWidth={1.6} />
-                          <span>
-                            {heroTrophiesUnlocked} / {heroTrophiesTotal}
-                          </span>
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           </div>
         )}
       </div>
-
-      {activeGame && (
-        <div className={`ps-hub-stage ${isHubOpen ? "expanded" : "peeking"}`}>
-          <GameHubSection
-            game={activeGame}
-            expanded={isHubOpen}
-            isFocused={focusZone === "hub"}
-            activeDownload={activeGameDownload}
-            updateNotice={
-              gameUpdates.find(
-                (item) =>
-                  (item.source_id === activeGame.sourceId &&
-                    item.game_id === activeGame.gameId) ||
-                  item.title.trim().toLowerCase() ===
-                    activeGame.title.trim().toLowerCase()
-              ) ?? null
-            }
-            social={social}
-            pinnedNotesGameId={pinnedNotesGameId}
-            hubRefreshVersion={hubRefreshVersion}
-            scrollRef={hubScrollRef}
-            moonlightReady={moonlightReady}
-            lang={lang}
-            onRegisterLocalOverlay={onRegisterLocalOverlay}
-            onRegisterHubNav={registerHubNav}
-            onExpand={() => onSetHubExpanded(true)}
-            onCollapse={() => onSetHubExpanded(false)}
-            onViewUpdateInStore={onOpenStoreForTitle}
-            onStartGameUpdate={onStartGameUpdate}
-            onStreamGame={onStreamGame}
-            onLaunchGame={onLaunchGame}
-            onDownloadGame={onDownloadGame}
-            onPauseDownload={onPauseDownload}
-            onResumeDownload={onResumeDownload}
-            onOpenProperties={onOpenProperties}
-            onOpenStorageSettings={onOpenStorageSettings}
-            onOpenFriends={onOpenFriends}
-            onOpenTrophiesShowcase={onOpenTrophiesShowcase}
-            onVerifyGame={onVerifyGame}
-            onOpenTrustDetail={onOpenTrustDetail}
-            onUninstallGame={onUninstallGame}
-            onTogglePinNotes={onTogglePinNotes}
-            onNotify={onNotify}
-          />
-        </div>
-      )}
     </section>
   );
 }

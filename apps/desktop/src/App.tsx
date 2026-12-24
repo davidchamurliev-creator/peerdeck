@@ -140,6 +140,7 @@ import type {
   TrophyView,
   UnreadChatCountsView,
   UploadPeerView,
+  WindowChromeInfoView,
   WishlistEntryView
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
@@ -222,6 +223,7 @@ export function App() {
   const [customWelcomeWallpaper, setCustomWelcomeWallpaper] = useState<string | null>(
     () => loadCustomWelcomeWallpaper()
   );
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   const keyboardOverlayRef = useRef<LocalOverlayHandlers | null>(null);
   const localOverlayRef = useRef<LocalOverlayHandlers | null>(null);
@@ -257,23 +259,24 @@ export function App() {
   );
 
   const handleSetHubExpanded = useCallback((expanded: boolean) => {
-    setHubExpanded((prev) => {
-      if (prev !== expanded) {
-        if (expanded) {
-          playConfirmChime();
-        } else {
-          playBackTick();
-        }
-      }
-      return expanded;
-    });
-    setFocusZone((prev) => {
-      if (expanded) {
-        return "hub";
-      }
-      return prev === "hub" ? "actions" : prev;
-    });
+    setHubExpanded(expanded);
   }, []);
+
+  const handleHubScrollProgress = useCallback((progress: number) => {
+    const clamped = Math.min(1, Math.max(0, progress));
+    shellRef.current?.style.setProperty("--hub-scroll-progress", clamped.toFixed(4));
+  }, []);
+
+  const [windowChrome, setWindowChrome] = useState<WindowChromeInfoView>(() => {
+    const isMac =
+      typeof navigator !== "undefined" &&
+      /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+    return {
+      platform: isMac ? "macos" : "windows",
+      custom_controls: !isMac,
+      macos_overlay_inset: isMac
+    };
+  });
 
   const [sources, setSources] = useState<SourceView[]>([]);
   const [catalog, setCatalog] = useState<CatalogEntryView[]>([]);
@@ -498,6 +501,27 @@ export function App() {
     }
     setHubRefreshVersion((v) => v + 1);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getWindowChromeInfo()
+      .then((info) => {
+        if (active && info) {
+          setWindowChrome(info);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (section !== "games") {
+      handleHubScrollProgress(0);
+    }
+  }, [section, handleHubScrollProgress]);
 
   useEffect(() => {
     refreshAll()
@@ -2778,12 +2802,10 @@ export function App() {
       ? backdropTargetGame.heroUrl || backdropTargetGame.coverUrl || null
       : null;
   const fallbackHero = getCoverGradient(backdropTargetGame?.title ?? "Peerdeck");
-  const isHubBackdrop = showGameBackdrop && hubExpanded;
-
   return (
-    <div className="ps-shell">
+    <div ref={shellRef} className="ps-shell">
       <div
-        className={`ps-backdrop-layer ${isHubBackdrop ? "hub-expanded" : ""} ${showWelcomeGameArt || showWelcomeCustom ? "welcome-art" : ""}`}
+        className={`ps-backdrop-layer ${showGameBackdrop ? "game-backdrop" : ""} ${showWelcomeGameArt || showWelcomeCustom ? "welcome-art" : ""}`}
         aria-hidden="true"
       >
         {backdropTargetGame && (
@@ -2868,6 +2890,8 @@ export function App() {
           playConfirmChime();
           setCommandPaletteOpen(true);
         }}
+        chromeInfo={windowChrome}
+        isFullscreen={isFullscreen}
         focused={
           !anyOverlayOpen &&
           !searchOpen &&
@@ -2892,6 +2916,7 @@ export function App() {
             }}
             hubExpanded={hubExpanded}
             onSetHubExpanded={handleSetHubExpanded}
+            onHubScrollProgress={handleHubScrollProgress}
             hubRefreshVersion={hubRefreshVersion}
             hubScrollRef={hubScrollRef}
             onRegisterLocalOverlay={registerLocalOverlay}

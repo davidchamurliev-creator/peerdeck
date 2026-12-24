@@ -1,14 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Award,
+  Copy,
+  Minus,
   Search,
   Settings,
   SlidersHorizontal,
+  Square,
   Users,
   X
 } from "lucide-react";
-import type { NavSection } from "../types/opendepot";
+import * as api from "../api/client";
+import type { NavSection, WindowChromeInfoView } from "../types/opendepot";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 
 interface TopNavBarProps {
@@ -32,6 +36,8 @@ interface TopNavBarProps {
   controlCenterOpen: boolean;
   onToggleControlCenter: () => void;
   onOpenCommandPalette?: () => void;
+  chromeInfo?: WindowChromeInfoView;
+  isFullscreen?: boolean;
   focused: boolean;
   focusIndex: number;
   lang?: ResolvedUiLanguage;
@@ -66,6 +72,8 @@ export function TopNavBar({
   controlCenterOpen,
   onToggleControlCenter,
   onOpenCommandPalette,
+  chromeInfo,
+  isFullscreen = false,
   focused,
   focusIndex,
   lang = "en"
@@ -76,15 +84,105 @@ export function TopNavBar({
     /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
   const cmdShortcutLabel = isMac ? "Cmd+K" : "Ctrl+K";
   const [clockText, setClockText] = useState(() => formatClock(new Date()));
+  const [isMaximized, setIsMaximized] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const searchBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const showMacOverlayInset = Boolean(
+    chromeInfo?.macos_overlay_inset && !isFullscreen
+  );
+  const showCustomControls = Boolean(
+    chromeInfo?.custom_controls && !isFullscreen
+  );
 
   useEffect(() => {
     const id = window.setInterval(() => {
       setClockText(formatClock(new Date()));
     }, 15000);
     return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!api.isTauriRuntime()) {
+      return;
+    }
+    let active = true;
+    let unlistenResize: (() => void) | null = null;
+
+    const bindWindowState = async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const currentMax = await win.isMaximized();
+        if (active) {
+          setIsMaximized(currentMax);
+        }
+        const unlisten = await win.onResized(async () => {
+          try {
+            const nextMax = await win.isMaximized();
+            if (active) {
+              setIsMaximized(nextMax);
+            }
+          } catch {
+            void 0;
+          }
+        });
+        if (active) {
+          unlistenResize = unlisten;
+        } else {
+          unlisten();
+        }
+      } catch {
+        void 0;
+      }
+    };
+
+    bindWindowState().catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenResize?.();
+    };
+  }, []);
+
+  const handleMinimize = useCallback(async () => {
+    if (!api.isTauriRuntime()) {
+      return;
+    }
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().minimize();
+    } catch {
+      void 0;
+    }
+  }, []);
+
+  const handleToggleMaximize = useCallback(async () => {
+    if (!api.isTauriRuntime()) {
+      return;
+    }
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      await win.toggleMaximize();
+      const nextMax = await win.isMaximized();
+      setIsMaximized(nextMax);
+    } catch {
+      void 0;
+    }
+  }, []);
+
+  const handleCloseWindow = useCallback(async () => {
+    if (!api.isTauriRuntime()) {
+      return;
+    }
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().close();
+    } catch {
+      void 0;
+    }
   }, []);
 
   useEffect(() => {
@@ -118,7 +216,10 @@ export function TopNavBar({
 
   return (
     <>
-      <header className="ps-topbar">
+      <header
+        className={`ps-topbar ${showMacOverlayInset ? "macos-overlay" : ""}`}
+        data-tauri-drag-region
+      >
         <nav className="ps-topbar-tabs" aria-label="Primary navigation">
           <button
             type="button"
@@ -135,6 +236,14 @@ export function TopNavBar({
             {t("nav.host")}
           </button>
         </nav>
+
+        <div
+          className="ps-topbar-drag-spacer"
+          data-tauri-drag-region
+          onDoubleClick={() => {
+            handleToggleMaximize().catch(() => {});
+          }}
+        />
 
         <div className="ps-topbar-right">
           {!searchOpen && trimmedQuery && (
@@ -250,6 +359,54 @@ export function TopNavBar({
           <span className="ps-topbar-clock" aria-label="Current time">
             {clockText}
           </span>
+
+          {showCustomControls && (
+            <>
+              <span className="ps-win-controls-divider" aria-hidden="true" />
+              <div className="ps-win-controls" role="group" aria-label="Window controls">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="ps-win-control-btn"
+                  onClick={() => {
+                    handleMinimize().catch(() => {});
+                  }}
+                  aria-label={t("win.minimize")}
+                  title={t("win.minimize")}
+                >
+                  <Minus size={14} strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="ps-win-control-btn"
+                  onClick={() => {
+                    handleToggleMaximize().catch(() => {});
+                  }}
+                  aria-label={isMaximized ? t("win.restore") : t("win.maximize")}
+                  title={isMaximized ? t("win.restore") : t("win.maximize")}
+                >
+                  {isMaximized ? (
+                    <Copy size={12.5} strokeWidth={1.75} />
+                  ) : (
+                    <Square size={12.5} strokeWidth={1.75} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="ps-win-control-btn close"
+                  onClick={() => {
+                    handleCloseWindow().catch(() => {});
+                  }}
+                  aria-label={t("win.close")}
+                  title={t("win.close")}
+                >
+                  <X size={15} strokeWidth={1.75} />
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
