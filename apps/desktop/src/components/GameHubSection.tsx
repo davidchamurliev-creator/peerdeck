@@ -13,6 +13,7 @@ import {
   CloudUpload,
   ExternalLink,
   FileText,
+  Film,
   HardDrive,
   MoreHorizontal,
   Newspaper,
@@ -182,6 +183,14 @@ function isSafeHttpsUrl(raw: string): boolean {
   }
 }
 
+function normalizeTitleLookup(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function GameHubSection({
   game,
   expanded,
@@ -229,6 +238,9 @@ export function GameHubSection({
   const [newsItems, setNewsItems] = useState<GameNewsItemView[]>([]);
   const [newsLoading, setNewsLoading] = useState(false);
   const [activeNewsItem, setActiveNewsItem] = useState<GameNewsItemView | null>(null);
+  const [hubTrailerUrl, setHubTrailerUrl] = useState<string | null>(null);
+  const [hubTrailerOpen, setHubTrailerOpen] = useState(false);
+  const [hubTrailerError, setHubTrailerError] = useState(false);
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [updatingNow, setUpdatingNow] = useState(false);
@@ -242,6 +254,7 @@ export function GameHubSection({
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
   const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const cardRefs = useRef<Array<Array<HTMLElement | null>>>([]);
+  const hubTrailerVideoRef = useRef<HTMLVideoElement | null>(null);
   const topBoundarySinceRef = useRef<number>(Date.now());
   const prevGameKeyRef = useRef<string | null>(null);
   const newsLoadedKeyRef = useRef<string | null>(null);
@@ -278,6 +291,12 @@ export function GameHubSection({
       setNewsItems([]);
       setNewsLoading(false);
       setActiveNewsItem(null);
+      if (hubTrailerVideoRef.current) {
+        hubTrailerVideoRef.current.pause();
+      }
+      setHubTrailerUrl(null);
+      setHubTrailerOpen(false);
+      setHubTrailerError(false);
       newsLoadedKeyRef.current = null;
       setSyncingSaves(false);
       setSyncingTrophies(false);
@@ -399,10 +418,43 @@ export function GameHubSection({
         }
       });
 
+    api
+      .getStoreGameRichDetails(normalizeTitleLookup(game.title))
+      .then((details) => {
+        if (!active || activeGameKeyRef.current !== requestGameKey) {
+          return;
+        }
+        const rawUrl = details?.trailer_url?.trim() ?? "";
+        if (rawUrl && isSafeHttpsUrl(rawUrl)) {
+          setHubTrailerUrl(rawUrl);
+        } else {
+          setHubTrailerUrl(null);
+        }
+      })
+      .catch(() => {
+        if (active && activeGameKeyRef.current === requestGameKey) {
+          setHubTrailerUrl(null);
+        }
+      });
+
     return () => {
       active = false;
     };
-  }, [expanded, game.key, game.sourceId, game.gameId]);
+  }, [expanded, game.key, game.sourceId, game.gameId, game.title]);
+
+  useEffect(() => {
+    if ((!hubTrailerOpen || !expanded) && hubTrailerVideoRef.current) {
+      hubTrailerVideoRef.current.pause();
+    }
+  }, [hubTrailerOpen, expanded]);
+
+  useEffect(() => {
+    return () => {
+      if (hubTrailerVideoRef.current) {
+        hubTrailerVideoRef.current.pause();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (expanded && !wasExpandedRef.current) {
@@ -417,6 +469,7 @@ export function GameHubSection({
       setMenuOpen(false);
       setLightboxIndex(null);
       setActiveNewsItem(null);
+      setHubTrailerOpen(false);
       if (scrollRef.current) {
         scrollRef.current.scrollTop = 0;
       }
@@ -1963,7 +2016,45 @@ export function GameHubSection({
         </section>
 
         <section className="ps-hub-section">
-          <h2 className="ps-hub-section-title">{t("hub.screenshots")}</h2>
+          <div className="ps-hub-section-head">
+            <h2 className="ps-hub-section-title">{t("hub.screenshots")}</h2>
+            {expanded && hubTrailerUrl && !hubTrailerError && (
+              <button
+                type="button"
+                className={`ps-hub-section-link ps-hub-trailer-toggle ${hubTrailerOpen ? "active" : ""}`}
+                aria-expanded={hubTrailerOpen}
+                onClick={() => {
+                  if (hubTrailerOpen && hubTrailerVideoRef.current) {
+                    hubTrailerVideoRef.current.pause();
+                  }
+                  setHubTrailerOpen((prev) => !prev);
+                }}
+              >
+                <Film size={13} strokeWidth={1.8} />
+                <span>
+                  {hubTrailerOpen ? t("hub.hideTrailer") : t("hub.watchTrailer")}
+                </span>
+              </button>
+            )}
+          </div>
+          {expanded && hubTrailerOpen && hubTrailerUrl && !hubTrailerError && (
+            <div className="ps-inline-trailer-card ps-hub-trailer-card">
+              <div className="ps-inline-trailer-frame">
+                <video
+                  ref={hubTrailerVideoRef}
+                  className="ps-inline-trailer-video"
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={hubTrailerUrl}
+                  onError={() => {
+                    setHubTrailerError(true);
+                    setHubTrailerOpen(false);
+                  }}
+                />
+              </div>
+            </div>
+          )}
           <div className="ps-hub-row">
             {screenshots.map((shot, idx) => (
               <button

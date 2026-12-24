@@ -444,6 +444,22 @@ pub struct ScreenshotView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaGalleryItemView {
+    pub id: String,
+    pub game_id: String,
+    pub game_title: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub captured_at: String,
+    pub is_trophy_souvenir: bool,
+    pub trophy_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameModView {
     pub mod_id: String,
     pub name: String,
@@ -700,6 +716,8 @@ pub struct DiscoveredPcGameView {
     pub executable: String,
     pub size_bytes: u64,
     pub launcher_hint: String,
+    #[serde(default)]
+    pub launcher_source: String,
     #[serde(default)]
     pub steam_app_id: Option<u64>,
     #[serde(default)]

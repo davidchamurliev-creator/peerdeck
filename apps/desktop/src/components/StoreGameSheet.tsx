@@ -23,6 +23,7 @@ import {
   Play,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   X
 } from "lucide-react";
 import * as api from "../api/client";
@@ -35,6 +36,7 @@ import type {
   HydratedMetadataView,
   InstalledGameView,
   MagnetHealthView,
+  SourceReputationView,
   StoreGameGroupView,
   TorrentFileEntry
 } from "../types/opendepot";
@@ -46,6 +48,7 @@ import {
   getCoverGradient
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import { rankStoreReleases } from "../utils/releaseRanker";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
@@ -85,6 +88,22 @@ interface StoreGameSheetProps {
   onOpenTrustDetail?: (sourceId: string, gameId: string) => void;
   onGroupHydrated?: (updated: StoreGameGroupView) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
+}
+
+function resolveHttpsTrailerUrl(raw: string | null | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
 export function StoreGameSheet({
@@ -135,8 +154,12 @@ export function StoreGameSheet({
   );
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [trailerOpen, setTrailerOpen] = useState(false);
+  const [trailerError, setTrailerError] = useState(false);
   const [reqsExpanded, setReqsExpanded] = useState(false);
   const [healthByUri, setHealthByUri] = useState<Record<string, MagnetHealthView>>({});
+  const [reputationBySource, setReputationBySource] = useState<
+    Record<string, SourceReputationView>
+  >({});
   const [expandedFilesOptionId, setExpandedFilesOptionId] = useState<string | null>(null);
   const [filesByOptionId, setFilesByOptionId] = useState<
     Record<string, TorrentFileEntry[]>
@@ -156,6 +179,7 @@ export function StoreGameSheet({
   >("all");
 
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const trailerVideoRef = useRef<HTMLVideoElement | null>(null);
   const requestIdRef = useRef(0);
   const installingRef = useRef(false);
 
@@ -172,16 +196,37 @@ export function StoreGameSheet({
   }, [blurActiveElement]);
 
   const closeTrailer = useCallback(() => {
+    if (trailerVideoRef.current) {
+      trailerVideoRef.current.pause();
+    }
     setTrailerOpen(false);
     blurActiveElement();
   }, [blurActiveElement]);
+
+  useEffect(() => {
+    if (!trailerOpen && trailerVideoRef.current) {
+      trailerVideoRef.current.pause();
+    }
+  }, [trailerOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (trailerVideoRef.current) {
+        trailerVideoRef.current.pause();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     installingRef.current = false;
     setInstallingOptionId(null);
     setUpdatingNow(false);
     setLightboxIdx(null);
+    if (trailerVideoRef.current) {
+      trailerVideoRef.current.pause();
+    }
     setTrailerOpen(false);
+    setTrailerError(false);
     setReqsExpanded(false);
     setCompat(null);
     setCompatExpanded(true);
@@ -211,6 +256,20 @@ export function StoreGameSheet({
     setFocusedRow(-1);
     setHydratedPatch(null);
     setRichDetails(null);
+
+    api
+      .getSourceReputationReport()
+      .then((reports) => {
+        if (requestIdRef.current !== reqId) {
+          return;
+        }
+        const nextRep: Record<string, SourceReputationView> = {};
+        for (const item of reports) {
+          nextRep[item.source_id] = item;
+        }
+        setReputationBySource(nextRep);
+      })
+      .catch(() => {});
 
     api
       .getStoreGameOptions(group.normalized_title)
@@ -435,40 +494,14 @@ export function StoreGameSheet({
     );
   }, [effectiveGroup, downloads, options]);
 
-  const rankedOptions = useMemo(() => {
-    if (options.length <= 1) {
-      return options;
-    }
-    const rankScore = (opt: DownloadOptionView): number => {
-      if (opt.protocol === "peerdeck_swarm" || opt.trust_status === "verified") {
-        return 300;
-      }
-      if (opt.protocol === "magnet") {
-        const health = opt.uri ? healthByUri[opt.uri] : undefined;
-        if (!health) {
-          return 180;
-        }
-        return health.seeders > 0 ? 200 : 50;
-      }
-      return 140;
-    };
-    return [...options].sort((a, b) => {
-      const rankDiff = rankScore(b) - rankScore(a);
-      if (rankDiff !== 0) {
-        return rankDiff;
-      }
-      if (a.protocol === "magnet" && b.protocol === "magnet") {
-        const aSeeds = (a.uri ? healthByUri[a.uri]?.seeders : -1) ?? -1;
-        const bSeeds = (b.uri ? healthByUri[b.uri]?.seeders : -1) ?? -1;
-        if (bSeeds !== aSeeds) {
-          return bSeeds - aSeeds;
-        }
-      }
-      return 0;
-    });
-  }, [options, healthByUri]);
+  const releaseRank = useMemo(
+    () => rankStoreReleases(options, healthByUri, reputationBySource, lang),
+    [options, healthByUri, reputationBySource, lang]
+  );
 
-  const primaryOption = rankedOptions[0] ?? null;
+  const rankedOptions = releaseRank.ranked;
+  const recommendedOption = releaseRank.recommended;
+  const primaryOption = recommendedOption ?? rankedOptions[0] ?? null;
 
   const protocolCounts = useMemo(() => {
     let swarm = 0;
@@ -985,6 +1018,8 @@ export function StoreGameSheet({
   const gradient = getCoverGradient(effectiveGroup.title);
   const isVerified = effectiveGroup.best_trust_status === "verified";
   const isInstalling = installingOptionId !== null;
+  const validTrailerUrl = resolveHttpsTrailerUrl(richDetails?.trailer_url);
+  const canShowTrailer = Boolean(validTrailerUrl) && !trailerError;
   const canInstallPrimary =
     Boolean(primaryOption) ||
     Boolean(effectiveGroup.primary_download_key) ||
@@ -1190,14 +1225,23 @@ export function StoreGameSheet({
                 </button>
               )}
 
-              {richDetails?.trailer_url && (
+              {canShowTrailer && (
                 <button
                   type="button"
-                  className="ps-btn ps-btn-ghost"
-                  onClick={() => setTrailerOpen(true)}
+                  className={`ps-btn ps-btn-ghost ${trailerOpen ? "ps-btn-trailer-active" : ""}`}
+                  aria-expanded={trailerOpen}
+                  onClick={() => {
+                    if (trailerOpen) {
+                      closeTrailer();
+                    } else {
+                      setTrailerOpen(true);
+                    }
+                  }}
                 >
                   <Film size={15} />
-                  <span>{t("sheet.watchTrailer")}</span>
+                  <span>
+                    {trailerOpen ? t("sheet.hideTrailer") : t("sheet.watchTrailer")}
+                  </span>
                 </button>
               )}
 
@@ -1221,6 +1265,85 @@ export function StoreGameSheet({
         </div>
 
         <div className="ps-modal-body ps-store-sheet-body">
+          {trailerOpen && canShowTrailer && validTrailerUrl && (
+            <div className="ps-inline-trailer-card" role="region" aria-label={t("sheet.officialTrailer")}>
+              <div className="ps-inline-trailer-head">
+                <span className="ps-inline-trailer-label">
+                  <Film size={14} strokeWidth={1.8} />
+                  <span>{t("sheet.officialTrailer")}</span>
+                </span>
+                <button
+                  type="button"
+                  className="ps-btn ps-btn-ghost ps-btn-sm"
+                  onClick={closeTrailer}
+                >
+                  <X size={13} />
+                  <span>{t("sheet.hideTrailer")}</span>
+                </button>
+              </div>
+              <div className="ps-inline-trailer-frame">
+                <video
+                  ref={trailerVideoRef}
+                  className="ps-inline-trailer-video"
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={validTrailerUrl}
+                  onError={() => {
+                    setTrailerError(true);
+                    setTrailerOpen(false);
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {!installedMatch && !activeDownload && recommendedOption && (
+            <div
+              className="ps-smart-pick-banner"
+              role="region"
+              aria-label={t("sheet.recommendedRelease")}
+            >
+              <div className="ps-smart-pick-main">
+                <div className="ps-smart-pick-kicker">
+                  <Sparkles size={13} strokeWidth={1.8} />
+                  <span>{t("sheet.recommendedRelease")}</span>
+                  <span className="ps-smart-pick-source">
+                    {recommendedOption.source_name}
+                  </span>
+                  {(recommendedOption.file_size_text.trim() ||
+                    recommendedOption.file_size_bytes > 0) && (
+                    <span className="ps-smart-pick-size">
+                      {recommendedOption.file_size_text.trim() ||
+                        formatBytes(recommendedOption.file_size_bytes)}
+                    </span>
+                  )}
+                </div>
+                <div className="ps-smart-pick-title">
+                  {recommendedOption.raw_title}
+                </div>
+                {releaseRank.reason && (
+                  <div className="ps-smart-pick-reason">{releaseRank.reason}</div>
+                )}
+              </div>
+              <button
+                type="button"
+                className="ps-btn ps-btn-primary ps-smart-pick-cta"
+                disabled={isInstalling}
+                onClick={() => {
+                  triggerOptionInstall(recommendedOption).catch(() => {});
+                }}
+              >
+                <Download size={15} strokeWidth={2} />
+                <span>
+                  {installingOptionId === recommendedOption.option_id
+                    ? t("sheet.installing")
+                    : t("sheet.smartInstall")}
+                </span>
+              </button>
+            </div>
+          )}
+
           {updateNotice && (
             <div className="ps-update-banner" role="status">
               <div className="ps-update-banner-icon" aria-hidden="true">
@@ -1537,7 +1660,15 @@ export function StoreGameSheet({
                     >
                       <div className="ps-store-option-row">
                         <div className="ps-store-option-main">
-                          <div className="ps-store-option-title">{opt.raw_title}</div>
+                          <div className="ps-store-option-title-row">
+                            <span className="ps-store-option-title">{opt.raw_title}</span>
+                            {recommendedOption &&
+                              opt.option_id === recommendedOption.option_id && (
+                                <span className="ps-store-recommended-tag">
+                                  {t("sheet.recommendedBadge")}
+                                </span>
+                              )}
+                          </div>
                           <div className="ps-store-option-meta">
                             <span>{opt.source_name}</span>
                             {sizeDisplay && <span>{sizeDisplay}</span>}
@@ -1788,46 +1919,6 @@ export function StoreGameSheet({
           )}
         </div>
       </div>
-
-      {trailerOpen && richDetails?.trailer_url && (
-        <div
-          className="ps-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={effectiveGroup.title}
-          onClick={(event) => {
-            event.stopPropagation();
-            closeTrailer();
-          }}
-        >
-          <video
-            className="ps-lightbox-video"
-            src={richDetails.trailer_url}
-            controls
-            autoPlay
-            muted
-            playsInline
-            onClick={(event) => event.stopPropagation()}
-          />
-          <div
-            className="ps-lightbox-bar"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="ps-lightbox-meta">
-              <strong>{effectiveGroup.title}</strong>
-              <span>{t("sheet.officialTrailer")}</span>
-            </div>
-            <button
-              type="button"
-              className="ps-icon-btn"
-              onClick={closeTrailer}
-              aria-label={t("common.close")}
-            >
-              <X size={16} />
-            </button>
-          </div>
-        </div>
-      )}
 
       {lightboxIdx !== null && screenshots[lightboxIdx] && (
         <div

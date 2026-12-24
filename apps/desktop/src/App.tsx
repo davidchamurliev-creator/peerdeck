@@ -82,6 +82,11 @@ const LocalTorrentModal = lazy(() =>
     default: m.LocalTorrentModal
   }))
 );
+const MediaGalleryModal = lazy(() =>
+  import("./components/MediaGalleryModal").then((m) => ({
+    default: m.MediaGalleryModal
+  }))
+);
 const PowerCountdownModal = lazy(() =>
   import("./components/PowerCountdownModal").then((m) => ({
     default: m.PowerCountdownModal
@@ -323,6 +328,7 @@ export function App() {
   const [trophiesOpen, setTrophiesOpen] = useState(false);
   const [trophiesInitialTab, setTrophiesInitialTab] =
     useState<TrophyShowcaseTab>("games");
+  const [mediaGalleryOpen, setMediaGalleryOpen] = useState(false);
   const [localTorrentPath, setLocalTorrentPath] = useState<string | null>(null);
   const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkPayloadView | null>(
     null
@@ -1617,6 +1623,7 @@ export function App() {
     setAllGamesOpen(false);
     setFriendsOpen(false);
     setTrophiesOpen(false);
+    setMediaGalleryOpen(false);
     setSettingsOpen(false);
     setDownloadsOpen(false);
     setControlCenterOpen(false);
@@ -1868,6 +1875,7 @@ export function App() {
     setAllGamesOpen(false);
     setFriendsOpen(false);
     setTrophiesOpen(false);
+    setMediaGalleryOpen(false);
     setSettingsOpen(false);
     setDownloadsOpen(false);
     setControlCenterOpen(false);
@@ -1953,6 +1961,7 @@ export function App() {
     addGameOpen ||
     settingsOpen ||
     trophiesOpen ||
+    mediaGalleryOpen ||
     friendsOpen ||
     downloadsOpen ||
     storeOpen ||
@@ -1998,6 +2007,9 @@ export function App() {
     } else if (trophiesOpen) {
       playBackTick();
       setTrophiesOpen(false);
+    } else if (mediaGalleryOpen) {
+      playBackTick();
+      setMediaGalleryOpen(false);
     } else if (friendsOpen) {
       playBackTick();
       setFriendsOpen(false);
@@ -2036,6 +2048,7 @@ export function App() {
     addGameOpen,
     settingsOpen,
     trophiesOpen,
+    mediaGalleryOpen,
     friendsOpen,
     downloadsOpen,
     storeSheetGame,
@@ -2912,6 +2925,10 @@ export function App() {
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
             onOpenTrophiesShowcase={(tab) => openTrophiesShowcase(tab ?? "games")}
+            onOpenMediaGallery={() => {
+              playConfirmChime();
+              setMediaGalleryOpen(true);
+            }}
             onLaunchGame={handleLaunch}
             onStreamGame={handleStreamMoonlight}
             onDownloadGame={handleDownloadUnified}
@@ -2992,6 +3009,7 @@ export function App() {
               !addGameOpen &&
               !settingsOpen &&
               !trophiesOpen &&
+              !mediaGalleryOpen &&
               !friendsOpen &&
               !downloadsOpen
             }
@@ -3043,6 +3061,7 @@ export function App() {
               !addGameOpen &&
               !settingsOpen &&
               !trophiesOpen &&
+              !mediaGalleryOpen &&
               !friendsOpen &&
               !downloadsOpen
             }
@@ -3108,6 +3127,7 @@ export function App() {
               !addGameOpen &&
               !settingsOpen &&
               !trophiesOpen &&
+              !mediaGalleryOpen &&
               !friendsOpen &&
               !downloadsOpen
             }
@@ -3301,7 +3321,8 @@ export function App() {
               !detailGame &&
               !detailLoading &&
               !addGameOpen &&
-              !settingsOpen
+              !settingsOpen &&
+              !mediaGalleryOpen
             }
             initialTab={trophiesInitialTab}
             playerName={social?.display_name ?? "Player"}
@@ -3309,6 +3330,17 @@ export function App() {
             onRegisterModalNav={registerModalNav}
             onClose={() => setTrophiesOpen(false)}
             onOpenGameTrophies={handleOpenGameTrophies}
+            onNotify={pushToast}
+          />
+        )}
+
+        {mediaGalleryOpen && (
+          <MediaGalleryModal
+            open={mediaGalleryOpen}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setMediaGalleryOpen(false)}
+            onMediaChanged={() => setHubRefreshVersion((v) => v + 1)}
             onNotify={pushToast}
           />
         )}
@@ -3578,6 +3610,7 @@ export function App() {
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
             onOpenTrophiesShowcase={() => openTrophiesShowcase("games")}
+            onOpenMediaGallery={() => setMediaGalleryOpen(true)}
             onToggleCompanionOverlay={() => {
               handleToggleCompanionOverlay().catch(() => {});
             }}
@@ -3621,6 +3654,10 @@ export function App() {
             onOpenTrophiesActivity={() => {
               closeAllOverlays();
               openTrophiesShowcase("activity");
+            }}
+            onOpenMediaGallery={() => {
+              closeAllOverlays();
+              setMediaGalleryOpen(true);
             }}
             onOpenDownloads={() => {
               closeAllOverlays();

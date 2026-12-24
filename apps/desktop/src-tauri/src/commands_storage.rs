@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::{Local, Timelike, Utc};
 use directories::UserDirs;
 use opendepot_runner::{
-    DownloadScheduleSettings, InstalledModManifest, PowerActionMode, RunnerError,
-    SystemHardwareSpecs, detect_battery_status, detect_moonlight_client,
-    detect_system_hardware_specs, discover_steam_installed_apps, evaluate_requirements,
-    inspect_drive_space, install_mod_from_path, move_game_installation, open_in_file_manager,
-    scan_executable_safety, set_mod_enabled, spawn_moonlight_stream, uninstall_mod,
-    validate_moonlight_app_name, validate_moonlight_host, verify_all_files,
+    DownloadScheduleSettings, InstalledModManifest, LauncherGameEntry, PowerActionMode,
+    RunnerError, SystemHardwareSpecs, detect_battery_status, detect_moonlight_client,
+    detect_system_hardware_specs, discover_multi_launcher_games, discover_steam_installed_apps,
+    evaluate_requirements, inspect_drive_space, inspect_gog_game_dir, install_mod_from_path,
+    move_game_installation, open_in_file_manager, scan_executable_safety, set_mod_enabled,
+    spawn_moonlight_stream, uninstall_mod, validate_moonlight_app_name, validate_moonlight_host,
+    verify_all_files,
 };
 use opendepot_store::{
     GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
@@ -998,8 +999,50 @@ pub(crate) fn collect_steam_vdf_roots(library_folders: &[LibraryFolderRecord]) -
     roots
 }
 
+fn resolve_verified_rel_executable(
+    install_dir: &Path,
+    canonical_dir: &Path,
+    rel_opt: Option<&str>,
+) -> Option<String> {
+    let rel = rel_opt?.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let candidate = install_dir.join(rel);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canonical_candidate = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_candidate.starts_with(canonical_dir) {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+fn normalize_launcher_source_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "steam" => "Steam".to_string(),
+        "epic" => "Epic".to_string(),
+        "gog" => "GOG".to_string(),
+        "heroic" => "Heroic".to_string(),
+        "lutris" => "Lutris".to_string(),
+        _ => "Local".to_string(),
+    }
+}
+
+#[cfg(test)]
 fn discover_pc_game_folders_with_steam(
     steam_roots: &[PathBuf],
+    roots: Vec<(PathBuf, String)>,
+    installed_canonical_paths: &HashSet<PathBuf>,
+) -> Vec<DiscoveredPcGameView> {
+    discover_pc_game_folders_with_launchers(steam_roots, &[], roots, installed_canonical_paths)
+}
+
+fn discover_pc_game_folders_with_launchers(
+    steam_roots: &[PathBuf],
+    multi_launcher_games: &[LauncherGameEntry],
     roots: Vec<(PathBuf, String)>,
     installed_canonical_paths: &HashSet<PathBuf>,
 ) -> Vec<DiscoveredPcGameView> {
@@ -1039,10 +1082,52 @@ fn discover_pc_game_folders_with_steam(
                 executable,
                 size_bytes,
                 launcher_hint: "Steam".to_string(),
+                launcher_source: "Steam".to_string(),
                 steam_app_id: Some(app.app_id),
                 playtime_seconds: app.playtime_seconds,
             });
         }
+    }
+
+    for entry in multi_launcher_games {
+        if discovered.len() >= MAX_DISCOVERED_PC_GAMES {
+            break;
+        }
+        let is_real_dir = std::fs::symlink_metadata(&entry.install_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_real_dir {
+            continue;
+        }
+        let canonical_dir =
+            std::fs::canonicalize(&entry.install_dir).unwrap_or_else(|_| entry.install_dir.clone());
+        if !seen_game_dirs.insert(canonical_dir.clone()) {
+            continue;
+        }
+        let executable = resolve_verified_rel_executable(
+            &entry.install_dir,
+            &canonical_dir,
+            entry.executable_rel.as_deref(),
+        )
+        .or_else(|| {
+            let detected = detect_best_game_executable(&entry.install_dir, &entry.title);
+            detected.relative_path.filter(|_| !detected.is_installer)
+        });
+        let Some(executable) = executable else {
+            continue;
+        };
+        let size_bytes = compute_bounded_dir_size(&entry.install_dir, MAX_DISCOVERY_SIZE_FILES);
+        let source_label = normalize_launcher_source_label(&entry.launcher_source);
+        discovered.push(DiscoveredPcGameView {
+            title: entry.title.clone(),
+            folder_path: entry.install_dir.to_string_lossy().to_string(),
+            executable,
+            size_bytes,
+            launcher_hint: source_label.clone(),
+            launcher_source: source_label,
+            steam_app_id: None,
+            playtime_seconds: None,
+        });
     }
 
     for (root, launcher_hint) in roots {
@@ -1079,9 +1164,37 @@ fn discover_pc_game_folders_with_steam(
             }
             let canonical_subdir =
                 std::fs::canonicalize(&subdir).unwrap_or_else(|_| subdir.clone());
-            if !seen_game_dirs.insert(canonical_subdir) {
+            if !seen_game_dirs.insert(canonical_subdir.clone()) {
                 continue;
             }
+
+            if let Some(gog_entry) = inspect_gog_game_dir(&subdir) {
+                let executable = resolve_verified_rel_executable(
+                    &subdir,
+                    &canonical_subdir,
+                    gog_entry.executable_rel.as_deref(),
+                )
+                .or_else(|| {
+                    let detected = detect_best_game_executable(&subdir, &gog_entry.title);
+                    detected.relative_path.filter(|_| !detected.is_installer)
+                });
+                let Some(executable) = executable else {
+                    continue;
+                };
+                let size_bytes = compute_bounded_dir_size(&subdir, MAX_DISCOVERY_SIZE_FILES);
+                discovered.push(DiscoveredPcGameView {
+                    title: gog_entry.title,
+                    folder_path: subdir.to_string_lossy().to_string(),
+                    executable,
+                    size_bytes,
+                    launcher_hint: "GOG".to_string(),
+                    launcher_source: "GOG".to_string(),
+                    steam_app_id: None,
+                    playtime_seconds: None,
+                });
+                continue;
+            }
+
             let detected = detect_best_game_executable(&subdir, &dir_name);
             let Some(executable) = detected.relative_path.filter(|_| !detected.is_installer) else {
                 continue;
@@ -1099,6 +1212,7 @@ fn discover_pc_game_folders_with_steam(
                 executable,
                 size_bytes,
                 launcher_hint: launcher_hint.clone(),
+                launcher_source: "Local".to_string(),
                 steam_app_id: None,
                 playtime_seconds: None,
             });
@@ -1137,8 +1251,14 @@ pub async fn auto_discover_pc_game_folders(
 
     tokio::task::spawn_blocking(move || {
         let steam_roots = collect_steam_vdf_roots(&library_folders);
+        let multi_launcher_games = discover_multi_launcher_games();
         let roots = collect_pc_game_library_roots(&library_folders);
-        discover_pc_game_folders_with_steam(&steam_roots, roots, &installed_paths)
+        discover_pc_game_folders_with_launchers(
+            &steam_roots,
+            &multi_launcher_games,
+            roots,
+            &installed_paths,
+        )
     })
     .await
     .map_err(|e| format!("pc game auto-discovery task failed: {e}"))
@@ -3058,6 +3178,7 @@ mod tests {
         assert_eq!(discovered[0].executable, "HollywoodAnimal.exe");
         assert_eq!(discovered[0].size_bytes, 6144);
         assert_eq!(discovered[0].launcher_hint, "Games Folder");
+        assert_eq!(discovered[0].launcher_source, "Local");
         assert_eq!(discovered[0].steam_app_id, None);
         assert_eq!(
             PathBuf::from(&discovered[0].folder_path),
@@ -3130,6 +3251,7 @@ mod tests {
             .expect("Steam VDF game discovered");
         assert_eq!(hk.title, "Hollow Knight");
         assert_eq!(hk.launcher_hint, "Steam");
+        assert_eq!(hk.launcher_source, "Steam");
         assert_eq!(hk.size_bytes, 9_500_000_000);
         assert_eq!(hk.executable, "hollow_knight.exe");
         assert_eq!(hk.playtime_seconds, Some(185 * 60));
@@ -3139,7 +3261,124 @@ mod tests {
             .find(|g| g.steam_app_id.is_none())
             .expect("generic fallback game discovered");
         assert_eq!(other.title, "Other Indie");
+        assert_eq!(other.launcher_source, "Local");
         assert_eq!(other.playtime_seconds, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_pc_game_folders_merges_multi_launchers_dedupes_and_detects_gog_info() {
+        let root = unique_test_dir("multi-launcher-discover");
+        let games_root = root.join("Games");
+
+        let epic_dir = games_root.join("AlanWake2");
+        std::fs::create_dir_all(&epic_dir).unwrap();
+        std::fs::write(epic_dir.join("AlanWake2.exe"), vec![0u8; 2048]).unwrap();
+
+        let heroic_dir = root.join("Heroic").join("Sifu");
+        std::fs::create_dir_all(&heroic_dir).unwrap();
+        std::fs::write(heroic_dir.join("Sifu.exe"), vec![0u8; 2048]).unwrap();
+
+        let lutris_installed_dir = root.join("Lutris").join("AlreadyOwned");
+        std::fs::create_dir_all(&lutris_installed_dir).unwrap();
+        std::fs::write(lutris_installed_dir.join("Owned.exe"), vec![0u8; 1024]).unwrap();
+
+        let gog_folder_dir = games_root.join("witcher3_folder");
+        std::fs::create_dir_all(gog_folder_dir.join("bin").join("x64")).unwrap();
+        std::fs::write(
+            gog_folder_dir.join("bin").join("x64").join("witcher3.exe"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+        std::fs::write(
+            gog_folder_dir.join("goggame-1207658924.info"),
+            br#"{"gameId":"1207658924","name":"The Witcher 3: Wild Hunt","playTasks":[{"isPrimary":true,"path":"bin\\x64\\witcher3.exe","type":"FileTask"}]}"#,
+        )
+        .unwrap();
+
+        let local_dir = games_root.join("Plain Indie");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(local_dir.join("PlainIndie.exe"), vec![0u8; 1024]).unwrap();
+
+        let mut installed_set = HashSet::new();
+        installed_set.insert(
+            std::fs::canonicalize(&lutris_installed_dir)
+                .unwrap_or_else(|_| lutris_installed_dir.clone()),
+        );
+
+        let launcher_entries = vec![
+            LauncherGameEntry {
+                title: "Alan Wake 2".to_string(),
+                install_dir: epic_dir.clone(),
+                executable_rel: Some("AlanWake2.exe".to_string()),
+                version: Some("1.2.5".to_string()),
+                launcher_source: "Epic".to_string(),
+                external_id: Some("cat-aw2".to_string()),
+            },
+            LauncherGameEntry {
+                title: "Alan Wake 2 Duplicate".to_string(),
+                install_dir: epic_dir.clone(),
+                executable_rel: Some("AlanWake2.exe".to_string()),
+                version: None,
+                launcher_source: "Heroic".to_string(),
+                external_id: None,
+            },
+            LauncherGameEntry {
+                title: "Sifu".to_string(),
+                install_dir: heroic_dir.clone(),
+                executable_rel: Some("Sifu.exe".to_string()),
+                version: Some("1.0".to_string()),
+                launcher_source: "Heroic".to_string(),
+                external_id: Some("sifu".to_string()),
+            },
+            LauncherGameEntry {
+                title: "Already Owned".to_string(),
+                install_dir: lutris_installed_dir.clone(),
+                executable_rel: Some("Owned.exe".to_string()),
+                version: None,
+                launcher_source: "Lutris".to_string(),
+                external_id: None,
+            },
+        ];
+
+        let discovered = discover_pc_game_folders_with_launchers(
+            &[],
+            &launcher_entries,
+            vec![(games_root.clone(), "Games Folder".to_string())],
+            &installed_set,
+        );
+
+        assert_eq!(discovered.len(), 4);
+
+        let aw2 = discovered
+            .iter()
+            .find(|g| g.title == "Alan Wake 2")
+            .expect("Epic entry discovered once");
+        assert_eq!(aw2.launcher_source, "Epic");
+        assert_eq!(aw2.executable, "AlanWake2.exe");
+
+        let sifu = discovered
+            .iter()
+            .find(|g| g.title == "Sifu")
+            .expect("Heroic entry discovered");
+        assert_eq!(sifu.launcher_source, "Heroic");
+
+        let witcher = discovered
+            .iter()
+            .find(|g| g.title == "The Witcher 3: Wild Hunt")
+            .expect("GOG folder entry detected via goggame-*.info");
+        assert_eq!(witcher.launcher_source, "GOG");
+        assert_eq!(witcher.launcher_hint, "GOG");
+        assert_eq!(witcher.executable, "bin/x64/witcher3.exe");
+
+        let plain = discovered
+            .iter()
+            .find(|g| g.title == "Plain Indie")
+            .expect("Local folder entry discovered");
+        assert_eq!(plain.launcher_source, "Local");
+
+        assert!(discovered.iter().all(|g| g.title != "Already Owned"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

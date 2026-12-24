@@ -1,4 +1,5 @@
 pub mod compat;
+pub mod launchers;
 pub mod mods;
 pub mod power;
 pub mod safety;
@@ -7,6 +8,11 @@ pub mod streaming;
 pub mod sys_specs;
 
 pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
+pub use launchers::{
+    LauncherGameEntry, discover_multi_launcher_games, inspect_gog_game_dir,
+    parse_epic_manifest_bytes, parse_gog_info_bytes, parse_heroic_installed_bytes,
+    parse_lutris_yml_str,
+};
 pub use mods::{InstalledModManifest, install_mod_from_path, set_mod_enabled, uninstall_mod};
 pub use power::{
     DownloadScheduleSettings, PowerActionMode, detect_battery_status, is_hour_in_window,

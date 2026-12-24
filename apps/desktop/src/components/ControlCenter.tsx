@@ -3,6 +3,7 @@ import {
   AppWindow,
   ArrowDownToLine,
   Award,
+  Camera,
   Gamepad2,
   Home,
   Keyboard,
@@ -37,6 +38,7 @@ type DockItemId =
   | "downloads"
   | "friends"
   | "trophies"
+  | "media"
   | "companion"
   | "sound"
   | "controller"
@@ -62,6 +64,7 @@ interface ControlCenterProps {
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
   onOpenTrophiesShowcase: () => void;
+  onOpenMediaGallery?: () => void;
   onToggleCompanionOverlay?: () => void;
   onOpenKeyboard?: () => void;
   onToggleFullscreen?: () => Promise<void> | void;
@@ -74,6 +77,7 @@ const DOCK_ORDER: readonly DockItemId[] = [
   "downloads",
   "friends",
   "trophies",
+  "media",
   "companion",
   "sound",
   "controller",
@@ -108,6 +112,7 @@ export function ControlCenter({
   onOpenDownloads,
   onOpenFriends,
   onOpenTrophiesShowcase,
+  onOpenMediaGallery,
   onToggleCompanionOverlay,
   onOpenKeyboard,
   onToggleFullscreen,
@@ -219,6 +224,12 @@ export function ControlCenter({
         onOpenTrophiesShowcase();
         return;
       }
+      if (itemId === "media") {
+        playConfirmChime();
+        onClose();
+        onOpenMediaGallery?.();
+        return;
+      }
       if (itemId === "companion") {
         playConfirmChime();
         onClose();
@@ -265,6 +276,7 @@ export function ControlCenter({
       onOpenDownloads,
       onOpenFriends,
       onOpenTrophiesShowcase,
+      onOpenMediaGallery,
       onToggleCompanionOverlay,
       onOpenKeyboard,
       soundPrefs.enabled,
@@ -443,6 +455,8 @@ export function ControlCenter({
           : t("cc.friends");
       case "trophies":
         return t("cc.trophies");
+      case "media":
+        return t("cc.mediaGallery");
       case "companion":
         return t("cc.companion");
       case "sound":
@@ -639,10 +653,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!inSwitcher && focusedIdx === 4 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("trophies") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(4);
+              setFocusedIdx(DOCK_ORDER.indexOf("trophies"));
             }}
             onClick={() => activateDockItem("trophies")}
             aria-label={t("cc.trophies")}
@@ -653,10 +667,24 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${companionOpen ? "active" : ""} ${!inSwitcher && focusedIdx === 5 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("media") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(5);
+              setFocusedIdx(DOCK_ORDER.indexOf("media"));
+            }}
+            onClick={() => activateDockItem("media")}
+            aria-label={t("cc.mediaGallery")}
+            title={t("cc.mediaGallery")}
+          >
+            <Camera size={20} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${companionOpen ? "active" : ""} ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("companion") ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(DOCK_ORDER.indexOf("companion"));
             }}
             onClick={() => activateDockItem("companion")}
             aria-label={t("cc.companion")}
@@ -668,10 +696,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!soundPrefs.enabled ? "muted" : ""} ${!inSwitcher && focusedIdx === 6 ? "focused" : ""}`}
+            className={`ps-dock-item ${!soundPrefs.enabled ? "muted" : ""} ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("sound") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(6);
+              setFocusedIdx(DOCK_ORDER.indexOf("sound"));
             }}
             onClick={() => activateDockItem("sound")}
             aria-label={soundPrefs.enabled ? t("cc.soundOn") : t("cc.soundMuted")}
@@ -687,10 +715,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${controllerInfoOpen ? "active" : ""} ${!inSwitcher && focusedIdx === 7 ? "focused" : ""}`}
+            className={`ps-dock-item ${controllerInfoOpen ? "active" : ""} ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("controller") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(7);
+              setFocusedIdx(DOCK_ORDER.indexOf("controller"));
             }}
             onClick={() => activateDockItem("controller")}
             aria-label={controllerLabel}
@@ -706,10 +734,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!inSwitcher && focusedIdx === 8 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("keyboard") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(8);
+              setFocusedIdx(DOCK_ORDER.indexOf("keyboard"));
             }}
             onClick={() => activateDockItem("keyboard")}
             aria-label={t("cc.keyboard")}
@@ -720,10 +748,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${isFullscreen ? "active" : ""} ${!inSwitcher && focusedIdx === 9 ? "focused" : ""}`}
+            className={`ps-dock-item ${isFullscreen ? "active" : ""} ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("fullscreen") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(9);
+              setFocusedIdx(DOCK_ORDER.indexOf("fullscreen"));
             }}
             onClick={() => activateDockItem("fullscreen")}
             aria-label={isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen")}
@@ -739,10 +767,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!inSwitcher && focusedIdx === 10 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === DOCK_ORDER.indexOf("settings") ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(10);
+              setFocusedIdx(DOCK_ORDER.indexOf("settings"));
             }}
             onClick={() => activateDockItem("settings")}
             aria-label={t("cc.settings")}

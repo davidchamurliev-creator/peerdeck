@@ -251,6 +251,8 @@ fn main() {
             commands_social_saves::list_screenshots,
             commands_social_saves::import_screenshot,
             commands_social_saves::delete_screenshot,
+            commands_social_saves::list_all_media_gallery,
+            commands_social_saves::open_media_item_folder,
             commands_social_saves::list_game_mods,
             commands_social_saves::toggle_game_mod,
             commands_social_saves::get_social_state,

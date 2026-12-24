@@ -260,6 +260,7 @@ interface HomeViewProps {
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
   onOpenTrophiesShowcase: (tab?: TrophyShowcaseTab) => void;
+  onOpenMediaGallery?: () => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onStreamGame?: (gameId: string, title?: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
@@ -322,6 +323,7 @@ export function HomeView({
   onOpenDownloads,
   onOpenFriends,
   onOpenTrophiesShowcase,
+  onOpenMediaGallery,
   onLaunchGame,
   onStreamGame,
   onDownloadGame,
@@ -1344,6 +1346,7 @@ export function HomeView({
             catalog={catalog}
             catalogCount={catalogCount}
             customWallpaper={customWelcomeWallpaper}
+            refreshVersion={hubRefreshVersion}
             lang={lang}
             onBackdropChange={onWelcomeBackdropChange}
             onCustomWallpaperChange={onCustomWelcomeWallpaperChange}
@@ -1351,6 +1354,7 @@ export function HomeView({
             onOpenStorageSettings={onOpenStorageSettings}
             onOpenFriends={onOpenFriends}
             onOpenTrophiesShowcase={onOpenTrophiesShowcase}
+            onOpenMediaGallery={onOpenMediaGallery}
             onOpenDownloads={onOpenDownloads}
             onOpenStore={onOpenStore}
             onOpenProperties={onOpenProperties}

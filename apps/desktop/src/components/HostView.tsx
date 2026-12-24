@@ -41,6 +41,26 @@ interface HostViewProps {
   onUnshareGame: (game: InstalledGameView) => Promise<void>;
 }
 
+function detectSharedLauncherSource(installPath: string): string | null {
+  const lower = installPath.toLowerCase();
+  if (lower.includes("steamapps") || lower.includes("steamlibrary")) {
+    return "Steam";
+  }
+  if (lower.includes("epic games")) {
+    return "Epic";
+  }
+  if (lower.includes("gog games") || lower.includes("gog galaxy")) {
+    return "GOG";
+  }
+  if (lower.includes("heroic")) {
+    return "Heroic";
+  }
+  if (lower.includes("lutris")) {
+    return "Lutris";
+  }
+  return null;
+}
+
 export function HostView({
   shareInfo,
   installedGames,
@@ -117,6 +137,14 @@ export function HostView({
               <p className="ps-hero-subtitle" style={{ marginTop: 6 }}>
                 {t("host.subtitle")}
               </p>
+              <div className="ps-host-launchers-strip" aria-label={t("launcher.unifiedHint")}>
+                <span className="ps-launcher-badge">Steam</span>
+                <span className="ps-launcher-badge">Epic</span>
+                <span className="ps-launcher-badge">GOG</span>
+                <span className="ps-launcher-badge">Heroic</span>
+                <span className="ps-launcher-badge">Lutris</span>
+                <span className="ps-launcher-badge">{t("launcher.local")}</span>
+              </div>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <button
@@ -263,8 +291,16 @@ export function HostView({
                         />
                       </div>
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {game.title}
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          <span style={{ fontSize: 15, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {game.title}
+                          </span>
+                          {(() => {
+                            const launcher = detectSharedLauncherSource(game.install_path);
+                            return launcher ? (
+                              <span className="ps-launcher-badge">{launcher}</span>
+                            ) : null;
+                          })()}
                         </div>
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                           v{game.version}, {formatBytes(game.size_bytes)}

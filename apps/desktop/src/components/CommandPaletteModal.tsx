@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Award,
   Bookmark,
+  Camera,
   FileDown,
   Globe,
   HardDrive,
@@ -45,6 +46,7 @@ interface CommandPaletteModalProps {
   onOpenAutoDetect: () => void;
   onInstallTorrent: () => void;
   onOpenTrophiesActivity: () => void;
+  onOpenMediaGallery?: () => void;
   onOpenDownloads: () => void;
   onOpenFriends: () => void;
   onOpenSettings: () => void;
@@ -86,6 +88,7 @@ export function CommandPaletteModal({
   onOpenAutoDetect,
   onInstallTorrent,
   onOpenTrophiesActivity,
+  onOpenMediaGallery,
   onOpenDownloads,
   onOpenFriends,
   onOpenSettings,
@@ -242,6 +245,23 @@ export function CommandPaletteModal({
           onOpenTrophiesActivity();
         }
       },
+      ...(onOpenMediaGallery
+        ? [
+            {
+              id: "action:media-gallery",
+              section: "actions" as const,
+              title: t("cmd.action.mediaGallery"),
+              subtitle: t("media.title"),
+              icon: Camera,
+              keywords:
+                "media gallery screenshots captures souvenirs photos галерея снимки скриншоты",
+              onSelect: () => {
+                onClose();
+                onOpenMediaGallery();
+              }
+            }
+          ]
+        : []),
       {
         id: "action:downloads",
         section: "actions",
@@ -334,6 +354,7 @@ export function CommandPaletteModal({
     onOpenAutoDetect,
     onInstallTorrent,
     onOpenTrophiesActivity,
+    onOpenMediaGallery,
     onOpenDownloads,
     onOpenFriends,
     onOpenSettings,

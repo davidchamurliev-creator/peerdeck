@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   FolderOpen,
@@ -26,6 +26,37 @@ import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { SafeImage } from "./SafeImage";
 
 export type AddGameModalTab = "single" | "bulk" | "autodiscover";
+
+type LauncherBadgeKey = "Steam" | "Epic" | "GOG" | "Heroic" | "Lutris" | "Local";
+
+const LAUNCHER_ORDER: readonly LauncherBadgeKey[] = [
+  "Steam",
+  "Epic",
+  "GOG",
+  "Heroic",
+  "Lutris",
+  "Local"
+];
+
+function resolveLauncherSource(item: DiscoveredPcGameView): LauncherBadgeKey {
+  const raw = (item.launcher_source || item.launcher_hint || "").trim().toLowerCase();
+  if (raw.includes("steam")) {
+    return "Steam";
+  }
+  if (raw.includes("epic")) {
+    return "Epic";
+  }
+  if (raw.includes("gog")) {
+    return "GOG";
+  }
+  if (raw.includes("heroic")) {
+    return "Heroic";
+  }
+  if (raw.includes("lutris")) {
+    return "Lutris";
+  }
+  return "Local";
+}
 
 interface AddGameModalProps {
   open: boolean;
@@ -89,6 +120,9 @@ export function AddGameModal({
   const [autoHasRun, setAutoHasRun] = useState(false);
   const [autoCandidates, setAutoCandidates] = useState<DiscoveredPcGameView[]>([]);
   const [autoSelected, setAutoSelected] = useState<Record<string, boolean>>({});
+  const [autoLauncherFilter, setAutoLauncherFilter] = useState<
+    "All" | LauncherBadgeKey
+  >("All");
   const [autoProgress, setAutoProgress] = useState<{
     done: number;
     total: number;
@@ -104,6 +138,7 @@ export function AddGameModal({
     try {
       const discovered = await api.autoDiscoverPcGameFolders();
       setAutoCandidates(discovered);
+      setAutoLauncherFilter("All");
       const nextSelected: Record<string, boolean> = {};
       for (const item of discovered) {
         nextSelected[item.folder_path] = true;
@@ -152,10 +187,35 @@ export function AddGameModal({
       setAutoHasRun(false);
       setAutoCandidates([]);
       setAutoSelected({});
+      setAutoLauncherFilter("All");
       setAutoProgress(null);
       setErrorMessage(null);
     }
   }, [open, initialTab, runAutoDiscover]);
+
+  const launcherCounts = useMemo(() => {
+    const map = new Map<LauncherBadgeKey, number>();
+    for (const item of autoCandidates) {
+      const source = resolveLauncherSource(item);
+      map.set(source, (map.get(source) ?? 0) + 1);
+    }
+    return LAUNCHER_ORDER.filter((key) => (map.get(key) ?? 0) > 0).map((key) => ({
+      source: key,
+      count: map.get(key) ?? 0
+    }));
+  }, [autoCandidates]);
+
+  const visibleAutoCandidates = useMemo(() => {
+    if (autoLauncherFilter === "All") {
+      return autoCandidates;
+    }
+    return autoCandidates.filter(
+      (item) => resolveLauncherSource(item) === autoLauncherFilter
+    );
+  }, [autoCandidates, autoLauncherFilter]);
+
+  const localizedLauncherLabel = (source: LauncherBadgeKey): string =>
+    source === "Local" ? t("launcher.local") : source;
 
   if (!open) {
     return null;
@@ -434,7 +494,7 @@ export function AddGameModal({
           game_id: uniqueId,
           version: "1.0.0",
           executable: candidate.executable,
-          genres: [candidate.launcher_hint || "Local"],
+          genres: [resolveLauncherSource(candidate)],
           summary: "",
           auto_fetch_artwork: true,
           steam_app_id: candidate.steam_app_id ?? undefined,
@@ -1021,9 +1081,39 @@ export function AddGameModal({
                 </div>
               ) : autoCandidates.length > 0 ? (
                 <>
+                  {launcherCounts.length > 1 && (
+                    <div
+                      className="ps-launcher-filter-strip"
+                      role="tablist"
+                      aria-label={t("addGame.tabAuto")}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={autoLauncherFilter === "All"}
+                        className={`ps-store-filter-pill ${autoLauncherFilter === "All" ? "active" : ""}`}
+                        onClick={() => setAutoLauncherFilter("All")}
+                      >
+                        {t("launcher.all")} ({autoCandidates.length})
+                      </button>
+                      {launcherCounts.map((entry) => (
+                        <button
+                          key={entry.source}
+                          type="button"
+                          role="tab"
+                          aria-selected={autoLauncherFilter === entry.source}
+                          className={`ps-store-filter-pill ${autoLauncherFilter === entry.source ? "active" : ""}`}
+                          onClick={() => setAutoLauncherFilter(entry.source)}
+                        >
+                          {localizedLauncherLabel(entry.source)} ({entry.count})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span className="ps-label">
-                      {t("addGame.found")} {autoCandidates.length} {t("common.games")} (
+                      {t("addGame.found")} {visibleAutoCandidates.length} {t("common.games")} (
                       {selectedAutoList.length} {t("addGame.selectedWord")})
                     </span>
                     <div style={{ display: "flex", gap: 8 }}>
@@ -1031,11 +1121,13 @@ export function AddGameModal({
                         type="button"
                         className="ps-btn ps-btn-ghost ps-btn-sm"
                         onClick={() => {
-                          const next: Record<string, boolean> = {};
-                          for (const c of autoCandidates) {
-                            next[c.folder_path] = true;
-                          }
-                          setAutoSelected(next);
+                          setAutoSelected((prev) => {
+                            const next = { ...prev };
+                            for (const c of visibleAutoCandidates) {
+                              next[c.folder_path] = true;
+                            }
+                            return next;
+                          });
                         }}
                       >
                         {t("common.selectAll")}
@@ -1043,7 +1135,19 @@ export function AddGameModal({
                       <button
                         type="button"
                         className="ps-btn ps-btn-ghost ps-btn-sm"
-                        onClick={() => setAutoSelected({})}
+                        onClick={() => {
+                          if (autoLauncherFilter === "All") {
+                            setAutoSelected({});
+                          } else {
+                            setAutoSelected((prev) => {
+                              const next = { ...prev };
+                              for (const c of visibleAutoCandidates) {
+                                delete next[c.folder_path];
+                              }
+                              return next;
+                            });
+                          }
+                        }}
                       >
                         {t("common.clear")}
                       </button>
@@ -1051,8 +1155,9 @@ export function AddGameModal({
                   </div>
 
                   <div className="ps-row-list">
-                    {autoCandidates.map((item) => {
+                    {visibleAutoCandidates.map((item) => {
                       const checked = Boolean(autoSelected[item.folder_path]);
+                      const launcherSource = resolveLauncherSource(item);
                       return (
                         <label
                           key={item.folder_path}
@@ -1080,7 +1185,9 @@ export function AddGameModal({
                               <span style={{ fontWeight: 500, fontSize: 14.5 }}>
                                 {item.title}
                               </span>
-                              <span className="ps-source-kind-tag">{item.launcher_hint}</span>
+                              <span className="ps-launcher-badge">
+                                {localizedLauncherLabel(launcherSource)}
+                              </span>
                               {typeof item.steam_app_id === "number" && item.steam_app_id > 0 && (
                                 <span className="ps-source-kind-tag ps-mono">
                                   {t("addGame.steamAppId")} {item.steam_app_id}

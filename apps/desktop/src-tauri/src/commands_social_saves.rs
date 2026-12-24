@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use opendepot_p2p::{AppChannelHandler, IrohNode};
 use opendepot_saves::{
     DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision,
@@ -29,9 +29,9 @@ use tracing::warn;
 
 use crate::models::{
     ChatGameCardView, ChatMessageView, CircleMemberView, FriendTrophySummaryView, FriendView,
-    GameModView, GameTrophiesView, LanConnectResult, LanPeerView, PeerdeckCircleView,
-    SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView, SocialStateView,
-    TrophyShowcaseView, UnreadChatCountsView,
+    GameModView, GameTrophiesView, LanConnectResult, LanPeerView, MediaGalleryItemView,
+    PeerdeckCircleView, SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView,
+    SocialStateView, TrophyShowcaseView, UnreadChatCountsView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
@@ -51,6 +51,10 @@ pub const CHANNEL_CHAT: &str = "peerdeck/chat/v1";
 const CIRCLE_INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
 const MAX_CHAT_PAYLOAD_BYTES: usize = 64 * 1024;
 const CHAT_SEND_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_MEDIA_GALLERY_ITEMS: usize = 200;
+const MAX_MEDIA_SCAN_DIRS: usize = 500;
+const MAX_MEDIA_SCAN_FILES: usize = 2_000;
+const MAX_MEDIA_SIDECAR_BYTES: u64 = 64 * 1024;
 
 static CHAT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1339,6 +1343,478 @@ pub async fn delete_screenshot(
         .map_err(|e| format!("failed to delete screenshot: {e}"))
 }
 
+#[derive(Debug, Deserialize)]
+struct MediaSidecarMeta {
+    #[serde(default)]
+    is_trophy_souvenir: bool,
+    #[serde(default)]
+    trophy_name: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+}
+
+struct RawMediaCandidate {
+    id: String,
+    game_id: String,
+    file_path: PathBuf,
+    file_name: String,
+    size_bytes: u64,
+    captured_at: DateTime<Utc>,
+    caption: Option<String>,
+}
+
+fn is_supported_media_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "avif"
+    )
+}
+
+fn read_media_sidecar(file_path: &Path) -> Option<MediaSidecarMeta> {
+    let parent = file_path.parent()?;
+    let stem = file_path.file_stem()?.to_str()?;
+    let file_name = file_path.file_name()?.to_str()?;
+    let candidates = [
+        parent.join(format!("{stem}.meta.json")),
+        parent.join(format!("{file_name}.meta.json")),
+        parent.join(format!("{stem}.json")),
+    ];
+    for sidecar in candidates {
+        let Ok(meta) = fs::symlink_metadata(&sidecar) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_MEDIA_SIDECAR_BYTES
+        {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&sidecar)
+            && let Ok(parsed) = serde_json::from_slice::<MediaSidecarMeta>(&bytes)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn extract_trophy_name_from_caption(caption: &str) -> Option<(bool, Option<String>)> {
+    let trimmed = caption.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["trophy unlocked:", "trophy:", "souvenir:"] {
+        if lower.starts_with(prefix) && trimmed.is_char_boundary(prefix.len()) {
+            let rest = trimmed[prefix.len()..].trim();
+            let name = (!rest.is_empty()).then(|| rest.to_string());
+            return Some((true, name));
+        }
+    }
+    None
+}
+
+fn humanize_trophy_stem(raw_after_prefix: &str) -> Option<String> {
+    let mut tokens: Vec<&str> = raw_after_prefix
+        .split(['-', '_'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    while let Some(last) = tokens.last() {
+        let is_timestamp_or_seq =
+            last.len() >= 6 && last.bytes().all(|b| b.is_ascii_digit());
+        if is_timestamp_or_seq {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let all_hex_id = tokens.len() == 1
+        && tokens[0].len() >= 12
+        && tokens[0].bytes().all(|b| b.is_ascii_hexdigit());
+    if all_hex_id {
+        return None;
+    }
+    let formatted: Vec<String> = tokens
+        .into_iter()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if formatted.is_empty() {
+        None
+    } else {
+        Some(formatted.join(" "))
+    }
+}
+
+fn detect_trophy_souvenir(
+    file_path: &Path,
+    file_name: &str,
+    caption: Option<&str>,
+) -> (bool, Option<String>) {
+    let sidecar = read_media_sidecar(file_path);
+
+    let mut is_souvenir = false;
+    let mut trophy_name: Option<String> = None;
+
+    if let Some(ref sc) = sidecar {
+        if sc.is_trophy_souvenir {
+            is_souvenir = true;
+        }
+        if let Some(ref name) = sc.trophy_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                is_souvenir = true;
+                trophy_name = Some(trimmed.to_string());
+            }
+        }
+        if trophy_name.is_none()
+            && let Some(ref sc_caption) = sc.caption
+            && let Some((flag, parsed_name)) = extract_trophy_name_from_caption(sc_caption)
+        {
+            is_souvenir = is_souvenir || flag;
+            if parsed_name.is_some() {
+                trophy_name = parsed_name;
+            }
+        }
+    }
+
+    if let Some(cap) = caption
+        && let Some((flag, parsed_name)) = extract_trophy_name_from_caption(cap)
+    {
+        is_souvenir = is_souvenir || flag;
+        if trophy_name.is_none() {
+            trophy_name = parsed_name;
+        }
+    }
+
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let stem_lower = stem.to_ascii_lowercase();
+    for prefix in ["trophy-", "trophy_", "souvenir-", "souvenir_"] {
+        if stem_lower.starts_with(prefix) && stem.is_char_boundary(prefix.len()) {
+            is_souvenir = true;
+            if trophy_name.is_none() {
+                trophy_name = humanize_trophy_stem(&stem[prefix.len()..]);
+            }
+            break;
+        }
+    }
+
+    (is_souvenir, trophy_name)
+}
+
+fn build_game_title_lookup(store: &Store) -> HashMap<String, String> {
+    let mut titles: HashMap<String, String> = HashMap::new();
+    if let Ok(entries) = store.search_catalog("", None, None) {
+        for item in entries {
+            let trimmed = item.entry.title.trim();
+            if !trimmed.is_empty() {
+                titles
+                    .entry(item.entry.game_id)
+                    .or_insert_with(|| trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(installed) = store.list_installed_games() {
+        for game in installed {
+            let trimmed = game.title.trim();
+            if !trimmed.is_empty() {
+                titles.insert(game.game_id, trimmed.to_string());
+            }
+        }
+    }
+    titles
+}
+
+fn list_all_media_gallery_blocking(
+    screenshots_root: &Path,
+    store: &Store,
+) -> Result<Vec<MediaGalleryItemView>, String> {
+    if !screenshots_root.exists() {
+        return Ok(Vec::new());
+    }
+    let canonical_root = fs::canonicalize(screenshots_root)
+        .map_err(|e| format!("failed to canonicalize screenshots root: {e}"))?;
+
+    let mut candidates: Vec<RawMediaCandidate> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    if let Ok(indexed) = saves_list_screenshots(screenshots_root, None) {
+        for entry in indexed {
+            let path = PathBuf::from(&entry.file_path);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Ok(canonical_file) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canonical_file.starts_with(&canonical_root) {
+                continue;
+            }
+            if !seen_paths.insert(canonical_file) {
+                continue;
+            }
+            let file_name = if !entry.filename.trim().is_empty() {
+                entry.filename
+            } else {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            candidates.push(RawMediaCandidate {
+                id: entry.id,
+                game_id: entry.game_id,
+                file_path: path,
+                file_name,
+                size_bytes: meta.len(),
+                captured_at: entry.captured_at,
+                caption: entry.caption,
+            });
+        }
+    }
+
+    if let Ok(root_entries) = fs::read_dir(screenshots_root) {
+        let mut game_dirs: Vec<(String, PathBuf)> = root_entries
+            .flatten()
+            .filter_map(|dir_entry| {
+                let path = dir_entry.path();
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let game_id = dir_entry.file_name().to_str()?.trim().to_string();
+                if game_id.is_empty() || game_id.starts_with('.') {
+                    return None;
+                }
+                Some((game_id, path))
+            })
+            .collect();
+        game_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut scanned_files = 0usize;
+        for (game_id, game_dir) in game_dirs.into_iter().take(MAX_MEDIA_SCAN_DIRS) {
+            if scanned_files >= MAX_MEDIA_SCAN_FILES {
+                break;
+            }
+            let Ok(files) = fs::read_dir(&game_dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = files.flatten().map(|e| e.path()).collect();
+            paths.sort();
+
+            for path in paths {
+                if scanned_files >= MAX_MEDIA_SCAN_FILES {
+                    break;
+                }
+                scanned_files += 1;
+                if !is_supported_media_extension(&path) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let Ok(canonical_file) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canonical_file.starts_with(&canonical_root) {
+                    continue;
+                }
+                if !seen_paths.insert(canonical_file) {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let captured_at = meta
+                    .modified()
+                    .ok()
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(Utc::now);
+                let id_seed = format!("{game_id}/{file_name}");
+                let id = blake3::hash(id_seed.as_bytes()).to_hex()[..16].to_string();
+                candidates.push(RawMediaCandidate {
+                    id,
+                    game_id: game_id.clone(),
+                    file_path: path,
+                    file_name,
+                    size_bytes: meta.len(),
+                    captured_at,
+                    caption: None,
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.captured_at
+            .cmp(&a.captured_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    candidates.truncate(MAX_MEDIA_GALLERY_ITEMS);
+
+    let title_lookup = build_game_title_lookup(store);
+    let mut items = Vec::with_capacity(candidates.len());
+    for item in candidates {
+        let (data_url, width, height) =
+            file_to_data_url_and_dimensions(&item.file_path).unwrap_or_else(|| (String::new(), 0, 0));
+        let (is_trophy_souvenir, trophy_name) = detect_trophy_souvenir(
+            &item.file_path,
+            &item.file_name,
+            item.caption.as_deref(),
+        );
+        let game_title = title_lookup
+            .get(&item.game_id)
+            .cloned()
+            .unwrap_or_else(|| item.game_id.clone());
+        items.push(MediaGalleryItemView {
+            id: item.id,
+            game_id: item.game_id,
+            game_title,
+            file_path: item.file_path.to_string_lossy().to_string(),
+            file_name: item.file_name,
+            data_url,
+            width,
+            height,
+            size_bytes: item.size_bytes,
+            captured_at: item.captured_at.to_rfc3339(),
+            is_trophy_souvenir,
+            trophy_name,
+        });
+    }
+
+    Ok(items)
+}
+
+fn validate_media_path_within_root(
+    screenshots_root: &Path,
+    raw_file_path: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_file_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("media file path cannot be empty".to_string());
+    }
+    let canonical_root = fs::canonicalize(screenshots_root)
+        .map_err(|e| format!("screenshots directory is not available: {e}"))?;
+    let candidate = PathBuf::from(trimmed);
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("media file not found: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("media path cannot be a symbolic link".to_string());
+    }
+    if !meta.is_file() {
+        return Err("media path must point to a regular file".to_string());
+    }
+    let canonical_file = fs::canonicalize(&candidate)
+        .map_err(|e| format!("unable to resolve media file path: {e}"))?;
+    if canonical_file == canonical_root || !canonical_file.starts_with(&canonical_root) {
+        return Err("media path escapes Peerdeck screenshots directory".to_string());
+    }
+    Ok(canonical_file)
+}
+
+#[cfg(target_os = "windows")]
+fn strip_windows_verbatim_for_explorer(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn reveal_media_file_in_os_manager(canonical_file: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(canonical_file)
+            .spawn()
+            .map_err(|e| format!("failed to open media item in Finder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let clean = strip_windows_verbatim_for_explorer(canonical_file);
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", clean.display()))
+            .spawn()
+            .map_err(|e| format!("failed to open media item in Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let parent = canonical_file
+            .parent()
+            .ok_or_else(|| "media file has no parent folder".to_string())?;
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| format!("failed to open media folder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+    {
+        let _ = canonical_file;
+        Err("opening media folder is not supported on this platform".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn list_all_media_gallery(
+    state: State<'_, AppState>,
+) -> Result<Vec<MediaGalleryItemView>, String> {
+    let root = state.screenshots_dir.clone();
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || list_all_media_gallery_blocking(&root, &store))
+        .await
+        .map_err(|e| format!("list media gallery task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_media_item_folder(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<(), String> {
+    let root = state.screenshots_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let canonical_file = validate_media_path_within_root(&root, &file_path)?;
+        reveal_media_file_in_os_manager(&canonical_file)
+    })
+    .await
+    .map_err(|e| format!("open media item folder task failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn list_game_mods(
     state: State<'_, AppState>,
@@ -2399,6 +2875,169 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].message_id, "msg-valid-1");
         assert_eq!(guard.total_unread_chat_count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn minimal_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png
+    }
+
+    #[test]
+    fn media_gallery_aggregates_games_detects_souvenirs_and_resolves_titles() {
+        let root = unique_temp_dir("media-gallery");
+        let screenshots_root = root.join("screenshots");
+        let imports_dir = root.join("imports");
+        fs::create_dir_all(&screenshots_root).unwrap();
+        fs::create_dir_all(&imports_dir).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-local".to_string(),
+                game_id: "hollow-knight".to_string(),
+                version: "1.5.78".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight".to_string(),
+                install_path: "/games/hollow-knight".to_string(),
+                size_bytes: 1024,
+                playtime_seconds: 120,
+                last_played_at: None,
+                installed_at: Utc::now(),
+            })
+            .unwrap();
+
+        let src_shot = imports_dir.join("boss.png");
+        fs::write(&src_shot, minimal_png_bytes(1920, 1080)).unwrap();
+        saves_import_screenshot(
+            &screenshots_root,
+            "hollow-knight",
+            &src_shot,
+            Some("Trophy Unlocked: Dream No More".to_string()),
+        )
+        .unwrap();
+
+        let celeste_dir = screenshots_root.join("celeste-unlisted");
+        fs::create_dir_all(&celeste_dir).unwrap();
+        fs::write(
+            celeste_dir.join("trophy-summit_climber.png"),
+            minimal_png_bytes(1280, 720),
+        )
+        .unwrap();
+        fs::write(
+            celeste_dir.join("regular_view.png"),
+            minimal_png_bytes(800, 600),
+        )
+        .unwrap();
+        fs::write(
+            celeste_dir.join("sidecar_shot.png"),
+            minimal_png_bytes(640, 480),
+        )
+        .unwrap();
+        fs::write(
+            celeste_dir.join("sidecar_shot.meta.json"),
+            br#"{"is_trophy_souvenir": true, "trophy_name": "Golden Strawberry"}"#,
+        )
+        .unwrap();
+
+        let items = list_all_media_gallery_blocking(&screenshots_root, &store).unwrap();
+        assert_eq!(items.len(), 4);
+
+        let hk = items
+            .iter()
+            .find(|i| i.game_id == "hollow-knight")
+            .expect("indexed hollow knight screenshot");
+        assert_eq!(hk.game_title, "Hollow Knight");
+        assert_eq!(hk.width, 1920);
+        assert_eq!(hk.height, 1080);
+        assert!(hk.data_url.starts_with("data:image/png;base64,"));
+        assert!(hk.is_trophy_souvenir);
+        assert_eq!(hk.trophy_name.as_deref(), Some("Dream No More"));
+
+        let prefixed = items
+            .iter()
+            .find(|i| i.file_name == "trophy-summit_climber.png")
+            .expect("prefixed souvenir screenshot");
+        assert_eq!(prefixed.game_title, "celeste-unlisted");
+        assert!(prefixed.is_trophy_souvenir);
+        assert_eq!(prefixed.trophy_name.as_deref(), Some("Summit Climber"));
+        assert_eq!(prefixed.width, 1280);
+        assert_eq!(prefixed.height, 720);
+
+        let sidecar = items
+            .iter()
+            .find(|i| i.file_name == "sidecar_shot.png")
+            .expect("sidecar souvenir screenshot");
+        assert!(sidecar.is_trophy_souvenir);
+        assert_eq!(sidecar.trophy_name.as_deref(), Some("Golden Strawberry"));
+
+        let regular = items
+            .iter()
+            .find(|i| i.file_name == "regular_view.png")
+            .expect("regular screenshot");
+        assert!(!regular.is_trophy_souvenir);
+        assert_eq!(regular.trophy_name, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_media_item_folder_rejects_path_escape_and_symlinks() {
+        let root = unique_temp_dir("media-path-guard");
+        let screenshots_root = root.join("screenshots");
+        let game_dir = screenshots_root.join("hades");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let inside_file = game_dir.join("capture.png");
+        fs::write(&inside_file, minimal_png_bytes(640, 360)).unwrap();
+
+        let outside_file = root.join("secret.txt");
+        fs::write(&outside_file, b"outside").unwrap();
+
+        let valid = validate_media_path_within_root(
+            &screenshots_root,
+            inside_file.to_str().unwrap(),
+        );
+        assert!(valid.is_ok());
+
+        let outside_res = validate_media_path_within_root(
+            &screenshots_root,
+            outside_file.to_str().unwrap(),
+        );
+        assert!(outside_res.is_err());
+
+        let traversal = game_dir.join("..").join("..").join("secret.txt");
+        let traversal_res = validate_media_path_within_root(
+            &screenshots_root,
+            traversal.to_str().unwrap(),
+        );
+        assert!(traversal_res.is_err());
+
+        let dir_res = validate_media_path_within_root(
+            &screenshots_root,
+            game_dir.to_str().unwrap(),
+        );
+        assert!(dir_res.is_err());
+
+        let empty_res = validate_media_path_within_root(&screenshots_root, "   ");
+        assert!(empty_res.is_err());
+
+        #[cfg(unix)]
+        {
+            let evil_link = game_dir.join("link.png");
+            std::os::unix::fs::symlink(&outside_file, &evil_link).unwrap();
+            let link_res = validate_media_path_within_root(
+                &screenshots_root,
+                evil_link.to_str().unwrap(),
+            );
+            assert!(link_res.is_err());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -247,6 +247,7 @@ interface WelcomeHubPanelProps {
   catalog: CatalogEntryView[];
   catalogCount: number;
   customWallpaper: string | null;
+  refreshVersion?: number;
   lang?: ResolvedUiLanguage;
   onBackdropChange: (mode: WelcomeBackdropMode) => void;
   onCustomWallpaperChange: (dataUrl: string | null) => void;
@@ -254,6 +255,7 @@ interface WelcomeHubPanelProps {
   onOpenStorageSettings: () => void;
   onOpenFriends: () => void;
   onOpenTrophiesShowcase: (tab?: TrophyShowcaseTab) => void;
+  onOpenMediaGallery?: () => void;
   onOpenDownloads: () => void;
   onOpenStore: () => void;
   onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
@@ -286,6 +288,7 @@ export function WelcomeHubPanel({
   catalog,
   catalogCount,
   customWallpaper,
+  refreshVersion = 0,
   lang = "en",
   onBackdropChange,
   onCustomWallpaperChange,
@@ -293,6 +296,7 @@ export function WelcomeHubPanel({
   onOpenStorageSettings,
   onOpenFriends,
   onOpenTrophiesShowcase,
+  onOpenMediaGallery,
   onOpenDownloads,
   onOpenStore,
   onOpenProperties,
@@ -318,6 +322,7 @@ export function WelcomeHubPanel({
     total: number;
   } | null>(null);
   const [recentShots, setRecentShots] = useState<GalleryShot[]>([]);
+  const [totalMediaCount, setTotalMediaCount] = useState<number>(0);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [battery, setBattery] = useState<{ percent: number; charging: boolean } | null>(
     null
@@ -459,37 +464,84 @@ export function WelcomeHubPanel({
 
   useEffect(() => {
     let active = true;
-    const targets = sortedInstalled.slice(0, 4);
-    if (targets.length === 0) {
-      setRecentShots([]);
-      return;
-    }
-    Promise.allSettled(
-      targets.map(async (game) => {
-        const shots = await api.listScreenshots(game.game_id);
-        return shots.map((shot): GalleryShot => ({
-          ...shot,
-          gameTitle: game.title,
-          installedGame: game
-        }));
-      })
-    ).then((results) => {
-      if (!active) {
-        return;
-      }
-      const combined: GalleryShot[] = [];
-      for (const result of results) {
-        if (result.status === "fulfilled") {
-          combined.push(...result.value);
+    api
+      .listAllMediaGallery()
+      .then((allItems) => {
+        if (!active) {
+          return;
         }
-      }
-      combined.sort((a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at));
-      setRecentShots(combined.slice(0, 3));
-    });
+        setTotalMediaCount(allItems.length);
+        const byGameId = new Map<string, InstalledGameView>();
+        for (const game of sortedInstalled) {
+          byGameId.set(game.game_id, game);
+        }
+        const fallbackGame = sortedInstalled[0];
+        const mapped: GalleryShot[] = allItems.slice(0, 3).map((item) => ({
+          screenshot_id: item.id,
+          game_id: item.game_id,
+          file_path: item.file_path,
+          preview_url: item.data_url,
+          captured_at: item.captured_at,
+          width: item.width,
+          height: item.height,
+          size_bytes: item.size_bytes,
+          caption: item.trophy_name || item.file_name,
+          gameTitle: item.game_title,
+          installedGame:
+            byGameId.get(item.game_id) ??
+            fallbackGame ?? {
+              source_id: "",
+              game_id: item.game_id,
+              title: item.game_title,
+              version: "1.0.0",
+              install_path: "",
+              size_bytes: 0,
+              playtime_seconds: 0,
+              last_played_at: null,
+              trust_status: "verified",
+              revocation_reason: null,
+              cover_url: null
+            }
+        }));
+        setRecentShots(mapped);
+      })
+      .catch(() => {
+        const targets = sortedInstalled.slice(0, 4);
+        if (targets.length === 0) {
+          if (active) {
+            setRecentShots([]);
+            setTotalMediaCount(0);
+          }
+          return;
+        }
+        Promise.allSettled(
+          targets.map(async (game) => {
+            const shots = await api.listScreenshots(game.game_id);
+            return shots.map((shot): GalleryShot => ({
+              ...shot,
+              gameTitle: game.title,
+              installedGame: game
+            }));
+          })
+        ).then((results) => {
+          if (!active) {
+            return;
+          }
+          const combined: GalleryShot[] = [];
+          for (const result of results) {
+            if (result.status === "fulfilled") {
+              combined.push(...result.value);
+            }
+          }
+          combined.sort((a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at));
+          setTotalMediaCount(combined.length);
+          setRecentShots(combined.slice(0, 3));
+        });
+      });
     return () => {
       active = false;
     };
-  }, [sortedInstalled]);
+  }, [sortedInstalled, refreshVersion]);
 
   useEffect(() => {
     const nav = navigator as NavigatorWithBattery;
@@ -700,7 +752,9 @@ export function WelcomeHubPanel({
         onOpenDownloads();
         break;
       case "media":
-        if (recentShots.length > 0) {
+        if (onOpenMediaGallery) {
+          onOpenMediaGallery();
+        } else if (recentShots.length > 0) {
           setLightboxIndex(0);
         } else if (topInstalledGame) {
           onOpenProperties(topInstalledGame, "screenshots");
@@ -718,6 +772,7 @@ export function WelcomeHubPanel({
     onOpenStorageSettings,
     onOpenFriends,
     onOpenTrophiesShowcase,
+    onOpenMediaGallery,
     topInstalledGame,
     onOpenProperties,
     onOpenDownloads,
@@ -1081,7 +1136,14 @@ export function WelcomeHubPanel({
     }
 
     if (id === "media") {
-      const canOpenMedia = topInstalledGame !== null;
+      const canOpenMedia = Boolean(onOpenMediaGallery) || topInstalledGame !== null;
+      const openMediaAction = () => {
+        if (onOpenMediaGallery) {
+          onOpenMediaGallery();
+        } else if (topInstalledGame) {
+          onOpenProperties(topInstalledGame, "screenshots");
+        }
+      };
       return (
         <div
           key={id}
@@ -1096,11 +1158,7 @@ export function WelcomeHubPanel({
               setFocusIdx(idx);
             }
           }}
-          onClick={
-            canOpenMedia
-              ? () => onOpenProperties(topInstalledGame, "screenshots")
-              : undefined
-          }
+          onClick={canOpenMedia ? openMediaAction : undefined}
           onKeyDown={
             canOpenMedia
               ? (e) => {
@@ -1110,7 +1168,7 @@ export function WelcomeHubPanel({
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     e.stopPropagation();
-                    onOpenProperties(topInstalledGame, "screenshots");
+                    openMediaAction();
                   }
                 }
               : undefined
@@ -1119,6 +1177,14 @@ export function WelcomeHubPanel({
           <div className="ps-welcome-card-head">
             <Camera size={16} strokeWidth={1.7} />
             <span>{t("welcome.widget.media")}</span>
+            {totalMediaCount > 0 && (
+              <span className="ps-welcome-media-count">
+                {totalMediaCount}{" "}
+                {totalMediaCount === 1
+                  ? t("media.captureSingular")
+                  : t("media.capturePlural")}
+              </span>
+            )}
           </div>
           {recentShots.length === 0 ? (
             <div className="ps-welcome-sub">{t("welcome.noCaptures")}</div>
@@ -1550,7 +1616,11 @@ export function WelcomeHubPanel({
                 onClick={() => {
                   const target = lightboxShot.installedGame;
                   setLightboxIndex(null);
-                  onOpenProperties(target, "screenshots");
+                  if (onOpenMediaGallery) {
+                    onOpenMediaGallery();
+                  } else {
+                    onOpenProperties(target, "screenshots");
+                  }
                 }}
               >
                 {t("welcome.openGallery")}

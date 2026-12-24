@@ -53,6 +53,7 @@ import type {
   LibraryFolderView,
   LocalTorrentInspectView,
   MagnetHealthView,
+  MediaGalleryItemView,
   MoonlightLaunchResult,
   MoonlightStatusView,
   PeerdeckCircleView,
@@ -3473,6 +3474,60 @@ export async function deleteScreenshot(
   );
 }
 
+const DEMO_SOUVENIR_TROPHIES: Record<string, string> = {
+  "ss-sf-2": "Orbital Architect",
+  "ss-vd-1": "Mach Velocity"
+};
+
+export async function listAllMediaGallery(): Promise<MediaGalleryItemView[]> {
+  if (isTauriRuntime()) {
+    return invoke<MediaGalleryItemView[]>("list_all_media_gallery");
+  }
+  const store = getDemoStore();
+  const titleByGameId = new Map<string, string>();
+  for (const game of store.installed) {
+    titleByGameId.set(game.game_id, game.title);
+  }
+  for (const game of store.games) {
+    if (!titleByGameId.has(game.game_id)) {
+      titleByGameId.set(game.game_id, game.title);
+    }
+  }
+  const items: MediaGalleryItemView[] = [];
+  for (const [gameId, shots] of Object.entries(store.screenshotsByGame)) {
+    const gameTitle = titleByGameId.get(gameId) ?? gameId;
+    for (const shot of shots) {
+      const fileName =
+        shot.file_path.replace(/\\/g, "/").split("/").filter(Boolean).pop() ??
+        `${shot.screenshot_id}.png`;
+      const trophyName = DEMO_SOUVENIR_TROPHIES[shot.screenshot_id] ?? null;
+      items.push({
+        id: shot.screenshot_id,
+        game_id: shot.game_id,
+        game_title: gameTitle,
+        file_path: shot.file_path,
+        file_name: fileName,
+        data_url: shot.preview_url,
+        width: shot.width,
+        height: shot.height,
+        size_bytes: shot.size_bytes,
+        captured_at: shot.captured_at,
+        is_trophy_souvenir: trophyName !== null,
+        trophy_name: trophyName
+      });
+    }
+  }
+  items.sort((a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at));
+  return items;
+}
+
+export async function openMediaItemFolder(filePath: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("open_media_item_folder", { filePath });
+  }
+  return Promise.resolve();
+}
+
 export async function listGameMods(
   sourceId: string,
   gameId: string
@@ -5083,22 +5138,24 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
   }
   return [
     {
-      title: "Hollywood Animal",
-      folder_path: "E:\\Games\\Hollywood Animal",
-      executable: "HollywoodAnimal.exe",
-      size_bytes: 8_420_000_000,
-      launcher_hint: "Games Folder",
-      steam_app_id: null,
-      playtime_seconds: null
-    },
-    {
       title: "Balatro",
       folder_path: "D:\\SteamLibrary\\steamapps\\common\\Balatro",
       executable: "Balatro.exe",
       size_bytes: 165_000_000,
       launcher_hint: "Steam",
+      launcher_source: "Steam",
       steam_app_id: 2379780,
       playtime_seconds: 51_420
+    },
+    {
+      title: "Control Ultimate Edition",
+      folder_path: "C:\\Program Files\\Epic Games\\Control",
+      executable: "Control_DX12.exe",
+      size_bytes: 42_100_000_000,
+      launcher_hint: "Epic",
+      launcher_source: "Epic",
+      steam_app_id: null,
+      playtime_seconds: null
     },
     {
       title: "Cyberpunk 2077",
@@ -5106,6 +5163,17 @@ export async function autoDiscoverPcGameFolders(): Promise<DiscoveredPcGameView[
       executable: "bin/x64/Cyberpunk2077.exe",
       size_bytes: 74_200_000_000,
       launcher_hint: "GOG",
+      launcher_source: "GOG",
+      steam_app_id: null,
+      playtime_seconds: null
+    },
+    {
+      title: "Hollywood Animal",
+      folder_path: "E:\\Games\\Hollywood Animal",
+      executable: "HollywoodAnimal.exe",
+      size_bytes: 8_420_000_000,
+      launcher_hint: "Local",
+      launcher_source: "Local",
       steam_app_id: null,
       playtime_seconds: null
     }

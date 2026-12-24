@@ -350,9 +350,12 @@ export interface DiscoveredPcGameView {
   executable: string;
   size_bytes: number;
   launcher_hint: string;
+  launcher_source?: string;
   steam_app_id?: number | null;
   playtime_seconds?: number | null;
 }
+
+export type DiscoveredGameFolderView = DiscoveredPcGameView;
 
 export interface ShareInfo {
   active: boolean;
@@ -497,6 +500,21 @@ export interface ScreenshotView {
   height: number;
   size_bytes: number;
   caption: string;
+}
+
+export interface MediaGalleryItemView {
+  id: string;
+  game_id: string;
+  game_title: string;
+  file_path: string;
+  file_name: string;
+  data_url: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  captured_at: string;
+  is_trophy_souvenir: boolean;
+  trophy_name: string | null;
 }
 
 export interface GameModView {
