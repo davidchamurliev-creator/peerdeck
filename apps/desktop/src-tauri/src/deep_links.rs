@@ -189,6 +189,35 @@ pub fn parse_deep_link_arg(raw: &str) -> Option<DeepLinkPayloadView> {
         return None;
     }
 
+    if strip_ascii_prefix_ci(trimmed, "hydralauncher://").is_some()
+        || strip_ascii_prefix_ci(trimmed, "hydra://").is_some()
+    {
+        let extracted = crate::external_sources::normalize_external_source_urls(trimmed);
+        let first = extracted.into_iter().next()?;
+        let clean = first.trim();
+        if clean.is_empty()
+            || clean.len() > MAX_SOURCE_URL_BYTES
+            || clean.chars().any(|c| c.is_control())
+        {
+            return None;
+        }
+        let allowed = if let Some(after) = strip_ascii_prefix_ci(clean, "https://") {
+            !after.is_empty()
+        } else if let Some(after) = strip_ascii_prefix_ci(clean, "http://") {
+            !after.is_empty()
+        } else {
+            false
+        };
+        if !allowed {
+            return None;
+        }
+        return Some(DeepLinkPayloadView {
+            kind: "add_source".to_string(),
+            value: clean.to_string(),
+            raw: trimmed.to_string(),
+        });
+    }
+
     if let Some(magnet_query) = strip_ascii_prefix_ci(trimmed, "magnet:?") {
         if magnet_query.trim().is_empty() || trimmed.len() > MAX_MAGNET_URI_BYTES {
             return None;
@@ -302,6 +331,32 @@ mod tests {
         assert!(parse_deep_link_arg("peerdeck://source/iroh%3A").is_none());
         assert!(parse_deep_link_arg("peerdeck://source/%ZZ").is_none());
         assert!(parse_deep_link_arg("peerdeck://unknown/abc").is_none());
+
+        let hydra_res = parse_deep_link_arg(
+            "hydralauncher://install-source?urls=https%3A%2F%2Fhydralinks.cloud%2Fsources%2Ffitgirl.json",
+        )
+        .unwrap();
+        assert_eq!(hydra_res.kind, "add_source");
+        assert_eq!(
+            hydra_res.value,
+            "https://hydralinks.cloud/sources/fitgirl.json"
+        );
+
+        let hydra_short = parse_deep_link_arg(
+            "hydra://install-source?url=https%3A%2F%2Fgithub.com%2Ffoo%2Fbar%2Fblob%2Fmain%2Flist.json",
+        )
+        .unwrap();
+        assert_eq!(hydra_short.kind, "add_source");
+        assert_eq!(
+            hydra_short.value,
+            "https://raw.githubusercontent.com/foo/bar/main/list.json"
+        );
+
+        assert!(
+            parse_deep_link_arg("hydralauncher://install-source?urls=javascript%3Aalert(1)")
+                .is_none()
+        );
+        assert!(parse_deep_link_arg("hydralauncher://install-source").is_none());
     }
 
     #[test]

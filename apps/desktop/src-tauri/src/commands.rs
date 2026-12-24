@@ -48,7 +48,7 @@ use crate::commands_storage::{
 use crate::external_sources::{
     MAX_LOCAL_JSON_BYTES, fetch_game_completion_time, fetch_hydra_source_json,
     fetch_steam_game_news, hydrate_batch_metadata, hydrate_missing_artwork_batch,
-    hydrate_rich_game_details, parse_hydra_source_json_bytes,
+    hydrate_rich_game_details, normalize_external_source_urls, parse_hydra_source_json_bytes,
 };
 use crate::installer::{
     compute_working_dir_for_executable, detect_best_game_executable, is_installer_executable,
@@ -206,21 +206,16 @@ pub async fn add_source_iroh(
     Ok(source_to_view(&stored, sync.entry_count))
 }
 
-fn looks_like_external_json_url(raw: &str) -> bool {
+fn looks_like_peerdeck_source_manifest_url(raw: &str) -> bool {
     let path_lower = reqwest::Url::parse(raw)
         .map(|u| u.path().to_ascii_lowercase())
         .unwrap_or_else(|_| {
-            raw.split('?')
-                .next()
-                .unwrap_or(raw)
-                .split('#')
+            raw.split(['?', '#'])
                 .next()
                 .unwrap_or(raw)
                 .to_ascii_lowercase()
         });
-    path_lower.ends_with(".json")
-        && !path_lower.ends_with("/source.json")
-        && path_lower != "source.json"
+    path_lower.ends_with("/source.json") || path_lower == "source.json"
 }
 
 async fn add_external_json_source_quiet(
@@ -275,64 +270,62 @@ async fn add_external_json_source(
     Ok(view)
 }
 
+async fn add_peerdeck_https_source(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+) -> Result<SourceView, String> {
+    let bundle = HttpsCatalogTransport::fetch_bundle(url)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sync = state.verify_and_ingest_bundle(bundle, None)?;
+    let stored = state
+        .store
+        .get_source(&sync.source_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "source was not persisted after verification".to_string())?;
+
+    if let Ok(views) = state.build_source_views() {
+        emit_if_window_exists(app, "sources-updated", views);
+    }
+
+    Ok(source_to_view(&stored, sync.entry_count))
+}
+
 #[tauri::command]
 pub async fn add_source_https(
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
 ) -> Result<SourceView, String> {
-    let trimmed = url.trim().to_string();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    let trimmed = url.trim();
+    let normalized = normalize_external_source_urls(trimmed);
+    let Some(target_url) = normalized.into_iter().next() else {
+        return Err("source URL cannot be empty or contain no valid URL".to_string());
+    };
+    if !target_url.starts_with("https://") && !target_url.starts_with("http://") {
         return Err("source URL must start with https:// or http://".to_string());
     }
 
-    if looks_like_external_json_url(&trimmed) {
-        match add_external_json_source(&app, &state, &trimmed).await {
+    if looks_like_peerdeck_source_manifest_url(&target_url) {
+        match add_peerdeck_https_source(&app, &state, &target_url).await {
             Ok(view) => return Ok(view),
-            Err(ext_err) => match HttpsCatalogTransport::fetch_bundle(&trimmed).await {
-                Ok(bundle) => {
-                    let sync = state.verify_and_ingest_bundle(bundle, None)?;
-                    let stored = state
-                        .store
-                        .get_source(&sync.source_id)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| {
-                            "source was not persisted after verification".to_string()
-                        })?;
-                    if let Ok(views) = state.build_source_views() {
-                        emit_if_window_exists(&app, "sources-updated", views);
-                    }
-                    return Ok(source_to_view(&stored, sync.entry_count));
-                }
-                Err(pd_err) => {
+            Err(pd_err) => match add_external_json_source(&app, &state, &target_url).await {
+                Ok(view) => return Ok(view),
+                Err(ext_err) => {
                     return Err(format!(
-                        "failed to add source as external JSON ({ext_err}) or Peerdeck catalog ({pd_err})"
+                        "failed to fetch Peerdeck catalog ({pd_err}) or external JSON source ({ext_err})"
                     ));
                 }
             },
         }
     }
 
-    match HttpsCatalogTransport::fetch_bundle(&trimmed).await {
-        Ok(bundle) => {
-            let sync = state.verify_and_ingest_bundle(bundle, None)?;
-            let stored = state
-                .store
-                .get_source(&sync.source_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "source was not persisted after verification".to_string())?;
-
-            if let Ok(views) = state.build_source_views() {
-                emit_if_window_exists(&app, "sources-updated", views);
-            }
-
-            Ok(source_to_view(&stored, sync.entry_count))
-        }
-        Err(pd_err) => match add_external_json_source(&app, &state, &trimmed).await {
+    match add_external_json_source(&app, &state, &target_url).await {
+        Ok(view) => Ok(view),
+        Err(ext_err) => match add_peerdeck_https_source(&app, &state, &target_url).await {
             Ok(view) => Ok(view),
-            Err(ext_err) => Err(format!(
-                "failed to fetch HTTPS source ({pd_err}) or external JSON feed ({ext_err})"
-            )),
+            Err(_) => Err(ext_err),
         },
     }
 }
@@ -6106,23 +6099,33 @@ pub async fn add_external_sources_bulk(
     let mut seen = HashSet::new();
     let mut unique_urls = Vec::new();
     let mut skipped = 0usize;
+    let mut failed = Vec::new();
     for raw in urls {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !seen.insert(trimmed.to_string()) {
-            skipped += 1;
+        let expanded = normalize_external_source_urls(trimmed);
+        if expanded.is_empty() {
+            failed.push(format!("{trimmed}: no valid source URLs found"));
             continue;
         }
-        unique_urls.push(trimmed.to_string());
+        for candidate in expanded {
+            if !seen.insert(candidate.clone()) {
+                skipped += 1;
+                continue;
+            }
+            unique_urls.push(candidate);
+            if unique_urls.len() >= MAX_BULK_SOURCE_IMPORT_URLS {
+                break;
+            }
+        }
         if unique_urls.len() >= MAX_BULK_SOURCE_IMPORT_URLS {
             break;
         }
     }
 
     let mut added = 0usize;
-    let mut failed = Vec::new();
     for url in unique_urls {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             failed.push(format!("{url}: URL must start with https:// or http://"));
@@ -6154,28 +6157,13 @@ pub async fn add_external_sources_bulk(
     })
 }
 
-#[tauri::command]
-pub async fn import_local_json_source(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    name: Option<String>,
-    json_content: String,
+async fn persist_local_external_source(
+    app: &AppHandle,
+    state: &AppState,
+    source_id: String,
+    resolved_name: String,
+    records: Vec<opendepot_store::ExternalDownloadRecord>,
 ) -> Result<SourceView, String> {
-    if json_content.len() > MAX_LOCAL_JSON_BYTES {
-        return Err(format!(
-            "local JSON source payload exceeds maximum size of {} bytes",
-            MAX_LOCAL_JSON_BYTES
-        ));
-    }
-
-    let name_hint = name.clone();
-    let raw_bytes = json_content.into_bytes();
-    let (source_id, resolved_name, records) = tokio::task::spawn_blocking(move || {
-        parse_hydra_source_json_bytes(name_hint.as_deref(), &raw_bytes, "local-import")
-    })
-    .await
-    .map_err(|e| format!("local JSON source parse task failed: {e}"))??;
-
     let now = Utc::now();
     let local_url = format!("local://{source_id}");
     let store_clone = Arc::clone(&state.store);
@@ -6210,10 +6198,93 @@ pub async fn import_local_json_source(
     };
 
     if let Ok(views) = state.build_source_views() {
-        emit_if_window_exists(&app, "sources-updated", views);
+        emit_if_window_exists(app, "sources-updated", views);
     }
 
     Ok(external_source_to_view(&stored_ext))
+}
+
+#[tauri::command]
+pub async fn import_local_json_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: Option<String>,
+    json_content: String,
+) -> Result<SourceView, String> {
+    if json_content.len() > MAX_LOCAL_JSON_BYTES {
+        return Err(format!(
+            "local JSON source payload exceeds maximum size of {} bytes",
+            MAX_LOCAL_JSON_BYTES
+        ));
+    }
+
+    let name_hint = name.clone();
+    let raw_bytes = json_content.into_bytes();
+    let (source_id, resolved_name, records) = tokio::task::spawn_blocking(move || {
+        parse_hydra_source_json_bytes(name_hint.as_deref(), &raw_bytes, "local-import")
+    })
+    .await
+    .map_err(|e| format!("local JSON source parse task failed: {e}"))??;
+
+    persist_local_external_source(&app, &state, source_id, resolved_name, records).await
+}
+
+#[tauri::command]
+pub async fn import_local_json_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<SourceView, String> {
+    let trimmed = file_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("JSON file path cannot be empty".to_string());
+    }
+    let path = expand_tilde_path(&trimmed);
+
+    let (source_id, resolved_name, records) = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to inspect local JSON file: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("symlinks are not supported for local JSON import".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("selected path is not a regular file".to_string());
+        }
+        if meta.len() > MAX_LOCAL_JSON_BYTES as u64 {
+            return Err(format!(
+                "local JSON file exceeds maximum size of {} bytes",
+                MAX_LOCAL_JSON_BYTES
+            ));
+        }
+
+        let name_hint = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let origin_label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-file")
+            .to_string();
+
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("failed to read local JSON file: {e}"))?;
+        if bytes.len() > MAX_LOCAL_JSON_BYTES {
+            return Err(format!(
+                "local JSON file exceeds maximum size of {} bytes",
+                MAX_LOCAL_JSON_BYTES
+            ));
+        }
+        parse_hydra_source_json_bytes(name_hint.as_deref(), &bytes, &origin_label)
+    })
+    .await
+    .map_err(|e| format!("local JSON file import task failed: {e}"))??;
+
+    persist_local_external_source(&app, &state, source_id, resolved_name, records).await
 }
 
 async fn resolve_repack_languages(

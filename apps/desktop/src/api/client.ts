@@ -6090,6 +6090,92 @@ export async function addExternalSourcesBulk(
   return { added, skipped, failed };
 }
 
+export async function pickJsonFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("pick_json_file");
+  }
+  return null;
+}
+
+export async function importLocalJsonFile(filePath: string): Promise<SourceView> {
+  if (isTauriRuntime()) {
+    return invoke<SourceView>("import_local_json_file", { filePath });
+  }
+  const leaf = filePath.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? "";
+  const baseName = leaf.replace(/\.json$/i, "").trim() || "Local JSON Catalog";
+  return importLocalJsonSource(baseName, JSON.stringify({ name: baseName, downloads: [] }));
+}
+
+function parseDemoJsonFileSize(raw: unknown): { text: string; bytes: number } {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return { text: formatBytes(raw), bytes: Math.round(raw) };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      const numMatch = trimmed.match(/^([\d.,]+)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib)?$/i);
+      if (numMatch) {
+        const value = Number.parseFloat(numMatch[1].replace(",", "."));
+        const unit = (numMatch[2] || "b").toLowerCase();
+        if (Number.isFinite(value) && value >= 0) {
+          const factorMap: Record<string, number> = {
+            b: 1,
+            kb: 1024,
+            kib: 1024,
+            mb: 1024 ** 2,
+            mib: 1024 ** 2,
+            gb: 1024 ** 3,
+            gib: 1024 ** 3,
+            tb: 1024 ** 4,
+            tib: 1024 ** 4
+          };
+          const bytes = Math.round(value * (factorMap[unit] ?? 1));
+          return { text: trimmed, bytes: bytes > 0 ? bytes : 15_247_000_000 };
+        }
+      }
+      return { text: trimmed, bytes: 15_247_000_000 };
+    }
+  }
+  return { text: "14.2 GB", bytes: 15_247_000_000 };
+}
+
+function parseDemoJsonUploadDate(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e11 ? raw : raw * 1000;
+    const date = new Date(ms);
+    if (!Number.isNaN(date.getTime())) {
+      return date.toISOString();
+    }
+  }
+  return null;
+}
+
+function extractDemoJsonUris(item: Record<string, unknown>): string[] {
+  const listCandidates = [item.uris, item.urls, item.links];
+  for (const candidate of listCandidates) {
+    if (Array.isArray(candidate)) {
+      const cleaned = candidate
+        .filter((u): u is string => typeof u === "string")
+        .map((u) => u.trim())
+        .filter(Boolean);
+      if (cleaned.length > 0) {
+        return cleaned;
+      }
+    }
+  }
+  const singleCandidates = [item.uri, item.url, item.magnet];
+  for (const candidate of singleCandidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return [candidate.trim()];
+    }
+  }
+  return [];
+}
+
 export async function importLocalJsonSource(
   name: string | null,
   jsonContent: string
@@ -6100,42 +6186,70 @@ export async function importLocalJsonSource(
       jsonContent
     });
   }
-  let parsed: Record<string, unknown>;
+  const cleanedJson = jsonContent.replace(/^\uFEFF/, "").trim();
+  let parsedRoot: unknown;
   try {
-    const raw = JSON.parse(jsonContent);
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new Error("JSON source must be an object with a downloads array.");
-    }
-    parsed = raw as Record<string, unknown>;
+    parsedRoot = JSON.parse(cleanedJson);
   } catch (error) {
     throw new Error(
       error instanceof Error ? error.message : "Invalid JSON catalog file."
     );
   }
-  const downloadsArr = Array.isArray(parsed.downloads)
-    ? (parsed.downloads as Array<Record<string, unknown>>)
-    : [];
-  const sourceName =
-    (name && name.trim()) ||
-    (typeof parsed.name === "string" && parsed.name.trim()) ||
-    "Local JSON Catalog";
+
+  let parsedName = "";
+  let rawEntries: unknown[] = [];
+
+  if (Array.isArray(parsedRoot)) {
+    rawEntries = parsedRoot;
+  } else if (parsedRoot && typeof parsedRoot === "object") {
+    const obj = parsedRoot as Record<string, unknown>;
+    if (typeof obj.name === "string" && obj.name.trim()) {
+      parsedName = obj.name.trim();
+    } else if (typeof obj.title === "string" && obj.title.trim()) {
+      parsedName = obj.title.trim();
+    }
+    const listCandidate =
+      obj.downloads ?? obj.games ?? obj.items ?? obj.entries ?? obj.data;
+    if (Array.isArray(listCandidate)) {
+      rawEntries = listCandidate;
+    } else {
+      throw new Error(
+        "JSON source must be a catalog array or an object with downloads, games, items, entries, or data."
+      );
+    }
+  } else {
+    throw new Error("JSON source must be an object or array.");
+  }
+
+  const sourceName = (name && name.trim()) || parsedName || "Local JSON Catalog";
   const sourceId = `src-local-json-${Date.now()}`;
   const store = getDemoStore();
   let addedCount = 0;
 
-  for (let i = 0; i < downloadsArr.length; i += 1) {
-    const item = downloadsArr[i];
-    const title = typeof item?.title === "string" ? item.title.trim() : "";
-    const uris = Array.isArray(item?.uris)
-      ? item.uris.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
-      : [];
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const rawItem = rawEntries[i];
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+      continue;
+    }
+    const item = rawItem as Record<string, unknown>;
+    const title =
+      (typeof item.title === "string" && item.title.trim()) ||
+      (typeof item.name === "string" && item.name.trim()) ||
+      "";
+    const uris = extractDemoJsonUris(item);
     if (!title || uris.length === 0) {
       continue;
     }
     const uri = uris[0];
-    const protocol: "magnet" | "http" = uri.startsWith("magnet:") ? "magnet" : "http";
-    const fileSizeText = typeof item?.fileSize === "string" ? item.fileSize : "";
-    const uploadDate = typeof item?.uploadDate === "string" ? item.uploadDate : null;
+    const protocol: "magnet" | "http" = uri.toLowerCase().startsWith("magnet:")
+      ? "magnet"
+      : "http";
+    const parsedSize = parseDemoJsonFileSize(
+      item.fileSize ?? item.file_size ?? item.size
+    );
+    const uploadDate = parseDemoJsonUploadDate(
+      item.uploadDate ?? item.upload_date ?? item.date
+    );
     store.externalOptions.push({
       option_id: `ext-${sourceId}-${i}`,
       normalized_title: normalizeDemoTitle(title),
@@ -6146,8 +6260,8 @@ export async function importLocalJsonSource(
       raw_title: title,
       protocol,
       uri,
-      file_size_text: fileSizeText || "14.2 GB",
-      file_size_bytes: 15_247_000_000,
+      file_size_text: parsedSize.text,
+      file_size_bytes: parsedSize.bytes,
       upload_date: uploadDate,
       genres: ["Community"],
       summary: `Imported from local JSON catalog ${sourceName}.`,

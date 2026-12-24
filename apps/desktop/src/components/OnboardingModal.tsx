@@ -111,6 +111,8 @@ interface OnboardingModalProps {
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
+  onImportJson?: (jsonText: string) => Promise<void>;
+  onAddBulkUrls?: (urls: string[]) => Promise<void>;
   onSourcesChanged: () => Promise<void>;
   onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
@@ -131,6 +133,8 @@ export function OnboardingModal({
   onAddIroh,
   onAddHttps,
   onAddDht,
+  onImportJson,
+  onAddBulkUrls,
   onSourcesChanged,
   onOpenVirtualKeyboard,
   onNotify,
@@ -455,7 +459,9 @@ export function OnboardingModal({
       await connectSmartSource(trimmed, {
         onAddIroh,
         onAddHttps,
-        onAddDht
+        onAddDht,
+        onImportJson,
+        onAddBulkUrls
       });
       setSourceInput("");
       setSourceFeedback({

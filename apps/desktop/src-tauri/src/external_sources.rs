@@ -1,15 +1,21 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
 use opendepot_store::{
     CachedGameMetadata, ExternalDownloadRecord, Store, clean_release_title, normalize_game_title,
     parse_human_file_size,
 };
 use opendepot_trust::sha256_bytes;
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -19,9 +25,9 @@ use crate::metadata::{
 };
 use crate::models::{GameCompletionTimeView, GameNewsItemView, HydratedMetadataView};
 
-pub const MAX_EXTERNAL_JSON_BYTES: usize = 50 * 1024 * 1024;
-pub const MAX_LOCAL_JSON_BYTES: usize = 25 * 1024 * 1024;
-const MAX_EXTERNAL_ENTRIES: usize = 50_000;
+pub const MAX_EXTERNAL_JSON_BYTES: usize = 200 * 1024 * 1024;
+pub const MAX_LOCAL_JSON_BYTES: usize = 200 * 1024 * 1024;
+const MAX_EXTERNAL_ENTRIES: usize = 250_000;
 const MAX_HYDRATE_BATCH: usize = 12;
 const MAX_HYDRATE_SCAN: usize = 200;
 const MAX_HYDRATE_CONCURRENCY: usize = 4;
@@ -38,37 +44,13 @@ const STEAM_NEWS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_COMPLETION_TIME_CACHE_ENTRIES: usize = 256;
 const COMPLETION_TIME_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const USER_AGENT: &str = "PeerDeck/0.1";
+const EXTERNAL_SOURCE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 type SteamNewsCacheMap = HashMap<u64, (Instant, Vec<GameNewsItemView>)>;
 type CompletionTimeCacheMap = HashMap<String, (Instant, GameCompletionTimeView)>;
 
 static STEAM_NEWS_CACHE: OnceLock<Mutex<SteamNewsCacheMap>> = OnceLock::new();
 static COMPLETION_TIME_CACHE: OnceLock<Mutex<CompletionTimeCacheMap>> = OnceLock::new();
-
-#[derive(Debug, Deserialize)]
-pub struct HydraSourceJson {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub downloads: Vec<HydraDownloadJson>,
-    #[serde(default)]
-    pub root_keys: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct HydraDownloadJson {
-    pub title: String,
-    #[serde(default)]
-    pub file_size: Option<String>,
-    #[serde(default, rename = "fileSize")]
-    pub file_size_camel: Option<String>,
-    #[serde(default)]
-    pub uris: Vec<String>,
-    #[serde(default)]
-    pub upload_date: Option<String>,
-    #[serde(default, rename = "uploadDate")]
-    pub upload_date_camel: Option<String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct SteamAppDetailsEnvelope {
@@ -216,6 +198,469 @@ pub fn is_valid_external_uri(uri: &str) -> bool {
         || trimmed.starts_with("http://")
 }
 
+fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        input.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn normalize_external_download_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "magnet:?") {
+        if rest.trim().is_empty() {
+            return None;
+        }
+        return Some(format!("magnet:?{rest}"));
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "https://") {
+        if rest.trim().is_empty() {
+            return None;
+        }
+        return Some(format!("https://{rest}"));
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "http://") {
+        if rest.trim().is_empty() {
+            return None;
+        }
+        return Some(format!("http://{rest}"));
+    }
+    let is_hex40 = trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_base32_32 = trimmed.len() == 32
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7'));
+    if is_hex40 || is_base32_32 {
+        return Some(format!("magnet:?xt=urn:btih:{trimmed}"));
+    }
+    None
+}
+
+fn unwrap_markdown_and_quotes(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    loop {
+        let before = current.clone();
+        if current.starts_with('[')
+            && current.ends_with(')')
+            && let Some(mid) = current.rfind("](")
+        {
+            let inner = current[mid + 2..current.len() - 1].trim();
+            if !inner.is_empty() {
+                current = inner.to_string();
+            }
+        }
+        for (open, close) in [('"', '"'), ('\'', '\''), ('`', '`'), ('<', '>')] {
+            if current.len() >= 2 && current.starts_with(open) && current.ends_with(close) {
+                current = current[open.len_utf8()..current.len() - close.len_utf8()]
+                    .trim()
+                    .to_string();
+            }
+        }
+        if current == before {
+            break;
+        }
+    }
+    current
+}
+
+fn split_comma_urls(value: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut current = String::new();
+    for part in value.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let starts_url = strip_ascii_prefix_ci(trimmed, "https://").is_some()
+            || strip_ascii_prefix_ci(trimmed, "http://").is_some();
+        if starts_url && !current.is_empty() {
+            results.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(',');
+        }
+        current.push_str(trimmed);
+    }
+    if !current.is_empty() {
+        results.push(current);
+    }
+    results
+}
+
+fn rewrite_web_page_url_to_raw(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return raw.to_string();
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return raw.to_string();
+    };
+
+    if host == "github.com" || host == "www.github.com" {
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() >= 4 && segments[2] == "blob" {
+            let owner = segments[0];
+            let repo = segments[1];
+            let rest = segments[3..].join("/");
+            return format!("https://raw.githubusercontent.com/{owner}/{repo}/{rest}");
+        }
+    } else if host == "gitlab.com" || host == "www.gitlab.com" {
+        let path = parsed.path().to_string();
+        if path.contains("/-/blob/") {
+            let new_path = path.replacen("/-/blob/", "/-/raw/", 1);
+            parsed.set_path(&new_path);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return parsed.to_string();
+        }
+    } else if host == "gist.github.com" {
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() == 2 {
+            return format!(
+                "https://gist.githubusercontent.com/{}/{}/raw",
+                segments[0], segments[1]
+            );
+        }
+        if segments.len() == 3 && segments[2] != "raw" {
+            return format!(
+                "https://gist.githubusercontent.com/{}/{}/raw/{}",
+                segments[0], segments[1], segments[2]
+            );
+        }
+    } else if host == "pastebin.com" || host == "www.pastebin.com" {
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() == 1 {
+            let id = segments[0];
+            let lower = id.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "raw" | "archive" | "api" | "login" | "signup") {
+                return format!("https://pastebin.com/raw/{id}");
+            }
+        }
+    }
+
+    raw.to_string()
+}
+
+pub fn normalize_external_source_urls(raw: &str) -> Vec<String> {
+    let cleaned = unwrap_markdown_and_quotes(raw);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+
+    if strip_ascii_prefix_ci(&cleaned, "hydralauncher://").is_some()
+        || strip_ascii_prefix_ci(&cleaned, "hydra://").is_some()
+    {
+        let mut extracted_values = Vec::new();
+        if let Ok(parsed) = reqwest::Url::parse(&cleaned) {
+            for (k, v) in parsed.query_pairs() {
+                let key_lower = k.to_ascii_lowercase();
+                if matches!(key_lower.as_str(), "urls" | "url" | "urls[]") {
+                    extracted_values.push(v.into_owned());
+                }
+            }
+        } else if let Some((_, query_with_frag)) = cleaned.split_once('?') {
+            let query = query_with_frag.split('#').next().unwrap_or(query_with_frag);
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let key_lower = k.trim().to_ascii_lowercase();
+                    if matches!(key_lower.as_str(), "urls" | "url" | "urls[]") {
+                        let decoded = crate::deep_links::percent_decode_utf8(v)
+                            .unwrap_or_else(|_| v.to_string());
+                        extracted_values.push(decoded);
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        for val in extracted_values {
+            let maybe_decoded = if strip_ascii_prefix_ci(&val, "https%3a%2f%2f").is_some()
+                || strip_ascii_prefix_ci(&val, "http%3a%2f%2f").is_some()
+            {
+                crate::deep_links::percent_decode_utf8(&val).unwrap_or(val)
+            } else {
+                val
+            };
+            for part in split_comma_urls(&maybe_decoded) {
+                let inner = unwrap_markdown_and_quotes(&part);
+                if inner.is_empty() {
+                    continue;
+                }
+                let rewritten = rewrite_web_page_url_to_raw(&inner);
+                if !rewritten.is_empty() && seen.insert(rewritten.clone()) {
+                    results.push(rewritten);
+                }
+            }
+        }
+        return results;
+    }
+
+    let rewritten = rewrite_web_page_url_to_raw(&cleaned);
+    if rewritten.is_empty() {
+        Vec::new()
+    } else {
+        vec![rewritten]
+    }
+}
+
+fn is_disallowed_external_source_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    is_this_network
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_disallowed_external_source_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_disallowed_external_source_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    let is_unique_local = (first & 0xFE00) == 0xFC00;
+    let is_link_local = (first & 0xFFC0) == 0xFE80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
+}
+
+fn is_disallowed_external_source_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_external_source_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_external_source_ipv6(v6),
+    }
+}
+
+pub fn validate_external_source_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|e| format!("invalid external source URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("external source URL must use http:// or https://".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("external source URL must not contain embedded credentials".to_string());
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("external source URL is missing a host".to_string());
+    };
+    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if is_disallowed_external_source_ip(ip) {
+            return Err("external source URL host is not an allowed IP address".to_string());
+        }
+        return Ok(parsed);
+    }
+
+    let domain = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty()
+        || domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain == "metadata.google.internal"
+    {
+        return Err("external source URL host is not allowed".to_string());
+    }
+    Ok(parsed)
+}
+
+fn maybe_decompress_gzip<'a>(
+    bytes: &'a [u8],
+    force_gzip: bool,
+    max_bytes: usize,
+) -> Result<Cow<'a, [u8]>, String> {
+    let has_magic = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    if !has_magic && !force_gzip {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let decoder = GzDecoder::new(bytes);
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("failed to decompress gzip external source: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "decompressed external source payload exceeds maximum size of {} bytes",
+            max_bytes
+        ));
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn strip_bom_and_leading_ws(bytes: &[u8]) -> &[u8] {
+    let mut slice = bytes;
+    loop {
+        if let Some(rest) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            slice = rest;
+            continue;
+        }
+        let trimmed = slice.trim_ascii_start();
+        if trimmed.len() == slice.len() {
+            break;
+        }
+        slice = trimmed;
+    }
+    slice
+}
+
+fn looks_like_html_payload(bytes: &[u8]) -> bool {
+    let clean = strip_bom_and_leading_ws(bytes);
+    let prefix_len = clean.len().min(64);
+    let head = String::from_utf8_lossy(&clean[..prefix_len]).to_ascii_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+fn format_human_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    if bytes == 0 {
+        return String::new();
+    }
+    let b = bytes as f64;
+    if b >= TIB {
+        format!("{:.2} TB", b / TIB)
+    } else if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn extract_entry_file_size(entry: &serde_json::Map<String, Value>) -> (String, u64) {
+    for key in [
+        "fileSize",
+        "file_size",
+        "size",
+        "fileSizeBytes",
+        "file_size_bytes",
+    ] {
+        let Some(val) = entry.get(key) else {
+            continue;
+        };
+        match val {
+            Value::String(s) => {
+                let text = s.trim().to_string();
+                let bytes = parse_human_file_size(&text);
+                return (text, bytes);
+            }
+            Value::Number(n) => {
+                let bytes = n
+                    .as_u64()
+                    .or_else(|| {
+                        n.as_f64()
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                            .map(|f| f.round() as u64)
+                    })
+                    .unwrap_or(0);
+                let text = format_human_file_size(bytes);
+                return (text, bytes);
+            }
+            Value::Null => continue,
+            _ => continue,
+        }
+    }
+    (String::new(), 0)
+}
+
+fn extract_entry_upload_date(entry: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["uploadDate", "upload_date", "date", "created_at"] {
+        let Some(val) = entry.get(key) else {
+            continue;
+        };
+        match val {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            Value::Number(n) => {
+                let raw_ts = n
+                    .as_i64()
+                    .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64));
+                if let Some(ts) = raw_ts
+                    && ts > 0
+                {
+                    let dt = if ts > 1_000_000_000_000 {
+                        DateTime::from_timestamp_millis(ts)
+                    } else {
+                        DateTime::from_timestamp(ts, 0)
+                    };
+                    if let Some(parsed) = dt {
+                        return Some(parsed.to_rfc3339());
+                    }
+                }
+            }
+            Value::Null => continue,
+            _ => continue,
+        }
+    }
+    None
+}
+
+fn collect_entry_uris(entry: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut valid_uris = Vec::new();
+    let mut push_uri = |raw: &str| {
+        if let Some(normalized) = normalize_external_download_uri(raw)
+            && is_valid_external_uri(&normalized)
+            && !valid_uris.contains(&normalized)
+        {
+            valid_uris.push(normalized);
+        }
+    };
+
+    for key in ["uris", "urls", "links"] {
+        if let Some(val) = entry.get(key) {
+            match val {
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            push_uri(s);
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    push_uri(s);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for key in ["uri", "url", "magnet", "magnet_uri", "download_url"] {
+        if let Some(Value::String(s)) = entry.get(key) {
+            push_uri(s);
+        }
+    }
+
+    valid_uris
+}
+
+#[cfg(test)]
 pub fn parse_hydra_source_bytes(
     source_id: &str,
     bytes: &[u8],
@@ -256,44 +701,85 @@ fn parse_hydra_source_inner(
         ));
     }
 
-    let parsed: HydraSourceJson = serde_json::from_slice(bytes)
+    let decompressed = maybe_decompress_gzip(bytes, false, max_bytes)?;
+    let clean_bytes = strip_bom_and_leading_ws(&decompressed);
+
+    let root: Value = serde_json::from_slice(clean_bytes)
         .map_err(|e| format!("invalid external source JSON: {e}"))?;
 
-    if parsed.root_keys.is_some() {
-        return Err("document is a Peerdeck source manifest, not an external JSON feed".to_string());
-    }
+    let fallback_name = name_fallback
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported Catalog");
 
-    let source_name = {
-        let from_doc = parsed.name.trim();
-        if !from_doc.is_empty() {
-            from_doc.to_string()
-        } else {
-            name_fallback
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("")
-                .to_string()
+    let (source_name, downloads) = match root {
+        Value::Object(mut map) => {
+            let has_non_empty_downloads = map
+                .get("downloads")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if map.get("root_keys").is_some() && !has_non_empty_downloads {
+                return Err(
+                    "document is a Peerdeck source manifest, not an external JSON feed".to_string(),
+                );
+            }
+
+            let resolved_name = ["name", "source_name", "title"]
+                .iter()
+                .find_map(|key| {
+                    map.get(*key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(fallback_name)
+                .to_string();
+
+            let mut extracted_downloads = None;
+            for key in ["downloads", "games", "items", "entries", "data"] {
+                if map.get(key).is_some_and(Value::is_array)
+                    && let Some(Value::Array(arr)) = map.remove(key)
+                {
+                    extracted_downloads = Some(arr);
+                    break;
+                }
+            }
+            let Some(arr) = extracted_downloads else {
+                return Err("external source JSON is missing a downloads array".to_string());
+            };
+            (resolved_name, arr)
+        }
+        Value::Array(arr) => (fallback_name.to_string(), arr),
+        _ => {
+            return Err("external source JSON root must be an object or array".to_string());
         }
     };
-    if source_name.is_empty() {
-        return Err("external source JSON is missing a non-empty name".to_string());
-    }
 
-    let mut records = Vec::with_capacity(parsed.downloads.len().min(MAX_EXTERNAL_ENTRIES));
-    for entry in parsed.downloads {
+    let downloads_len = downloads.len();
+    let mut records = Vec::with_capacity(downloads_len.min(MAX_EXTERNAL_ENTRIES));
+    for item in downloads {
         if records.len() >= MAX_EXTERNAL_ENTRIES {
             break;
         }
-        let raw_title = entry.title.trim().to_string();
-        if raw_title.is_empty() {
+        let Value::Object(entry) = item else {
             continue;
-        }
-        let valid_uris: Vec<String> = entry
-            .uris
-            .into_iter()
-            .map(|u| u.trim().to_string())
-            .filter(|u| is_valid_external_uri(u))
-            .collect();
+        };
+
+        let Some(raw_title) = ["title", "name"]
+            .iter()
+            .find_map(|key| {
+                entry
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string)
+        else {
+            continue;
+        };
+
+        let valid_uris = collect_entry_uris(&entry);
         if valid_uris.is_empty() {
             continue;
         }
@@ -304,17 +790,8 @@ fn parse_hydra_source_inner(
             continue;
         }
 
-        let file_size_text = entry
-            .file_size
-            .or(entry.file_size_camel)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        let file_size_bytes = parse_human_file_size(&file_size_text);
-        let upload_date = entry
-            .upload_date
-            .or(entry.upload_date_camel)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let (file_size_text, file_size_bytes) = extract_entry_file_size(&entry);
+        let upload_date = extract_entry_upload_date(&entry);
 
         let key_material = format!("{raw_title}|{}", valid_uris[0]);
         let key_hash = sha256_bytes(key_material.as_bytes());
@@ -337,6 +814,12 @@ fn parse_hydra_source_inner(
             summary: None,
             genres: Vec::new(),
         });
+    }
+
+    if downloads_len > 0 && records.is_empty() {
+        return Err(format!(
+            "Parsed {downloads_len} items from {source_name}, but none contained valid magnet or HTTP(S) download URIs."
+        ));
     }
 
     Ok((source_name, records))
@@ -366,24 +849,84 @@ fn build_safe_http_client_with_timeout(timeout: Duration) -> Result<reqwest::Cli
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
+fn build_external_source_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let redirect_policy = Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Err(msg) = validate_external_source_url(attempt.url().as_str()) {
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/json, text/plain, */*"),
+    );
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, identity"));
+
+    let timeout = Duration::from_secs(timeout_secs);
+    reqwest::Client::builder()
+        .user_agent(EXTERNAL_SOURCE_USER_AGENT)
+        .default_headers(headers)
+        .connect_timeout(timeout.min(Duration::from_secs(20)))
+        .timeout(timeout)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| format!("failed to build external source HTTP client: {e}"))
+}
+
+fn derive_source_name_from_url(url: &reqwest::Url) -> Option<String> {
+    if let Some(segments) = url.path_segments() {
+        for raw_seg in segments.rev() {
+            let trimmed = raw_seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "raw" | "download" | "index" | "latest") {
+                continue;
+            }
+            let decoded = crate::deep_links::percent_decode_utf8(trimmed)
+                .unwrap_or_else(|_| trimmed.to_string());
+            let mut stem = decoded.as_str();
+            for suffix in [".json.gz", ".json", ".gz", ".txt"] {
+                if stem.len() > suffix.len()
+                    && stem[stem.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                {
+                    stem = &stem[..stem.len() - suffix.len()];
+                    break;
+                }
+            }
+            let cleaned = stem.trim().replace(['_', '-'], " ");
+            let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !collapsed.is_empty() {
+                return Some(collapsed);
+            }
+        }
+    }
+    url.host_str()
+        .map(|h| h.trim_start_matches("www.").trim().to_string())
+        .filter(|h| !h.is_empty())
+}
+
 pub async fn fetch_hydra_source_json(
     url: &str,
 ) -> Result<(String, String, Vec<ExternalDownloadRecord>), String> {
-    let trimmed = url.trim();
-    let parsed_url = validate_artwork_url(trimmed)?;
-    let client = build_safe_http_client(60)?;
+    let normalized_url = normalize_external_source_urls(url)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "external source URL cannot be empty".to_string())?;
+    let parsed_url = validate_external_source_url(&normalized_url)?;
+    let url_name_fallback = derive_source_name_from_url(&parsed_url);
+    let client = build_external_source_http_client(120)?;
 
     let mut resp = client
         .get(parsed_url)
         .send()
         .await
         .map_err(|e| format!("failed to fetch external JSON source: {e}"))?;
-
-    if let Some(remote) = resp.remote_addr()
-        && is_disallowed_ip(remote.ip())
-    {
-        return Err("external source host resolved to a disallowed address".to_string());
-    }
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -401,6 +944,12 @@ pub async fn fetch_hydra_source_json(
         ));
     }
 
+    let has_gzip_encoding = resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -416,12 +965,25 @@ pub async fn fetch_hydra_source_json(
         buf.extend_from_slice(&chunk);
     }
 
-    let source_id = compute_external_source_id(trimmed);
+    let source_id = compute_external_source_id(&normalized_url);
     let sid_clone = source_id.clone();
-    let (name, records) =
-        tokio::task::spawn_blocking(move || parse_hydra_source_bytes(&sid_clone, &buf))
-            .await
-            .map_err(|e| format!("external source parse task failed: {e}"))??;
+    let (name, records) = tokio::task::spawn_blocking(move || {
+        let decompressed = maybe_decompress_gzip(&buf, has_gzip_encoding, MAX_EXTERNAL_JSON_BYTES)?;
+        if looks_like_html_payload(&decompressed) {
+            return Err(
+                "URL returned an HTML web page instead of JSON (if this is a GitHub link, use the raw JSON URL)."
+                    .to_string(),
+            );
+        }
+        parse_hydra_source_inner(
+            &sid_clone,
+            &decompressed,
+            MAX_EXTERNAL_JSON_BYTES,
+            url_name_fallback.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("external source parse task failed: {e}"))??;
 
     Ok((source_id, name, records))
 }
@@ -1838,10 +2400,220 @@ mod tests {
     }
 
     #[test]
-    fn parse_hydra_json_rejects_empty_name() {
-        let bad = br#"{"name": "   ", "downloads": []}"#;
-        let err = parse_hydra_source_bytes("ext-test003", bad).unwrap_err();
-        assert!(err.contains("name"));
+    fn parse_hydra_json_falls_back_when_name_is_empty() {
+        let doc = br#"{"name": "   ", "downloads": []}"#;
+        let (name, records) = parse_hydra_source_bytes("ext-test003", doc).unwrap();
+        assert_eq!(name, "Imported Catalog");
+        assert!(records.is_empty());
+    }
+
+    #[test]
+    fn parse_hydra_json_handles_bom_gzip_messy_fields_and_bare_infohash() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let raw_json = r#"{
+            "source_name": "Messy RuTracker Feed",
+            "downloads": [
+                null,
+                "not-an-object",
+                {
+                    "title": null,
+                    "uris": ["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"]
+                },
+                {
+                    "title": "No Valid URIs Game",
+                    "uris": null
+                },
+                {
+                    "title": "Elden Ring [v1.12]",
+                    "fileSize": 15400000000,
+                    "uploadDate": 1700000000,
+                    "uris": [null, 42, "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"]
+                },
+                {
+                    "name": "Cyberpunk 2077",
+                    "fileSize": null,
+                    "uploadDate": null,
+                    "magnet": "abcdef0123456789abcdef0123456789abcdef01"
+                },
+                {
+                    "title": "Baldur's Gate 3",
+                    "size": 850000000,
+                    "created_at": 1700000000000,
+                    "download_url": "MFRGGZDFMY2TQLLGMEZTKOBRGI4TENBQ"
+                }
+            ]
+        }"#;
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF, b' ', b'\n'];
+        with_bom.extend_from_slice(raw_json.as_bytes());
+
+        let (name, records) = parse_hydra_source_bytes("ext-messy", &with_bom).unwrap();
+        assert_eq!(name, "Messy RuTracker Feed");
+        assert_eq!(records.len(), 3);
+
+        assert_eq!(records[0].clean_title, "Elden Ring");
+        assert_eq!(records[0].file_size_bytes, 15_400_000_000);
+        assert!(records[0].file_size_text.ends_with(" GB"));
+        assert_eq!(
+            records[0].upload_date.as_deref(),
+            Some("2023-11-14T22:13:20+00:00")
+        );
+        assert_eq!(records[0].uris.len(), 1);
+        assert!(records[0].uris[0].starts_with("magnet:?xt=urn:btih:012345"));
+
+        assert_eq!(records[1].clean_title, "Cyberpunk 2077");
+        assert_eq!(records[1].file_size_bytes, 0);
+        assert_eq!(records[1].file_size_text, "");
+        assert_eq!(records[1].upload_date, None);
+        assert_eq!(
+            records[1].uris,
+            vec!["magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"]
+        );
+
+        assert_eq!(records[2].clean_title, "Baldur's Gate 3");
+        assert_eq!(records[2].file_size_bytes, 850_000_000);
+        assert!(records[2].file_size_text.ends_with(" MB"));
+        assert_eq!(
+            records[2].upload_date.as_deref(),
+            Some("2023-11-14T22:13:20+00:00")
+        );
+        assert_eq!(
+            records[2].uris,
+            vec!["magnet:?xt=urn:btih:MFRGGZDFMY2TQLLGMEZTKOBRGI4TENBQ"]
+        );
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&with_bom).unwrap();
+        let gzipped = encoder.finish().unwrap();
+        assert!(gzipped.starts_with(&[0x1f, 0x8b]));
+
+        let (gz_name, gz_records) = parse_hydra_source_bytes("ext-gz", &gzipped).unwrap();
+        assert_eq!(gz_name, "Messy RuTracker Feed");
+        assert_eq!(gz_records.len(), 3);
+
+        let err = maybe_decompress_gzip(&gzipped, true, 64).unwrap_err();
+        assert!(err.contains("exceeds maximum size"));
+    }
+
+    #[test]
+    fn parse_hydra_json_handles_top_level_array_and_empty_valid_uris_error() {
+        let array_payload = br#"[
+            {
+                "title": "Stardew Valley [v1.6]",
+                "fileSize": "600 MB",
+                "uris": ["https://files.example.org/stardew.zip"]
+            }
+        ]"#;
+        let (_sid, name, records) =
+            parse_hydra_source_json_bytes(Some("My Local Array"), array_payload, "stardew.json")
+                .unwrap();
+        assert_eq!(name, "My Local Array");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].clean_title, "Stardew Valley");
+
+        let (fallback_name, _) = parse_hydra_source_bytes("ext-arr", array_payload).unwrap();
+        assert_eq!(fallback_name, "Imported Catalog");
+
+        let all_invalid = br#"{
+            "name": "Broken Feed",
+            "downloads": [
+                {"title": "Game A", "uris": ["ftp://bad.example/a.zip"]},
+                {"title": "Game B", "uris": []}
+            ]
+        }"#;
+        let err = parse_hydra_source_bytes("ext-bad", all_invalid).unwrap_err();
+        assert!(err.contains("Parsed 2 items from Broken Feed"));
+        assert!(err.contains("valid magnet or HTTP(S)"));
+    }
+
+    #[test]
+    fn normalize_external_source_urls_handles_hydra_schemes_markdown_and_raw_rewrites() {
+        assert_eq!(
+            normalize_external_source_urls(
+                "hydralauncher://install-source?urls=https%3A%2F%2Fhydralinks.cloud%2Fsources%2Ffitgirl.json"
+            ),
+            vec!["https://hydralinks.cloud/sources/fitgirl.json"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls(
+                "hydralauncher://install-source?urls=https%3A%2F%2Fgithub.com%2Ffoo%2Fbar%2Fblob%2Fmain%2Fa.json,https%3A%2F%2Fpastebin.com%2FXyZ12345"
+            ),
+            vec![
+                "https://raw.githubusercontent.com/foo/bar/main/a.json",
+                "https://pastebin.com/raw/XyZ12345"
+            ]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls(
+                "hydra://install-source?url=https%3A%2F%2Fgitlab.com%2Fteam%2Fcatalog%2F-%2Fblob%2Fmain%2Fgames.json"
+            ),
+            vec!["https://gitlab.com/team/catalog/-/raw/main/games.json"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls(
+                "https://github.com/owner/repo/blob/main/sources/rutracker.json"
+            ),
+            vec!["https://raw.githubusercontent.com/owner/repo/main/sources/rutracker.json"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls(
+                "https://gitlab.com/owner/repo/-/blob/main/sources/list.json"
+            ),
+            vec!["https://gitlab.com/owner/repo/-/raw/main/sources/list.json"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls("https://gist.github.com/alice/0123456789abcdef"),
+            vec!["https://gist.githubusercontent.com/alice/0123456789abcdef/raw"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls("https://gist.github.com/alice/0123456789abcdef/raw"),
+            vec!["https://gist.github.com/alice/0123456789abcdef/raw"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls("https://pastebin.com/AbCdEf12"),
+            vec!["https://pastebin.com/raw/AbCdEf12"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls("https://pastebin.com/raw/AbCdEf12"),
+            vec!["https://pastebin.com/raw/AbCdEf12"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls(
+                "[FitGirl Feed](https://github.com/owner/repo/blob/main/fitgirl.json)"
+            ),
+            vec!["https://raw.githubusercontent.com/owner/repo/main/fitgirl.json"]
+        );
+
+        assert_eq!(
+            normalize_external_source_urls("  `\"<https://hydralinks.cloud/sources/steamrip.json>\"`  "),
+            vec!["https://hydralinks.cloud/sources/steamrip.json"]
+        );
+
+        assert!(validate_external_source_url("https://hydralinks.cloud/sources/fitgirl.json").is_ok());
+        assert!(validate_external_source_url("http://127.0.0.1/a.json").is_err());
+        assert!(validate_external_source_url("http://10.0.0.1/a.json").is_err());
+        assert!(validate_external_source_url("http://172.16.0.5/a.json").is_err());
+        assert!(validate_external_source_url("http://192.168.1.5/a.json").is_err());
+        assert!(validate_external_source_url("http://169.254.169.254/latest").is_err());
+        assert!(validate_external_source_url("http://[::1]/a.json").is_err());
+        assert!(validate_external_source_url("http://localhost/a.json").is_err());
+        assert!(validate_external_source_url("https://user:pass@example.com/a.json").is_err());
+
+        assert!(looks_like_html_payload(b"\xEF\xBB\xBF  <!DOCTYPE html><html></html>"));
+        assert!(looks_like_html_payload(b"<html><body>403</body></html>"));
+        assert!(!looks_like_html_payload(b"{\"name\":\"ok\",\"downloads\":[]}"));
     }
 
     #[test]

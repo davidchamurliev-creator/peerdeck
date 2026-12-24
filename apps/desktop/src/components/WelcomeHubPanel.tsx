@@ -284,6 +284,8 @@ interface WelcomeHubPanelProps {
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
+  onImportJson?: (jsonText: string) => Promise<void>;
+  onAddBulkUrls?: (urls: string[]) => Promise<void>;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -326,6 +328,8 @@ export function WelcomeHubPanel({
   onAddIroh,
   onAddHttps,
   onAddDht,
+  onImportJson,
+  onAddBulkUrls,
   onNotify
 }: WelcomeHubPanelProps) {
   const t = createTranslator(lang);
@@ -965,7 +969,9 @@ export function WelcomeHubPanel({
       await connectSmartSource(quickLink, {
         onAddIroh,
         onAddHttps,
-        onAddDht
+        onAddDht,
+        onImportJson,
+        onAddBulkUrls
       });
       setQuickLink("");
     } catch (error) {

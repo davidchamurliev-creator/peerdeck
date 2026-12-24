@@ -142,6 +142,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands_artwork::pick_folder,
             commands_artwork::pick_image_file,
+            commands_artwork::pick_json_file,
             commands_artwork::scan_game_folder,
             commands_artwork::scan_games_root,
             commands_artwork::add_local_game,
@@ -202,6 +203,7 @@ fn main() {
             commands::list_compat_runners,
             commands::add_external_sources_bulk,
             commands::import_local_json_source,
+            commands::import_local_json_file,
             commands::list_wishlist,
             commands::add_to_wishlist,
             commands::remove_from_wishlist,

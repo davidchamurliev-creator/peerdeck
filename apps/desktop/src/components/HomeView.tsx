@@ -306,6 +306,8 @@ interface HomeViewProps {
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
   onAddDht: (publicKey: string, salt?: string) => Promise<void>;
+  onImportJson?: (jsonText: string) => Promise<void>;
+  onAddBulkUrls?: (urls: string[]) => Promise<void>;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -370,6 +372,8 @@ export function HomeView({
   onAddIroh,
   onAddHttps,
   onAddDht,
+  onImportJson,
+  onAddBulkUrls,
   onNotify
 }: HomeViewProps) {
   const t = createTranslator(lang);
@@ -1240,7 +1244,9 @@ export function HomeView({
       await connectSmartSource(connectInput, {
         onAddIroh,
         onAddHttps,
-        onAddDht
+        onAddDht,
+        onImportJson,
+        onAddBulkUrls
       });
       setConnectInput("");
       setQuickConnectOpen(false);
@@ -1252,7 +1258,7 @@ export function HomeView({
     } finally {
       setConnecting(false);
     }
-  }, [connectInput, onAddIroh, onAddHttps, onAddDht, onNotify]);
+  }, [connectInput, onAddIroh, onAddHttps, onAddDht, onImportJson, onAddBulkUrls, onNotify]);
 
   const homeNavHandlersRef = useRef<NavigationHandlers>({});
   homeNavHandlersRef.current = {
@@ -2269,6 +2275,8 @@ export function HomeView({
             onAddIroh={onAddIroh}
             onAddHttps={onAddHttps}
             onAddDht={onAddDht}
+            onImportJson={onImportJson}
+            onAddBulkUrls={onAddBulkUrls}
             onNotify={onNotify}
           />
         )}

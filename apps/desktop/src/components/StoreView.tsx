@@ -27,7 +27,11 @@ import type {
 } from "../types/opendepot";
 import { formatBytes, formatCountLabel, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
-import { connectSmartSource } from "../utils/sources";
+import {
+  connectSmartSource,
+  extractHydraSourceUrls,
+  looksLikeRawJsonCatalog
+} from "../utils/sources";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import type { NavigationHandlers } from "./HomeView";
 import { LanPeersStrip } from "./LanPeersStrip";
@@ -75,6 +79,7 @@ const CARD_META_HEIGHT = 54;
 const HYDRATE_BATCH_SIZE = 12;
 const HYDRATE_LOOKAHEAD_COUNT = 12;
 const MAX_CONCURRENT_HYDRATION_BATCHES = 2;
+const MAX_LOCAL_JSON_BYTES = 200 * 1024 * 1024;
 
 interface StoreViewProps {
   open: boolean;
@@ -1073,46 +1078,106 @@ export function StoreView({
     }
   };
 
-  const parsedInputLines = useMemo(
-    () =>
-      sourceInput
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean),
+  const isRawJsonInput = useMemo(
+    () => looksLikeRawJsonCatalog(sourceInput),
     [sourceInput]
   );
 
-  const isBulkMode = parsedInputLines.length > 1;
+  const parsedInputLines = useMemo(
+    () =>
+      isRawJsonInput
+        ? []
+        : sourceInput
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean),
+    [sourceInput, isRawJsonInput]
+  );
+
+  const expandedInputTargets = useMemo(() => {
+    if (isRawJsonInput) {
+      return [];
+    }
+    const targets: string[] = [];
+    const seen = new Set<string>();
+    for (const line of parsedInputLines) {
+      const urls = extractHydraSourceUrls(line);
+      const candidates = urls.length > 0 ? urls : [line];
+      for (const candidate of candidates) {
+        const clean = candidate.trim();
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          targets.push(clean);
+        }
+      }
+    }
+    return targets;
+  }, [isRawJsonInput, parsedInputLines]);
+
+  const isBulkMode = !isRawJsonInput && expandedInputTargets.length > 1;
+  const hasSourceInput = isRawJsonInput || expandedInputTargets.length > 0;
+
+  const notifyBulkResult = useCallback(
+    (result: { added: number; skipped: number; failed: string[] }) => {
+      const summaryParts: string[] = [`${result.added} added`];
+      if (result.skipped > 0) {
+        summaryParts.push(`${result.skipped} skipped`);
+      }
+      if (result.failed.length > 0) {
+        summaryParts.push(`${result.failed.length} failed`);
+      }
+      const failureDetail =
+        result.failed.length > 0 ? ` First error: ${result.failed[0]}` : "";
+      onNotify(
+        result.failed.length > 0 && result.added === 0 ? "error" : "success",
+        `Bulk import finished: ${summaryParts.join(", ")}.${failureDetail}`
+      );
+    },
+    [onNotify]
+  );
 
   const handleConnect = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (parsedInputLines.length === 0) {
+    const trimmedRaw = sourceInput.trim();
+    if (!trimmedRaw) {
       return;
     }
     setConnecting(true);
     try {
-      if (parsedInputLines.length > 1) {
-        const result = await api.addExternalSourcesBulk(parsedInputLines);
+      if (looksLikeRawJsonCatalog(trimmedRaw)) {
+        const created = await api.importLocalJsonSource(null, trimmedRaw);
         await onSourcesImported?.();
         setSourceInput("");
-        const summaryParts: string[] = [
-          `${result.added} added`
-        ];
-        if (result.skipped > 0) {
-          summaryParts.push(`${result.skipped} skipped`);
-        }
-        if (result.failed.length > 0) {
-          summaryParts.push(`${result.failed.length} failed`);
-        }
         onNotify(
-          result.failed.length > 0 && result.added === 0 ? "error" : "success",
-          `Bulk import finished: ${summaryParts.join(", ")}.`
+          "success",
+          `Imported ${created.name} (${created.entry_count} ${created.entry_count === 1 ? "entry" : "entries"}).`
         );
-      } else {
-        await connectSmartSource(parsedInputLines[0], {
+        return;
+      }
+
+      if (expandedInputTargets.length > 1) {
+        const result = await api.addExternalSourcesBulk(expandedInputTargets);
+        await onSourcesImported?.();
+        setSourceInput("");
+        notifyBulkResult(result);
+      } else if (expandedInputTargets.length === 1) {
+        await connectSmartSource(expandedInputTargets[0], {
           onAddIroh,
           onAddHttps,
-          onAddDht
+          onAddDht,
+          onImportJson: async (jsonText) => {
+            const created = await api.importLocalJsonSource(null, jsonText);
+            await onSourcesImported?.();
+            onNotify(
+              "success",
+              `Imported ${created.name} (${created.entry_count} ${created.entry_count === 1 ? "entry" : "entries"}).`
+            );
+          },
+          onAddBulkUrls: async (urls) => {
+            const result = await api.addExternalSourcesBulk(urls);
+            await onSourcesImported?.();
+            notifyBulkResult(result);
+          }
         });
         setSourceInput("");
       }
@@ -1128,7 +1193,7 @@ export function StoreView({
 
   const importJsonFile = useCallback(
     async (file: File) => {
-      if (file.size > 25 * 1024 * 1024) {
+      if (file.size > MAX_LOCAL_JSON_BYTES) {
         onNotify("error", t("store.jsonTooLarge"));
         return;
       }
@@ -1138,7 +1203,10 @@ export function StoreView({
         const baseName = file.name.replace(/\.json$/i, "").trim() || null;
         const created = await api.importLocalJsonSource(baseName, content);
         await onSourcesImported?.();
-        onNotify("success", `Imported ${created.name} (${created.entry_count} entries).`);
+        onNotify(
+          "success",
+          `Imported ${created.name} (${created.entry_count} ${created.entry_count === 1 ? "entry" : "entries"}).`
+        );
       } catch (error) {
         onNotify(
           "error",
@@ -1150,6 +1218,36 @@ export function StoreView({
     },
     [onSourcesImported, onNotify, lang]
   );
+
+  const handlePickAndImportJsonFile = useCallback(async () => {
+    if (importingJson) {
+      return;
+    }
+    if (!api.isTauriRuntime()) {
+      jsonFileInputRef.current?.click();
+      return;
+    }
+    setImportingJson(true);
+    try {
+      const selectedPath = await api.pickJsonFile();
+      if (!selectedPath) {
+        return;
+      }
+      const created = await api.importLocalJsonFile(selectedPath);
+      await onSourcesImported?.();
+      onNotify(
+        "success",
+        `Imported ${created.name} (${created.entry_count} ${created.entry_count === 1 ? "entry" : "entries"}).`
+      );
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : "Failed to import JSON catalog."
+      );
+    } finally {
+      setImportingJson(false);
+    }
+  }, [importingJson, onSourcesImported, onNotify]);
 
   const handleImportLocalJson = async (
     event: React.ChangeEvent<HTMLInputElement>
@@ -1450,14 +1548,22 @@ export function StoreView({
         <form className="ps-store-connect-bar" onSubmit={handleConnect}>
           <textarea
             ref={sourceInputRef}
-            className={`ps-inline-input ps-store-connect-textarea ${isBulkMode ? "multiline" : ""}`}
-            rows={isBulkMode ? Math.min(4, parsedInputLines.length) : 1}
+            className={`ps-inline-input ps-store-connect-textarea ${
+              isBulkMode || isRawJsonInput ? "multiline" : ""
+            }`}
+            rows={
+              isBulkMode
+                ? Math.min(4, Math.max(2, parsedInputLines.length))
+                : isRawJsonInput
+                ? 3
+                : 1
+            }
             value={sourceInput}
             onChange={(event) => setSourceInput(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
-                if (parsedInputLines.length > 0 && !connecting) {
+                if (hasSourceInput && !connecting) {
                   handleConnect(event as unknown as React.FormEvent).catch(() => {});
                 }
               }
@@ -1486,12 +1592,14 @@ export function StoreView({
           <button
             type="submit"
             className="ps-cta-primary"
-            disabled={connecting || parsedInputLines.length === 0}
+            disabled={connecting || !hasSourceInput}
           >
             {connecting
               ? t("home.connecting")
+              : isRawJsonInput
+              ? t("store.importJsonAction")
               : isBulkMode
-              ? `${t("store.connectUrls")} (${parsedInputLines.length})`
+              ? `${t("store.connectUrls")} (${expandedInputTargets.length})`
               : t("home.connect")}
           </button>
           <input
@@ -1505,7 +1613,9 @@ export function StoreView({
             type="button"
             className="ps-btn ps-store-json-btn"
             disabled={importingJson}
-            onClick={() => jsonFileInputRef.current?.click()}
+            onClick={() => {
+              handlePickAndImportJsonFile().catch(() => {});
+            }}
             title={t("store.importJson")}
           >
             <FileJson size={15} />

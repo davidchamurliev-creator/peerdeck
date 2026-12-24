@@ -30,6 +30,7 @@ import {
   type TrophyNotification
 } from "./components/TrophyToast";
 import { classifyReleaseDelivery } from "./utils/releaseRanker";
+import { looksLikeRawJsonCatalog } from "./utils/sources";
 import { useGamepad } from "./hooks/useGamepad";
 import { useUpdater } from "./hooks/useUpdater";
 
@@ -1700,6 +1701,39 @@ export function App() {
     [refreshAll, pushToast]
   );
 
+  const handleImportJsonSource = useCallback(
+    async (jsonContent: string) => {
+      const created = await api.importLocalJsonSource(null, jsonContent);
+      await refreshAll();
+      pushToast(
+        "success",
+        `Imported ${created.name} (${created.entry_count} ${created.entry_count === 1 ? "entry" : "entries"}).`
+      );
+    },
+    [refreshAll, pushToast]
+  );
+
+  const handleAddBulkUrls = useCallback(
+    async (urls: string[]) => {
+      const result = await api.addExternalSourcesBulk(urls);
+      await refreshAll();
+      const summaryParts: string[] = [`${result.added} added`];
+      if (result.skipped > 0) {
+        summaryParts.push(`${result.skipped} skipped`);
+      }
+      if (result.failed.length > 0) {
+        summaryParts.push(`${result.failed.length} failed`);
+      }
+      const failureDetail =
+        result.failed.length > 0 ? ` First error: ${result.failed[0]}` : "";
+      pushToast(
+        result.failed.length > 0 && result.added === 0 ? "error" : "success",
+        `Bulk import finished: ${summaryParts.join(", ")}.${failureDetail}`
+      );
+    },
+    [refreshAll, pushToast]
+  );
+
   const handleRemoveSource = useCallback(
     async (sourceId: string) => {
       try {
@@ -2134,7 +2168,7 @@ export function App() {
       return;
     }
     if (payload.kind === "json_source") {
-      if (val.startsWith("{")) {
+      if (looksLikeRawJsonCatalog(val)) {
         api
           .importLocalJsonSource(null, val)
           .then(async (created) => {
@@ -2151,7 +2185,7 @@ export function App() {
               error instanceof Error ? error.message : "Failed to import JSON source."
             );
           });
-      } else if (/^https?:\/\//i.test(val)) {
+      } else if (/^(https?|hydralauncher|hydra):\/\//i.test(val)) {
         closeAllOverlays();
         playConfirmChime();
         setStoreInitialSourceUrl(val);
@@ -3609,6 +3643,8 @@ export function App() {
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}
+            onImportJson={handleImportJsonSource}
+            onAddBulkUrls={handleAddBulkUrls}
             onNotify={pushToast}
           />
         )}
@@ -4426,6 +4462,8 @@ export function App() {
             onAddIroh={handleAddIroh}
             onAddHttps={handleAddHttps}
             onAddDht={handleAddDht}
+            onImportJson={handleImportJsonSource}
+            onAddBulkUrls={handleAddBulkUrls}
             onSourcesChanged={refreshAll}
             onOpenVirtualKeyboard={openVirtualKeyboard}
             onNotify={pushToast}
