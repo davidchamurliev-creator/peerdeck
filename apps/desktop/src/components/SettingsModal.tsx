@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDownToLine,
+  Battery,
+  BatteryCharging,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   Download,
@@ -10,6 +13,7 @@ import {
   Gamepad2,
   HardDrive,
   Plus,
+  Power,
   RefreshCw,
   Save,
   Trash2,
@@ -19,12 +23,15 @@ import {
 import * as api from "../api/client";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type {
+  AfterQueueAction,
   AppSettings,
   DaemonStatus,
+  DownloadScheduleSettings,
   InstalledGameView,
   LibraryFolderView,
   SettingsSection,
-  StorageDiagnosticsView
+  StorageDiagnosticsView,
+  SystemPowerStatusView
 } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
 import {
@@ -77,10 +84,29 @@ interface SettingsModalProps {
   onUninstallGame: (sourceId: string, gameId: string) => Promise<void>;
   onExportBackup: () => Promise<string | null>;
   onImportBackup: (backupJson: string) => Promise<void>;
+  onDownloadScheduleChanged?: (
+    schedule: DownloadScheduleSettings,
+    status: SystemPowerStatusView | null
+  ) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
 const SPEED_PRESET_KBPS = [0, 10 * 1024, 25 * 1024, 50 * 1024] as const;
+
+const HOURS_0_TO_23 = Array.from({ length: 24 }, (_, idx) => idx);
+
+const DEFAULT_DOWNLOAD_SCHEDULE: DownloadScheduleSettings = {
+  schedule_enabled: false,
+  start_hour: 1,
+  end_hour: 7,
+  off_peak_download_kbps: 0,
+  pause_on_battery: true,
+  after_queue_action: "none"
+};
+
+function formatHourOption(hour: number): string {
+  return `${String(hour).padStart(2, "0")}:00`;
+}
 
 export function SettingsModal({
   open,
@@ -105,6 +131,7 @@ export function SettingsModal({
   onUninstallGame,
   onExportBackup,
   onImportBackup,
+  onDownloadScheduleChanged,
   onNotify
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -129,6 +156,13 @@ export function SettingsModal({
   const [hapticsOn, setLocalHapticsOn] = useState<boolean>(() =>
     isHapticsEnabled()
   );
+  const [scheduleDraft, setScheduleDraft] = useState<DownloadScheduleSettings>(
+    DEFAULT_DOWNLOAD_SCHEDULE
+  );
+  const [powerStatus, setPowerStatus] = useState<SystemPowerStatusView | null>(
+    null
+  );
+  const [scheduleLoaded, setScheduleLoaded] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
 
@@ -183,6 +217,27 @@ export function SettingsModal({
     };
   }, [open, section]);
 
+  useEffect(() => {
+    if (!open || section !== "downloads") {
+      return;
+    }
+    let active = true;
+    Promise.all([
+      api.getDownloadSchedule().catch(() => DEFAULT_DOWNLOAD_SCHEDULE),
+      api.getSystemPowerStatus().catch(() => null)
+    ]).then(([sched, status]) => {
+      if (!active) {
+        return;
+      }
+      setScheduleDraft(sched);
+      setPowerStatus(status);
+      setScheduleLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open, section]);
+
   const handleClearTempCache = useCallback(async () => {
     if (clearingCache) {
       return;
@@ -221,6 +276,20 @@ export function SettingsModal({
     setSaving(true);
     try {
       await onSaveSettings(draft, autoDraft);
+      if (section === "downloads" && scheduleLoaded) {
+        const savedSchedule = await api.updateDownloadSchedule(scheduleDraft);
+        const refreshedPower = await api.getSystemPowerStatus().catch(() => null);
+        setScheduleDraft(savedSchedule);
+        setPowerStatus(refreshedPower);
+        onDownloadScheduleChanged?.(savedSchedule, refreshedPower);
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Failed to save download schedule."
+      );
     } finally {
       setSaving(false);
     }
@@ -787,6 +856,210 @@ export function SettingsModal({
                       }
                       aria-label={t("settings.preferDhtTitle")}
                     />
+                  </div>
+                </div>
+
+                <div className="ps-scheduler-card">
+                  <div className="ps-scheduler-head">
+                    <div className="ps-scheduler-title-wrap">
+                      <Clock size={17} strokeWidth={1.8} />
+                      <div>
+                        <div style={{ fontSize: 16, fontWeight: 500 }}>
+                          {t("scheduler.title")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("scheduler.desc")}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="ps-scheduler-badges">
+                      {powerStatus?.schedule_active_now && (
+                        <span className="ps-power-status-pill active">
+                          <Clock size={12} />
+                          <span>{t("scheduler.scheduleActiveNow")}</span>
+                        </span>
+                      )}
+                      {powerStatus &&
+                        (powerStatus.on_battery ||
+                          powerStatus.battery_percent !== null) && (
+                          <span
+                            className={`ps-power-status-pill ${powerStatus.on_battery ? "active" : ""}`}
+                          >
+                            {powerStatus.on_battery ? (
+                              <Battery size={12} />
+                            ) : (
+                              <BatteryCharging size={12} />
+                            )}
+                            <span>
+                              {powerStatus.on_battery
+                                ? t("scheduler.onBatteryNow")
+                                : t("scheduler.onAcPower")}
+                              {powerStatus.battery_percent !== null
+                                ? ` ${Math.round(powerStatus.battery_percent)}%`
+                                : ""}
+                            </span>
+                          </span>
+                        )}
+                    </div>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("scheduler.enableTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("scheduler.enableDesc")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${scheduleDraft.schedule_enabled ? "on" : ""}`}
+                      onClick={() =>
+                        setScheduleDraft((prev) => ({
+                          ...prev,
+                          schedule_enabled: !prev.schedule_enabled
+                        }))
+                      }
+                      aria-label={t("scheduler.enableTitle")}
+                    />
+                  </div>
+
+                  <div
+                    className={`ps-scheduler-grid ${scheduleDraft.schedule_enabled ? "" : "muted"}`}
+                  >
+                    <div className="ps-field">
+                      <label className="ps-label" htmlFor="ps-sched-start-hour">
+                        {t("scheduler.startHour")}
+                      </label>
+                      <select
+                        id="ps-sched-start-hour"
+                        className="ps-select"
+                        disabled={!scheduleDraft.schedule_enabled}
+                        value={scheduleDraft.start_hour}
+                        onChange={(event) =>
+                          setScheduleDraft((prev) => ({
+                            ...prev,
+                            start_hour: Number(event.target.value)
+                          }))
+                        }
+                      >
+                        {HOURS_0_TO_23.map((hour) => (
+                          <option key={hour} value={hour}>
+                            {formatHourOption(hour)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="ps-field">
+                      <label className="ps-label" htmlFor="ps-sched-end-hour">
+                        {t("scheduler.endHour")}
+                      </label>
+                      <select
+                        id="ps-sched-end-hour"
+                        className="ps-select"
+                        disabled={!scheduleDraft.schedule_enabled}
+                        value={scheduleDraft.end_hour}
+                        onChange={(event) =>
+                          setScheduleDraft((prev) => ({
+                            ...prev,
+                            end_hour: Number(event.target.value)
+                          }))
+                        }
+                      >
+                        {HOURS_0_TO_23.map((hour) => (
+                          <option key={hour} value={hour}>
+                            {formatHourOption(hour)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="ps-field">
+                      <label className="ps-label" htmlFor="ps-sched-offpeak-kbps">
+                        {t("scheduler.offPeakSpeed")}
+                      </label>
+                      <input
+                        id="ps-sched-offpeak-kbps"
+                        type="number"
+                        min={0}
+                        className="ps-input"
+                        disabled={!scheduleDraft.schedule_enabled}
+                        value={scheduleDraft.off_peak_download_kbps}
+                        onChange={(event) =>
+                          setScheduleDraft((prev) => ({
+                            ...prev,
+                            off_peak_download_kbps: Math.max(
+                              0,
+                              Number(event.target.value) || 0
+                            )
+                          }))
+                        }
+                        placeholder="0"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("scheduler.pauseBatteryTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("scheduler.pauseBatteryDesc")}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${scheduleDraft.pause_on_battery ? "on" : ""}`}
+                      onClick={() =>
+                        setScheduleDraft((prev) => ({
+                          ...prev,
+                          pause_on_battery: !prev.pause_on_battery
+                        }))
+                      }
+                      aria-label={t("scheduler.pauseBatteryTitle")}
+                    />
+                  </div>
+
+                  <div className="ps-setting-row ps-scheduler-after-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500, display: "flex", alignItems: "center", gap: 7 }}>
+                        <Power size={14} strokeWidth={1.8} />
+                        <span>{t("scheduler.afterQueueTitle")}</span>
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("scheduler.afterQueueDesc")}
+                      </div>
+                    </div>
+                    <div className="ps-segmented-pills">
+                      {(
+                        [
+                          { id: "none", label: t("scheduler.action.none") },
+                          { id: "sleep", label: t("scheduler.action.sleep") },
+                          { id: "shutdown", label: t("scheduler.action.shutdown") }
+                        ] as ReadonlyArray<{ id: AfterQueueAction; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`ps-btn ps-btn-sm ${
+                            scheduleDraft.after_queue_action === opt.id
+                              ? "ps-btn-primary"
+                              : ""
+                          }`}
+                          onClick={() =>
+                            setScheduleDraft((prev) => ({
+                              ...prev,
+                              after_queue_action: opt.id
+                            }))
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 

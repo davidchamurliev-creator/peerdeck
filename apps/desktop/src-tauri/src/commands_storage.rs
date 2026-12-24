@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::Utc;
+use chrono::{Local, Timelike, Utc};
 use directories::UserDirs;
 use opendepot_runner::{
-    InstalledModManifest, RunnerError, SystemHardwareSpecs, detect_system_hardware_specs,
+    DownloadScheduleSettings, InstalledModManifest, PowerActionMode, RunnerError,
+    SystemHardwareSpecs, detect_battery_status, detect_system_hardware_specs,
     discover_steam_installed_apps, evaluate_requirements, inspect_drive_space,
-    install_mod_from_path, move_game_installation, open_in_file_manager, set_mod_enabled,
-    uninstall_mod, verify_all_files,
+    install_mod_from_path, move_game_installation, open_in_file_manager, scan_executable_safety,
+    set_mod_enabled, uninstall_mod, verify_all_files,
 };
 use opendepot_store::{
     GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
@@ -22,13 +23,14 @@ use crate::autostart;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
     AppSettings, CacheCleanupResultView, CollectionExportResult, CollectionImportResult,
-    DiscoveredPcGameView, DiskSpaceCheckView, GameProperties, HardwareCheckItem,
-    HardwareCompatibilityView, InstalledGameView, InstalledModView, LibraryFolderView,
-    StorageDiagnosticsView, SystemHardwareSpecsView, UploadPeerView, VerifyResult,
+    DiscoveredPcGameView, DiskSpaceCheckView, ExecutableSafetyReportView, GameProperties,
+    HardwareCheckItem, HardwareCompatibilityView, InstalledGameView, InstalledModView,
+    LibraryFolderView, PowerActionCountdownEvent, StorageDiagnosticsView, SystemHardwareSpecsView,
+    SystemPowerStatusView, UploadPeerView, VerifyResult,
 };
 use crate::state::{
-    AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
-    validate_safe_id_segment,
+    AppState, effective_download_limit_for_settings, emit_if_window_exists, expand_tilde_path,
+    map_connection_type, validate_safe_id_segment,
 };
 use crate::trophies_sync::resolve_local_steam_app_id;
 
@@ -2551,6 +2553,233 @@ pub async fn import_collection_json(
     Ok(result)
 }
 
+fn resolve_macos_app_bundle_binary(candidate: &Path) -> PathBuf {
+    let is_app_bundle = candidate.is_dir()
+        && candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if !is_app_bundle {
+        return candidate.to_path_buf();
+    }
+    let macos_dir = candidate.join("Contents").join("MacOS");
+    if let Ok(entries) = std::fs::read_dir(&macos_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        if let Some(first) = files.into_iter().next() {
+            return first;
+        }
+    }
+    candidate.to_path_buf()
+}
+
+fn validate_and_normalize_schedule(
+    schedule: DownloadScheduleSettings,
+) -> Result<DownloadScheduleSettings, String> {
+    if schedule.start_hour > 23 {
+        return Err(format!(
+            "invalid schedule start_hour {}: must be between 0 and 23",
+            schedule.start_hour
+        ));
+    }
+    if schedule.end_hour > 23 {
+        return Err(format!(
+            "invalid schedule end_hour {}: must be between 0 and 23",
+            schedule.end_hour
+        ));
+    }
+    let mode = PowerActionMode::parse(&schedule.after_queue_action).ok_or_else(|| {
+        format!(
+            "invalid after_queue_action '{}': expected none, sleep, or shutdown",
+            schedule.after_queue_action
+        )
+    })?;
+    Ok(DownloadScheduleSettings {
+        schedule_enabled: schedule.schedule_enabled,
+        start_hour: schedule.start_hour,
+        end_hour: schedule.end_hour,
+        off_peak_download_kbps: schedule.off_peak_download_kbps,
+        pause_on_battery: schedule.pause_on_battery,
+        after_queue_action: mode.as_str().to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn scan_game_executable_safety(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<ExecutableSafetyReportView, String> {
+    let trimmed_game_id = game_id.trim().to_string();
+    if trimmed_game_id.is_empty() {
+        return Err("game_id cannot be empty".to_string());
+    }
+
+    let installed = state
+        .store
+        .list_installed_games()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|g| g.game_id == trimmed_game_id)
+        .ok_or_else(|| format!("installed game not found: {trimmed_game_id}"))?;
+
+    let install_dir = expand_tilde_path(&installed.install_path);
+    let custom_exec = state
+        .store
+        .get_game_properties(&installed.source_id, &installed.game_id)
+        .ok()
+        .flatten()
+        .and_then(|p| p.custom_executable)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let manifest_exec = state
+        .store
+        .get_manifest(
+            &installed.source_id,
+            &installed.game_id,
+            &installed.version,
+            &installed.platform,
+        )
+        .ok()
+        .flatten()
+        .map(|m| m.payload.launch.executable.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let title_for_detect = installed.title.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let configured_exec = custom_exec.or(manifest_exec);
+        let initial_path = configured_exec.as_deref().map(|raw| {
+            let expanded = expand_tilde_path(raw);
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                install_dir.join(expanded)
+            }
+        });
+
+        let candidate_path = match initial_path {
+            Some(ref path) if path.exists() => resolve_macos_app_bundle_binary(path),
+            Some(path) => {
+                let detected = detect_best_game_executable(&install_dir, &title_for_detect);
+                match detected.relative_path {
+                    Some(rel) => resolve_macos_app_bundle_binary(&install_dir.join(rel)),
+                    None => path,
+                }
+            }
+            None => {
+                let detected = detect_best_game_executable(&install_dir, &title_for_detect);
+                let rel = detected.relative_path.ok_or_else(|| {
+                    format!(
+                        "no executable found in install folder {}",
+                        install_dir.display()
+                    )
+                })?;
+                resolve_macos_app_bundle_binary(&install_dir.join(rel))
+            }
+        };
+
+        scan_executable_safety(&install_dir, &candidate_path)
+    })
+    .await
+    .map_err(|e| format!("executable safety scan task failed: {e}"))??;
+
+    Ok(ExecutableSafetyReportView {
+        game_id: installed.game_id,
+        exe_path: report.exe_path,
+        file_name: report.file_name,
+        file_size_bytes: report.file_size_bytes,
+        sha256: report.sha256,
+        binary_format: report.binary_format,
+        risk_level: report.risk_level,
+        flags: report.flags,
+        scanned_at: report.scanned_at,
+    })
+}
+
+#[tauri::command]
+pub async fn get_download_schedule(
+    state: State<'_, AppState>,
+) -> Result<DownloadScheduleSettings, String> {
+    Ok(state.settings.read().await.download_schedule.clone())
+}
+
+#[tauri::command]
+pub async fn update_download_schedule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    schedule: DownloadScheduleSettings,
+) -> Result<DownloadScheduleSettings, String> {
+    let normalized = validate_and_normalize_schedule(schedule)?;
+    let mut cfg = state.settings.read().await.clone();
+    cfg.download_schedule = normalized.clone();
+    let saved = state.save_settings(cfg).await?;
+
+    if saved.download_schedule.after_queue_action == "none"
+        && state.power_countdown_remaining.load(Ordering::SeqCst) > 0
+    {
+        state.power_countdown_cancel.store(true, Ordering::SeqCst);
+        state.power_countdown_remaining.store(0, Ordering::SeqCst);
+        emit_if_window_exists(
+            &app,
+            "power-action-countdown",
+            PowerActionCountdownEvent {
+                action: "none".to_string(),
+                remaining_secs: 0,
+            },
+        );
+    }
+
+    Ok(saved.download_schedule)
+}
+
+#[tauri::command]
+pub async fn get_system_power_status(
+    state: State<'_, AppState>,
+) -> Result<SystemPowerStatusView, String> {
+    let (on_battery, battery_percent) = tokio::task::spawn_blocking(detect_battery_status)
+        .await
+        .map_err(|e| format!("battery status detection task failed: {e}"))?;
+
+    let cfg = state.settings.read().await.clone();
+    let (schedule_active_now, effective_speed_limit_kbps) =
+        effective_download_limit_for_settings(&cfg, Local::now().hour() as u8);
+    let remaining = state.power_countdown_remaining.load(Ordering::SeqCst);
+    let pending_countdown_secs = (remaining > 0).then_some(remaining);
+
+    Ok(SystemPowerStatusView {
+        on_battery,
+        battery_percent,
+        schedule_active_now,
+        effective_speed_limit_kbps,
+        after_queue_action: cfg.download_schedule.after_queue_action,
+        pending_countdown_secs,
+    })
+}
+
+#[tauri::command]
+pub async fn cancel_power_action_countdown(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let was_active = state.power_countdown_remaining.swap(0, Ordering::SeqCst) > 0;
+    state.power_countdown_cancel.store(true, Ordering::SeqCst);
+    if was_active {
+        emit_if_window_exists(
+            &app,
+            "power-action-countdown",
+            PowerActionCountdownEvent {
+                action: "none".to_string(),
+                remaining_secs: 0,
+            },
+        );
+    }
+    Ok(was_active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2952,5 +3181,59 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_schedule_validation_and_legacy_settings_compatibility() {
+        let valid = validate_and_normalize_schedule(DownloadScheduleSettings {
+            schedule_enabled: true,
+            start_hour: 23,
+            end_hour: 7,
+            off_peak_download_kbps: 20480,
+            pause_on_battery: true,
+            after_queue_action: "SLEEP".to_string(),
+        })
+        .unwrap();
+        assert_eq!(valid.after_queue_action, "sleep");
+
+        assert!(
+            validate_and_normalize_schedule(DownloadScheduleSettings {
+                start_hour: 24,
+                ..DownloadScheduleSettings::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_and_normalize_schedule(DownloadScheduleSettings {
+                end_hour: 25,
+                ..DownloadScheduleSettings::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_and_normalize_schedule(DownloadScheduleSettings {
+                after_queue_action: "reboot".to_string(),
+                ..DownloadScheduleSettings::default()
+            })
+            .is_err()
+        );
+
+        let legacy_json = r#"{
+            "install_dir": "/games",
+            "seed_after_download": true,
+            "upload_limit_kbps": 4096,
+            "unload_webview_on_close": true,
+            "prefer_dht_fallback": true
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.download_schedule.schedule_enabled);
+        assert_eq!(parsed.download_schedule.after_queue_action, "none");
+
+        let mut cfg = parsed;
+        cfg.download_limit_kbps = 2000;
+        cfg.download_schedule = valid;
+        assert_eq!(effective_download_limit_for_settings(&cfg, 23), (true, 20480));
+        assert_eq!(effective_download_limit_for_settings(&cfg, 3), (true, 20480));
+        assert_eq!(effective_download_limit_for_settings(&cfg, 14), (false, 2000));
     }
 }

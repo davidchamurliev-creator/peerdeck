@@ -1,17 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Timelike, Utc};
 use directories::ProjectDirs;
 use opendepot_p2p::{
     ContentEngine, DhtBep44Client, FetchedSourceBundle, HybridCatalogSync, IrohNode,
     LanDiscoveryService, RqbitEngine,
 };
-use opendepot_runner::{inspect_drive_space, verify_installed_files};
+use opendepot_runner::{
+    PowerActionMode, detect_battery_status, inspect_drive_space, is_hour_in_window,
+    trigger_system_power_action, verify_installed_files,
+};
 use opendepot_saves::{SaveSnapshotBundle, load_game_trophies, summarize_trophies};
 use opendepot_social::{
     PresenceActivity, PresenceHeartbeatPayload, SocialStore, generate_signing_key, sign_presence,
@@ -40,7 +43,7 @@ use crate::commands_social_saves::{
 use crate::local_host::LocalHost;
 use crate::models::{
     AppSettings, CatalogEntryView, DeepLinkPayloadView, DownloadView, GameUpdateProgressEvent,
-    InstalledGameView, LibraryFolderView, SourceView, SyncResult,
+    InstalledGameView, LibraryFolderView, PowerActionCountdownEvent, SourceView, SyncResult,
 };
 use crate::swarm::{
     CHANNEL_SWARM, SwarmRpcRequest, announce_to_peers, collect_social_peer_ids,
@@ -127,6 +130,13 @@ pub struct AppState {
     pub pending_game_updates: StdMutex<HashMap<String, PendingGameUpdate>>,
     pub pending_deep_links: StdMutex<Vec<DeepLinkPayloadView>>,
     pub paused_for_gameplay: RwLock<Vec<String>>,
+    pub power_countdown_cancel: Arc<AtomicBool>,
+    pub power_countdown_remaining: Arc<AtomicU32>,
+    pub paused_by_battery: Arc<AtomicBool>,
+    pub paused_by_battery_ids: RwLock<Vec<String>>,
+    pub prev_active_downloads_for_power: StdMutex<usize>,
+    pub last_applied_schedule_limit_kbps: StdMutex<Option<u64>>,
+    pub source_sync_errors: StdMutex<HashMap<String, String>>,
     pub unload_webview_on_close: AtomicBool,
     pub allow_exit: AtomicBool,
     pub tray_active: AtomicBool,
@@ -212,11 +222,38 @@ impl AppState {
             pending_game_updates: StdMutex::new(HashMap::new()),
             pending_deep_links: StdMutex::new(Vec::new()),
             paused_for_gameplay: RwLock::new(Vec::new()),
+            power_countdown_cancel: Arc::new(AtomicBool::new(false)),
+            power_countdown_remaining: Arc::new(AtomicU32::new(0)),
+            paused_by_battery: Arc::new(AtomicBool::new(false)),
+            paused_by_battery_ids: RwLock::new(Vec::new()),
+            prev_active_downloads_for_power: StdMutex::new(0),
+            last_applied_schedule_limit_kbps: StdMutex::new(None),
+            source_sync_errors: StdMutex::new(HashMap::new()),
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
             allow_exit: AtomicBool::new(false),
             tray_active: AtomicBool::new(false),
             app_handle: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    pub fn record_source_sync_result(&self, source_id: &str, result: &Result<SyncResult, String>) {
+        if let Ok(mut guard) = self.source_sync_errors.lock() {
+            match result {
+                Ok(_) => {
+                    guard.remove(source_id);
+                }
+                Err(err) => {
+                    guard.insert(source_id.to_string(), err.clone());
+                }
+            }
+        }
+    }
+
+    pub fn snapshot_source_sync_errors(&self) -> HashSet<String> {
+        self.source_sync_errors
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn set_app_handle(&self, handle: AppHandle) {
@@ -387,10 +424,15 @@ impl AppState {
 
         let (dl_limit, ul_limit) = {
             let cfg = self.settings.read().await;
-            (cfg.download_limit_kbps, cfg.upload_limit_kbps)
+            let (_, effective_dl) =
+                effective_download_limit_for_settings(&cfg, Local::now().hour() as u8);
+            (effective_dl, cfg.upload_limit_kbps)
         };
         node.set_download_limit_kbps(dl_limit);
         node.set_upload_limit_kbps(ul_limit);
+        if let Ok(mut applied) = self.last_applied_schedule_limit_kbps.lock() {
+            *applied = Some(dl_limit);
+        }
 
         let presence_handler = make_presence_channel_handler(Arc::clone(&self.social_store));
         node.register_channel_handler(CHANNEL_PRESENCE.to_string(), presence_handler)
@@ -755,8 +797,13 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         self.unload_webview_on_close
             .store(next.unload_webview_on_close, Ordering::SeqCst);
-        self.apply_bandwidth_limits_live(next.download_limit_kbps, next.upload_limit_kbps)
+        let (_, effective_dl) =
+            effective_download_limit_for_settings(&next, Local::now().hour() as u8);
+        self.apply_bandwidth_limits_live(effective_dl, next.upload_limit_kbps)
             .await;
+        if let Ok(mut applied) = self.last_applied_schedule_limit_kbps.lock() {
+            *applied = Some(effective_dl);
+        }
         let mut guard = self.settings.write().await;
         *guard = next.clone();
         Ok(next)
@@ -1206,6 +1253,12 @@ impl AppState {
     }
 
     pub async fn sync_stored_source(&self, stored: &StoredSource) -> Result<SyncResult, String> {
+        let result = self.sync_stored_source_inner(stored).await;
+        self.record_source_sync_result(&stored.source_id, &result);
+        result
+    }
+
+    async fn sync_stored_source_inner(&self, stored: &StoredSource) -> Result<SyncResult, String> {
         let transports = &stored.document.payload.transports;
         let prefer_iroh_only = is_iroh_transport_label(stored.sync_state.transport_used.as_deref());
         let pinned_keys: Vec<String> = stored
@@ -1307,6 +1360,15 @@ impl AppState {
     }
 
     pub async fn sync_external_source_record(
+        &self,
+        ext: &ExternalSourceRecord,
+    ) -> Result<SyncResult, String> {
+        let result = self.sync_external_source_record_inner(ext).await;
+        self.record_source_sync_result(&ext.source_id, &result);
+        result
+    }
+
+    async fn sync_external_source_record_inner(
         &self,
         ext: &ExternalSourceRecord,
     ) -> Result<SyncResult, String> {
@@ -2198,11 +2260,114 @@ pub fn apply_game_update_version_in_store(
     Ok(true)
 }
 
+pub fn effective_download_limit_for_settings(settings: &AppSettings, current_hour: u8) -> (bool, u64) {
+    let schedule = &settings.download_schedule;
+    let schedule_active = schedule.schedule_enabled
+        && is_hour_in_window(current_hour, schedule.start_hour, schedule.end_hour);
+    let effective_limit = if schedule_active {
+        schedule.off_peak_download_kbps
+    } else {
+        settings.download_limit_kbps
+    };
+    (schedule_active, effective_limit)
+}
+
+fn spawn_power_action_countdown(app: AppHandle, action: String) {
+    let state = app.state::<AppState>();
+    let cancel_flag = Arc::clone(&state.power_countdown_cancel);
+    let remaining_counter = Arc::clone(&state.power_countdown_remaining);
+    if remaining_counter
+        .compare_exchange(0, 30, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    cancel_flag.store(false, Ordering::SeqCst);
+
+    tauri::async_runtime::spawn(async move {
+        for remaining in (1..=30u32).rev() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                remaining_counter.store(0, Ordering::SeqCst);
+                emit_if_window_exists(
+                    &app,
+                    "power-action-countdown",
+                    PowerActionCountdownEvent {
+                        action: "none".to_string(),
+                        remaining_secs: 0,
+                    },
+                );
+                return;
+            }
+            remaining_counter.store(remaining, Ordering::SeqCst);
+            emit_if_window_exists(
+                &app,
+                "power-action-countdown",
+                PowerActionCountdownEvent {
+                    action: action.clone(),
+                    remaining_secs: remaining,
+                },
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            remaining_counter.store(0, Ordering::SeqCst);
+            emit_if_window_exists(
+                &app,
+                "power-action-countdown",
+                PowerActionCountdownEvent {
+                    action: "none".to_string(),
+                    remaining_secs: 0,
+                },
+            );
+            return;
+        }
+
+        remaining_counter.store(0, Ordering::SeqCst);
+        emit_if_window_exists(
+            &app,
+            "power-action-countdown",
+            PowerActionCountdownEvent {
+                action: action.clone(),
+                remaining_secs: 0,
+            },
+        );
+
+        let st = app.state::<AppState>();
+        let mut cfg = st.settings.read().await.clone();
+        cfg.download_schedule.after_queue_action = "none".to_string();
+        if let Err(err) = st.save_settings(cfg).await {
+            warn!(error = %err, "failed to reset after_queue_action before power trigger");
+        }
+
+        let action_for_exec = action.clone();
+        match tokio::task::spawn_blocking(move || trigger_system_power_action(&action_for_exec))
+            .await
+        {
+            Ok(Ok(())) => {
+                info!(action = %action, "triggered post-queue system power action");
+            }
+            Ok(Err(err)) => {
+                warn!(action = %action, error = %err, "post-queue system power action failed");
+            }
+            Err(err) => {
+                warn!(action = %action, error = %err, "post-queue system power task failed");
+            }
+        }
+    });
+}
+
 pub fn spawn_download_poller(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut tick_count: u64 = 0;
+        let mut seen_completed_ids: HashSet<String> = HashSet::new();
+        let mut initialized_completed_tracker = false;
+        let mut batch_had_completion = false;
+
         loop {
             interval.tick().await;
+            tick_count = tick_count.wrapping_add(1);
             let state = app.state::<AppState>();
 
             let active_ids: Vec<(String, String)> = {
@@ -2221,165 +2386,266 @@ pub fn spawn_download_poller(app: AppHandle) {
                     .collect()
             };
 
-            if active_ids.is_empty() {
-                continue;
+            if !active_ids.is_empty() {
+                let maybe_engine = {
+                    let guard = state.engine.lock().await;
+                    guard.clone()
+                };
+                if let Some(engine) = maybe_engine {
+                    let seed_after_download = state.settings.read().await.seed_after_download;
+                    let mut downloads_changed = false;
+                    let mut library_changed = false;
+
+                    for (download_id, infohash) in active_ids {
+                        let status = match engine.status(&infohash).await {
+                            Ok(Some(progress)) => progress,
+                            Ok(None) => continue,
+                            Err(err) => {
+                                warn!(download_id = %download_id, error = %err, "engine status poll failed");
+                                continue;
+                            }
+                        };
+
+                        let mut completion_candidate: Option<DownloadRecord> = None;
+                        let mut engine_errored = false;
+
+                        {
+                            let mut guard = state.downloads.write().await;
+                            let Some(tracked) = guard.get_mut(&download_id) else {
+                                continue;
+                            };
+
+                            let already_done_or_finalizing = tracked.finalizing
+                                || matches!(
+                                    tracked.record.state.as_str(),
+                                    "seeding" | "completed"
+                                );
+                            tracked.download_speed_bps = status.download_speed_bps;
+                            tracked.upload_speed_bps = status.upload_speed_bps;
+                            tracked.peers = status.peers;
+                            tracked.record.progress_percent = status.progress_percent;
+                            tracked.record.downloaded_bytes = status.downloaded_bytes;
+                            if status.total_bytes > 0 {
+                                tracked.record.total_bytes = status.total_bytes;
+                            }
+                            tracked.record.updated_at = Utc::now();
+
+                            if status.finished && !already_done_or_finalizing {
+                                tracked.finalizing = true;
+                                tracked.record.state = "verifying".to_string();
+                                tracked.record.progress_percent = 100.0;
+                                completion_candidate = Some(tracked.record.clone());
+                            } else if !status.finished && !tracked.finalizing {
+                                let normalized = normalize_engine_state(&status.state);
+                                if normalized == "error" {
+                                    engine_errored = true;
+                                }
+                                tracked.record.state = normalized;
+                            }
+
+                            if let Err(err) = state.store.upsert_download(&tracked.record) {
+                                error!(error = %err, "failed to persist download progress");
+                            }
+                            downloads_changed = true;
+                        }
+
+                        if engine_errored {
+                            state
+                                .fail_pending_game_update(
+                                    &app,
+                                    &download_id,
+                                    "Update download failed in BitTorrent engine",
+                                )
+                                .await;
+                        }
+
+                        if let Some(record) = completion_candidate {
+                            if is_external_like_source_id(&record.source_id)
+                                || state.has_pending_game_update(&download_id)
+                            {
+                                let app_clone = app.clone();
+                                let dl_id_clone = download_id.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let st = app_clone.state::<AppState>();
+                                    crate::installer::finalize_external_download(
+                                        &app_clone,
+                                        &st,
+                                        &dl_id_clone,
+                                        &record,
+                                        None,
+                                        true,
+                                    )
+                                    .await;
+                                });
+                                continue;
+                            }
+                            let verify_outcome = verify_completed_download(&state.store, &record);
+                            let mut guard = state.downloads.write().await;
+                            if let Some(tracked) = guard.get_mut(&download_id) {
+                                tracked.finalizing = false;
+                                match verify_outcome {
+                                    Ok(()) => {
+                                        let existing = state
+                                            .store
+                                            .get_installed_game(&record.source_id, &record.game_id)
+                                            .ok()
+                                            .flatten();
+                                        let installed_rec = InstalledGameRecord {
+                                            source_id: record.source_id.clone(),
+                                            game_id: record.game_id.clone(),
+                                            version: record.version.clone(),
+                                            platform: record.platform.clone(),
+                                            title: record.title.clone(),
+                                            install_path: record.install_path.clone(),
+                                            size_bytes: record.total_bytes,
+                                            playtime_seconds: existing
+                                                .as_ref()
+                                                .map(|g| g.playtime_seconds)
+                                                .unwrap_or(0),
+                                            last_played_at: existing
+                                                .and_then(|g| g.last_played_at),
+                                            installed_at: Utc::now(),
+                                        };
+                                        if let Err(err) =
+                                            state.store.upsert_installed_game(&installed_rec)
+                                        {
+                                            error!(
+                                                error = %err,
+                                                "failed to persist installed game"
+                                            );
+                                        } else {
+                                            library_changed = true;
+                                        }
+
+                                        if seed_after_download {
+                                            tracked.record.state = "seeding".to_string();
+                                        } else {
+                                            let _ = engine.pause(&infohash).await;
+                                            tracked.record.state = "completed".to_string();
+                                            tracked.download_speed_bps = 0;
+                                            tracked.upload_speed_bps = 0;
+                                        }
+                                        tracked.record.error_message = None;
+                                    }
+                                    Err(err_msg) => {
+                                        tracked.record.state = "error".to_string();
+                                        tracked.record.error_message = Some(err_msg);
+                                        tracked.download_speed_bps = 0;
+                                        tracked.upload_speed_bps = 0;
+                                    }
+                                }
+                                tracked.record.updated_at = Utc::now();
+                                let _ = state.store.upsert_download(&tracked.record);
+                                downloads_changed = true;
+                            }
+                        }
+                    }
+
+                    if downloads_changed {
+                        let views = state.build_download_views().await;
+                        emit_if_window_exists(&app, "downloads-updated", views);
+                    }
+                    if library_changed && let Ok(installed) = state.build_installed_views() {
+                        emit_if_window_exists(&app, "library-updated", installed);
+                    }
+                }
             }
 
-            let maybe_engine = {
-                let guard = state.engine.lock().await;
-                guard.clone()
-            };
-            let Some(engine) = maybe_engine else {
-                continue;
-            };
-
-            let seed_after_download = state.settings.read().await.seed_after_download;
-            let mut downloads_changed = false;
-            let mut library_changed = false;
-
-            for (download_id, infohash) in active_ids {
-                let status = match engine.status(&infohash).await {
-                    Ok(Some(progress)) => progress,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        warn!(download_id = %download_id, error = %err, "engine status poll failed");
-                        continue;
-                    }
-                };
-
-                let mut completion_candidate: Option<DownloadRecord> = None;
-                let mut engine_errored = false;
-
-                {
-                    let mut guard = state.downloads.write().await;
-                    let Some(tracked) = guard.get_mut(&download_id) else {
-                        continue;
-                    };
-
-                    let already_done_or_finalizing = tracked.finalizing
-                        || matches!(tracked.record.state.as_str(), "seeding" | "completed");
-                    tracked.download_speed_bps = status.download_speed_bps;
-                    tracked.upload_speed_bps = status.upload_speed_bps;
-                    tracked.peers = status.peers;
-                    tracked.record.progress_percent = status.progress_percent;
-                    tracked.record.downloaded_bytes = status.downloaded_bytes;
-                    if status.total_bytes > 0 {
-                        tracked.record.total_bytes = status.total_bytes;
-                    }
-                    tracked.record.updated_at = Utc::now();
-
-                    if status.finished && !already_done_or_finalizing {
-                        tracked.finalizing = true;
-                        tracked.record.state = "verifying".to_string();
-                        tracked.record.progress_percent = 100.0;
-                        completion_candidate = Some(tracked.record.clone());
-                    } else if !status.finished && !tracked.finalizing {
-                        let normalized = normalize_engine_state(&status.state);
-                        if normalized == "error" {
-                            engine_errored = true;
+            let active_download_count = {
+                let guard = state.downloads.read().await;
+                let mut active = 0usize;
+                for tracked in guard.values() {
+                    match tracked.record.state.as_str() {
+                        "queued" | "downloading" | "verifying" => {
+                            active += 1;
                         }
-                        tracked.record.state = normalized;
+                        "completed" | "seeding" => {
+                            if !initialized_completed_tracker {
+                                seen_completed_ids.insert(tracked.record.download_id.clone());
+                            } else if seen_completed_ids.insert(tracked.record.download_id.clone())
+                            {
+                                batch_had_completion = true;
+                            }
+                        }
+                        _ => {}
                     }
-
-                    if let Err(err) = state.store.upsert_download(&tracked.record) {
-                        error!(error = %err, "failed to persist download progress");
-                    }
-                    downloads_changed = true;
                 }
+                initialized_completed_tracker = true;
+                active
+            };
 
-                if engine_errored {
+            let prev_active = match state.prev_active_downloads_for_power.lock() {
+                Ok(mut guard) => {
+                    let prev = *guard;
+                    *guard = active_download_count;
+                    prev
+                }
+                Err(_) => 0,
+            };
+
+            if tick_count.is_multiple_of(4) {
+                let cfg = state.settings.read().await.clone();
+                let (_, effective_dl) =
+                    effective_download_limit_for_settings(&cfg, Local::now().hour() as u8);
+                let limit_changed = state
+                    .last_applied_schedule_limit_kbps
+                    .lock()
+                    .map(|mut guard| {
+                        if *guard != Some(effective_dl) {
+                            *guard = Some(effective_dl);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if limit_changed {
                     state
-                        .fail_pending_game_update(
-                            &app,
-                            &download_id,
-                            "Update download failed in BitTorrent engine",
-                        )
+                        .apply_bandwidth_limits_live(effective_dl, cfg.upload_limit_kbps)
                         .await;
                 }
+            }
 
-                if let Some(record) = completion_candidate {
-                    if is_external_like_source_id(&record.source_id)
-                        || state.has_pending_game_update(&download_id)
+            if tick_count.is_multiple_of(10) {
+                let pause_on_battery = state.settings.read().await.download_schedule.pause_on_battery;
+                if pause_on_battery {
+                    let (on_battery, _) = tokio::task::spawn_blocking(detect_battery_status)
+                        .await
+                        .unwrap_or((false, None));
+                    if on_battery
+                        && active_download_count > 0
+                        && !state.paused_by_battery.load(Ordering::SeqCst)
                     {
-                        let app_clone = app.clone();
-                        let dl_id_clone = download_id.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let st = app_clone.state::<AppState>();
-                            crate::installer::finalize_external_download(
-                                &app_clone,
-                                &st,
-                                &dl_id_clone,
-                                &record,
-                                None,
-                                true,
-                            )
-                            .await;
-                        });
-                        continue;
+                        crate::commands::pause_active_downloads_for_battery(&app, &state).await;
+                    } else if !on_battery && state.paused_by_battery.load(Ordering::SeqCst) {
+                        crate::commands::resume_downloads_after_battery(&app, &state).await;
                     }
-                    let verify_outcome = verify_completed_download(&state.store, &record);
-                    let mut guard = state.downloads.write().await;
-                    if let Some(tracked) = guard.get_mut(&download_id) {
-                        tracked.finalizing = false;
-                        match verify_outcome {
-                            Ok(()) => {
-                                let existing = state
-                                    .store
-                                    .get_installed_game(&record.source_id, &record.game_id)
-                                    .ok()
-                                    .flatten();
-                                let installed_rec = InstalledGameRecord {
-                                    source_id: record.source_id.clone(),
-                                    game_id: record.game_id.clone(),
-                                    version: record.version.clone(),
-                                    platform: record.platform.clone(),
-                                    title: record.title.clone(),
-                                    install_path: record.install_path.clone(),
-                                    size_bytes: record.total_bytes,
-                                    playtime_seconds: existing
-                                        .as_ref()
-                                        .map(|g| g.playtime_seconds)
-                                        .unwrap_or(0),
-                                    last_played_at: existing.and_then(|g| g.last_played_at),
-                                    installed_at: Utc::now(),
-                                };
-                                if let Err(err) = state.store.upsert_installed_game(&installed_rec)
-                                {
-                                    error!(error = %err, "failed to persist installed game");
-                                } else {
-                                    library_changed = true;
-                                }
-
-                                if seed_after_download {
-                                    tracked.record.state = "seeding".to_string();
-                                } else {
-                                    let _ = engine.pause(&infohash).await;
-                                    tracked.record.state = "completed".to_string();
-                                    tracked.download_speed_bps = 0;
-                                    tracked.upload_speed_bps = 0;
-                                }
-                                tracked.record.error_message = None;
-                            }
-                            Err(err_msg) => {
-                                tracked.record.state = "error".to_string();
-                                tracked.record.error_message = Some(err_msg);
-                                tracked.download_speed_bps = 0;
-                                tracked.upload_speed_bps = 0;
-                            }
-                        }
-                        tracked.record.updated_at = Utc::now();
-                        let _ = state.store.upsert_download(&tracked.record);
-                        downloads_changed = true;
-                    }
+                } else if state.paused_by_battery.load(Ordering::SeqCst) {
+                    state.paused_by_battery.store(false, Ordering::SeqCst);
+                    state.paused_by_battery_ids.write().await.clear();
                 }
             }
 
-            if downloads_changed {
-                let views = state.build_download_views().await;
-                emit_if_window_exists(&app, "downloads-updated", views);
-            }
-            if library_changed && let Ok(installed) = state.build_installed_views() {
-                emit_if_window_exists(&app, "library-updated", installed);
+            if prev_active > 0 && active_download_count == 0 {
+                let should_trigger =
+                    batch_had_completion && !state.paused_by_battery.load(Ordering::SeqCst);
+                batch_had_completion = false;
+                if should_trigger {
+                    let action = state
+                        .settings
+                        .read()
+                        .await
+                        .download_schedule
+                        .after_queue_action
+                        .clone();
+                    if matches!(
+                        PowerActionMode::parse(&action),
+                        Some(PowerActionMode::Sleep | PowerActionMode::Shutdown)
+                    ) && state.power_countdown_remaining.load(Ordering::SeqCst) == 0
+                    {
+                        spawn_power_action_countdown(app.clone(), action.to_ascii_lowercase());
+                    }
+                }
             }
         }
     });

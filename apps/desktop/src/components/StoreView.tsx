@@ -10,10 +10,13 @@ import {
   Gamepad2,
   RefreshCw,
   Share2,
+  ShieldCheck,
   X
 } from "lucide-react";
 import * as api from "../api/client";
 import type {
+  SourceReputationBadge,
+  SourceReputationView,
   SourceView,
   StoreGameGroupView,
   WishlistEntryView
@@ -137,6 +140,10 @@ export function StoreView({
   );
   const [copiedSourceId, setCopiedSourceId] = useState<string | null>(null);
   const [focusedIdx, setFocusedIdx] = useState(0);
+  const [reputationBySource, setReputationBySource] = useState<
+    Record<string, SourceReputationView>
+  >({});
+  const [sourcesManagerOpen, setSourcesManagerOpen] = useState(false);
 
   const [items, setItems] = useState<StoreGameGroupView[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -163,6 +170,42 @@ export function StoreView({
       isOpenRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!open || sources.length === 0) {
+      return;
+    }
+    let active = true;
+    api
+      .getSourceReputationReport()
+      .then((reports) => {
+        if (!active) {
+          return;
+        }
+        const map: Record<string, SourceReputationView> = {};
+        for (const item of reports) {
+          map[item.source_id] = item;
+        }
+        setReputationBySource(map);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open, sources, catalogVersion]);
+
+  const formatReputationBadge = (badge: SourceReputationBadge): string => {
+    switch (badge) {
+      case "excellent":
+        return t("reputation.badge.excellent");
+      case "good":
+        return t("reputation.badge.good");
+      case "caution":
+        return t("reputation.badge.caution");
+      case "unverified":
+        return t("reputation.badge.unverified");
+    }
+  };
 
   const effectiveSourceId =
     activeSourceId && sources.some((s) => s.source_id === activeSourceId)
@@ -1089,6 +1132,7 @@ export function StoreView({
               {sources.map((source) => {
                 const selected = effectiveSourceId === source.source_id;
                 const isExternalJson = source.source_kind === "external_json";
+                const rep = reputationBySource[source.source_id];
                 return (
                   <div
                     key={source.source_id}
@@ -1104,6 +1148,14 @@ export function StoreView({
                       <span>{source.name}</span>
                       {isExternalJson && (
                         <span className="ps-source-kind-tag">JSON</span>
+                      )}
+                      {rep && (
+                        <span
+                          className={`ps-source-rep-mini ${rep.badge}`}
+                          title={`${formatReputationBadge(rep.badge)} ${rep.trust_score}/100`}
+                        >
+                          {rep.trust_score}/100
+                        </span>
                       )}
                     </button>
                     {!isExternalJson && (
@@ -1151,6 +1203,17 @@ export function StoreView({
           )}
 
           <div className="ps-store-filters">
+            {sources.length > 0 && (
+              <button
+                type="button"
+                className={`ps-store-filter-pill ${sourcesManagerOpen ? "active" : ""}`}
+                aria-pressed={sourcesManagerOpen}
+                onClick={() => setSourcesManagerOpen((prev) => !prev)}
+              >
+                <ShieldCheck size={14} strokeWidth={1.8} />
+                <span>{t("reputation.sourcesManager")}</span>
+              </button>
+            )}
             <select
               className="ps-store-select"
               value={trustFilter}
@@ -1236,6 +1299,99 @@ export function StoreView({
             </select>
           </div>
         </div>
+
+        {sourcesManagerOpen && sources.length > 0 && (
+          <div className="ps-sources-manager" aria-label={t("reputation.sourcesManager")}>
+            {sources.map((source) => {
+              const rep = reputationBySource[source.source_id];
+              const selected = effectiveSourceId === source.source_id;
+              const isExternalJson = source.source_kind === "external_json";
+              return (
+                <div
+                  key={source.source_id}
+                  className={`ps-source-rep-card ${selected ? "selected" : ""}`}
+                >
+                  <div className="ps-source-rep-card-top">
+                    <button
+                      type="button"
+                      className="ps-source-rep-title-btn"
+                      onClick={() =>
+                        setActiveSourceId(selected ? null : source.source_id)
+                      }
+                    >
+                      <span className="ps-source-rep-name">{source.name}</span>
+                      {isExternalJson && (
+                        <span className="ps-source-kind-tag">JSON</span>
+                      )}
+                    </button>
+                    <div className="ps-source-rep-actions">
+                      {!isExternalJson && (
+                        <button
+                          type="button"
+                          className="ps-icon-btn ps-source-rep-icon-btn"
+                          onClick={() => handleCopySwarmLink(source)}
+                          aria-label={t("host.copySwarmLink")}
+                          title={t("host.copySwarmLink")}
+                        >
+                          {copiedSourceId === source.source_id ? (
+                            <Check size={13} />
+                          ) : (
+                            <Share2 size={13} />
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ps-icon-btn ps-source-rep-icon-btn"
+                        onClick={() => onSyncSource(source.source_id)}
+                        aria-label={t("store.refreshAll")}
+                        title={t("store.refreshAll")}
+                      >
+                        <RefreshCw size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ps-icon-btn ps-source-rep-icon-btn"
+                        onClick={() => {
+                          if (selected) {
+                            setActiveSourceId(null);
+                          }
+                          onRemoveSource(source.source_id);
+                        }}
+                        aria-label={t("common.close")}
+                        title={t("common.close")}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {rep && (
+                    <div className="ps-source-rep-pills">
+                      <span className={`ps-rep-pill badge-${rep.badge}`}>
+                        {formatReputationBadge(rep.badge)}
+                      </span>
+                      <span className="ps-rep-pill">
+                        {t("reputation.score")} {rep.trust_score}/100
+                      </span>
+                      <span className="ps-rep-pill">
+                        {t("reputation.healthy")} {Math.round(rep.healthy_ratio_pct)}%
+                      </span>
+                      <span className="ps-rep-pill">
+                        {t("reputation.fresh90d")} {rep.fresh_releases_90d}
+                      </span>
+                      {rep.avg_seeders !== null && (
+                        <span className="ps-rep-pill">
+                          {t("reputation.avgSeeders")} {Math.round(rep.avg_seeders)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div ref={scrollRef} className="ps-overlay-body ps-store-virtual-scroll">

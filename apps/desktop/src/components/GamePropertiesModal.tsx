@@ -4,7 +4,9 @@ import {
   Archive,
   Award,
   Camera,
+  Check,
   CloudUpload,
+  Copy,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -17,6 +19,7 @@ import {
   Save,
   Search,
   Settings2,
+  ShieldCheck,
   Sparkles,
   Star,
   Trash2,
@@ -27,6 +30,8 @@ import * as api from "../api/client";
 import type {
   ArtworkCandidate,
   CompatRunnerInfo,
+  ExecutableRiskLevel,
+  ExecutableSafetyReportView,
   GameProperties,
   GameTrophiesView,
   InstalledGameView,
@@ -217,6 +222,10 @@ export function GamePropertiesModal({
   const [busyModId, setBusyModId] = useState<string | null>(null);
   const [compatRunners, setCompatRunners] = useState<CompatRunnerInfo[]>([]);
   const [notesPreview, setNotesPreview] = useState(false);
+  const [safetyReport, setSafetyReport] =
+    useState<ExecutableSafetyReportView | null>(null);
+  const [scanningSafety, setScanningSafety] = useState(false);
+  const [shaCopied, setShaCopied] = useState(false);
   const loadRequestId = useRef(0);
 
   useEffect(() => {
@@ -299,6 +308,9 @@ export function GamePropertiesModal({
   );
 
   useEffect(() => {
+    setSafetyReport(null);
+    setScanningSafety(false);
+    setShaCopied(false);
     if (game) {
       loadAllForGame(game);
     } else {
@@ -401,6 +413,53 @@ export function GamePropertiesModal({
       );
     } finally {
       setRescanningExe(false);
+    }
+  };
+
+  const handleScanExecutableSafety = async () => {
+    if (scanningSafety) {
+      return;
+    }
+    setScanningSafety(true);
+    try {
+      const report = await api.scanGameExecutableSafety(game.game_id);
+      setSafetyReport(report);
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Unable to scan game executable."
+      );
+    } finally {
+      setScanningSafety(false);
+    }
+  };
+
+  const handleCopySha256 = async () => {
+    if (!safetyReport?.sha256) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(safetyReport.sha256);
+      setShaCopied(true);
+      onNotify("success", t("safety.sha256Copied"));
+      window.setTimeout(() => {
+        setShaCopied(false);
+      }, 1800);
+    } catch {
+      onNotify("error", "Unable to copy SHA256 digest.");
+    }
+  };
+
+  const formatRiskLabel = (risk: ExecutableRiskLevel): string => {
+    switch (risk) {
+      case "clean":
+        return t("safety.risk.clean");
+      case "caution":
+        return t("safety.risk.caution");
+      case "warning":
+        return t("safety.risk.warning");
     }
   };
 
@@ -991,6 +1050,112 @@ export function GamePropertiesModal({
                         aria-label="Toggle favorite"
                       />
                     </div>
+                  </div>
+
+                  <div className="ps-safety-panel">
+                    <div className="ps-safety-panel-head">
+                      <div className="ps-safety-panel-title-wrap">
+                        <ShieldCheck size={17} strokeWidth={1.8} />
+                        <div>
+                          <div className="ps-safety-panel-title">
+                            {t("safety.title")}
+                          </div>
+                          <div className="ps-safety-panel-desc">
+                            {t("safety.desc")}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn-sm"
+                        disabled={scanningSafety}
+                        onClick={() => {
+                          handleScanExecutableSafety().catch(() => {});
+                        }}
+                      >
+                        <ShieldCheck size={13} />
+                        <span>
+                          {scanningSafety
+                            ? t("safety.scanning")
+                            : t("safety.scanBtn")}
+                        </span>
+                      </button>
+                    </div>
+
+                    {safetyReport && (
+                      <div className="ps-safety-report">
+                        <div className="ps-safety-pills-row">
+                          <span
+                            className={`ps-safety-risk-pill risk-${safetyReport.risk_level}`}
+                          >
+                            {formatRiskLabel(safetyReport.risk_level)}
+                          </span>
+                          <span className="ps-safety-info-pill">
+                            {safetyReport.binary_format}
+                          </span>
+                          <span className="ps-safety-info-pill">
+                            {formatBytes(safetyReport.file_size_bytes)}
+                          </span>
+                          <span className="ps-safety-scanned-at">
+                            {t("safety.scannedAt")}{" "}
+                            {formatDateTime(safetyReport.scanned_at)}
+                          </span>
+                        </div>
+
+                        <div className="ps-safety-digest-box">
+                          <div className="ps-safety-meta-key">
+                            {t("safety.filePath")}
+                          </div>
+                          <div className="ps-mono ps-safety-path">
+                            {safetyReport.exe_path}
+                          </div>
+
+                          <div className="ps-safety-sha-head">
+                            <span className="ps-safety-meta-key">
+                              {t("safety.sha256")}
+                            </span>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-ghost ps-btn-sm"
+                              onClick={() => {
+                                handleCopySha256().catch(() => {});
+                              }}
+                            >
+                              {shaCopied ? <Check size={12} /> : <Copy size={12} />}
+                              <span>
+                                {shaCopied
+                                  ? t("common.copied")
+                                  : t("safety.copySha256")}
+                              </span>
+                            </button>
+                          </div>
+                          <div className="ps-mono ps-safety-sha">
+                            {safetyReport.sha256}
+                          </div>
+                        </div>
+
+                        {safetyReport.flags.length > 0 ? (
+                          <div className="ps-safety-flags-list">
+                            <div className="ps-safety-meta-key">
+                              {t("safety.flagsTitle")}
+                            </div>
+                            {safetyReport.flags.map((flag, idx) => (
+                              <div
+                                key={`${idx}-${flag}`}
+                                className={`ps-safety-flag-item ${safetyReport.risk_level}`}
+                              >
+                                <AlertTriangle size={14} strokeWidth={1.8} />
+                                <span>{flag}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="ps-safety-clean-note">
+                            {t("safety.noFlags")}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {props.is_local_share && (

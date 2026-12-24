@@ -844,6 +844,64 @@ export interface CollectionImportResult {
   total_entries: number;
 }
 
+export type SourceReputationBadge =
+  | "excellent"
+  | "good"
+  | "caution"
+  | "unverified";
+
+export interface SourceReputationView {
+  source_id: string;
+  source_name: string;
+  source_kind: string;
+  total_releases: number;
+  fresh_releases_90d: number;
+  healthy_ratio_pct: number;
+  avg_seeders: number | null;
+  last_sync_ok: boolean;
+  trust_score: number;
+  badge: SourceReputationBadge;
+}
+
+export type ExecutableRiskLevel = "clean" | "caution" | "warning";
+
+export interface ExecutableSafetyReportView {
+  game_id: string;
+  exe_path: string;
+  file_name: string;
+  file_size_bytes: number;
+  sha256: string;
+  binary_format: string;
+  risk_level: ExecutableRiskLevel;
+  flags: string[];
+  scanned_at: string;
+}
+
+export type AfterQueueAction = "none" | "sleep" | "shutdown";
+
+export interface DownloadScheduleSettings {
+  schedule_enabled: boolean;
+  start_hour: number;
+  end_hour: number;
+  off_peak_download_kbps: number;
+  pause_on_battery: boolean;
+  after_queue_action: AfterQueueAction;
+}
+
+export interface SystemPowerStatusView {
+  on_battery: boolean;
+  battery_percent: number | null;
+  schedule_active_now: boolean;
+  effective_speed_limit_kbps: number;
+  after_queue_action: AfterQueueAction;
+  pending_countdown_secs: number | null;
+}
+
+export interface PowerActionCountdownEvent {
+  action: "sleep" | "shutdown";
+  remaining_secs: number;
+}
+
 export type NavSection = "games" | "host";
 
 export type SettingsSection = "storage" | "downloads" | "updates" | "system";

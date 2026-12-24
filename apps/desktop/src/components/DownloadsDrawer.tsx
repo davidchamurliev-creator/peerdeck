@@ -1,7 +1,23 @@
 import { useMemo } from "react";
-import { Download, FileDown, FolderOpen, Pause, Play, X } from "lucide-react";
+import {
+  Battery,
+  Clock,
+  Download,
+  FileDown,
+  FolderOpen,
+  Pause,
+  Play,
+  Power,
+  X
+} from "lucide-react";
 import type { UpdaterController } from "../hooks/useUpdater";
-import type { AppSettings, DownloadView } from "../types/opendepot";
+import type {
+  AfterQueueAction,
+  AppSettings,
+  DownloadScheduleSettings,
+  DownloadView,
+  SystemPowerStatusView
+} from "../types/opendepot";
 import { formatBytes, formatEtaSeconds, formatSpeed } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 
@@ -18,6 +34,9 @@ interface DownloadsDrawerProps {
   updater: UpdaterController;
   lang?: ResolvedUiLanguage;
   soundOnQueueComplete: boolean;
+  downloadSchedule?: DownloadScheduleSettings | null;
+  powerStatus?: SystemPowerStatusView | null;
+  onChangeAfterQueueAction?: (action: AfterQueueAction) => Promise<void>;
   onToggleSoundOnQueueComplete: (enabled: boolean) => void;
   onOpenDownloadFolder?: (item: DownloadView) => Promise<void>;
   onInstallLocalTorrent?: () => Promise<void> | void;
@@ -36,6 +55,9 @@ export function DownloadsDrawer({
   updater,
   lang = "en",
   soundOnQueueComplete,
+  downloadSchedule = null,
+  powerStatus = null,
+  onChangeAfterQueueAction,
   onToggleSoundOnQueueComplete,
   onOpenDownloadFolder,
   onInstallLocalTorrent,
@@ -145,6 +167,21 @@ export function DownloadsDrawer({
   if (!open) {
     return null;
   }
+
+  const hasActiveDownloads = downloads.some(
+    (item) =>
+      item.state === "downloading" ||
+      item.state === "queued" ||
+      item.state === "verifying"
+  );
+  const batteryPauseActive = Boolean(
+    powerStatus?.on_battery && downloadSchedule?.pause_on_battery
+  );
+  const scheduleActiveNow = Boolean(powerStatus?.schedule_active_now);
+  const activeAfterAction: AfterQueueAction =
+    downloadSchedule?.after_queue_action ??
+    powerStatus?.after_queue_action ??
+    "none";
 
   return (
     <div className="ps-drawer-backdrop" onClick={onClose}>
@@ -430,6 +467,54 @@ export function DownloadsDrawer({
           className="ps-drawer-footer"
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
+          {(batteryPauseActive || scheduleActiveNow) && (
+            <div className="ps-drawer-power-pills">
+              {batteryPauseActive && (
+                <span className="ps-power-status-pill active">
+                  <Battery size={12} />
+                  <span>{t("scheduler.batteryPauseActive")}</span>
+                </span>
+              )}
+              {scheduleActiveNow && (
+                <span className="ps-power-status-pill active">
+                  <Clock size={12} />
+                  <span>{t("scheduler.scheduleActiveNow")}</span>
+                </span>
+              )}
+            </div>
+          )}
+
+          {hasActiveDownloads && onChangeAfterQueueAction && (
+            <div className="ps-drawer-after-strip">
+              <span className="ps-drawer-after-label">
+                <Power size={13} strokeWidth={1.8} />
+                <span>{t("scheduler.afterQueueShort")}</span>
+              </span>
+              <div className="ps-drawer-after-pills">
+                {(
+                  [
+                    { id: "none", label: t("scheduler.action.none") },
+                    { id: "sleep", label: t("scheduler.action.sleep") },
+                    { id: "shutdown", label: t("scheduler.action.shutdown") }
+                  ] as ReadonlyArray<{ id: AfterQueueAction; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`ps-drawer-after-pill ${
+                      activeAfterAction === opt.id ? "active" : ""
+                    }`}
+                    onClick={() => {
+                      onChangeAfterQueueAction(opt.id).catch(() => {});
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <span style={{ fontSize: 13.5, color: "var(--ps-text-secondary)" }}>
               {t("downloads.pauseWhilePlaying")}

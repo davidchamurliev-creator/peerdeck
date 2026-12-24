@@ -20,7 +20,10 @@ import type {
   DiscoveredPcGameView,
   DiskSpaceCheckView,
   DownloadOptionView,
+  DownloadScheduleSettings,
   DownloadView,
+  ExecutableRiskLevel,
+  ExecutableSafetyReportView,
   FolderScanResult,
   FriendTrophySummaryView,
   GameCompletionTimeView,
@@ -52,6 +55,7 @@ import type {
   PeerdeckCircleView,
   PlaySessionView,
   PlaytimeAnalyticsView,
+  PowerActionCountdownEvent,
   RecentTrophyUnlockView,
   SaveBackupView,
   SaveConflictView,
@@ -59,6 +63,8 @@ import type {
   ScreenshotView,
   ShareInfo,
   SocialStateView,
+  SourceReputationBadge,
+  SourceReputationView,
   SourceView,
   StorageDiagnosticsView,
   StoreGameGroupView,
@@ -66,6 +72,7 @@ import type {
   StoreSearchParams,
   SyncResult,
   SystemHardwareSpecsView,
+  SystemPowerStatusView,
   TorrentFileEntry,
   TrophyShowcaseView,
   TrophyTier,
@@ -130,6 +137,8 @@ interface DemoStore {
   gameUpdates: GameUpdateNoticeView[];
   lanPeers: LanPeerView[];
   pendingSaveConflicts: SaveConflictView[];
+  downloadSchedule: DownloadScheduleSettings;
+  pendingCountdownSecs: number | null;
 }
 
 function normalizeDemoTitle(title: string): string {
@@ -1844,6 +1853,14 @@ function createInitialDemoStore(): DemoStore {
   ];
 
   const pendingSaveConflicts: SaveConflictView[] = [];
+  const downloadSchedule: DownloadScheduleSettings = {
+    schedule_enabled: false,
+    start_hour: 1,
+    end_hour: 7,
+    off_peak_download_kbps: 0,
+    pause_on_battery: true,
+    after_queue_action: "none"
+  };
 
   return {
     sources,
@@ -1870,7 +1887,9 @@ function createInitialDemoStore(): DemoStore {
     wishlist,
     gameUpdates,
     lanPeers,
-    pendingSaveConflicts
+    pendingSaveConflicts,
+    downloadSchedule,
+    pendingCountdownSecs: null
   };
 }
 
@@ -6103,5 +6122,219 @@ export async function importCollectionJson(
     matched_installed: matchedInstalled,
     added_to_wishlist: addedToWishlist,
     total_entries: entries.length
+  };
+}
+
+function buildDemoSha256(seedText: string): string {
+  const parts: string[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    const h = hashSeed(`${seedText}#${i}`);
+    parts.push((h >>> 0).toString(16).padStart(8, "0"));
+  }
+  return parts.join("");
+}
+
+function isScheduleActiveNow(schedule: DownloadScheduleSettings): boolean {
+  if (!schedule.schedule_enabled) {
+    return false;
+  }
+  const nowHour = new Date().getHours();
+  if (schedule.start_hour === schedule.end_hour) {
+    return true;
+  }
+  if (schedule.start_hour < schedule.end_hour) {
+    return nowHour >= schedule.start_hour && nowHour < schedule.end_hour;
+  }
+  return nowHour >= schedule.start_hour || nowHour < schedule.end_hour;
+}
+
+const demoPowerCountdownListeners = new Set<
+  (event: PowerActionCountdownEvent) => void
+>();
+
+export async function getSourceReputationReport(): Promise<SourceReputationView[]> {
+  if (isTauriRuntime()) {
+    return invoke<SourceReputationView[]>("get_source_reputation_report");
+  }
+  const store = getDemoStore();
+  return store.sources.map((source) => {
+    const isExternal = source.source_kind === "external_json";
+    const totalReleases = Math.max(1, source.entry_count);
+    const seed = hashSeed(source.source_id);
+    if (!isExternal) {
+      const trustScore = Math.min(98, 90 + (seed % 7));
+      const fresh = Math.max(1, Math.min(totalReleases, Math.ceil(totalReleases * 0.8)));
+      const badge: SourceReputationBadge = trustScore >= 85 ? "excellent" : "good";
+      return {
+        source_id: source.source_id,
+        source_name: source.name,
+        source_kind: source.source_kind ?? "peerdeck",
+        total_releases: totalReleases,
+        fresh_releases_90d: fresh,
+        healthy_ratio_pct: 96 + (seed % 4),
+        avg_seeders: 18 + (seed % 15),
+        last_sync_ok: true,
+        trust_score: trustScore,
+        badge
+      };
+    }
+    const trustScore = 72 + (seed % 12);
+    const fresh = Math.max(1, Math.min(totalReleases, Math.ceil(totalReleases * 0.65)));
+    const badge: SourceReputationBadge =
+      trustScore >= 80 ? "good" : trustScore >= 60 ? "caution" : "unverified";
+    return {
+      source_id: source.source_id,
+      source_name: source.name,
+      source_kind: source.source_kind ?? "external_json",
+      total_releases: totalReleases,
+      fresh_releases_90d: fresh,
+      healthy_ratio_pct: 78 + (seed % 14),
+      avg_seeders: 12 + (seed % 18),
+      last_sync_ok: true,
+      trust_score: trustScore,
+      badge
+    };
+  });
+}
+
+export async function scanGameExecutableSafety(
+  gameId: string
+): Promise<ExecutableSafetyReportView> {
+  if (isTauriRuntime()) {
+    return invoke<ExecutableSafetyReportView>("scan_game_executable_safety", {
+      gameId
+    });
+  }
+  const store = getDemoStore();
+  const installed = store.installed.find((item) => item.game_id === gameId);
+  const props = store.propertiesByGame[gameId];
+  const gameDetail = store.games.find((item) => item.game_id === gameId);
+  const relExe =
+    props?.custom_executable || props?.executable || gameDetail?.executable || `${gameId}.exe`;
+  const basePath = installed?.install_path || `C:\\Games\\Peerdeck\\${gameId}`;
+  const separator = basePath.includes("\\") ? "\\" : "/";
+  const exePath = relExe.includes("/") || relExe.includes("\\")
+    ? `${basePath}${separator}${relExe.replace(/[\\/]/g, separator)}`
+    : `${basePath}${separator}${relExe}`;
+  const fileName = relExe.replace(/\\/g, "/").split("/").filter(Boolean).pop() || relExe;
+  const lowerName = fileName.toLowerCase();
+
+  let binaryFormat = "Windows PE";
+  if (lowerName.endsWith(".sh") || lowerName.endsWith(".bat") || lowerName.endsWith(".cmd") || lowerName.endsWith(".ps1")) {
+    binaryFormat = "Script";
+  } else if (lowerName.endsWith(".app") || lowerName.includes("macos")) {
+    binaryFormat = "macOS Mach-O";
+  } else if (!lowerName.endsWith(".exe") && !lowerName.endsWith(".dll")) {
+    binaryFormat = "Linux ELF";
+  }
+
+  const flags: string[] = [];
+  let riskLevel: ExecutableRiskLevel = "clean";
+
+  if (/\.(pdf|txt|jpg|png|doc|mp4)\.(exe|bat|cmd|scr)$/i.test(fileName)) {
+    flags.push("Double file extension masquerading as a document or media file.");
+    riskLevel = "warning";
+  }
+  if (relExe.includes("..")) {
+    flags.push("Executable path escapes the game installation directory.");
+    riskLevel = "warning";
+  }
+  if (installed?.trust_status === "revoked") {
+    flags.push("Release is marked revoked by source curators.");
+    riskLevel = "warning";
+  } else if (installed?.trust_status === "external" && riskLevel === "clean") {
+    flags.push("Executable originates from an external catalog without Peerdeck curator quorum.");
+    riskLevel = "caution";
+  }
+
+  const seed = hashSeed(`${gameId}::${fileName}`);
+  return {
+    game_id: gameId,
+    exe_path: exePath,
+    file_name: fileName,
+    file_size_bytes: 18_400_000 + (seed % 42_000_000),
+    sha256: buildDemoSha256(`${gameId}::${exePath}`),
+    binary_format: binaryFormat,
+    risk_level: riskLevel,
+    flags,
+    scanned_at: new Date().toISOString()
+  };
+}
+
+export async function getDownloadSchedule(): Promise<DownloadScheduleSettings> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadScheduleSettings>("get_download_schedule");
+  }
+  const store = getDemoStore();
+  return { ...store.downloadSchedule };
+}
+
+export async function updateDownloadSchedule(
+  schedule: DownloadScheduleSettings
+): Promise<DownloadScheduleSettings> {
+  const normalized: DownloadScheduleSettings = {
+    schedule_enabled: Boolean(schedule.schedule_enabled),
+    start_hour: Math.max(0, Math.min(23, Math.floor(schedule.start_hour || 0))),
+    end_hour: Math.max(0, Math.min(23, Math.floor(schedule.end_hour || 0))),
+    off_peak_download_kbps: Math.max(0, Math.floor(schedule.off_peak_download_kbps || 0)),
+    pause_on_battery: Boolean(schedule.pause_on_battery),
+    after_queue_action:
+      schedule.after_queue_action === "sleep" ||
+      schedule.after_queue_action === "shutdown"
+        ? schedule.after_queue_action
+        : "none"
+  };
+  if (isTauriRuntime()) {
+    return invoke<DownloadScheduleSettings>("update_download_schedule", {
+      schedule: normalized
+    });
+  }
+  const store = getDemoStore();
+  store.downloadSchedule = { ...normalized };
+  return { ...store.downloadSchedule };
+}
+
+export async function getSystemPowerStatus(): Promise<SystemPowerStatusView> {
+  if (isTauriRuntime()) {
+    return invoke<SystemPowerStatusView>("get_system_power_status");
+  }
+  const store = getDemoStore();
+  const scheduleActive = isScheduleActiveNow(store.downloadSchedule);
+  const effectiveLimit = scheduleActive
+    ? store.downloadSchedule.off_peak_download_kbps
+    : store.settings.download_limit_kbps ?? 0;
+  return {
+    on_battery: false,
+    battery_percent: 88,
+    schedule_active_now: scheduleActive,
+    effective_speed_limit_kbps: effectiveLimit,
+    after_queue_action: store.downloadSchedule.after_queue_action,
+    pending_countdown_secs: store.pendingCountdownSecs
+  };
+}
+
+export async function cancelPowerActionCountdown(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("cancel_power_action_countdown");
+  }
+  const store = getDemoStore();
+  store.pendingCountdownSecs = null;
+  for (const listener of demoPowerCountdownListeners) {
+    listener({ action: "sleep", remaining_secs: 0 });
+  }
+  return true;
+}
+
+export async function subscribePowerActionCountdown(
+  handler: (event: PowerActionCountdownEvent) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<PowerActionCountdownEvent>("power-action-countdown", (event) => {
+      handler(event.payload);
+    });
+  }
+  demoPowerCountdownListeners.add(handler);
+  return () => {
+    demoPowerCountdownListeners.delete(handler);
   };
 }

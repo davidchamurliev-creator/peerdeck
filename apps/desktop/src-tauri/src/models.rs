@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use opendepot_runner::DownloadScheduleSettings;
 use opendepot_spec::TrustStatus;
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +151,8 @@ pub struct AppSettings {
     pub ui_language: String,
     #[serde(default = "default_true")]
     pub auto_sync_external_sources: bool,
+    #[serde(default)]
+    pub download_schedule: DownloadScheduleSettings,
 }
 
 impl Default for AppSettings {
@@ -169,6 +172,7 @@ impl Default for AppSettings {
             preferred_repack_languages: default_repack_languages(),
             ui_language: default_ui_language(),
             auto_sync_external_sources: true,
+            download_schedule: DownloadScheduleSettings::default(),
         }
     }
 }
@@ -901,6 +905,49 @@ pub struct CollectionImportResult {
     pub matched_installed: u32,
     pub added_to_wishlist: u32,
     pub total_entries: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutableSafetyReportView {
+    pub game_id: String,
+    pub exe_path: String,
+    pub file_name: String,
+    pub file_size_bytes: u64,
+    pub sha256: String,
+    pub binary_format: String,
+    pub risk_level: String,
+    pub flags: Vec<String>,
+    pub scanned_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceReputationView {
+    pub source_id: String,
+    pub source_name: String,
+    pub source_kind: String,
+    pub total_releases: usize,
+    pub fresh_releases_90d: usize,
+    pub healthy_ratio_pct: u8,
+    pub avg_seeders: Option<u32>,
+    pub last_sync_ok: bool,
+    pub trust_score: u8,
+    pub badge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemPowerStatusView {
+    pub on_battery: bool,
+    pub battery_percent: Option<u8>,
+    pub schedule_active_now: bool,
+    pub effective_speed_limit_kbps: u64,
+    pub after_queue_action: String,
+    pub pending_countdown_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerActionCountdownEvent {
+    pub action: String,
+    pub remaining_secs: u32,
 }
 
 pub use crate::deep_links::DeepLinkPayloadView;

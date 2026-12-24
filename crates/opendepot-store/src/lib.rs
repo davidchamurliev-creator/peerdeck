@@ -283,6 +283,21 @@ pub struct GameUpdateNoticeRecord {
     pub normalized_title: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalSourceHealthStats {
+    pub total_releases: usize,
+    pub fresh_releases_90d: usize,
+    pub valid_uri_releases: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeSourceHealthStats {
+    pub total_releases: usize,
+    pub fresh_releases_90d: usize,
+    pub verified_releases: usize,
+    pub swarm_peers_count: usize,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -2358,6 +2373,118 @@ impl Store {
 
         Ok(candidates.into_iter().map(|(_, rec)| rec).collect())
     }
+
+    pub fn get_external_source_health_stats(
+        &self,
+        source_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ExternalSourceHealthStats, StoreError> {
+        let conn = self.lock_conn()?;
+        let cutoff_90d = now - chrono::Duration::days(90);
+        let max_future = now + chrono::Duration::days(7);
+        let mut stmt = conn.prepare(
+            "SELECT uris_json, upload_date
+             FROM external_downloads
+             WHERE source_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![source_id], |row| {
+            let uris_json: String = row.get(0)?;
+            let upload_date: Option<String> = row.get(1)?;
+            Ok((uris_json, upload_date))
+        })?;
+
+        let mut stats = ExternalSourceHealthStats::default();
+        for row in rows {
+            let (uris_json, upload_date) = row?;
+            stats.total_releases += 1;
+
+            let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+            if uris.iter().any(|u| is_supported_download_uri(u)) {
+                stats.valid_uri_releases += 1;
+            }
+
+            if let Some(raw_date) = upload_date.as_deref()
+                && let Some(dt) = parse_upload_or_release_date(raw_date)
+                && dt >= cutoff_90d
+                && dt <= max_future
+            {
+                stats.fresh_releases_90d += 1;
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn get_native_source_health_stats(
+        &self,
+        source_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<NativeSourceHealthStats, StoreError> {
+        let conn = self.lock_conn()?;
+        let cutoff_90d = now - chrono::Duration::days(90);
+        let max_future = now + chrono::Duration::days(7);
+
+        let mut stats = NativeSourceHealthStats::default();
+
+        let mut entry_stmt = conn.prepare(
+            "SELECT trust_summary_json
+             FROM catalog_entries
+             WHERE source_id = ?1",
+        )?;
+        let entry_rows = entry_stmt.query_map(params![source_id], |row| row.get::<_, String>(0))?;
+        for row in entry_rows {
+            let trust_json = row?;
+            stats.total_releases += 1;
+            if let Ok(summary) = serde_json::from_str::<TrustSummary>(&trust_json)
+                && summary.quorum_met
+                && !summary.revoked
+            {
+                stats.verified_releases += 1;
+            }
+        }
+
+        let mut manifest_stmt = conn.prepare(
+            "SELECT manifest_json
+             FROM manifests
+             WHERE source_id = ?1",
+        )?;
+        let manifest_rows =
+            manifest_stmt.query_map(params![source_id], |row| row.get::<_, String>(0))?;
+        for row in manifest_rows {
+            let raw = row?;
+            if let Ok(doc) = serde_json::from_str::<ManifestDocument>(&raw)
+                && doc.payload.release_date >= cutoff_90d
+                && doc.payload.release_date <= max_future
+            {
+                stats.fresh_releases_90d += 1;
+            }
+        }
+
+        let swarm_count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT peer_node_id)
+             FROM swarm_peers
+             WHERE source_id = ?1 AND (has_catalog = 1 OR has_game = 1)",
+            params![source_id],
+            |row| row.get(0),
+        )?;
+        stats.swarm_peers_count = usize::try_from(swarm_count).unwrap_or(0);
+
+        Ok(stats)
+    }
+}
+
+fn is_supported_download_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("magnet:?") {
+        return lower.contains("xt=urn:btih:") || lower.len() > 20;
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return lower.len() > 10 && !lower.contains(' ');
+    }
+    lower.starts_with("iroh://") || lower.starts_with("peerdeck://")
 }
 
 fn map_wishlist_row(

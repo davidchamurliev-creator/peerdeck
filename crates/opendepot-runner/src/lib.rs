@@ -1,10 +1,17 @@
 pub mod compat;
 pub mod mods;
+pub mod power;
+pub mod safety;
 pub mod steam_vdf;
 pub mod sys_specs;
 
 pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
 pub use mods::{InstalledModManifest, install_mod_from_path, set_mod_enabled, uninstall_mod};
+pub use power::{
+    DownloadScheduleSettings, PowerActionMode, detect_battery_status, is_hour_in_window,
+    parse_macos_pmset_batt, trigger_system_power_action,
+};
+pub use safety::{ExecutableSafetyReport, scan_executable_safety};
 pub use steam_vdf::{
     SteamLibraryApp, discover_steam_installed_apps, discover_steam_playtime_seconds,
     find_local_steam_artwork, parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,

@@ -27,7 +27,7 @@ use opendepot_store::{
     StoreSearchFilter, SwarmPeerRecord, WishlistEntryRecord, clean_release_title,
     normalize_game_title,
 };
-use opendepot_trust::{evaluate_manifest, sha256_bytes};
+use opendepot_trust::{evaluate_manifest, sha256_bytes, verify_source};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::Semaphore;
@@ -54,8 +54,9 @@ use crate::models::{
     DownloadOptionView, DownloadView, GameCompletionTimeView, GameDetailView, GameNewsItemView,
     GameSwarmStatusView, GameUpdateNoticeView, GameUpdateStartResult, GamingActivitySummaryView,
     HydratedMetadataView, InstalledGameView, LaunchResult, LocalTorrentInspectView,
-    MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceView, StoreGameGroupView,
-    StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
+    MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceReputationView, SourceView,
+    StoreGameGroupView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult,
+    WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -1986,17 +1987,23 @@ pub async fn get_daemon_status(state: State<'_, AppState>) -> Result<DaemonStatu
     })
 }
 
-async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) {
+async fn pause_active_downloads_collect_ids(
+    app: &AppHandle,
+    state: &AppState,
+    include_queued: bool,
+) -> Vec<String> {
     let active_ids: Vec<(String, String)> = {
         let guard = state.downloads.read().await;
         guard
             .values()
-            .filter(|d| d.record.state == "downloading")
+            .filter(|d| {
+                d.record.state == "downloading" || (include_queued && d.record.state == "queued")
+            })
             .map(|d| (d.record.download_id.clone(), d.record.infohash.clone()))
             .collect()
     };
     if active_ids.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let maybe_engine = state.engine.lock().await.clone();
@@ -2014,7 +2021,7 @@ async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) 
             let mut guard = state.downloads.write().await;
             if let Some(tracked) = guard.get_mut(&dl_id) {
                 tracked.finalizing = false;
-        tracked.record.state = "paused".to_string();
+                tracked.record.state = "paused".to_string();
                 tracked.download_speed_bps = 0;
                 tracked.peers = 0;
                 tracked.record.updated_at = Utc::now();
@@ -2024,19 +2031,16 @@ async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) 
         paused_ids.push(dl_id);
     }
 
-    {
-        let mut paused_guard = state.paused_for_gameplay.write().await;
-        paused_guard.extend(paused_ids);
-    }
     let views = state.build_download_views().await;
     emit_if_window_exists(app, "downloads-updated", views);
+    paused_ids
 }
 
-async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
-    let ids_to_resume: Vec<String> = {
-        let mut guard = state.paused_for_gameplay.write().await;
-        std::mem::take(&mut *guard)
-    };
+async fn resume_paused_downloads_by_ids(
+    app: &AppHandle,
+    state: &AppState,
+    ids_to_resume: Vec<String>,
+) {
     if ids_to_resume.is_empty() {
         return;
     }
@@ -2138,6 +2142,40 @@ async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
 
     let views = state.build_download_views().await;
     emit_if_window_exists(app, "downloads-updated", views);
+}
+
+async fn pause_active_downloads_for_gameplay(app: &AppHandle, state: &AppState) {
+    let paused_ids = pause_active_downloads_collect_ids(app, state, false).await;
+    if !paused_ids.is_empty() {
+        let mut paused_guard = state.paused_for_gameplay.write().await;
+        paused_guard.extend(paused_ids);
+    }
+}
+
+async fn resume_downloads_after_gameplay(app: &AppHandle, state: &AppState) {
+    let ids_to_resume: Vec<String> = {
+        let mut guard = state.paused_for_gameplay.write().await;
+        std::mem::take(&mut *guard)
+    };
+    resume_paused_downloads_by_ids(app, state, ids_to_resume).await;
+}
+
+pub(crate) async fn pause_active_downloads_for_battery(app: &AppHandle, state: &AppState) {
+    let paused_ids = pause_active_downloads_collect_ids(app, state, true).await;
+    if !paused_ids.is_empty() {
+        state.paused_by_battery.store(true, Ordering::SeqCst);
+        let mut paused_guard = state.paused_by_battery_ids.write().await;
+        paused_guard.extend(paused_ids);
+    }
+}
+
+pub(crate) async fn resume_downloads_after_battery(app: &AppHandle, state: &AppState) {
+    state.paused_by_battery.store(false, Ordering::SeqCst);
+    let ids_to_resume: Vec<String> = {
+        let mut guard = state.paused_by_battery_ids.write().await;
+        std::mem::take(&mut *guard)
+    };
+    resume_paused_downloads_by_ids(app, state, ids_to_resume).await;
 }
 
 fn dir_has_regular_file(dir: &Path) -> bool {
@@ -5320,6 +5358,190 @@ pub async fn take_pending_deep_links(
     Ok(state.take_pending_deep_links())
 }
 
+pub fn reputation_badge_for_score(trust_score: u8) -> &'static str {
+    if trust_score >= 80 {
+        "excellent"
+    } else if trust_score >= 55 {
+        "good"
+    } else if trust_score >= 30 {
+        "caution"
+    } else {
+        "unverified"
+    }
+}
+
+pub fn score_external_source(
+    total_releases: usize,
+    fresh_releases_90d: usize,
+    valid_uri_releases: usize,
+    last_sync_ok: bool,
+) -> (u8, u8) {
+    if total_releases == 0 {
+        let score = if last_sync_ok { 20 } else { 0 };
+        return (0, score);
+    }
+
+    let healthy_ratio = (valid_uri_releases as f64 / total_releases as f64).clamp(0.0, 1.0);
+    let healthy_ratio_pct = (healthy_ratio * 100.0).round() as u8;
+
+    let sync_pts: u8 = if last_sync_ok { 35 } else { 0 };
+    let uri_pts: u8 = (healthy_ratio * 35.0).round() as u8;
+    let fresh_ratio = (fresh_releases_90d as f64 / total_releases as f64).clamp(0.0, 1.0);
+    let fresh_pts: u8 = (fresh_ratio * 20.0).round() as u8;
+    let catalog_bonus: u8 = if total_releases >= 25 {
+        10
+    } else if total_releases >= 5 {
+        7
+    } else {
+        5
+    };
+
+    let trust_score = sync_pts
+        .saturating_add(uri_pts)
+        .saturating_add(fresh_pts)
+        .saturating_add(catalog_bonus)
+        .min(100);
+    (healthy_ratio_pct, trust_score)
+}
+
+pub fn score_peerdeck_source(
+    total_releases: usize,
+    fresh_releases_90d: usize,
+    verified_releases: usize,
+    ed25519_verified: bool,
+    last_sync_ok: bool,
+    swarm_peers_count: usize,
+) -> (u8, u8) {
+    let healthy_ratio_pct = if total_releases == 0 {
+        if ed25519_verified && last_sync_ok {
+            100
+        } else {
+            0
+        }
+    } else {
+        ((verified_releases as f64 / total_releases as f64).clamp(0.0, 1.0) * 100.0).round() as u8
+    };
+
+    let trust_score = if ed25519_verified && last_sync_ok {
+        let verified_bonus = ((healthy_ratio_pct as f64 / 100.0) * 8.0).round() as u8;
+        let fresh_bonus = if total_releases > 0 {
+            ((fresh_releases_90d as f64 / total_releases as f64).clamp(0.0, 1.0) * 4.0).round()
+                as u8
+        } else {
+            0
+        };
+        let swarm_bonus = swarm_peers_count.min(3) as u8;
+        85u8.saturating_add(verified_bonus)
+            .saturating_add(fresh_bonus)
+            .saturating_add(swarm_bonus)
+            .min(100)
+    } else if ed25519_verified {
+        let verified_bonus = ((healthy_ratio_pct as f64 / 100.0) * 15.0).round() as u8;
+        55u8.saturating_add(verified_bonus).min(79)
+    } else {
+        let base = if last_sync_ok { 25u8 } else { 10u8 };
+        let verified_bonus = ((healthy_ratio_pct as f64 / 100.0) * 20.0).round() as u8;
+        base.saturating_add(verified_bonus).min(54)
+    };
+
+    (healthy_ratio_pct, trust_score)
+}
+
+pub fn build_source_reputation_report<F>(
+    store: &Store,
+    has_sync_error: F,
+    now: chrono::DateTime<Utc>,
+) -> Result<Vec<SourceReputationView>, String>
+where
+    F: Fn(&str) -> bool,
+{
+    let native_sources = store.list_sources().map_err(|e| e.to_string())?;
+    let external_sources = store.list_external_sources().map_err(|e| e.to_string())?;
+    let mut report = Vec::with_capacity(native_sources.len() + external_sources.len());
+
+    for source in native_sources {
+        let stats = store
+            .get_native_source_health_stats(&source.source_id, now)
+            .map_err(|e| e.to_string())?;
+        let ed25519_verified = verify_source(&source.document, None, None, now).is_ok();
+        let last_sync_ok = !has_sync_error(&source.source_id)
+            && source.sync_state.last_synced_at.is_some()
+            && source.document.payload.expires_at > now;
+        let (healthy_ratio_pct, trust_score) = score_peerdeck_source(
+            stats.total_releases,
+            stats.fresh_releases_90d,
+            stats.verified_releases,
+            ed25519_verified,
+            last_sync_ok,
+            stats.swarm_peers_count,
+        );
+        let avg_seeders = if stats.swarm_peers_count > 0 {
+            Some(stats.swarm_peers_count as u32)
+        } else {
+            None
+        };
+        report.push(SourceReputationView {
+            source_id: source.source_id,
+            source_name: source.name,
+            source_kind: "peerdeck".to_string(),
+            total_releases: stats.total_releases,
+            fresh_releases_90d: stats.fresh_releases_90d,
+            healthy_ratio_pct,
+            avg_seeders,
+            last_sync_ok,
+            trust_score,
+            badge: reputation_badge_for_score(trust_score).to_string(),
+        });
+    }
+
+    for ext in external_sources {
+        let stats = store
+            .get_external_source_health_stats(&ext.source_id, now)
+            .map_err(|e| e.to_string())?;
+        let last_sync_ok = !has_sync_error(&ext.source_id);
+        let (healthy_ratio_pct, trust_score) = score_external_source(
+            stats.total_releases,
+            stats.fresh_releases_90d,
+            stats.valid_uri_releases,
+            last_sync_ok,
+        );
+        report.push(SourceReputationView {
+            source_id: ext.source_id,
+            source_name: ext.name,
+            source_kind: "external_json".to_string(),
+            total_releases: stats.total_releases,
+            fresh_releases_90d: stats.fresh_releases_90d,
+            healthy_ratio_pct,
+            avg_seeders: None,
+            last_sync_ok,
+            trust_score,
+            badge: reputation_badge_for_score(trust_score).to_string(),
+        });
+    }
+
+    report.sort_by(|a, b| {
+        b.trust_score
+            .cmp(&a.trust_score)
+            .then_with(|| a.source_name.to_lowercase().cmp(&b.source_name.to_lowercase()))
+            .then_with(|| a.source_id.cmp(&b.source_id))
+    });
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn get_source_reputation_report(
+    state: State<'_, AppState>,
+) -> Result<Vec<SourceReputationView>, String> {
+    let store = Arc::clone(&state.store);
+    let sync_errors = state.snapshot_source_sync_errors();
+    tokio::task::spawn_blocking(move || {
+        build_source_reputation_report(&store, |sid| sync_errors.contains(sid), Utc::now())
+    })
+    .await
+    .map_err(|e| format!("source reputation task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5599,5 +5821,222 @@ mod tests {
         assert!(mods_after[0].enabled);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn source_reputation_scoring_thresholds_and_edge_cases() {
+        assert_eq!(reputation_badge_for_score(100), "excellent");
+        assert_eq!(reputation_badge_for_score(80), "excellent");
+        assert_eq!(reputation_badge_for_score(79), "good");
+        assert_eq!(reputation_badge_for_score(55), "good");
+        assert_eq!(reputation_badge_for_score(54), "caution");
+        assert_eq!(reputation_badge_for_score(30), "caution");
+        assert_eq!(reputation_badge_for_score(29), "unverified");
+        assert_eq!(reputation_badge_for_score(0), "unverified");
+
+        let (empty_ratio, empty_score) = score_external_source(0, 0, 0, true);
+        assert_eq!(empty_ratio, 0);
+        assert!(empty_score < 30);
+        assert_eq!(reputation_badge_for_score(empty_score), "unverified");
+
+        let (stale_ratio, stale_score) = score_external_source(30, 0, 30, true);
+        assert_eq!(stale_ratio, 100);
+        assert_eq!(stale_score, 80);
+        assert_eq!(reputation_badge_for_score(stale_score), "excellent");
+
+        let (stale_partial_ratio, stale_partial_score) = score_external_source(30, 0, 24, true);
+        assert_eq!(stale_partial_ratio, 80);
+        assert!((55..80).contains(&stale_partial_score));
+        assert_eq!(reputation_badge_for_score(stale_partial_score), "good");
+
+        let (broken_ratio, broken_score) = score_external_source(10, 0, 2, false);
+        assert_eq!(broken_ratio, 20);
+        assert_eq!(reputation_badge_for_score(broken_score), "unverified");
+
+        let (p2p_ratio, p2p_score) = score_peerdeck_source(10, 8, 10, true, true, 3);
+        assert_eq!(p2p_ratio, 100);
+        assert!((85..=100).contains(&p2p_score));
+        assert_eq!(reputation_badge_for_score(p2p_score), "excellent");
+
+        let (_, unverified_p2p_score) = score_peerdeck_source(5, 0, 0, false, false, 0);
+        assert!(unverified_p2p_score < 30);
+        assert_eq!(reputation_badge_for_score(unverified_p2p_score), "unverified");
+    }
+
+    #[test]
+    fn build_source_reputation_report_scores_p2p_empty_and_stale_sources_from_sqlite() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let root_kp = opendepot_trust::generate_keypair("root-1", "root");
+        let root_sk = opendepot_trust::signing_key_from_hex(&root_kp.secret_key).unwrap();
+        let root_pub_hex = root_kp.public_key;
+        let source_payload = opendepot_spec::SourcePayload {
+            schema_version: SCHEMA_VERSION,
+            source_id: "peerdeck-verified".to_string(),
+            name: "Verified Friends Swarm".to_string(),
+            description: "Signed P2P source".to_string(),
+            seq: 1,
+            expires_at: now + chrono::Duration::days(30),
+            quorum: opendepot_spec::QuorumPolicy {
+                manifest_required: 1,
+                revocation_required: 1,
+                catalog_required: 1,
+            },
+            root_keys: vec![opendepot_spec::RootKey {
+                key_id: "root-1".to_string(),
+                algorithm: opendepot_trust::ALGORITHM_ED25519.to_string(),
+                public_key: root_pub_hex.clone(),
+            }],
+            curator_keys: vec![opendepot_spec::CuratorKey {
+                key_id: "cur-1".to_string(),
+                label: "Curator".to_string(),
+                algorithm: opendepot_trust::ALGORITHM_ED25519.to_string(),
+                public_key: root_pub_hex,
+            }],
+            transports: opendepot_spec::TransportsConfig {
+                https_mirrors: Vec::new(),
+                dht_bep44: None,
+                iroh_node_id: Some("peer-node-1".to_string()),
+            },
+        };
+        let signed_doc =
+            opendepot_trust::sign_source(source_payload, "root-1", &root_sk).unwrap();
+        store.upsert_source(&signed_doc).unwrap();
+        store
+            .update_source_state(
+                "peerdeck-verified",
+                &opendepot_store::SourceSyncState {
+                    max_source_seq: 1,
+                    max_catalog_seq: 1,
+                    max_revocation_seq: 0,
+                    last_synced_at: Some(now),
+                    transport_used: Some("Internet P2P".to_string()),
+                },
+            )
+            .unwrap();
+        store
+            .replace_catalog_entries(
+                "peerdeck-verified",
+                &[CatalogEntry {
+                    game_id: "hades".to_string(),
+                    title: "Hades".to_string(),
+                    version: "1.0.0".to_string(),
+                    platform: "windows".to_string(),
+                    summary: "Roguelike".to_string(),
+                    genres: vec!["Action".to_string()],
+                    license: "MIT".to_string(),
+                    cover_url: None,
+                    hero_url: None,
+                    total_size_bytes: 1024,
+                    manifest_path: "manifests/hades.json".to_string(),
+                    manifest_sha256: "a".repeat(64),
+                    trust_summary: TrustSummary {
+                        quorum_met: true,
+                        valid_attestations: 1,
+                        required_attestations: 1,
+                        revoked: false,
+                        curators: vec!["Curator".to_string()],
+                    },
+                }],
+            )
+            .unwrap();
+        store
+            .upsert_swarm_peer(&SwarmPeerRecord {
+                source_id: "peerdeck-verified".to_string(),
+                game_id: "hades".to_string(),
+                version: "1.0.0".to_string(),
+                peer_node_id: "peer-a".to_string(),
+                has_catalog: true,
+                has_game: true,
+                last_seen_at: now,
+            })
+            .unwrap();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-empty".to_string(),
+                name: "Empty Feed".to_string(),
+                url: "https://example.org/empty.json".to_string(),
+                entry_count: 0,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-stale".to_string(),
+                name: "Stale Feed".to_string(),
+                url: "https://example.org/stale.json".to_string(),
+                entry_count: 2,
+                last_synced_at: now,
+            })
+            .unwrap();
+        let old_date = (now - chrono::Duration::days(240)).format("%Y-%m-%d").to_string();
+        store
+            .replace_external_downloads(
+                "ext-stale",
+                &[
+                    opendepot_store::ExternalDownloadRecord {
+                        download_key: "k1".to_string(),
+                        source_id: "ext-stale".to_string(),
+                        source_name: "Stale Feed".to_string(),
+                        raw_title: "Old Game 1".to_string(),
+                        clean_title: "Old Game 1".to_string(),
+                        normalized_title: "old game 1".to_string(),
+                        file_size_text: "2 GB".to_string(),
+                        file_size_bytes: 2_000_000_000,
+                        uris: vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string()],
+                        upload_date: Some(old_date.clone()),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: Vec::new(),
+                    },
+                    opendepot_store::ExternalDownloadRecord {
+                        download_key: "k2".to_string(),
+                        source_id: "ext-stale".to_string(),
+                        source_name: "Stale Feed".to_string(),
+                        raw_title: "Broken Entry".to_string(),
+                        clean_title: "Broken Entry".to_string(),
+                        normalized_title: "broken entry".to_string(),
+                        file_size_text: "1 GB".to_string(),
+                        file_size_bytes: 1_000_000_000,
+                        uris: vec!["not-a-valid-uri".to_string()],
+                        upload_date: Some(old_date),
+                        steam_app_id: None,
+                        cover_url: None,
+                        hero_url: None,
+                        summary: None,
+                        genres: Vec::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let report = build_source_reputation_report(&store, |_| false, now).unwrap();
+        assert_eq!(report.len(), 3);
+
+        let p2p = report
+            .iter()
+            .find(|r| r.source_id == "peerdeck-verified")
+            .unwrap();
+        assert_eq!(p2p.source_kind, "peerdeck");
+        assert_eq!(p2p.badge, "excellent");
+        assert!(p2p.trust_score >= 85);
+        assert_eq!(p2p.avg_seeders, Some(1));
+        assert!(p2p.last_sync_ok);
+
+        let stale = report.iter().find(|r| r.source_id == "ext-stale").unwrap();
+        assert_eq!(stale.source_kind, "external_json");
+        assert_eq!(stale.total_releases, 2);
+        assert_eq!(stale.fresh_releases_90d, 0);
+        assert_eq!(stale.healthy_ratio_pct, 50);
+        assert_eq!(stale.badge, "good");
+
+        let empty = report.iter().find(|r| r.source_id == "ext-empty").unwrap();
+        assert_eq!(empty.total_releases, 0);
+        assert_eq!(empty.badge, "unverified");
     }
 }

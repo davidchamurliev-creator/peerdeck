@@ -67,9 +67,19 @@ const GamePropertiesModal = lazy(() =>
 const HostView = lazy(() =>
   import("./components/HostView").then((m) => ({ default: m.HostView }))
 );
+const LaunchSafetyModal = lazy(() =>
+  import("./components/LaunchSafetyModal").then((m) => ({
+    default: m.LaunchSafetyModal
+  }))
+);
 const LocalTorrentModal = lazy(() =>
   import("./components/LocalTorrentModal").then((m) => ({
     default: m.LocalTorrentModal
+  }))
+);
+const PowerCountdownModal = lazy(() =>
+  import("./components/PowerCountdownModal").then((m) => ({
+    default: m.PowerCountdownModal
   }))
 );
 const SaveConflictModal = lazy(() =>
@@ -92,12 +102,14 @@ const TrophiesShowcaseModal = lazy(() =>
   }))
 );
 import type {
+  AfterQueueAction,
   AppSettings,
   CatalogEntryView,
   ChatMessageView,
   DaemonStatus,
   DeepLinkPayloadView,
   DownloadOptionView,
+  DownloadScheduleSettings,
   DownloadView,
   GameDetailView,
   GameUpdateNoticeView,
@@ -105,6 +117,7 @@ import type {
   InstalledGameView,
   LibraryFolderView,
   NavSection,
+  PowerActionCountdownEvent,
   PropertiesTab,
   SaveConflictView,
   SettingsSection,
@@ -112,6 +125,7 @@ import type {
   SocialStateView,
   SourceView,
   StoreGameGroupView,
+  SystemPowerStatusView,
   TrophyView,
   UnreadChatCountsView,
   UploadPeerView,
@@ -119,6 +133,7 @@ import type {
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
 import type { AddGameModalTab } from "./components/AddGameModal";
+import type { LaunchSafetyWarningTarget } from "./components/LaunchSafetyModal";
 import type { TrophyShowcaseTab } from "./components/TrophiesShowcaseModal";
 import { getCoverGradient } from "./utils/format";
 import { triggerGamepadHaptic } from "./utils/haptics";
@@ -167,6 +182,15 @@ const DEFAULT_DAEMON: DaemonStatus = {
   tray_active: true,
   unload_webview_on_close: true,
   dht_nodes: 0
+};
+
+const DEFAULT_DOWNLOAD_SCHEDULE: DownloadScheduleSettings = {
+  schedule_enabled: false,
+  start_hour: 1,
+  end_hour: 7,
+  off_peak_download_kbps: 0,
+  pause_on_battery: true,
+  after_queue_action: "none"
 };
 
 export function App() {
@@ -251,6 +275,18 @@ export function App() {
   const [incomingChatMessage, setIncomingChatMessage] =
     useState<ChatMessageView | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [downloadSchedule, setDownloadSchedule] =
+    useState<DownloadScheduleSettings>(DEFAULT_DOWNLOAD_SCHEDULE);
+  const [powerStatus, setPowerStatus] = useState<SystemPowerStatusView | null>(
+    null
+  );
+  const [powerCountdown, setPowerCountdown] =
+    useState<PowerActionCountdownEvent | null>(null);
+  const [launchWarningTarget, setLaunchWarningTarget] =
+    useState<LaunchSafetyWarningTarget | null>(null);
+  const verifiedLaunchCacheRef = useRef<Set<string>>(new Set());
+  const installedGamesRef = useRef<InstalledGameView[]>(installedGames);
+  installedGamesRef.current = installedGames;
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus>(DEFAULT_DAEMON);
   const [shareInfo, setShareInfo] = useState<ShareInfo | null>(null);
@@ -369,7 +405,9 @@ export function App() {
       nextUnreadChat,
       nextWishlist,
       nextGameUpdates,
-      nextSaveConflicts
+      nextSaveConflicts,
+      nextDownloadSchedule,
+      nextPowerStatus
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -388,7 +426,9 @@ export function App() {
       api.getUnreadChatCounts().catch(() => ({ total: 0, by_peer: {} })),
       api.listWishlist().catch(() => []),
       api.checkGameUpdates().catch(() => []),
-      api.listPendingSaveConflicts().catch(() => [])
+      api.listPendingSaveConflicts().catch(() => []),
+      api.getDownloadSchedule().catch(() => DEFAULT_DOWNLOAD_SCHEDULE),
+      api.getSystemPowerStatus().catch(() => null)
     ]);
 
     setSources(nextSources);
@@ -396,6 +436,20 @@ export function App() {
     setInstalledGames(nextInstalled);
     setDownloads(nextDownloads);
     setSettings(nextSettings);
+    setDownloadSchedule(nextDownloadSchedule);
+    setPowerStatus(nextPowerStatus);
+    if (
+      nextPowerStatus &&
+      nextPowerStatus.pending_countdown_secs !== null &&
+      nextPowerStatus.pending_countdown_secs > 0 &&
+      (nextPowerStatus.after_queue_action === "sleep" ||
+        nextPowerStatus.after_queue_action === "shutdown")
+    ) {
+      setPowerCountdown({
+        action: nextPowerStatus.after_queue_action,
+        remaining_secs: nextPowerStatus.pending_countdown_secs
+      });
+    }
     setDaemonStatus(nextDaemon);
     setShareInfo(nextShare);
     setLibraryFolders(nextFolders);
@@ -572,6 +626,18 @@ export function App() {
         await api.subscribeDeepLink((payload) => {
           if (active) {
             deepLinkHandlerRef.current(payload);
+          }
+        })
+      );
+      register(
+        await api.subscribePowerActionCountdown((payload) => {
+          if (!active) {
+            return;
+          }
+          if (payload.remaining_secs > 0) {
+            setPowerCountdown(payload);
+          } else {
+            setPowerCountdown(null);
           }
         })
       );
@@ -780,7 +846,30 @@ export function App() {
     [handleRequestDownload]
   );
 
-  const handleLaunch = useCallback(
+  useEffect(() => {
+    if (!downloadsOpen) {
+      return;
+    }
+    let active = true;
+    const refreshPower = () => {
+      api
+        .getSystemPowerStatus()
+        .then((status) => {
+          if (active) {
+            setPowerStatus(status);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshPower();
+    const id = window.setInterval(refreshPower, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [downloadsOpen]);
+
+  const executeLaunch = useCallback(
     async (sourceId: string, gameId: string) => {
       playConfirmChime();
       try {
@@ -800,6 +889,91 @@ export function App() {
     },
     [pushToast]
   );
+
+  const handleLaunch = useCallback(
+    async (sourceId: string, gameId: string) => {
+      const targetGame = installedGamesRef.current.find(
+        (item) => item.source_id === sourceId && item.game_id === gameId
+      );
+      const cacheKey = `${sourceId}::${gameId}`;
+      const needsSafetyCheck =
+        !verifiedLaunchCacheRef.current.has(cacheKey) ||
+        targetGame?.trust_status === "external" ||
+        (targetGame !== undefined && targetGame.trust_status !== "verified");
+
+      if (needsSafetyCheck) {
+        try {
+          const report = await api.scanGameExecutableSafety(gameId);
+          if (report.risk_level === "warning") {
+            setLaunchWarningTarget({
+              sourceId,
+              gameId,
+              title: targetGame?.title ?? gameId,
+              report
+            });
+            return;
+          }
+          if (report.risk_level === "clean") {
+            verifiedLaunchCacheRef.current.add(cacheKey);
+          }
+        } catch {
+          void 0;
+        }
+      }
+
+      await executeLaunch(sourceId, gameId);
+    },
+    [executeLaunch]
+  );
+
+  const handleLaunchAnyway = useCallback(
+    async (target: LaunchSafetyWarningTarget) => {
+      setLaunchWarningTarget(null);
+      await executeLaunch(target.sourceId, target.gameId);
+    },
+    [executeLaunch]
+  );
+
+  const handleChangeAfterQueueAction = useCallback(
+    async (action: AfterQueueAction) => {
+      try {
+        const saved = await api.updateDownloadSchedule({
+          ...downloadSchedule,
+          after_queue_action: action
+        });
+        setDownloadSchedule(saved);
+        const refreshedPower = await api.getSystemPowerStatus().catch(() => null);
+        if (refreshedPower) {
+          setPowerStatus(refreshedPower);
+        }
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : "Failed to update after-queue power action."
+        );
+      }
+    },
+    [downloadSchedule, pushToast]
+  );
+
+  const handleCancelPowerCountdown = useCallback(async () => {
+    try {
+      await api.cancelPowerActionCountdown();
+      setPowerCountdown(null);
+      playBackTick();
+      pushToast("info", translate(getUiLanguage(), "power.cancelledToast"));
+    } catch (error) {
+      setPowerCountdown(null);
+      pushToast(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Failed to cancel power action countdown."
+      );
+    }
+  }, [pushToast]);
 
   const handleToggleFavorite = useCallback(
     async (game: InstalledGameView) => {
@@ -1686,6 +1860,8 @@ export function App() {
   }, []);
 
   const anyOverlayOpen =
+    powerCountdown !== null ||
+    launchWarningTarget !== null ||
     activeSaveConflict !== null ||
     pendingDeepLink !== null ||
     commandPaletteOpen ||
@@ -1704,7 +1880,12 @@ export function App() {
     allGamesOpen;
 
   const closeTopOverlay = useCallback(() => {
-    if (activeSaveConflict) {
+    if (powerCountdown) {
+      handleCancelPowerCountdown().catch(() => {});
+    } else if (launchWarningTarget) {
+      playBackTick();
+      setLaunchWarningTarget(null);
+    } else if (activeSaveConflict) {
       playBackTick();
       setActiveSaveConflict(null);
     } else if (pendingDeepLink) {
@@ -1758,6 +1939,9 @@ export function App() {
       handleSetHubExpanded(false);
     }
   }, [
+    powerCountdown,
+    handleCancelPowerCountdown,
+    launchWarningTarget,
     activeSaveConflict,
     pendingDeepLink,
     commandPaletteOpen,
@@ -2630,6 +2814,8 @@ export function App() {
             open={storeOpen}
             navActive={
               storeOpen &&
+              !powerCountdown &&
+              !launchWarningTarget &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -2678,6 +2864,8 @@ export function App() {
             group={storeSheetGame}
             navActive={
               storeSheetGame !== null &&
+              !powerCountdown &&
+              !launchWarningTarget &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -2738,6 +2926,8 @@ export function App() {
             open={allGamesOpen}
             navActive={
               allGamesOpen &&
+              !powerCountdown &&
+              !launchWarningTarget &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -2784,6 +2974,9 @@ export function App() {
             updater={updater}
             lang={uiLang}
             soundOnQueueComplete={soundOnQueueComplete}
+            downloadSchedule={downloadSchedule}
+            powerStatus={powerStatus}
+            onChangeAfterQueueAction={handleChangeAfterQueueAction}
             onToggleSoundOnQueueComplete={handleToggleSoundOnQueueComplete}
             onOpenDownloadFolder={handleOpenDownloadFolder}
             onInstallLocalTorrent={handlePickLocalTorrent}
@@ -2927,6 +3120,8 @@ export function App() {
             open={trophiesOpen}
             navActive={
               trophiesOpen &&
+              !powerCountdown &&
+              !launchWarningTarget &&
               !activeSaveConflict &&
               !pendingDeepLink &&
               !commandPaletteOpen &&
@@ -3059,6 +3254,12 @@ export function App() {
             onUninstallGame={handleUninstallGame}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
+            onDownloadScheduleChanged={(nextSched, nextPower) => {
+              setDownloadSchedule(nextSched);
+              if (nextPower) {
+                setPowerStatus(nextPower);
+              }
+            }}
             onNotify={pushToast}
           />
         )}
@@ -3151,6 +3352,25 @@ export function App() {
             onRegisterLocalOverlay={registerLocalOverlay}
             onResolve={handleResolveActiveSaveConflict}
             onDecideLater={() => setActiveSaveConflict(null)}
+          />
+        )}
+
+        {launchWarningTarget && (
+          <LaunchSafetyModal
+            target={launchWarningTarget}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onCancel={() => setLaunchWarningTarget(null)}
+            onLaunchAnyway={handleLaunchAnyway}
+          />
+        )}
+
+        {powerCountdown && powerCountdown.remaining_secs > 0 && (
+          <PowerCountdownModal
+            countdown={powerCountdown}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onCancel={handleCancelPowerCountdown}
           />
         )}
 
