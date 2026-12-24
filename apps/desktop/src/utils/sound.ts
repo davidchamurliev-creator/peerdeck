@@ -1,14 +1,18 @@
+export type SoundTheme = "ps5" | "minimal" | "silent";
+
 export interface SoundPrefs {
   enabled: boolean;
   volume: number;
 }
 
 const STORAGE_KEY = "peerdeck.sound.v1";
+const SOUND_THEME_KEY = "peerdeck_sound_theme";
 const QUEUE_COMPLETE_SOUND_KEY = "peerdeck.queueCompleteSound.v1";
 const DEFAULT_PREFS: SoundPrefs = {
   enabled: true,
   volume: 0.35
 };
+const DEFAULT_THEME: SoundTheme = "ps5";
 
 export function loadQueueCompleteSoundPref(): boolean {
   if (typeof window === "undefined") {
@@ -37,11 +41,59 @@ export function saveQueueCompleteSoundPref(enabled: boolean): void {
 }
 
 type SoundPrefsListener = (prefs: SoundPrefs) => void;
+type SoundThemeListener = (theme: SoundTheme) => void;
 
 let cachedPrefs: SoundPrefs | null = null;
+let cachedTheme: SoundTheme | null = null;
 let sharedCtx: AudioContext | null = null;
 let lastFocusTickAt = 0;
 const listeners = new Set<SoundPrefsListener>();
+const themeListeners = new Set<SoundThemeListener>();
+
+function normalizeSoundTheme(raw: unknown): SoundTheme {
+  if (raw === "ps5" || raw === "minimal" || raw === "silent") {
+    return raw;
+  }
+  return DEFAULT_THEME;
+}
+
+export function getSoundTheme(): SoundTheme {
+  if (cachedTheme) {
+    return cachedTheme;
+  }
+  if (typeof window === "undefined") {
+    return DEFAULT_THEME;
+  }
+  try {
+    cachedTheme = normalizeSoundTheme(window.localStorage.getItem(SOUND_THEME_KEY));
+    return cachedTheme;
+  } catch {
+    return DEFAULT_THEME;
+  }
+}
+
+export function setSoundTheme(theme: SoundTheme): SoundTheme {
+  const normalized = normalizeSoundTheme(theme);
+  cachedTheme = normalized;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(SOUND_THEME_KEY, normalized);
+    } catch {
+      void 0;
+    }
+  }
+  for (const listener of themeListeners) {
+    listener(normalized);
+  }
+  return normalized;
+}
+
+export function subscribeSoundTheme(listener: SoundThemeListener): () => void {
+  themeListeners.add(listener);
+  return () => {
+    themeListeners.delete(listener);
+  };
+}
 
 function clampVolume(value: number): number {
   if (!Number.isFinite(value)) {
@@ -117,6 +169,9 @@ function resolveAudioContext(): AudioContext | null {
   if (typeof window === "undefined") {
     return null;
   }
+  if (getSoundTheme() === "silent") {
+    return null;
+  }
   const prefs = getSoundPrefs();
   if (!prefs.enabled || prefs.volume <= 0.001) {
     return null;
@@ -148,6 +203,7 @@ export function playFocusTick(): void {
   }
   lastFocusTickAt = nowMs;
 
+  const theme = getSoundTheme();
   const ctx = resolveAudioContext();
   if (!ctx) {
     return;
@@ -156,6 +212,26 @@ export function playFocusTick(): void {
 
   try {
     const t0 = ctx.currentTime;
+    if (theme === "minimal") {
+      const duration = 0.018;
+      const master = ctx.createGain();
+      const peak = Math.max(0.001, volume * 0.075);
+      master.gain.setValueAtTime(0.0001, t0);
+      master.gain.linearRampToValueAtTime(peak, t0 + 0.002);
+      master.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(640, t0);
+      osc.frequency.exponentialRampToValueAtTime(480, t0 + duration);
+
+      osc.connect(master);
+      master.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.005);
+      return;
+    }
+
     const duration = 0.032;
 
     const filter = ctx.createBiquadFilter();
@@ -198,6 +274,7 @@ export function playFocusTick(): void {
 }
 
 export function playConfirmChime(): void {
+  const theme = getSoundTheme();
   const ctx = resolveAudioContext();
   if (!ctx) {
     return;
@@ -206,6 +283,26 @@ export function playConfirmChime(): void {
 
   try {
     const t0 = ctx.currentTime;
+    if (theme === "minimal") {
+      const duration = 0.048;
+      const master = ctx.createGain();
+      const peak = Math.max(0.001, volume * 0.095);
+      master.gain.setValueAtTime(0.0001, t0);
+      master.gain.linearRampToValueAtTime(peak, t0 + 0.003);
+      master.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(660, t0);
+      osc.frequency.exponentialRampToValueAtTime(880, t0 + duration);
+
+      osc.connect(master);
+      master.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.006);
+      return;
+    }
+
     const duration = 0.095;
 
     const filter = ctx.createBiquadFilter();
@@ -248,6 +345,7 @@ export function playConfirmChime(): void {
 }
 
 export function playBackTick(): void {
+  const theme = getSoundTheme();
   const ctx = resolveAudioContext();
   if (!ctx) {
     return;
@@ -256,6 +354,26 @@ export function playBackTick(): void {
 
   try {
     const t0 = ctx.currentTime;
+    if (theme === "minimal") {
+      const duration = 0.032;
+      const master = ctx.createGain();
+      const peak = Math.max(0.001, volume * 0.08);
+      master.gain.setValueAtTime(0.0001, t0);
+      master.gain.linearRampToValueAtTime(peak, t0 + 0.002);
+      master.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(460, t0);
+      osc.frequency.exponentialRampToValueAtTime(320, t0 + duration);
+
+      osc.connect(master);
+      master.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.005);
+      return;
+    }
+
     const duration = 0.055;
 
     const filter = ctx.createBiquadFilter();
@@ -298,6 +416,7 @@ export function playBackTick(): void {
 }
 
 export function playTrophyUnlock(): void {
+  const theme = getSoundTheme();
   const ctx = resolveAudioContext();
   if (!ctx) {
     return;
@@ -306,6 +425,31 @@ export function playTrophyUnlock(): void {
 
   try {
     const t0 = ctx.currentTime;
+    if (theme === "minimal") {
+      const notes = [
+        { delay: 0, freq: 659.25, length: 0.095, gainScale: 0.8 },
+        { delay: 0.07, freq: 987.77, length: 0.14, gainScale: 0.9 }
+      ];
+      for (const note of notes) {
+        const start = t0 + note.delay;
+        const end = start + note.length;
+        const env = ctx.createGain();
+        const peak = Math.max(0.001, volume * 0.11 * note.gainScale);
+        env.gain.setValueAtTime(0.0001, start);
+        env.gain.linearRampToValueAtTime(peak, start + 0.005);
+        env.gain.exponentialRampToValueAtTime(0.0001, end);
+
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(note.freq, start);
+        osc.connect(env);
+        env.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(end + 0.01);
+      }
+      return;
+    }
+
     const notes: ReadonlyArray<{
       delay: number;
       freq: number;

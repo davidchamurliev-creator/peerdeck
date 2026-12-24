@@ -1,6 +1,8 @@
+import { useEffect } from "react";
 import { Award, X } from "lucide-react";
 import type { TrophyView } from "../types/opendepot";
 import { formatTrophyRarity } from "../utils/format";
+import { triggerGamepadHaptic } from "../utils/haptics";
 import { SafeImage } from "./SafeImage";
 
 export interface TrophyNotification {
@@ -15,6 +17,15 @@ interface TrophyToastProps {
 }
 
 export function TrophyToast({ notification, onDismiss }: TrophyToastProps) {
+  useEffect(() => {
+    if (!notification) {
+      return;
+    }
+    triggerGamepadHaptic(
+      notification.trophy.tier === "platinum" ? "platinum" : "trophy"
+    );
+  }, [notification?.id]);
+
   if (!notification) {
     return null;
   }

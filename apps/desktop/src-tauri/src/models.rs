@@ -869,3 +869,38 @@ pub struct GameCompletionTimeView {
     pub completionist_hours: Option<f64>,
     pub sample_count: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameUpdateStartResult {
+    pub download_id: String,
+    pub game_id: String,
+    pub previous_version: String,
+    pub target_version: String,
+    pub saves_backed_up: bool,
+    pub mods_paused_count: u32,
+    pub paused_mod_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameUpdateProgressEvent {
+    pub game_id: String,
+    pub stage: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionExportResult {
+    pub path: String,
+    pub collection_name: String,
+    pub game_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionImportResult {
+    pub collection_name: String,
+    pub matched_installed: u32,
+    pub added_to_wishlist: u32,
+    pub total_entries: u32,
+}
+
+pub use crate::deep_links::DeepLinkPayloadView;

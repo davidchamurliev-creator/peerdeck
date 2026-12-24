@@ -39,8 +39,8 @@ use crate::commands_social_saves::{
 };
 use crate::local_host::LocalHost;
 use crate::models::{
-    AppSettings, CatalogEntryView, DownloadView, InstalledGameView, LibraryFolderView, SourceView,
-    SyncResult,
+    AppSettings, CatalogEntryView, DeepLinkPayloadView, DownloadView, GameUpdateProgressEvent,
+    InstalledGameView, LibraryFolderView, SourceView, SyncResult,
 };
 use crate::swarm::{
     CHANNEL_SWARM, SwarmRpcRequest, announce_to_peers, collect_social_peer_ids,
@@ -94,6 +94,17 @@ pub struct PendingSaveConflict {
     pub remote_bundle: SaveSnapshotBundle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingGameUpdate {
+    pub source_id: String,
+    pub game_id: String,
+    pub install_dir: String,
+    pub target_version: String,
+    pub paused_mod_ids: Vec<String>,
+}
+
+const MAX_PENDING_DEEP_LINKS: usize = 64;
+
 pub struct AppState {
     pub store: Arc<Store>,
     pub db_path: PathBuf,
@@ -113,6 +124,8 @@ pub struct AppState {
     pub social_signing_key: opendepot_social::SigningKey,
     pub current_activity: Arc<RwLock<PresenceActivity>>,
     pub pending_save_conflicts: Arc<RwLock<HashMap<String, PendingSaveConflict>>>,
+    pub pending_game_updates: StdMutex<HashMap<String, PendingGameUpdate>>,
+    pub pending_deep_links: StdMutex<Vec<DeepLinkPayloadView>>,
     pub paused_for_gameplay: RwLock<Vec<String>>,
     pub unload_webview_on_close: AtomicBool,
     pub allow_exit: AtomicBool,
@@ -196,6 +209,8 @@ impl AppState {
             social_signing_key,
             current_activity: Arc::new(RwLock::new(PresenceActivity::Online)),
             pending_save_conflicts: Arc::new(RwLock::new(HashMap::new())),
+            pending_game_updates: StdMutex::new(HashMap::new()),
+            pending_deep_links: StdMutex::new(Vec::new()),
             paused_for_gameplay: RwLock::new(Vec::new()),
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
             allow_exit: AtomicBool::new(false),
@@ -208,6 +223,130 @@ impl AppState {
         if let Ok(mut guard) = self.app_handle.lock() {
             *guard = Some(handle);
         }
+    }
+
+    pub fn push_pending_deep_link(&self, payload: DeepLinkPayloadView) {
+        if let Ok(mut guard) = self.pending_deep_links.lock() {
+            if guard.len() >= MAX_PENDING_DEEP_LINKS {
+                let excess = guard.len() + 1 - MAX_PENDING_DEEP_LINKS;
+                guard.drain(0..excess);
+            }
+            guard.push(payload);
+        }
+    }
+
+    pub fn take_pending_deep_links(&self) -> Vec<DeepLinkPayloadView> {
+        match self.pending_deep_links.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn insert_pending_game_update(&self, download_id: String, update: PendingGameUpdate) {
+        if let Ok(mut guard) = self.pending_game_updates.lock() {
+            guard.insert(download_id, update);
+        }
+    }
+
+    pub fn take_pending_game_update(&self, download_id: &str) -> Option<PendingGameUpdate> {
+        self.pending_game_updates
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(download_id))
+    }
+
+    pub fn has_pending_game_update(&self, download_id: &str) -> bool {
+        self.pending_game_updates
+            .lock()
+            .map(|guard| guard.contains_key(download_id))
+            .unwrap_or(false)
+    }
+
+    pub async fn complete_pending_game_update(
+        &self,
+        app: &AppHandle,
+        pending: PendingGameUpdate,
+    ) {
+        if let Err(err) = apply_game_update_version_in_store(&self.store, &pending) {
+            warn!(
+                game_id = %pending.game_id,
+                target_version = %pending.target_version,
+                error = %err,
+                "failed to persist updated game version in store"
+            );
+        }
+
+        let restored_count = if pending.paused_mod_ids.is_empty() {
+            0usize
+        } else {
+            emit_game_update_progress(
+                app,
+                &pending.game_id,
+                "restoring_mods",
+                format!(
+                    "Restoring {} paused mod(s)",
+                    pending.paused_mod_ids.len()
+                ),
+            );
+            let store = Arc::clone(&self.store);
+            let source_id = pending.source_id.clone();
+            let game_id = pending.game_id.clone();
+            let install_dir = expand_tilde_path(&pending.install_dir);
+            let mod_ids = pending.paused_mod_ids.clone();
+            tokio::task::spawn_blocking(move || {
+                restore_paused_mods_blocking(&store, &source_id, &game_id, &install_dir, &mod_ids)
+            })
+            .await
+            .unwrap_or(0)
+        };
+
+        let completion_msg = if pending.paused_mod_ids.is_empty() {
+            format!("Updated to {}", pending.target_version)
+        } else {
+            format!(
+                "Updated to {}, restored {}/{} mod(s)",
+                pending.target_version,
+                restored_count,
+                pending.paused_mod_ids.len()
+            )
+        };
+        emit_game_update_progress(app, &pending.game_id, "completed", completion_msg);
+        if let Ok(installed_views) = self.build_installed_views() {
+            emit_if_window_exists(app, "library-updated", installed_views);
+        }
+    }
+
+    pub async fn fail_pending_game_update(
+        &self,
+        app: &AppHandle,
+        download_id: &str,
+        reason: &str,
+    ) -> bool {
+        let Some(pending) = self.take_pending_game_update(download_id) else {
+            return false;
+        };
+        self.restore_mods_and_emit_failed(app, &pending, reason).await;
+        true
+    }
+
+    pub async fn restore_mods_and_emit_failed(
+        &self,
+        app: &AppHandle,
+        pending: &PendingGameUpdate,
+        reason: &str,
+    ) {
+        if !pending.paused_mod_ids.is_empty() {
+            let store = Arc::clone(&self.store);
+            let source_id = pending.source_id.clone();
+            let game_id = pending.game_id.clone();
+            let install_dir = expand_tilde_path(&pending.install_dir);
+            let mod_ids = pending.paused_mod_ids.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                restore_paused_mods_blocking(&store, &source_id, &game_id, &install_dir, &mod_ids)
+            })
+            .await;
+        }
+        emit_game_update_progress(app, &pending.game_id, "failed", reason.to_string());
     }
 
     pub async fn ensure_engine(&self) -> Result<RqbitEngine, String> {
@@ -1980,6 +2119,85 @@ pub fn emit_if_window_exists<S: serde::Serialize + Clone>(
     }
 }
 
+pub fn emit_game_update_progress(
+    app: &AppHandle,
+    game_id: &str,
+    stage: &str,
+    message: impl Into<String>,
+) {
+    emit_if_window_exists(
+        app,
+        "game-update-progress",
+        GameUpdateProgressEvent {
+            game_id: game_id.to_string(),
+            stage: stage.to_string(),
+            message: message.into(),
+        },
+    );
+}
+
+pub fn restore_paused_mods_blocking(
+    store: &Store,
+    source_id: &str,
+    game_id: &str,
+    install_dir: &Path,
+    paused_mod_ids: &[String],
+) -> usize {
+    let mut restored = 0usize;
+    for mod_id in paused_mod_ids {
+        match opendepot_runner::mods::set_mod_enabled(install_dir, mod_id, true) {
+            Ok(()) => {
+                if let Err(err) = store.set_mod_enabled(source_id, game_id, mod_id, true) {
+                    warn!(
+                        game_id = %game_id,
+                        mod_id = %mod_id,
+                        error = %err,
+                        "failed to persist restored mod state in store"
+                    );
+                } else {
+                    restored += 1;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    game_id = %game_id,
+                    mod_id = %mod_id,
+                    error = %err,
+                    "failed to re-enable paused mod after game update"
+                );
+            }
+        }
+    }
+    restored
+}
+
+pub fn apply_game_update_version_in_store(
+    store: &Store,
+    pending: &PendingGameUpdate,
+) -> Result<bool, String> {
+    let existing = match store
+        .get_installed_game(&pending.source_id, &pending.game_id)
+        .map_err(|e| e.to_string())?
+    {
+        Some(found) => Some(found),
+        None => store
+            .list_installed_games()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|g| g.game_id == pending.game_id),
+    };
+    let Some(mut rec) = existing else {
+        return Ok(false);
+    };
+    rec.version = pending.target_version.clone();
+    rec.install_path = pending.install_dir.clone();
+    rec.installed_at = Utc::now();
+    store
+        .upsert_installed_game(&rec)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn spawn_download_poller(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
@@ -2030,6 +2248,7 @@ pub fn spawn_download_poller(app: AppHandle) {
                 };
 
                 let mut completion_candidate: Option<DownloadRecord> = None;
+                let mut engine_errored = false;
 
                 {
                     let mut guard = state.downloads.write().await;
@@ -2055,7 +2274,11 @@ pub fn spawn_download_poller(app: AppHandle) {
                         tracked.record.progress_percent = 100.0;
                         completion_candidate = Some(tracked.record.clone());
                     } else if !status.finished && !tracked.finalizing {
-                        tracked.record.state = normalize_engine_state(&status.state);
+                        let normalized = normalize_engine_state(&status.state);
+                        if normalized == "error" {
+                            engine_errored = true;
+                        }
+                        tracked.record.state = normalized;
                     }
 
                     if let Err(err) = state.store.upsert_download(&tracked.record) {
@@ -2064,8 +2287,20 @@ pub fn spawn_download_poller(app: AppHandle) {
                     downloads_changed = true;
                 }
 
+                if engine_errored {
+                    state
+                        .fail_pending_game_update(
+                            &app,
+                            &download_id,
+                            "Update download failed in BitTorrent engine",
+                        )
+                        .await;
+                }
+
                 if let Some(record) = completion_candidate {
-                    if is_external_like_source_id(&record.source_id) {
+                    if is_external_like_source_id(&record.source_id)
+                        || state.has_pending_game_update(&download_id)
+                    {
                         let app_clone = app.clone();
                         let dl_id_clone = download_id.clone();
                         tauri::async_runtime::spawn(async move {
@@ -2088,6 +2323,11 @@ pub fn spawn_download_poller(app: AppHandle) {
                         tracked.finalizing = false;
                         match verify_outcome {
                             Ok(()) => {
+                                let existing = state
+                                    .store
+                                    .get_installed_game(&record.source_id, &record.game_id)
+                                    .ok()
+                                    .flatten();
                                 let installed_rec = InstalledGameRecord {
                                     source_id: record.source_id.clone(),
                                     game_id: record.game_id.clone(),
@@ -2096,8 +2336,11 @@ pub fn spawn_download_poller(app: AppHandle) {
                                     title: record.title.clone(),
                                     install_path: record.install_path.clone(),
                                     size_bytes: record.total_bytes,
-                                    playtime_seconds: 0,
-                                    last_played_at: None,
+                                    playtime_seconds: existing
+                                        .as_ref()
+                                        .map(|g| g.playtime_seconds)
+                                        .unwrap_or(0),
+                                    last_played_at: existing.and_then(|g| g.last_played_at),
                                     installed_at: Utc::now(),
                                 };
                                 if let Err(err) = state.store.upsert_installed_game(&installed_rec)

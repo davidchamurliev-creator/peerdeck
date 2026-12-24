@@ -5,6 +5,7 @@ mod commands;
 mod commands_artwork;
 mod commands_social_saves;
 mod commands_storage;
+mod deep_links;
 mod dev_control;
 mod external_sources;
 mod gamepad;
@@ -33,6 +34,11 @@ fn main() {
 
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     let app_state = AppState::init().expect("failed to initialize Peerdeck application state");
+    for arg in std::env::args().skip(1) {
+        if let Some(payload) = deep_links::parse_deep_link_arg(&arg) {
+            app_state.push_pending_deep_link(payload);
+        }
+    }
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
@@ -190,6 +196,8 @@ fn main() {
             commands::add_to_wishlist,
             commands::remove_from_wishlist,
             commands::check_game_updates,
+            commands::start_game_update,
+            commands::take_pending_deep_links,
             commands::get_game_news,
             commands::get_game_completion_time,
             commands_storage::check_install_disk_space,
@@ -217,6 +225,8 @@ fn main() {
             commands_storage::uninstall_local_mod,
             commands_storage::pick_mod_file_or_folder,
             commands_storage::pick_torrent_file,
+            commands_storage::export_collection_json,
+            commands_storage::import_collection_json,
             commands_social_saves::list_save_backups,
             commands_social_saves::sync_game_saves,
             commands_social_saves::list_pending_save_conflicts,
@@ -252,6 +262,16 @@ fn main() {
         .expect("error while building Peerdeck Tauri application");
 
     app.run(|app_handle, event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let RunEvent::Opened { urls } = &event {
+            let state = app_handle.state::<AppState>();
+            for url in urls {
+                if let Some(payload) = deep_links::parse_deep_link_arg(url.as_str()) {
+                    state.push_pending_deep_link(payload.clone());
+                    emit_if_window_exists(app_handle, "peerdeck-deep-link", payload);
+                }
+            }
+        }
         if let RunEvent::ExitRequested { api, .. } = event {
             let state = app_handle.state::<AppState>();
             if !state.allow_exit.load(Ordering::SeqCst) {

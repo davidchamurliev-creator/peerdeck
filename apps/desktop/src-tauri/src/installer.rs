@@ -1853,20 +1853,51 @@ pub async fn finalize_external_download(
         })
         .unwrap_or_default();
 
-    let display_title = cached_meta
+    let pending_update = state.take_pending_game_update(download_id);
+    let effective_source_id = pending_update
         .as_ref()
-        .map(|c| c.resolved_title.clone())
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| resolved_ext.as_ref().map(|m| m.clean_title.clone()))
-        .unwrap_or_else(|| record.title.clone());
+        .map(|p| p.source_id.clone())
+        .unwrap_or_else(|| record.source_id.clone());
+    let effective_game_id = pending_update
+        .as_ref()
+        .map(|p| p.game_id.clone())
+        .unwrap_or_else(|| record.game_id.clone());
+    let effective_version = pending_update
+        .as_ref()
+        .map(|p| p.target_version.clone())
+        .unwrap_or_else(|| record.version.clone());
+    let effective_install_path = pending_update
+        .as_ref()
+        .map(|p| p.install_dir.clone())
+        .unwrap_or_else(|| record.install_path.clone());
+
+    let existing_installed = state
+        .store
+        .get_installed_game(&effective_source_id, &effective_game_id)
+        .ok()
+        .flatten();
+
+    let display_title = if pending_update.is_some()
+        && let Some(ref prev) = existing_installed
+        && !prev.title.trim().is_empty()
+    {
+        prev.title.clone()
+    } else {
+        cached_meta
+            .as_ref()
+            .map(|c| c.resolved_title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| resolved_ext.as_ref().map(|m| m.clean_title.clone()))
+            .unwrap_or_else(|| record.title.clone())
+    };
 
     let manifest = ManifestDocument {
         payload: ManifestPayload {
             schema_version: SCHEMA_VERSION,
-            source_id: record.source_id.clone(),
-            game_id: record.game_id.clone(),
+            source_id: effective_source_id.clone(),
+            game_id: effective_game_id.clone(),
             title: display_title.clone(),
-            version: record.version.clone(),
+            version: effective_version.clone(),
             platform: record.platform.clone(),
             release_date: Utc::now(),
             metadata: GameMetadata {
@@ -1912,15 +1943,18 @@ pub async fn finalize_external_download(
     }
 
     let installed_rec = InstalledGameRecord {
-        source_id: record.source_id.clone(),
-        game_id: record.game_id.clone(),
-        version: record.version.clone(),
+        source_id: effective_source_id,
+        game_id: effective_game_id,
+        version: effective_version,
         platform: record.platform.clone(),
         title: display_title,
-        install_path: record.install_path.clone(),
+        install_path: effective_install_path,
         size_bytes: final_size,
-        playtime_seconds: 0,
-        last_played_at: None,
+        playtime_seconds: existing_installed
+            .as_ref()
+            .map(|g| g.playtime_seconds)
+            .unwrap_or(0),
+        last_played_at: existing_installed.and_then(|g| g.last_played_at),
         installed_at: Utc::now(),
     };
 
@@ -1963,7 +1997,9 @@ pub async fn finalize_external_download(
 
     let dl_views = state.build_download_views().await;
     emit_if_window_exists(app, "downloads-updated", dl_views);
-    if library_changed && let Ok(installed_views) = state.build_installed_views() {
+    if let Some(pending) = pending_update {
+        state.complete_pending_game_update(app, pending).await;
+    } else if library_changed && let Ok(installed_views) = state.build_installed_views() {
         emit_if_window_exists(app, "library-updated", installed_views);
     }
 }
@@ -1979,7 +2015,7 @@ async fn mark_download_error(
         if let Some(tracked) = guard.get_mut(download_id) {
             tracked.finalizing = false;
             tracked.record.state = "error".to_string();
-            tracked.record.error_message = Some(err_msg);
+            tracked.record.error_message = Some(err_msg.clone());
             tracked.download_speed_bps = 0;
             tracked.upload_speed_bps = 0;
             tracked.peers = 0;
@@ -1989,6 +2025,9 @@ async fn mark_download_error(
     }
     let views = state.build_download_views().await;
     emit_if_window_exists(app, "downloads-updated", views);
+    state
+        .fail_pending_game_update(app, download_id, &err_msg)
+        .await;
 }
 
 fn derive_safe_download_filename(url: &reqwest::Url) -> String {

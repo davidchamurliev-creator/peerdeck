@@ -47,6 +47,9 @@ const CommandPaletteModal = lazy(() =>
 const ControlCenter = lazy(() =>
   import("./components/ControlCenter").then((m) => ({ default: m.ControlCenter }))
 );
+const DeepLinkModal = lazy(() =>
+  import("./components/DeepLinkModal").then((m) => ({ default: m.DeepLinkModal }))
+);
 const DownloadsDrawer = lazy(() =>
   import("./components/DownloadsDrawer").then((m) => ({ default: m.DownloadsDrawer }))
 );
@@ -93,10 +96,12 @@ import type {
   CatalogEntryView,
   ChatMessageView,
   DaemonStatus,
+  DeepLinkPayloadView,
   DownloadOptionView,
   DownloadView,
   GameDetailView,
   GameUpdateNoticeView,
+  GameUpdateProgressEvent,
   InstalledGameView,
   LibraryFolderView,
   NavSection,
@@ -116,6 +121,7 @@ import type { SpeedSample } from "./components/DownloadsDrawer";
 import type { AddGameModalTab } from "./components/AddGameModal";
 import type { TrophyShowcaseTab } from "./components/TrophiesShowcaseModal";
 import { getCoverGradient } from "./utils/format";
+import { triggerGamepadHaptic } from "./utils/haptics";
 import { getUiLanguage, resolveUiLanguage, setUiLanguage, translate } from "./utils/i18n";
 import {
   loadQueueCompleteSoundPref,
@@ -253,16 +259,23 @@ export function App() {
   const [storeOpen, setStoreOpen] = useState(false);
   const [storeInitialSearch, setStoreInitialSearch] = useState("");
   const [storeSearchNonce, setStoreSearchNonce] = useState(0);
+  const [storeInitialSourceUrl, setStoreInitialSourceUrl] = useState("");
+  const [storeSourceNonce, setStoreSourceNonce] = useState(0);
   const [storeSheetGame, setStoreSheetGame] = useState<StoreGameGroupView | null>(null);
   const [lastHydratedStoreGroup, setLastHydratedStoreGroup] =
     useState<StoreGameGroupView | null>(null);
   const [allGamesOpen, setAllGamesOpen] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [friendsOpen, setFriendsOpen] = useState(false);
+  const [friendsInitialPeerCode, setFriendsInitialPeerCode] = useState("");
+  const [friendsPeerNonce, setFriendsPeerNonce] = useState(0);
   const [trophiesOpen, setTrophiesOpen] = useState(false);
   const [trophiesInitialTab, setTrophiesInitialTab] =
     useState<TrophyShowcaseTab>("games");
   const [localTorrentPath, setLocalTorrentPath] = useState<string | null>(null);
+  const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkPayloadView | null>(
+    null
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -304,6 +317,12 @@ export function App() {
 
   const trophyToastSeqRef = useRef(0);
   const lastTrophyChimeAtRef = useRef(0);
+  const gameUpdateProgressRef = useRef<(event: GameUpdateProgressEvent) => void>(
+    () => {}
+  );
+  const deepLinkHandlerRef = useRef<(payload: DeepLinkPayloadView) => void>(
+    () => {}
+  );
 
   const showTrophyToast = useCallback((gameTitle: string, trophy: TrophyView) => {
     trophyToastSeqRef.current += 1;
@@ -542,9 +561,35 @@ export function App() {
           setActiveSaveConflict((prev) => prev ?? conflict);
         })
       );
+      register(
+        await api.subscribeGameUpdateProgress((progress) => {
+          if (active) {
+            gameUpdateProgressRef.current(progress);
+          }
+        })
+      );
+      register(
+        await api.subscribeDeepLink((payload) => {
+          if (active) {
+            deepLinkHandlerRef.current(payload);
+          }
+        })
+      );
     };
 
     bind().catch(() => {});
+
+    api
+      .takePendingDeepLinks()
+      .then((pending) => {
+        if (!active || pending.length === 0) {
+          return;
+        }
+        for (const payload of pending) {
+          deepLinkHandlerRef.current(payload);
+        }
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
@@ -1385,6 +1430,7 @@ export function App() {
     setPropertiesTarget(null);
     setInstallTarget(null);
     setLocalTorrentPath(null);
+    setPendingDeepLink(null);
   }, []);
 
   const handleOpenStore = useCallback(() => {
@@ -1427,6 +1473,199 @@ export function App() {
     [closeAllOverlays]
   );
 
+  const handleStartGameUpdate = useCallback(
+    async (
+      notice: GameUpdateNoticeView,
+      preferredOption?: DownloadOptionView | null
+    ) => {
+      const lang = getUiLanguage();
+      try {
+        const matchedInstalled =
+          installedGames.find(
+            (g) =>
+              (g.source_id === notice.source_id && g.game_id === notice.game_id) ||
+              g.game_id === notice.game_id ||
+              g.title.trim().toLowerCase() === notice.title.trim().toLowerCase()
+          ) ?? null;
+
+        let chosenOption = preferredOption ?? null;
+        if (!chosenOption) {
+          const loadedOptions = await api
+            .getStoreGameOptions(notice.normalized_title)
+            .catch(() => []);
+          chosenOption =
+            loadedOptions.find(
+              (opt) =>
+                opt.raw_title === notice.latest_raw_title ||
+                opt.source_name === notice.latest_source_name
+            ) ??
+            loadedOptions.find((opt) => Boolean(opt.uri || opt.download_key)) ??
+            loadedOptions[0] ??
+            null;
+        }
+
+        const downloadUri =
+          chosenOption?.uri?.trim() ||
+          chosenOption?.download_key?.trim() ||
+          (chosenOption?.game_id
+            ? `peerdeck://${chosenOption.source_id}/${chosenOption.game_id}`
+            : "");
+
+        if (!downloadUri && api.isTauriRuntime()) {
+          pushToast("info", translate(lang, "updates.noDownloadUri"));
+          await handleOpenStoreForTitle(notice.title);
+          return;
+        }
+
+        const versionMatch = notice.latest_raw_title.match(
+          /(v\d+(?:\.\d+)+|build\s*\d+)/i
+        );
+        const newVersion =
+          versionMatch?.[1]?.trim() ||
+          notice.latest_upload_date.slice(0, 10) ||
+          "latest";
+        const defaultFolderPath =
+          libraryFolders.find((f) => f.is_default)?.path ??
+          libraryFolders[0]?.path ??
+          null;
+
+        const result = await api.startGameUpdate({
+          gameId: matchedInstalled?.game_id ?? notice.game_id,
+          downloadUri: downloadUri || `peerdeck://${notice.source_id}/${notice.game_id}`,
+          newVersion,
+          sourceId: chosenOption?.source_id ?? notice.source_id,
+          sourceName: chosenOption?.source_name ?? notice.latest_source_name,
+          targetDir: matchedInstalled?.install_path ?? defaultFolderPath,
+          selectedFiles: null
+        });
+
+        setDownloads(await api.listDownloads());
+        setDownloadsOpen(true);
+        playConfirmChime();
+        triggerGamepadHaptic("confirm");
+
+        const details: string[] = [];
+        if (result.saves_backed_up) {
+          details.push(translate(lang, "updates.savesBackedUp"));
+        }
+        if (result.mods_paused_count > 0) {
+          details.push(
+            `${result.mods_paused_count} ${translate(lang, "updates.modsPaused")}`
+          );
+        }
+        const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+        pushToast(
+          "success",
+          `${translate(lang, "updates.startedToast")}: ${notice.title} ${result.target_version}${suffix}`
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : translate(lang, "updates.stage.failed")
+        );
+      }
+    },
+    [installedGames, libraryFolders, pushToast, handleOpenStoreForTitle]
+  );
+
+  gameUpdateProgressRef.current = (event: GameUpdateProgressEvent) => {
+    const lang = getUiLanguage();
+    const stageLabels: Record<GameUpdateProgressEvent["stage"], string> = {
+      backup_saves: translate(lang, "updates.stage.backupSaves"),
+      pause_mods: translate(lang, "updates.stage.pauseMods"),
+      downloading: translate(lang, "updates.stage.downloading"),
+      restoring_mods: translate(lang, "updates.stage.restoringMods"),
+      completed: translate(lang, "updates.stage.completed"),
+      failed: translate(lang, "updates.stage.failed")
+    };
+    const label = stageLabels[event.stage];
+    const message = event.message ? `${label} ${event.message}` : label;
+
+    if (event.stage === "failed") {
+      pushToast("error", message);
+    } else if (event.stage === "completed") {
+      playConfirmChime();
+      triggerGamepadHaptic("confirm");
+      pushToast("success", message);
+      refreshAll().catch(() => {});
+    } else {
+      pushToast("info", message);
+      if (event.stage === "downloading") {
+        setDownloadsOpen(true);
+        api
+          .listDownloads()
+          .then(setDownloads)
+          .catch(() => {});
+      }
+    }
+  };
+
+  deepLinkHandlerRef.current = (payload: DeepLinkPayloadView) => {
+    const lang = getUiLanguage();
+    const val = payload.value.trim();
+    if (!val) {
+      return;
+    }
+    if (payload.kind === "torrent_file") {
+      playConfirmChime();
+      setLocalTorrentPath(val);
+      return;
+    }
+    if (payload.kind === "magnet") {
+      playConfirmChime();
+      setPendingDeepLink(payload);
+      return;
+    }
+    if (payload.kind === "add_source") {
+      closeAllOverlays();
+      playConfirmChime();
+      setStoreInitialSourceUrl(val);
+      setStoreSourceNonce((n) => n + 1);
+      setStoreOpen(true);
+      pushToast("info", translate(lang, "deeplink.sourcePrefilled"));
+      return;
+    }
+    if (payload.kind === "connect_peer") {
+      closeAllOverlays();
+      playConfirmChime();
+      setFriendsInitialPeerCode(val);
+      setFriendsPeerNonce((n) => n + 1);
+      setFriendsOpen(true);
+      pushToast("info", translate(lang, "deeplink.peerPrefilled"));
+      return;
+    }
+    if (payload.kind === "json_source") {
+      if (val.startsWith("{")) {
+        api
+          .importLocalJsonSource(null, val)
+          .then(async (created) => {
+            await refreshAll();
+            playConfirmChime();
+            pushToast(
+              "success",
+              `${translate(lang, "deeplink.jsonImportedToast")}: ${created.name}`
+            );
+          })
+          .catch((error) => {
+            pushToast(
+              "error",
+              error instanceof Error ? error.message : "Failed to import JSON source."
+            );
+          });
+      } else if (/^https?:\/\//i.test(val)) {
+        closeAllOverlays();
+        playConfirmChime();
+        setStoreInitialSourceUrl(val);
+        setStoreSourceNonce((n) => n + 1);
+        setStoreOpen(true);
+        pushToast("info", translate(lang, "deeplink.sourcePrefilled"));
+      } else {
+        playConfirmChime();
+        setPendingDeepLink(payload);
+      }
+    }
+  };
+
   const handleJumpToInstalledGame = useCallback((game: InstalledGameView) => {
     setStoreSheetGame(null);
     setStoreOpen(false);
@@ -1448,6 +1687,7 @@ export function App() {
 
   const anyOverlayOpen =
     activeSaveConflict !== null ||
+    pendingDeepLink !== null ||
     commandPaletteOpen ||
     localTorrentPath !== null ||
     installTarget !== null ||
@@ -1467,6 +1707,9 @@ export function App() {
     if (activeSaveConflict) {
       playBackTick();
       setActiveSaveConflict(null);
+    } else if (pendingDeepLink) {
+      playBackTick();
+      setPendingDeepLink(null);
     } else if (commandPaletteOpen) {
       playBackTick();
       setCommandPaletteOpen(false);
@@ -1516,6 +1759,7 @@ export function App() {
     }
   }, [
     activeSaveConflict,
+    pendingDeepLink,
     commandPaletteOpen,
     localTorrentPath,
     installTarget,
@@ -1754,6 +1998,7 @@ export function App() {
       if (anyOverlayOpen || localOverlayRef.current || searchOpen) {
         return;
       }
+      triggerGamepadHaptic("nav");
       setHubExpanded(false);
       setFocusZone("rail");
       setSection((prev) => (prev === "games" ? "host" : "games"));
@@ -1762,11 +2007,13 @@ export function App() {
       if (anyOverlayOpen || localOverlayRef.current || searchOpen) {
         return;
       }
+      triggerGamepadHaptic("nav");
       setHubExpanded(false);
       setFocusZone("rail");
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onLeft: () => {
+      triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onPrev?.();
         return;
@@ -1793,6 +2040,7 @@ export function App() {
       }
     },
     onRight: () => {
+      triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onNext?.();
         return;
@@ -1819,6 +2067,7 @@ export function App() {
       }
     },
     onDown: () => {
+      triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onDown?.();
         return;
@@ -1841,6 +2090,7 @@ export function App() {
       }
     },
     onUp: () => {
+      triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onUp?.();
         return;
@@ -1863,6 +2113,7 @@ export function App() {
       }
     },
     onConfirm: () => {
+      triggerGamepadHaptic("confirm");
       if (localOverlayRef.current) {
         localOverlayRef.current.onConfirm?.();
         return;
@@ -1885,6 +2136,7 @@ export function App() {
       }
     },
     onBack: () => {
+      triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.dismiss();
         return;
@@ -2308,6 +2560,7 @@ export function App() {
             onOpenStoreForTitle={(title) => {
               handleOpenStoreForTitle(title).catch(() => {});
             }}
+            onStartGameUpdate={handleStartGameUpdate}
             onSelectStoreGroup={(group) => setStoreSheetGame(group)}
             onOpenAllGames={() => setAllGamesOpen(true)}
             onOpenDownloads={() => setDownloadsOpen(true)}
@@ -2378,6 +2631,7 @@ export function App() {
             navActive={
               storeOpen &&
               !activeSaveConflict &&
+              !pendingDeepLink &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !storeSheetGame &&
@@ -2395,6 +2649,8 @@ export function App() {
             wishlist={wishlist}
             initialSearchQuery={storeInitialSearch}
             initialSearchNonce={storeSearchNonce}
+            initialSourceUrl={storeInitialSourceUrl}
+            initialSourceNonce={storeSourceNonce}
             catalogVersion={hubRefreshVersion}
             syncingAll={syncingAll}
             hydratedGroup={lastHydratedStoreGroup}
@@ -2423,6 +2679,7 @@ export function App() {
             navActive={
               storeSheetGame !== null &&
               !activeSaveConflict &&
+              !pendingDeepLink &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !detailGame &&
@@ -2446,6 +2703,7 @@ export function App() {
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setStoreSheetGame(null)}
             onToggleWishlist={handleToggleWishlist}
+            onStartGameUpdate={handleStartGameUpdate}
             onLaunchInstalled={handleLaunch}
             onJumpToHomeGame={(sourceId, gameId) => {
               setStoreSheetGame(null);
@@ -2481,6 +2739,7 @@ export function App() {
             navActive={
               allGamesOpen &&
               !activeSaveConflict &&
+              !pendingDeepLink &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !storeOpen &&
@@ -2511,6 +2770,8 @@ export function App() {
             }}
             onToggleFavorite={handleToggleFavorite}
             onUpdateGameCollections={handleUpdateGameCollections}
+            onCollectionImported={refreshAll}
+            onNotify={pushToast}
           />
         )}
 
@@ -2542,6 +2803,8 @@ export function App() {
             incomingChatMessage={incomingChatMessage}
             installedGames={installedGames}
             shareInfo={shareInfo}
+            initialFriendCode={friendsInitialPeerCode}
+            initialFriendCodeNonce={friendsPeerNonce}
             lang={uiLang}
             onClose={() => setFriendsOpen(false)}
             onUnreadCountsChanged={setUnreadChatCounts}
@@ -2665,6 +2928,7 @@ export function App() {
             navActive={
               trophiesOpen &&
               !activeSaveConflict &&
+              !pendingDeepLink &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !installTarget &&
@@ -2686,13 +2950,45 @@ export function App() {
 
         {localTorrentPath && (
           <LocalTorrentModal
-            filePath={localTorrentPath}
+            initialTorrentPath={localTorrentPath}
             smartRepackFilter={settings.smart_repack_filter ?? true}
             preferredRepackLanguages={settings.preferred_repack_languages}
             lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setLocalTorrentPath(null)}
             onInstalled={handleLocalTorrentInstalled}
+          />
+        )}
+
+        {pendingDeepLink && (
+          <DeepLinkModal
+            payload={pendingDeepLink}
+            folders={libraryFolders}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onClose={() => setPendingDeepLink(null)}
+            onMagnetInstalled={async (download) => {
+              setDownloads(await api.listDownloads());
+              setDownloadsOpen(true);
+              pushToast(
+                "success",
+                `${translate(uiLang, "deeplink.magnetStartedToast")}: ${download.title}`
+              );
+            }}
+            onCollectionImported={async (result) => {
+              await refreshAll();
+              pushToast(
+                "success",
+                `${translate(uiLang, "collections.importedToast")}: ${result.collection_name} (${result.matched_installed} ${translate(
+                  uiLang,
+                  "collections.matchedWord"
+                )}, ${result.added_to_wishlist} ${translate(
+                  uiLang,
+                  "collections.wishlistedWord"
+                )})`
+              );
+            }}
+            onOpenStore={handleOpenStore}
           />
         )}
 

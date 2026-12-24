@@ -11,9 +11,12 @@ import type {
   CatalogEntryView,
   ChatGameCardView,
   ChatMessageView,
+  CollectionExportResult,
+  CollectionImportResult,
   CompatRunnerInfo,
   DaemonStatus,
   DailyPlaytimePointView,
+  DeepLinkPayloadView,
   DiscoveredPcGameView,
   DiskSpaceCheckView,
   DownloadOptionView,
@@ -29,6 +32,9 @@ import type {
   GameTrophiesView,
   GameTrophyProgressRow,
   GameUpdateNoticeView,
+  GameUpdateProgressEvent,
+  GameUpdateStartParams,
+  GameUpdateStartResult,
   GamingActivitySummaryView,
   HardwareCheckItemView,
   HardwareCompatibilityVerdict,
@@ -5830,4 +5836,272 @@ export async function listPendingSaveConflicts(): Promise<SaveConflictView[]> {
   }
   const store = getDemoStore();
   return store.pendingSaveConflicts.map((item) => ({ ...item }));
+}
+
+const demoUpdateProgressListeners = new Set<
+  (event: GameUpdateProgressEvent) => void
+>();
+
+function emitDemoUpdateProgress(event: GameUpdateProgressEvent): void {
+  for (const listener of demoUpdateProgressListeners) {
+    listener(event);
+  }
+}
+
+export async function startGameUpdate(
+  params: GameUpdateStartParams
+): Promise<GameUpdateStartResult> {
+  if (isTauriRuntime()) {
+    return invoke<GameUpdateStartResult>("start_game_update", {
+      gameId: params.gameId,
+      downloadUri: params.downloadUri,
+      newVersion: params.newVersion,
+      sourceId: params.sourceId ?? null,
+      sourceName: params.sourceName ?? null,
+      targetDir: params.targetDir ?? null,
+      selectedFiles: params.selectedFiles ?? null
+    });
+  }
+  const store = getDemoStore();
+  const installed = store.installed.find((item) => item.game_id === params.gameId);
+  const previousVersion = installed?.version ?? "1.0.0";
+  const resolvedSourceId = params.sourceId ?? installed?.source_id ?? "src-indie-commons";
+  const title = installed?.title ?? params.gameId;
+  const modKey = `${resolvedSourceId}::${params.gameId}`;
+  const activeMods = (store.installedModsByGame[modKey] ?? []).filter((m) => m.enabled);
+  const pausedModIds = activeMods.map((m) => m.mod_id);
+  for (const mod of activeMods) {
+    mod.enabled = false;
+  }
+
+  const downloadId = `dl-update-${Date.now().toString(36)}`;
+  const totalBytes = installed?.size_bytes ?? 2_100_000_000;
+  const updateDownload: DownloadView = {
+    download_id: downloadId,
+    source_id: resolvedSourceId,
+    game_id: params.gameId,
+    title: `${title} (${params.newVersion})`,
+    version: params.newVersion,
+    state: "downloading",
+    progress_percent: 12,
+    downloaded_bytes: Math.floor(totalBytes * 0.12),
+    total_bytes: totalBytes,
+    download_speed_bps: 38_400_000,
+    upload_speed_bps: 0,
+    peers: 14,
+    error_message: null,
+    connection_type: "internet_direct",
+    target_folder_id: installed?.folder_id ?? store.libraryFolders[0]?.folder_id ?? null
+  };
+  store.downloads = [
+    updateDownload,
+    ...store.downloads.filter((d) => d.game_id !== params.gameId)
+  ];
+
+  emitDemoUpdateProgress({
+    game_id: params.gameId,
+    stage: "backup_saves",
+    message: `Backed up saves for ${title}`
+  });
+  if (typeof window !== "undefined") {
+    window.setTimeout(() => {
+      if (pausedModIds.length > 0) {
+        emitDemoUpdateProgress({
+          game_id: params.gameId,
+          stage: "pause_mods",
+          message: `Paused ${pausedModIds.length} active mods`
+        });
+      }
+      emitDemoUpdateProgress({
+        game_id: params.gameId,
+        stage: "downloading",
+        message: `Downloading ${title} ${params.newVersion}`
+      });
+    }, 350);
+  }
+
+  return {
+    download_id: downloadId,
+    game_id: params.gameId,
+    previous_version: previousVersion,
+    target_version: params.newVersion,
+    saves_backed_up: true,
+    mods_paused_count: pausedModIds.length,
+    paused_mod_ids: pausedModIds
+  };
+}
+
+export async function subscribeGameUpdateProgress(
+  handler: (event: GameUpdateProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<GameUpdateProgressEvent>("game-update-progress", (event) => {
+      handler(event.payload);
+    });
+  }
+  demoUpdateProgressListeners.add(handler);
+  return () => {
+    demoUpdateProgressListeners.delete(handler);
+  };
+}
+
+export async function takePendingDeepLinks(): Promise<DeepLinkPayloadView[]> {
+  if (isTauriRuntime()) {
+    return invoke<DeepLinkPayloadView[]>("take_pending_deep_links");
+  }
+  return [];
+}
+
+export async function subscribeDeepLink(
+  handler: (payload: DeepLinkPayloadView) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<DeepLinkPayloadView>("peerdeck-deep-link", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function exportCollectionJson(
+  collectionName: string
+): Promise<CollectionExportResult> {
+  const cleanName = collectionName.trim();
+  if (isTauriRuntime()) {
+    return invoke<CollectionExportResult>("export_collection_json", {
+      collectionName: cleanName
+    });
+  }
+  const store = getDemoStore();
+  const matched = store.installed.filter((game) =>
+    (game.collections ?? []).some(
+      (c) => c.trim().toLowerCase() === cleanName.toLowerCase()
+    )
+  );
+  const slug =
+    cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "collection";
+  const fileName = `peerdeck-collection-${slug}.json`;
+  const payload = {
+    version: 1,
+    collection_name: cleanName,
+    exported_at: new Date().toISOString(),
+    games: matched.map((game) => ({
+      title: game.title,
+      normalized_title: normalizeDemoTitle(game.title),
+      game_id: game.game_id,
+      source_id: game.source_id,
+      cover_url: game.cover_url
+    }))
+  };
+  if (typeof document !== "undefined" && typeof URL !== "undefined") {
+    try {
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json;charset=utf-8"
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      void 0;
+    }
+  }
+  return {
+    path: fileName,
+    collection_name: cleanName,
+    game_count: matched.length
+  };
+}
+
+export async function importCollectionJson(
+  path: string
+): Promise<CollectionImportResult> {
+  if (isTauriRuntime()) {
+    return invoke<CollectionImportResult>("import_collection_json", {
+      path
+    });
+  }
+  const store = getDemoStore();
+  let collectionName = "Shared Favorites";
+  let entries: Array<{ title: string; normalized_title?: string; cover_url?: string | null }> = [
+    { title: "Starlight Foundry", normalized_title: "starlight foundry" },
+    { title: "Hollow Signal", normalized_title: "hollow signal" },
+    { title: "Aether Cartographer", normalized_title: "aether cartographer" }
+  ];
+
+  const trimmed = path.trim();
+  if (trimmed.startsWith("{")) {
+    const parsed = JSON.parse(trimmed) as {
+      collection_name?: unknown;
+      name?: unknown;
+      games?: unknown;
+    };
+    if (typeof parsed.collection_name === "string" && parsed.collection_name.trim()) {
+      collectionName = parsed.collection_name.trim();
+    } else if (typeof parsed.name === "string" && parsed.name.trim()) {
+      collectionName = parsed.name.trim();
+    }
+    if (Array.isArray(parsed.games)) {
+      entries = parsed.games
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map((item) => ({
+          title: typeof item.title === "string" ? item.title.trim() : "",
+          normalized_title:
+            typeof item.normalized_title === "string" ? item.normalized_title.trim() : undefined,
+          cover_url: typeof item.cover_url === "string" ? item.cover_url : null
+        }))
+        .filter((item) => item.title.length > 0);
+    }
+  }
+
+  let matchedInstalled = 0;
+  let addedToWishlist = 0;
+
+  for (const entry of entries) {
+    const norm = (entry.normalized_title || normalizeDemoTitle(entry.title)).toLowerCase();
+    const inst = store.installed.find(
+      (g) => normalizeDemoTitle(g.title) === norm || g.title.trim().toLowerCase() === entry.title.toLowerCase()
+    );
+    if (inst) {
+      const existingCols = inst.collections ?? [];
+      if (!existingCols.some((c) => c.trim().toLowerCase() === collectionName.toLowerCase())) {
+        inst.collections = [...existingCols, collectionName];
+      }
+      if (store.propertiesByGame[inst.game_id]) {
+        store.propertiesByGame[inst.game_id].collections = [...(inst.collections ?? [])];
+      }
+      matchedInstalled += 1;
+    } else {
+      const inWishlist = store.wishlist.some(
+        (w) => w.normalized_title.trim().toLowerCase() === norm
+      );
+      if (!inWishlist) {
+        store.wishlist = [
+          {
+            normalized_title: norm,
+            title: entry.title,
+            cover_url: entry.cover_url ?? null,
+            steam_app_id: null,
+            added_at: new Date().toISOString()
+          },
+          ...store.wishlist
+        ];
+        addedToWishlist += 1;
+      }
+    }
+  }
+
+  return {
+    collection_name: collectionName,
+    matched_installed: matchedInstalled,
+    added_to_wishlist: addedToWishlist,
+    total_entries: entries.length
+  };
 }

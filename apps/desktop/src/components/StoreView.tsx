@@ -61,6 +61,8 @@ interface StoreViewProps {
   wishlist?: WishlistEntryView[];
   initialSearchQuery?: string;
   initialSearchNonce?: number;
+  initialSourceUrl?: string;
+  initialSourceNonce?: number;
   catalogVersion: number;
   syncingAll: boolean;
   hydratedGroup?: StoreGameGroupView | null;
@@ -95,6 +97,8 @@ export function StoreView({
   wishlist = [],
   initialSearchQuery = "",
   initialSearchNonce = 0,
+  initialSourceUrl = "",
+  initialSourceNonce = 0,
   catalogVersion,
   syncingAll,
   hydratedGroup,
@@ -119,6 +123,7 @@ export function StoreView({
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sourceInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeGenre, setActiveGenre] = useState<string | null>(null);
   const [trustFilter, setTrustFilter] = useState<StoreTrustFilter>("");
@@ -179,6 +184,20 @@ export function StoreView({
     setSearchFilter(initialSearchQuery);
     setDebouncedQuery(initialSearchQuery.trim());
   }, [open, initialSearchNonce, initialSearchQuery]);
+
+  useEffect(() => {
+    if (!open || initialSourceNonce === 0) {
+      return;
+    }
+    const clean = initialSourceUrl.trim();
+    if (!clean) {
+      return;
+    }
+    setSourceInput(clean);
+    window.setTimeout(() => {
+      sourceInputRef.current?.focus();
+    }, 60);
+  }, [open, initialSourceNonce, initialSourceUrl]);
 
   useEffect(() => {
     if (!open) {
@@ -986,6 +1005,7 @@ export function StoreView({
       <div className="ps-store-controls-stage">
         <form className="ps-store-connect-bar" onSubmit={handleConnect}>
           <textarea
+            ref={sourceInputRef}
             className={`ps-inline-input ps-store-connect-textarea ${isBulkMode ? "multiline" : ""}`}
             rows={isBulkMode ? Math.min(4, parsedInputLines.length) : 1}
             value={sourceInput}

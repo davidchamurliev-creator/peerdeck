@@ -11,7 +11,8 @@ import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import type { LocalOverlayHandlers } from "./HomeView";
 
 interface LocalTorrentModalProps {
-  filePath: string | null;
+  filePath?: string | null;
+  initialTorrentPath?: string | null;
   smartRepackFilter?: boolean;
   preferredRepackLanguages?: string[];
   lang?: ResolvedUiLanguage;
@@ -21,7 +22,8 @@ interface LocalTorrentModalProps {
 }
 
 export function LocalTorrentModal({
-  filePath,
+  filePath = null,
+  initialTorrentPath = null,
   smartRepackFilter = true,
   preferredRepackLanguages,
   lang = "en",
@@ -29,6 +31,7 @@ export function LocalTorrentModal({
   onClose,
   onInstalled
 }: LocalTorrentModalProps) {
+  const activeFilePath = filePath ?? initialTorrentPath;
   const t = createTranslator(lang);
   const [inspect, setInspect] = useState<LocalTorrentInspectView | null>(null);
   const [loading, setLoading] = useState(false);
@@ -42,7 +45,7 @@ export function LocalTorrentModal({
   installingRef.current = installing;
 
   useEffect(() => {
-    if (!filePath) {
+    if (!activeFilePath) {
       setInspect(null);
       setLoading(false);
       setErrorMessage(null);
@@ -60,7 +63,7 @@ export function LocalTorrentModal({
     setSmartOn(smartRepackFilter);
 
     api
-      .inspectLocalTorrentFile(filePath, preferredRepackLanguages)
+      .inspectLocalTorrentFile(activeFilePath, preferredRepackLanguages)
       .then((result) => {
         if (reqIdRef.current !== reqId) {
           return;
@@ -85,7 +88,7 @@ export function LocalTorrentModal({
           setLoading(false);
         }
       });
-  }, [filePath, smartRepackFilter, preferredRepackLanguages]);
+  }, [activeFilePath, smartRepackFilter, preferredRepackLanguages]);
 
   const selectedSet = useMemo(() => new Set(selectedIndices), [selectedIndices]);
 
@@ -136,7 +139,7 @@ export function LocalTorrentModal({
   }, [inspect]);
 
   const handleInstall = useCallback(async () => {
-    if (!filePath || !inspect || selectedIndices.length === 0 || installing) {
+    if (!activeFilePath || !inspect || selectedIndices.length === 0 || installing) {
       return;
     }
     setInstalling(true);
@@ -144,7 +147,7 @@ export function LocalTorrentModal({
     try {
       const resolvedTitle = title.trim() || inspect.name;
       const download = await api.installLocalTorrentFile(
-        filePath,
+        activeFilePath,
         resolvedTitle,
         null,
         selectedIndices
@@ -159,7 +162,7 @@ export function LocalTorrentModal({
     } finally {
       setInstalling(false);
     }
-  }, [filePath, inspect, selectedIndices, installing, title, onInstalled, onClose]);
+  }, [activeFilePath, inspect, selectedIndices, installing, title, onInstalled, onClose]);
 
   const handleSafeClose = useCallback(() => {
     if (installingRef.current) {
@@ -175,7 +178,7 @@ export function LocalTorrentModal({
   closeActionRef.current = handleSafeClose;
 
   useEffect(() => {
-    if (!filePath) {
+    if (!activeFilePath) {
       return;
     }
     onRegisterLocalOverlay?.({
@@ -196,14 +199,14 @@ export function LocalTorrentModal({
       window.removeEventListener("keydown", handleKeyDown, true);
       onRegisterLocalOverlay?.(null);
     };
-  }, [filePath, onRegisterLocalOverlay]);
+  }, [activeFilePath, onRegisterLocalOverlay]);
 
-  if (!filePath) {
+  if (!activeFilePath) {
     return null;
   }
 
   const fileLeaf =
-    filePath.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? filePath;
+    activeFilePath.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? activeFilePath;
 
   return (
     <div className="ps-modal-backdrop" onClick={handleSafeClose}>
@@ -230,7 +233,7 @@ export function LocalTorrentModal({
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap"
               }}
-              title={filePath}
+              title={activeFilePath}
             >
               {fileLeaf}
             </div>

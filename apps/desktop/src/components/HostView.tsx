@@ -7,6 +7,7 @@ import {
   Image,
   PauseCircle,
   Plus,
+  QrCode,
   Radio,
   Trash2
 } from "lucide-react";
@@ -25,6 +26,7 @@ import {
   getCoverGradient
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import { buildPeerdeckConnectUri, QrCodeCard } from "./QrCodeCard";
 import { SafeImage } from "./SafeImage";
 
 interface HostViewProps {
@@ -52,6 +54,7 @@ export function HostView({
 }: HostViewProps) {
   const t = createTranslator(lang);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showQr, setShowQr] = useState(false);
   const [swarmMap, setSwarmMap] = useState<Record<string, GameSwarmStatusView>>({});
 
   const sharedGames = useMemo(
@@ -86,6 +89,10 @@ export function HostView({
 
   const primaryShareCode =
     shareInfo?.swarm_share_code || shareInfo?.internet_share_code || "";
+  const qrConnectUri = useMemo(
+    () => buildPeerdeckConnectUri(primaryShareCode),
+    [primaryShareCode]
+  );
 
   const copyText = async (key: string, value: string) => {
     if (!value) {
@@ -168,6 +175,16 @@ export function HostView({
             </span>
             <button
               type="button"
+              className="ps-btn ps-btn-sm"
+              disabled={!qrConnectUri}
+              aria-expanded={showQr}
+              onClick={() => setShowQr((prev) => !prev)}
+            >
+              <QrCode size={14} />
+              <span>{showQr ? t("qr.hideQr") : t("qr.showQr")}</span>
+            </button>
+            <button
+              type="button"
               className="ps-btn ps-btn-primary ps-btn-sm"
               disabled={!primaryShareCode}
               onClick={() => copyText("iroh", primaryShareCode)}
@@ -176,6 +193,10 @@ export function HostView({
               <span>{copiedKey === "iroh" ? t("common.copied") : t("host.copySwarmLink")}</span>
             </button>
           </div>
+
+          {showQr && qrConnectUri && (
+            <QrCodeCard value={qrConnectUri} lang={lang} />
+          )}
 
           {shareInfo?.share_url && (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>

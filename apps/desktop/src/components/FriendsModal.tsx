@@ -10,6 +10,7 @@ import {
   LogOut,
   MessageSquare,
   Plus,
+  QrCode,
   RefreshCw,
   Send,
   Trash2,
@@ -29,6 +30,7 @@ import type {
 import { formatDateTime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { LanPeersStrip } from "./LanPeersStrip";
+import { buildPeerdeckConnectUri, QrCodeCard } from "./QrCodeCard";
 import { SafeImage } from "./SafeImage";
 
 interface FriendsModalProps {
@@ -38,6 +40,8 @@ interface FriendsModalProps {
   incomingChatMessage?: ChatMessageView | null;
   installedGames?: InstalledGameView[];
   shareInfo?: ShareInfo | null;
+  initialFriendCode?: string;
+  initialFriendCodeNonce?: number;
   lang?: ResolvedUiLanguage;
   onClose: () => void;
   onUnreadCountsChanged?: (counts: UnreadChatCountsView) => void;
@@ -61,6 +65,8 @@ export function FriendsModal({
   incomingChatMessage = null,
   installedGames = [],
   shareInfo = null,
+  initialFriendCode = "",
+  initialFriendCodeNonce = 0,
   lang = "en",
   onClose,
   onUnreadCountsChanged,
@@ -84,6 +90,7 @@ export function FriendsModal({
   const [circleNameInput, setCircleNameInput] = useState("");
   const [joinInviteInput, setJoinInviteInput] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [showQr, setShowQr] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [trophySummaries, setTrophySummaries] = useState<
     Record<string, FriendTrophySummaryView | "loading" | "offline">
@@ -100,6 +107,7 @@ export function FriendsModal({
   );
   const [connectingCardId, setConnectingCardId] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const friendCodeInputRef = useRef<HTMLInputElement | null>(null);
   const chatReqIdRef = useRef(0);
 
   const shareableGames = useMemo(() => {
@@ -126,8 +134,28 @@ export function FriendsModal({
       setChatInput("");
       setSharePickerOpen(false);
       setAttachedGameCard(null);
+      setShowQr(false);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || initialFriendCodeNonce === 0) {
+      return;
+    }
+    const trimmed = initialFriendCode.trim();
+    if (!trimmed) {
+      return;
+    }
+    setActiveChatPeerId(null);
+    setFriendCodeInput(trimmed);
+    window.setTimeout(() => {
+      friendCodeInputRef.current?.focus();
+      friendCodeInputRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center"
+      });
+    }, 60);
+  }, [open, initialFriendCodeNonce, initialFriendCode]);
 
   useEffect(() => {
     if (!open || !activeChatPeerId) {
@@ -623,6 +651,16 @@ export function FriendsModal({
                   <span className="ps-code-value">{social.friend_code}</span>
                   <button
                     type="button"
+                    className="ps-btn ps-btn-sm"
+                    disabled={!social.friend_code}
+                    aria-expanded={showQr}
+                    onClick={() => setShowQr((prev) => !prev)}
+                  >
+                    <QrCode size={13} />
+                    <span>{showQr ? t("qr.hideQr") : t("qr.showQr")}</span>
+                  </button>
+                  <button
+                    type="button"
                     className="ps-btn ps-btn-primary ps-btn-sm"
                     onClick={() => copyValue("self-code", social.friend_code)}
                   >
@@ -634,6 +672,13 @@ export function FriendsModal({
                     </span>
                   </button>
                 </div>
+
+                {showQr && social.friend_code && (
+                  <QrCodeCard
+                    value={buildPeerdeckConnectUri(social.friend_code)}
+                    lang={lang}
+                  />
+                )}
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 14, paddingBottom: 24, borderBottom: "1px solid var(--ps-hairline)" }}>
@@ -799,6 +844,7 @@ export function FriendsModal({
                   }}
                 >
                   <input
+                    ref={friendCodeInputRef}
                     className="ps-input ps-mono"
                     style={{ flex: 2, minWidth: 220 }}
                     value={friendCodeInput}

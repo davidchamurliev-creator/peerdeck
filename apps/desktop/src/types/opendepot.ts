@@ -784,6 +784,66 @@ export interface GameCompletionTimeView {
   sample_count: number;
 }
 
+export interface GameUpdateStartParams {
+  gameId: string;
+  downloadUri: string;
+  newVersion: string;
+  sourceId?: string | null;
+  sourceName?: string | null;
+  targetDir?: string | null;
+  selectedFiles?: number[] | null;
+}
+
+export interface GameUpdateStartResult {
+  download_id: string;
+  game_id: string;
+  previous_version: string;
+  target_version: string;
+  saves_backed_up: boolean;
+  mods_paused_count: number;
+  paused_mod_ids: string[];
+}
+
+export type GameUpdateStage =
+  | "backup_saves"
+  | "pause_mods"
+  | "downloading"
+  | "restoring_mods"
+  | "completed"
+  | "failed";
+
+export interface GameUpdateProgressEvent {
+  game_id: string;
+  stage: GameUpdateStage;
+  message: string;
+}
+
+export type DeepLinkKind =
+  | "connect_peer"
+  | "add_source"
+  | "magnet"
+  | "torrent_file"
+  | "json_source";
+
+export interface DeepLinkPayloadView {
+  kind: DeepLinkKind;
+  value: string;
+  raw: string;
+}
+
+export interface CollectionExportResult {
+  path: string;
+  collection_name: string;
+  game_count: number;
+}
+
+export interface CollectionImportResult {
+  collection_name: string;
+  matched_installed: number;
+  added_to_wishlist: number;
+  total_entries: number;
+}
+
 export type NavSection = "games" | "host";
 
 export type SettingsSection = "storage" | "downloads" | "updates" | "system";

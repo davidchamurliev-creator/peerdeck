@@ -63,6 +63,10 @@ interface StoreGameSheetProps {
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
   onToggleWishlist?: (group: StoreGameGroupView) => Promise<void> | void;
+  onStartGameUpdate?: (
+    notice: GameUpdateNoticeView,
+    preferredOption?: DownloadOptionView | null
+  ) => Promise<void> | void;
   onLaunchInstalled: (sourceId: string, gameId: string) => Promise<void>;
   onJumpToHomeGame?: (sourceId: string, gameId: string) => void;
   onInstallPeerdeck: (
@@ -97,6 +101,7 @@ export function StoreGameSheet({
   onRegisterLocalOverlay,
   onClose,
   onToggleWishlist,
+  onStartGameUpdate,
   onLaunchInstalled,
   onJumpToHomeGame,
   onInstallPeerdeck,
@@ -113,6 +118,7 @@ export function StoreGameSheet({
   const [optionsError, setOptionsError] = useState<string | null>(null);
   const [focusedRow, setFocusedRow] = useState<number>(-1);
   const [installingOptionId, setInstallingOptionId] = useState<string | null>(null);
+  const [updatingNow, setUpdatingNow] = useState(false);
   const [copiedMagnetOptionId, setCopiedMagnetOptionId] = useState<string | null>(null);
   const [hydratedPatch, setHydratedPatch] = useState<{
     normalized_title: string;
@@ -173,6 +179,7 @@ export function StoreGameSheet({
   useEffect(() => {
     installingRef.current = false;
     setInstallingOptionId(null);
+    setUpdatingNow(false);
     setLightboxIdx(null);
     setTrailerOpen(false);
     setReqsExpanded(false);
@@ -1229,6 +1236,39 @@ export function StoreGameSheet({
                   {updateNotice.latest_raw_title}
                 </div>
               </div>
+              {onStartGameUpdate && (
+                <div className="ps-update-banner-actions">
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-primary ps-btn-sm"
+                    disabled={updatingNow}
+                    onClick={async () => {
+                      if (updatingNow) {
+                        return;
+                      }
+                      const preferredOption =
+                        rankedOptions.find(
+                          (opt) =>
+                            opt.raw_title === updateNotice.latest_raw_title ||
+                            opt.source_name === updateNotice.latest_source_name
+                        ) ??
+                        rankedOptions[0] ??
+                        null;
+                      setUpdatingNow(true);
+                      try {
+                        await onStartGameUpdate(updateNotice, preferredOption);
+                      } finally {
+                        setUpdatingNow(false);
+                      }
+                    }}
+                  >
+                    <Download size={14} />
+                    <span>
+                      {updatingNow ? t("updates.updating") : t("updates.updateNow")}
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

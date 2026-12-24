@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
+use directories::UserDirs;
 use opendepot_runner::{
     InstalledModManifest, RunnerError, SystemHardwareSpecs, detect_system_hardware_specs,
     discover_steam_installed_apps, evaluate_requirements, inspect_drive_space,
@@ -10,18 +11,20 @@ use opendepot_runner::{
     uninstall_mod, verify_all_files,
 };
 use opendepot_store::{
-    GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, clean_release_title,
+    GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
+    clean_release_title, normalize_game_title,
 };
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use walkdir::WalkDir;
 
 use crate::autostart;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
-    AppSettings, CacheCleanupResultView, DiscoveredPcGameView, DiskSpaceCheckView, GameProperties,
-    HardwareCheckItem, HardwareCompatibilityView, InstalledGameView, InstalledModView,
-    LibraryFolderView, StorageDiagnosticsView, SystemHardwareSpecsView, UploadPeerView,
-    VerifyResult,
+    AppSettings, CacheCleanupResultView, CollectionExportResult, CollectionImportResult,
+    DiscoveredPcGameView, DiskSpaceCheckView, GameProperties, HardwareCheckItem,
+    HardwareCompatibilityView, InstalledGameView, InstalledModView, LibraryFolderView,
+    StorageDiagnosticsView, SystemHardwareSpecsView, UploadPeerView, VerifyResult,
 };
 use crate::state::{
     AppState, emit_if_window_exists, expand_tilde_path, map_connection_type,
@@ -1938,6 +1941,616 @@ pub async fn evaluate_game_requirements(
     })
 }
 
+const COLLECTION_SCHEMA_V1: &str = "peerdeck-collection-v1";
+const MAX_COLLECTION_JSON_BYTES: usize = 5 * 1024 * 1024;
+const MAX_COLLECTION_GAMES: usize = 2000;
+const MAX_COLLECTION_NAME_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CollectionExportGameEntry {
+    game_id: String,
+    title: String,
+    steam_app_id: Option<u64>,
+    version: String,
+    source_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CollectionExportDocument {
+    schema: String,
+    name: String,
+    exported_at: String,
+    games: Vec<CollectionExportGameEntry>,
+}
+
+fn collection_filename_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "collection".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn build_collection_export_document(
+    store: &Store,
+    collection_name: &str,
+) -> Result<CollectionExportDocument, String> {
+    let raw = collection_name.trim();
+    if raw.is_empty() {
+        return Err("collection name cannot be empty".to_string());
+    }
+    let is_favorites_key = raw == "__favorites__";
+    let resolved_name = if is_favorites_key {
+        "Favorites".to_string()
+    } else {
+        raw.to_string()
+    };
+
+    let installed = store.list_installed_games().map_err(|e| e.to_string())?;
+    let all_props = store
+        .list_all_game_properties()
+        .map_err(|e| e.to_string())?;
+    let props_map: HashMap<(String, String), GamePropertiesRecord> = all_props
+        .into_iter()
+        .map(|p| ((p.source_id.clone(), p.game_id.clone()), p))
+        .collect();
+
+    let mut games = Vec::new();
+    for rec in installed {
+        let Some(props) = props_map.get(&(rec.source_id.clone(), rec.game_id.clone())) else {
+            continue;
+        };
+        let matches = if is_favorites_key {
+            props.favorite
+                || props
+                    .collections
+                    .iter()
+                    .any(|c| c.trim().eq_ignore_ascii_case("Favorites"))
+        } else {
+            props
+                .collections
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(&resolved_name))
+        };
+        if !matches {
+            continue;
+        }
+        let steam_app_id = resolve_local_steam_app_id(store, &rec.source_id, &rec.game_id, &rec.title);
+        games.push(CollectionExportGameEntry {
+            game_id: rec.game_id,
+            title: rec.title,
+            steam_app_id,
+            version: rec.version,
+            source_id: rec.source_id,
+        });
+    }
+
+    Ok(CollectionExportDocument {
+        schema: COLLECTION_SCHEMA_V1.to_string(),
+        name: resolved_name,
+        exported_at: Utc::now().to_rfc3339(),
+        games,
+    })
+}
+
+fn fallback_collection_export_path(default_filename: &str) -> PathBuf {
+    if let Some(dirs) = UserDirs::new() {
+        if let Some(dl) = dirs.download_dir() {
+            return dl.join(default_filename);
+        }
+        if let Some(desktop) = dirs.desktop_dir() {
+            return desktop.join(default_filename);
+        }
+        return dirs.home_dir().join(default_filename);
+    }
+    std::env::temp_dir().join(default_filename)
+}
+
+enum SaveDialogOutcome {
+    Selected(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+async fn open_collection_save_dialog(default_filename: &str) -> SaveDialogOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"Export Peerdeck Collection\" default name \"{default_filename}\")"
+        );
+        let output = match tokio::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .await
+        {
+            Ok(out) => out,
+            Err(_) => return SaveDialogOutcome::Unavailable,
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+                return SaveDialogOutcome::Cancelled;
+            }
+            return SaveDialogOutcome::Unavailable;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return SaveDialogOutcome::Cancelled;
+        }
+        SaveDialogOutcome::Selected(PathBuf::from(raw))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = format!(
+            concat!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+                "Add-Type -AssemblyName System.Windows.Forms; ",
+                "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+                "$d = New-Object System.Windows.Forms.SaveFileDialog; ",
+                "$d.AutoUpgradeEnabled = $true; ",
+                "$d.Filter = 'JSON Files (*.json)|*.json'; ",
+                "$d.DefaultExt = 'json'; ",
+                "$d.FileName = '{}'; ",
+                "$d.Title = 'Export Peerdeck Collection'; ",
+                "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+            ),
+            default_filename
+        );
+        let output = match tokio::task::spawn_blocking(move || {
+            std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-STA",
+                    "-Command",
+                    &script,
+                ])
+                .output()
+        })
+        .await
+        {
+            Ok(Ok(out)) => out,
+            _ => return SaveDialogOutcome::Unavailable,
+        };
+        if !output.status.success() {
+            return SaveDialogOutcome::Unavailable;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return SaveDialogOutcome::Cancelled;
+        }
+        SaveDialogOutcome::Selected(PathBuf::from(raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_display =
+            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !has_display {
+            return SaveDialogOutcome::Unavailable;
+        }
+        let filename_arg = format!("--filename={default_filename}");
+        let zenity_res = tokio::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Export Peerdeck Collection",
+                &filename_arg,
+                "--file-filter=JSON Files | *.json",
+            ])
+            .output()
+            .await;
+
+        let output = match zenity_res {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match tokio::process::Command::new("kdialog")
+                    .args([
+                        "--getsavefilename",
+                        default_filename,
+                        "*.json",
+                        "--title",
+                        "Export Peerdeck Collection",
+                    ])
+                    .output()
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(_) => return SaveDialogOutcome::Unavailable,
+                }
+            }
+            Err(_) => return SaveDialogOutcome::Unavailable,
+        };
+
+        if !output.status.success() {
+            return SaveDialogOutcome::Cancelled;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return SaveDialogOutcome::Cancelled;
+        }
+        SaveDialogOutcome::Selected(PathBuf::from(raw))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = default_filename;
+        SaveDialogOutcome::Unavailable
+    }
+}
+
+async fn pick_collection_json_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = tokio::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Import Peerdeck Collection\" of type {\"public.json\", \"json\"})",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("failed to open macOS JSON file picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = concat!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "[System.Windows.Forms.Application]::EnableVisualStyles(); ",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$d.AutoUpgradeEnabled = $true; ",
+            "$d.Filter = 'JSON Files (*.json)|*.json'; ",
+            "$d.Title = 'Import Peerdeck Collection'; ",
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        );
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-STA",
+                    "-Command",
+                    SCRIPT,
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("failed to join Windows JSON file picker task: {e}"))?
+        .map_err(|e| format!("failed to open Windows JSON file picker: {e}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let zenity_res = tokio::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Import Peerdeck Collection",
+                "--file-filter=JSON Files | *.json",
+            ])
+            .output()
+            .await;
+
+        let output = match zenity_res {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                tokio::process::Command::new("kdialog")
+                    .args([
+                        "--getopenfilename",
+                        ".",
+                        "*.json",
+                        "--title",
+                        "Import Peerdeck Collection",
+                    ])
+                    .output()
+                    .await
+                    .map_err(|e| format!("failed to open Linux JSON file picker: {e}"))?
+            }
+            Err(err) => {
+                return Err(format!("failed to open Linux JSON file picker: {err}"));
+            }
+        };
+
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(raw))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
+fn read_validated_collection_json_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("unable to access collection file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err("symlinks are not allowed for collection JSON files".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err("selected collection path is not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("selected collection file is empty".to_string());
+    }
+    if meta.len() > MAX_COLLECTION_JSON_BYTES as u64 {
+        return Err(format!(
+            "collection file exceeds maximum allowed size of {} bytes",
+            MAX_COLLECTION_JSON_BYTES
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read collection file {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("selected collection file is empty".to_string());
+    }
+    if bytes.len() > MAX_COLLECTION_JSON_BYTES {
+        return Err(format!(
+            "collection file exceeds maximum allowed size of {} bytes",
+            MAX_COLLECTION_JSON_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+fn import_collection_json_bytes(
+    store: &Store,
+    bytes: &[u8],
+) -> Result<CollectionImportResult, String> {
+    if bytes.is_empty() {
+        return Err("collection JSON payload is empty".to_string());
+    }
+    if bytes.len() > MAX_COLLECTION_JSON_BYTES {
+        return Err(format!(
+            "collection JSON exceeds maximum allowed size of {} bytes",
+            MAX_COLLECTION_JSON_BYTES
+        ));
+    }
+    let doc: CollectionExportDocument = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid collection JSON format: {e}"))?;
+
+    if doc.schema.trim() != COLLECTION_SCHEMA_V1 {
+        return Err(format!(
+            "unsupported collection schema: expected {COLLECTION_SCHEMA_V1}"
+        ));
+    }
+
+    let collection_name = doc.name.trim().to_string();
+    if collection_name.is_empty()
+        || collection_name.chars().count() > MAX_COLLECTION_NAME_CHARS
+        || collection_name.chars().any(|c| c.is_control())
+    {
+        return Err("collection name is missing or invalid".to_string());
+    }
+
+    if doc.games.len() > MAX_COLLECTION_GAMES {
+        return Err(format!(
+            "collection contains {} entries, exceeding maximum of {}",
+            doc.games.len(),
+            MAX_COLLECTION_GAMES
+        ));
+    }
+
+    let installed = store.list_installed_games().map_err(|e| e.to_string())?;
+    let total_entries = doc.games.len() as u32;
+    let mut matched_installed = 0u32;
+    let mut added_to_wishlist = 0u32;
+    let is_favorites_collection = collection_name.eq_ignore_ascii_case("Favorites");
+
+    for entry in doc.games {
+        let entry_game_id = entry.game_id.trim();
+        let entry_source_id = entry.source_id.trim();
+        let entry_title = entry.title.trim();
+
+        let matched_game = installed
+            .iter()
+            .find(|g| {
+                !entry_game_id.is_empty()
+                    && g.game_id == entry_game_id
+                    && !entry_source_id.is_empty()
+                    && g.source_id == entry_source_id
+            })
+            .or_else(|| {
+                installed
+                    .iter()
+                    .find(|g| !entry_game_id.is_empty() && g.game_id == entry_game_id)
+            })
+            .or_else(|| {
+                installed.iter().find(|g| {
+                    !entry_title.is_empty() && g.title.trim().eq_ignore_ascii_case(entry_title)
+                })
+            });
+
+        if let Some(inst) = matched_game {
+            let mut props = store
+                .get_game_properties(&inst.source_id, &inst.game_id)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_else(|| GamePropertiesRecord {
+                    source_id: inst.source_id.clone(),
+                    game_id: inst.game_id.clone(),
+                    launch_args: String::new(),
+                    env: BTreeMap::new(),
+                    custom_executable: None,
+                    custom_cover_path: None,
+                    custom_hero_path: None,
+                    proton_version: None,
+                    save_dir_override: None,
+                    favorite: false,
+                    hidden: false,
+                    collections: Vec::new(),
+                    note_markdown: String::new(),
+                });
+            if !props
+                .collections
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(&collection_name))
+            {
+                props.collections.push(collection_name.clone());
+            }
+            if is_favorites_collection {
+                props.favorite = true;
+            }
+            store
+                .upsert_game_properties(&props)
+                .map_err(|e| e.to_string())?;
+            matched_installed = matched_installed.saturating_add(1);
+        } else {
+            let fallback_title = if !entry_title.is_empty() {
+                entry_title
+            } else {
+                entry_game_id
+            };
+            let clean_title: String = fallback_title.chars().take(256).collect();
+            let norm_raw = normalize_game_title(&clean_title);
+            let norm: String = if norm_raw.is_empty() {
+                normalize_game_title(entry_game_id)
+            } else {
+                norm_raw
+            }
+            .chars()
+            .take(256)
+            .collect();
+            if !norm.is_empty() && !clean_title.is_empty() {
+                let wish = WishlistEntryRecord {
+                    normalized_title: norm,
+                    title: clean_title,
+                    cover_url: None,
+                    steam_app_id: entry.steam_app_id.filter(|&id| id > 0),
+                    added_at: Utc::now(),
+                };
+                store.upsert_wishlist(&wish).map_err(|e| e.to_string())?;
+                added_to_wishlist = added_to_wishlist.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(CollectionImportResult {
+        collection_name,
+        matched_installed,
+        added_to_wishlist,
+        total_entries,
+    })
+}
+
+#[tauri::command]
+pub async fn export_collection_json(
+    state: State<'_, AppState>,
+    collection_name: String,
+) -> Result<CollectionExportResult, String> {
+    let doc = build_collection_export_document(&state.store, &collection_name)?;
+    let slug = collection_filename_slug(&doc.name);
+    let default_filename = format!("peerdeck-collection-{slug}.json");
+
+    let mut dest_path = match open_collection_save_dialog(&default_filename).await {
+        SaveDialogOutcome::Selected(p) => p,
+        SaveDialogOutcome::Cancelled => return Err("collection export cancelled".to_string()),
+        SaveDialogOutcome::Unavailable => fallback_collection_export_path(&default_filename),
+    };
+    if dest_path.extension().is_none() {
+        dest_path.set_extension("json");
+    }
+
+    let payload = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("failed to serialize collection JSON: {e}"))?;
+    let write_path = dest_path.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = write_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create export directory: {e}"))?;
+        }
+        std::fs::write(&write_path, payload.as_bytes())
+            .map_err(|e| format!("failed to write collection file: {e}"))
+    })
+    .await
+    .map_err(|e| format!("collection export task failed: {e}"))??;
+
+    Ok(CollectionExportResult {
+        path: dest_path.to_string_lossy().to_string(),
+        collection_name: doc.name,
+        game_count: doc.games.len() as u32,
+    })
+}
+
+#[tauri::command]
+pub async fn import_collection_json(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<CollectionImportResult, String> {
+    let raw_path = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(provided) => provided.to_string(),
+        None => match pick_collection_json_file().await? {
+            Some(chosen) => chosen,
+            None => return Err("collection import cancelled".to_string()),
+        },
+    };
+
+    let expanded = expand_tilde_path(&raw_path);
+    let bytes = tokio::task::spawn_blocking(move || read_validated_collection_json_file(&expanded))
+        .await
+        .map_err(|e| format!("collection file read task failed: {e}"))??;
+
+    let result = import_collection_json_bytes(&state.store, &bytes)?;
+    if result.matched_installed > 0
+        && let Ok(installed_views) = state.build_installed_views()
+    {
+        emit_if_window_exists(&app, "library-updated", installed_views);
+    }
+
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2144,5 +2757,200 @@ mod tests {
         assert_eq!(scan_after.total_bytes, 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collection_export_import_roundtrip_matches_installed_and_wishlists_missing() {
+        let src_store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        src_store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-a".to_string(),
+                game_id: "hollow-knight".to_string(),
+                version: "1.5.78".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight".to_string(),
+                install_path: "/games/hollow-knight".to_string(),
+                size_bytes: 1024,
+                playtime_seconds: 100,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+        src_store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-a".to_string(),
+                game_id: "celeste-orig".to_string(),
+                version: "1.4.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Celeste".to_string(),
+                install_path: "/games/celeste".to_string(),
+                size_bytes: 512,
+                playtime_seconds: 50,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+        src_store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-a".to_string(),
+                game_id: "silksong".to_string(),
+                version: "1.0.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight: Silksong".to_string(),
+                install_path: "/games/silksong".to_string(),
+                size_bytes: 2048,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+
+        for (gid, fav, cols) in [
+            ("hollow-knight", true, vec!["Indie Gems".to_string()]),
+            ("celeste-orig", false, vec!["indie gems".to_string()]),
+            ("silksong", true, vec!["Indie Gems".to_string()]),
+        ] {
+            src_store
+                .upsert_game_properties(&GamePropertiesRecord {
+                    source_id: "src-a".to_string(),
+                    game_id: gid.to_string(),
+                    launch_args: String::new(),
+                    env: BTreeMap::new(),
+                    custom_executable: None,
+                    custom_cover_path: None,
+                    custom_hero_path: None,
+                    proton_version: None,
+                    save_dir_override: None,
+                    favorite: fav,
+                    hidden: false,
+                    collections: cols,
+                    note_markdown: String::new(),
+                })
+                .unwrap();
+        }
+
+        let fav_doc = build_collection_export_document(&src_store, "__favorites__").unwrap();
+        assert_eq!(fav_doc.name, "Favorites");
+        assert_eq!(fav_doc.games.len(), 2);
+
+        let exported_doc = build_collection_export_document(&src_store, "Indie Gems").unwrap();
+        assert_eq!(exported_doc.schema, COLLECTION_SCHEMA_V1);
+        assert_eq!(exported_doc.name, "Indie Gems");
+        assert_eq!(exported_doc.games.len(), 3);
+        let serialized = serde_json::to_vec_pretty(&exported_doc).unwrap();
+
+        let dst_store = Store::open_in_memory().unwrap();
+        dst_store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-a".to_string(),
+                game_id: "hollow-knight".to_string(),
+                version: "1.5.78".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight".to_string(),
+                install_path: "/dst/hk".to_string(),
+                size_bytes: 1024,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+        dst_store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "ext-other".to_string(),
+                game_id: "celeste-repack".to_string(),
+                version: "1.4.0".to_string(),
+                platform: "windows".to_string(),
+                title: "celeste".to_string(),
+                install_path: "/dst/celeste".to_string(),
+                size_bytes: 512,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+
+        let result = import_collection_json_bytes(&dst_store, &serialized).unwrap();
+        assert_eq!(result.collection_name, "Indie Gems");
+        assert_eq!(result.total_entries, 3);
+        assert_eq!(result.matched_installed, 2);
+        assert_eq!(result.added_to_wishlist, 1);
+
+        let hk_props = dst_store
+            .get_game_properties("src-a", "hollow-knight")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hk_props.collections, vec!["Indie Gems".to_string()]);
+        let celeste_props = dst_store
+            .get_game_properties("ext-other", "celeste-repack")
+            .unwrap()
+            .unwrap();
+        assert_eq!(celeste_props.collections, vec!["Indie Gems".to_string()]);
+
+        let wishlist = dst_store.list_wishlist().unwrap();
+        assert_eq!(wishlist.len(), 1);
+        assert_eq!(wishlist[0].title, "Hollow Knight: Silksong");
+    }
+
+    #[test]
+    fn collection_import_rejects_oversized_invalid_schema_symlinks_and_too_many_games() {
+        let store = Store::open_in_memory().unwrap();
+
+        assert!(import_collection_json_bytes(&store, b"").is_err());
+        assert!(import_collection_json_bytes(&store, b"{not json").is_err());
+
+        let wrong_schema = serde_json::json!({
+            "schema": "other-v2",
+            "name": "Bad",
+            "exported_at": "2026-01-01T00:00:00Z",
+            "games": []
+        })
+        .to_string();
+        assert!(import_collection_json_bytes(&store, wrong_schema.as_bytes()).is_err());
+
+        let oversized = vec![b' '; MAX_COLLECTION_JSON_BYTES + 1];
+        assert!(import_collection_json_bytes(&store, &oversized).is_err());
+
+        let too_many_games: Vec<CollectionExportGameEntry> = (0..=MAX_COLLECTION_GAMES)
+            .map(|i| CollectionExportGameEntry {
+                game_id: format!("g-{i}"),
+                title: format!("Game {i}"),
+                steam_app_id: None,
+                version: "1.0".to_string(),
+                source_id: "src".to_string(),
+            })
+            .collect();
+        let big_doc = CollectionExportDocument {
+            schema: COLLECTION_SCHEMA_V1.to_string(),
+            name: "Huge".to_string(),
+            exported_at: "2026-01-01T00:00:00Z".to_string(),
+            games: too_many_games,
+        };
+        let big_bytes = serde_json::to_vec(&big_doc).unwrap();
+        assert!(import_collection_json_bytes(&store, &big_bytes).is_err());
+
+        let dir = unique_test_dir("collection-file-validate");
+        let valid_file = dir.join("valid.json");
+        std::fs::write(&valid_file, b"{}").unwrap();
+        assert_eq!(
+            read_validated_collection_json_file(&valid_file).unwrap(),
+            b"{}"
+        );
+
+        let oversized_file = dir.join("huge.json");
+        let f = std::fs::File::create(&oversized_file).unwrap();
+        f.set_len((MAX_COLLECTION_JSON_BYTES as u64) + 1).unwrap();
+        drop(f);
+        assert!(read_validated_collection_json_file(&oversized_file).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&valid_file, &link).unwrap();
+            let err = read_validated_collection_json_file(&link).unwrap_err();
+            assert!(err.contains("symlinks"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

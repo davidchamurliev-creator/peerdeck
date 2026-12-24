@@ -79,6 +79,7 @@ interface GameHubSectionProps {
   onExpand: () => void;
   onCollapse: () => void;
   onViewUpdateInStore?: (title: string) => void;
+  onStartGameUpdate?: (notice: GameUpdateNoticeView) => Promise<void> | void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
@@ -194,6 +195,7 @@ export function GameHubSection({
   onExpand,
   onCollapse,
   onViewUpdateInStore,
+  onStartGameUpdate,
   onLaunchGame,
   onDownloadGame,
   onPauseDownload,
@@ -224,6 +226,7 @@ export function GameHubSection({
   const [activeNewsItem, setActiveNewsItem] = useState<GameNewsItemView | null>(null);
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [syncingTrophies, setSyncingTrophies] = useState(false);
+  const [updatingNow, setUpdatingNow] = useState(false);
   const [togglingModId, setTogglingModId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuFocusIdx, setMenuFocusIdx] = useState(0);
@@ -1400,15 +1403,41 @@ export function GameHubSection({
                   {updateNotice.latest_raw_title}
                 </div>
               </div>
-              {onViewUpdateInStore && (
-                <button
-                  type="button"
-                  className="ps-cta-primary ps-hub-cta"
-                  onClick={() => onViewUpdateInStore(updateNotice.title)}
-                >
-                  <span>{t("updates.viewInStore")}</span>
-                </button>
-              )}
+              <div className="ps-update-banner-actions">
+                {onStartGameUpdate && (
+                  <button
+                    type="button"
+                    className="ps-cta-primary ps-hub-cta"
+                    disabled={updatingNow}
+                    onClick={async () => {
+                      if (updatingNow) {
+                        return;
+                      }
+                      playConfirmChime();
+                      setUpdatingNow(true);
+                      try {
+                        await onStartGameUpdate(updateNotice);
+                      } finally {
+                        setUpdatingNow(false);
+                      }
+                    }}
+                  >
+                    <ArrowDownToLine size={15} />
+                    <span>
+                      {updatingNow ? t("updates.updating") : t("updates.updateNow")}
+                    </span>
+                  </button>
+                )}
+                {onViewUpdateInStore && (
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-ghost ps-btn-sm"
+                    onClick={() => onViewUpdateInStore(updateNotice.title)}
+                  >
+                    <span>{t("updates.viewInStore")}</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
           <div className="ps-hub-row">

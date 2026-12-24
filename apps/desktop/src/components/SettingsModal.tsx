@@ -7,6 +7,7 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Gamepad2,
   HardDrive,
   Plus,
   RefreshCw,
@@ -27,17 +28,26 @@ import type {
 } from "../types/opendepot";
 import { formatBytes } from "../utils/format";
 import {
+  isHapticsEnabled,
+  setHapticsEnabled,
+  triggerGamepadHaptic
+} from "../utils/haptics";
+import {
   createTranslator,
   resolveUiLanguage,
   type ResolvedUiLanguage
 } from "../utils/i18n";
 import {
   getSoundPrefs,
+  getSoundTheme,
   playConfirmChime,
   playFocusTick,
   setSoundPrefs,
+  setSoundTheme,
   subscribeSoundPrefs,
-  type SoundPrefs
+  subscribeSoundTheme,
+  type SoundPrefs,
+  type SoundTheme
 } from "../utils/sound";
 
 interface SettingsModalProps {
@@ -113,6 +123,12 @@ export function SettingsModal({
   const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
     getSoundPrefs()
   );
+  const [soundTheme, setLocalSoundTheme] = useState<SoundTheme>(() =>
+    getSoundTheme()
+  );
+  const [hapticsOn, setLocalHapticsOn] = useState<boolean>(() =>
+    isHapticsEnabled()
+  );
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
 
@@ -120,7 +136,12 @@ export function SettingsModal({
   const t = createTranslator(effectiveLang);
 
   useEffect(() => {
-    return subscribeSoundPrefs(setLocalSoundPrefs);
+    const unsubPrefs = subscribeSoundPrefs(setLocalSoundPrefs);
+    const unsubTheme = subscribeSoundTheme(setLocalSoundTheme);
+    return () => {
+      unsubPrefs();
+      unsubTheme();
+    };
   }, []);
 
   useEffect(() => {
@@ -132,6 +153,8 @@ export function SettingsModal({
       setNewFolderLabel("");
       setNewFolderPath("");
       setLocalSoundPrefs(getSoundPrefs());
+      setLocalSoundTheme(getSoundTheme());
+      setLocalHapticsOn(isHapticsEnabled());
     }
     wasOpenRef.current = open;
   }, [open, initialSection, settings, autostartEnabled]);
@@ -1033,6 +1056,82 @@ export function SettingsModal({
                       <span className="ps-volume-value">
                         {Math.round(soundPrefs.volume * 100)}%
                       </span>
+                    </div>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("settings.soundThemeTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.soundThemeDesc")}
+                      </div>
+                    </div>
+                    <div className="ps-segmented-pills" role="radiogroup" aria-label={t("settings.soundThemeTitle")}>
+                      {(
+                        [
+                          { id: "ps5", label: t("settings.soundTheme.ps5") },
+                          { id: "minimal", label: t("settings.soundTheme.minimal") },
+                          { id: "silent", label: t("settings.soundTheme.silent") }
+                        ] as const
+                      ).map((option) => (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={soundTheme === option.id}
+                          className={`ps-btn ps-btn-sm ${soundTheme === option.id ? "ps-btn-primary" : ""}`}
+                          onClick={() => {
+                            const updated = setSoundTheme(option.id);
+                            setLocalSoundTheme(updated);
+                            if (updated !== "silent") {
+                              playConfirmChime();
+                            }
+                          }}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("settings.hapticsTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("settings.hapticsDesc")}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn-sm"
+                        disabled={!hapticsOn}
+                        onClick={() => {
+                          triggerGamepadHaptic("platinum");
+                          playFocusTick();
+                          onNotify?.("info", t("settings.testRumbleToast"));
+                        }}
+                      >
+                        <Gamepad2 size={14} />
+                        <span>{t("settings.testRumble")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`ps-switch ${hapticsOn ? "on" : ""}`}
+                        onClick={() => {
+                          const next = !hapticsOn;
+                          setHapticsEnabled(next);
+                          setLocalHapticsOn(next);
+                          if (next) {
+                            triggerGamepadHaptic("confirm");
+                          }
+                        }}
+                        aria-label={t("settings.hapticsTitle")}
+                      />
                     </div>
                   </div>
                 </div>

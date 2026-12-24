@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, Check, ChevronLeft, Plus, Star, X } from "lucide-react";
+import {
+  ArrowDownToLine,
+  Check,
+  ChevronLeft,
+  Download,
+  Plus,
+  Star,
+  Upload,
+  X
+} from "lucide-react";
+import * as api from "../api/client";
 import type { DownloadView, InstalledGameView } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
@@ -31,6 +41,8 @@ interface AllGamesViewProps {
     game: InstalledGameView,
     nextCollections: string[]
   ) => Promise<void>;
+  onCollectionImported?: () => Promise<void>;
+  onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
 function parseTimestamp(iso: string | null): number {
@@ -52,7 +64,9 @@ export function AllGamesView({
   onClose,
   onSelectGame,
   onToggleFavorite,
-  onUpdateGameCollections
+  onUpdateGameCollections,
+  onCollectionImported,
+  onNotify
 }: AllGamesViewProps) {
   const t = createTranslator(lang);
   const [filter, setFilter] = useState<LibraryFilter>("all");
@@ -65,9 +79,14 @@ export function AllGamesView({
   const [selectedAssignKeys, setSelectedAssignKeys] = useState<Record<string, boolean>>({});
   const [creatingCollection, setCreatingCollection] = useState(false);
   const [draftCollections, setDraftCollections] = useState<string[]>([]);
+  const [exportingCollection, setExportingCollection] = useState(false);
+  const [importingCollection, setImportingCollection] = useState(false);
+  const [importPathOpen, setImportPathOpen] = useState(false);
+  const [importPathInput, setImportPathInput] = useState("");
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const collectionFileInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
 
   const seedingKeys = useMemo(() => {
@@ -199,11 +218,133 @@ export function AllGamesView({
     if (open && !wasOpenRef.current) {
       setFocusedIdx(0);
       setCreatorOpen(false);
+      setImportPathOpen(false);
+      setImportPathInput("");
       setNewCollectionName("");
       setSelectedAssignKeys({});
     }
     wasOpenRef.current = open;
   }, [open]);
+
+  const activeCollectionName = filter.startsWith("collection:")
+    ? filter.slice("collection:".length)
+    : null;
+
+  const handleExportCollection = useCallback(async () => {
+    const targetName = activeCollectionName ?? collections[0] ?? null;
+    if (!targetName) {
+      onNotify?.("info", t("collections.selectCollectionToExport"));
+      return;
+    }
+    if (exportingCollection) {
+      return;
+    }
+    setExportingCollection(true);
+    try {
+      const result = await api.exportCollectionJson(targetName);
+      playConfirmChime();
+      onNotify?.(
+        "success",
+        `${t("collections.exportedToast")}: ${result.collection_name} (${result.game_count} ${
+          result.game_count === 1 ? t("common.game") : t("common.games")
+        }), ${result.path}`
+      );
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Failed to export collection."
+      );
+    } finally {
+      setExportingCollection(false);
+    }
+  }, [activeCollectionName, collections, exportingCollection, onNotify, lang]);
+
+  const finishCollectionImport = useCallback(
+    async (pathOrJson: string) => {
+      const result = await api.importCollectionJson(pathOrJson);
+      await onCollectionImported?.();
+      playConfirmChime();
+      if (result.collection_name) {
+        setDraftCollections((prev) =>
+          prev.some(
+            (c) => c.toLowerCase() === result.collection_name.toLowerCase()
+          )
+            ? prev
+            : [...prev, result.collection_name]
+        );
+        setFilter(`collection:${result.collection_name}`);
+      }
+      onNotify?.(
+        "success",
+        `${t("collections.importedToast")}: ${result.collection_name} (${result.matched_installed} ${t(
+          "collections.matchedWord"
+        )}, ${result.added_to_wishlist} ${t("collections.wishlistedWord")})`
+      );
+    },
+    [onCollectionImported, onNotify, lang]
+  );
+
+  const handleImportCollectionClick = useCallback(async () => {
+    if (importingCollection) {
+      return;
+    }
+    if (!api.isTauriRuntime()) {
+      collectionFileInputRef.current?.click();
+      return;
+    }
+    setImportingCollection(true);
+    try {
+      await finishCollectionImport("");
+    } catch {
+      setCreatorOpen(false);
+      setImportPathOpen(true);
+    } finally {
+      setImportingCollection(false);
+    }
+  }, [importingCollection, finishCollectionImport]);
+
+  const handleImportCollectionFile = async (
+    event: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || importingCollection) {
+      return;
+    }
+    setImportingCollection(true);
+    try {
+      const content = await file.text();
+      await finishCollectionImport(content);
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Failed to import collection."
+      );
+    } finally {
+      setImportingCollection(false);
+    }
+  };
+
+  const handleImportCollectionPathSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = importPathInput.trim();
+    if (!trimmed || importingCollection) {
+      return;
+    }
+    setImportingCollection(true);
+    try {
+      await finishCollectionImport(trimmed);
+      setImportPathInput("");
+      setImportPathOpen(false);
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Failed to import collection."
+      );
+    } finally {
+      setImportingCollection(false);
+    }
+  };
 
   const handleCreateCollection = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -339,19 +480,20 @@ export function AllGamesView({
   }, [navActive, onRegisterModalNav]);
 
   useEffect(() => {
-    if (!navActive || !creatorOpen) {
+    if (!navActive || (!creatorOpen && !importPathOpen)) {
       return;
     }
     onRegisterLocalOverlay?.({
       dismiss: () => {
         playBackTick();
         setCreatorOpen(false);
+        setImportPathOpen(false);
       }
     });
     return () => {
       onRegisterLocalOverlay?.(null);
     };
-  }, [navActive, creatorOpen, onRegisterLocalOverlay]);
+  }, [navActive, creatorOpen, importPathOpen, onRegisterLocalOverlay]);
 
   useEffect(() => {
     if (!navActive) {
@@ -362,13 +504,14 @@ export function AllGamesView({
         return;
       }
       const target = event.target as HTMLElement | null;
-      if (creatorOpen) {
+      if (creatorOpen || importPathOpen) {
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
           target?.blur?.();
           playBackTick();
           setCreatorOpen(false);
+          setImportPathOpen(false);
         }
         return;
       }
@@ -428,6 +571,7 @@ export function AllGamesView({
   }, [
     navActive,
     creatorOpen,
+    importPathOpen,
     filtered,
     focusedIdx,
     moveFocus,
@@ -542,6 +686,7 @@ export function AllGamesView({
                 className={`ps-store-filter-pill ${creatorOpen ? "active" : ""}`}
                 onClick={() => {
                   playFocusTick();
+                  setImportPathOpen(false);
                   setCreatorOpen((prev) => !prev);
                 }}
               >
@@ -549,6 +694,52 @@ export function AllGamesView({
                 <span>{t("collections.newBtn")}</span>
               </button>
             )}
+
+            {collections.length > 0 && (
+              <button
+                type="button"
+                className="ps-store-filter-pill"
+                disabled={exportingCollection}
+                onClick={() => {
+                  handleExportCollection().catch(() => {});
+                }}
+                title={t("collections.exportJson")}
+              >
+                <Download size={13} strokeWidth={1.9} />
+                <span>
+                  {exportingCollection
+                    ? t("collections.exporting")
+                    : t("collections.exportJson")}
+                </span>
+              </button>
+            )}
+
+            <input
+              ref={collectionFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: "none" }}
+              onChange={(event) => {
+                handleImportCollectionFile(event).catch(() => {});
+              }}
+            />
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${importPathOpen ? "active" : ""}`}
+              disabled={importingCollection}
+              onClick={() => {
+                playFocusTick();
+                handleImportCollectionClick().catch(() => {});
+              }}
+              title={t("collections.importJson")}
+            >
+              <Upload size={13} strokeWidth={1.9} />
+              <span>
+                {importingCollection
+                  ? t("common.importing")
+                  : t("collections.importJson")}
+              </span>
+            </button>
           </div>
 
           <div className="ps-store-filters">
@@ -568,6 +759,49 @@ export function AllGamesView({
             </select>
           </div>
         </div>
+
+        {importPathOpen && (
+          <form
+            className="ps-collection-creator"
+            onSubmit={(event) => {
+              handleImportCollectionPathSubmit(event).catch(() => {});
+            }}
+          >
+            <div className="ps-collection-creator-row">
+              <input
+                className="ps-inline-input ps-mono"
+                style={{ flex: 1, minWidth: 200 }}
+                value={importPathInput}
+                onChange={(event) => setImportPathInput(event.target.value)}
+                placeholder={t("collections.importPathPlaceholder")}
+                aria-label={t("collections.importPathPlaceholder")}
+                disabled={importingCollection}
+                autoFocus
+              />
+              <button
+                type="submit"
+                className="ps-btn ps-btn-primary ps-btn-sm"
+                disabled={importingCollection || !importPathInput.trim()}
+              >
+                <Upload size={14} />
+                <span>
+                  {importingCollection
+                    ? t("common.importing")
+                    : t("collections.importJson")}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ps-icon-btn"
+                style={{ width: 34, height: 34 }}
+                onClick={() => setImportPathOpen(false)}
+                aria-label={t("common.close")}
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </form>
+        )}
 
         {creatorOpen && onUpdateGameCollections && (
           <form

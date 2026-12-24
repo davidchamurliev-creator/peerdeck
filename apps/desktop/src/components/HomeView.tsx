@@ -248,6 +248,7 @@ interface HomeViewProps {
   onCustomWelcomeWallpaperChange: (dataUrl: string | null) => void;
   onOpenStore: () => void;
   onOpenStoreForTitle?: (title: string) => void;
+  onStartGameUpdate?: (notice: GameUpdateNoticeView) => Promise<void> | void;
   onSelectStoreGroup?: (group: StoreGameGroupView) => void;
   onOpenAllGames: () => void;
   onOpenDownloads: () => void;
@@ -307,6 +308,7 @@ export function HomeView({
   onCustomWelcomeWallpaperChange,
   onOpenStore,
   onOpenStoreForTitle,
+  onStartGameUpdate,
   onSelectStoreGroup,
   onOpenAllGames,
   onOpenDownloads,
@@ -1785,6 +1787,7 @@ export function HomeView({
             onExpand={() => onSetHubExpanded(true)}
             onCollapse={() => onSetHubExpanded(false)}
             onViewUpdateInStore={onOpenStoreForTitle}
+            onStartGameUpdate={onStartGameUpdate}
             onLaunchGame={onLaunchGame}
             onDownloadGame={onDownloadGame}
             onPauseDownload={onPauseDownload}

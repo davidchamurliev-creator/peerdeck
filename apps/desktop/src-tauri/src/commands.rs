@@ -50,19 +50,20 @@ use crate::local_host::probe_lan_peers;
 use crate::metadata::validate_artwork_url;
 use crate::models::{
     AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
-    CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DownloadOptionView, DownloadView,
-    GameCompletionTimeView, GameDetailView, GameNewsItemView, GameSwarmStatusView,
-    GameUpdateNoticeView, GamingActivitySummaryView, HydratedMetadataView, InstalledGameView,
-    LaunchResult, LocalTorrentInspectView, MagnetHealthView, PlaySessionView,
-    PlaytimeAnalyticsView, SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult,
-    TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
+    CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DeepLinkPayloadView,
+    DownloadOptionView, DownloadView, GameCompletionTimeView, GameDetailView, GameNewsItemView,
+    GameSwarmStatusView, GameUpdateNoticeView, GameUpdateStartResult, GamingActivitySummaryView,
+    HydratedMetadataView, InstalledGameView, LaunchResult, LocalTorrentInspectView,
+    MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceView, StoreGameGroupView,
+    StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
-    AppState, TrackedDownload, build_dht_config, catalog_entry_to_view, current_os_name,
-    emit_if_window_exists, expand_tilde_path, external_source_to_view, is_external_like_source_id,
-    is_iroh_transport_label, map_connection_type, normalize_dht_public_key, source_to_view,
-    trust_status_to_string, validate_safe_id_segment,
+    AppState, PendingGameUpdate, TrackedDownload, build_dht_config, catalog_entry_to_view,
+    current_os_name, emit_game_update_progress, emit_if_window_exists, expand_tilde_path,
+    external_source_to_view, is_external_like_source_id, is_iroh_transport_label,
+    map_connection_type, normalize_dht_public_key, source_to_view, trust_status_to_string,
+    validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
 use crate::trophies_sync::{
@@ -1870,13 +1871,16 @@ pub async fn cancel_download(
     state: State<'_, AppState>,
     download_id: String,
 ) -> Result<(), String> {
+    let pending_update = state.take_pending_game_update(&download_id);
     let removed = {
         let mut guard = state.downloads.write().await;
         guard.remove(&download_id)
     };
 
     if let Some(tracked) = removed {
-        let delete_files = tracked.record.state != "seeding" && tracked.record.state != "completed";
+        let delete_files = pending_update.is_none()
+            && tracked.record.state != "seeding"
+            && tracked.record.state != "completed";
         if tracked.record.infohash.starts_with("iroh:")
             || tracked.record.infohash.starts_with("http:")
         {
@@ -1897,6 +1901,12 @@ pub async fn cancel_download(
         .remove_download(&download_id)
         .map_err(|e| e.to_string())?;
 
+    if let Some(pending) = pending_update {
+        state
+            .restore_mods_and_emit_failed(&app, &pending, "Update download cancelled")
+            .await;
+    }
+
     let all_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", all_views);
     Ok(())
@@ -1908,6 +1918,7 @@ pub async fn cancel_and_remove_download(
     state: State<'_, AppState>,
     download_id: String,
 ) -> Result<(), String> {
+    let pending_update = state.take_pending_game_update(&download_id);
     let removed = {
         let mut guard = state.downloads.write().await;
         guard.remove(&download_id)
@@ -1931,6 +1942,12 @@ pub async fn cancel_and_remove_download(
         .store
         .remove_download(&download_id)
         .map_err(|e| e.to_string())?;
+
+    if let Some(pending) = pending_update {
+        state
+            .restore_mods_and_emit_failed(&app, &pending, "Update download cancelled")
+            .await;
+    }
 
     let all_views = state.build_download_views().await;
     emit_if_window_exists(&app, "downloads-updated", all_views);
@@ -2397,12 +2414,18 @@ async fn spawn_iroh_download(
                 let seed_after_download = state.settings.read().await.seed_after_download;
                 let mut library_changed = false;
                 let mut verified_ok = false;
+                let mut verify_err_msg: Option<String> = None;
                 {
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
                         match verify_outcome {
                             Ok(()) => {
                                 verified_ok = true;
+                                let existing = state
+                                    .store
+                                    .get_installed_game(&record.source_id, &record.game_id)
+                                    .ok()
+                                    .flatten();
                                 let installed_rec = InstalledGameRecord {
                                     source_id: record.source_id.clone(),
                                     game_id: record.game_id.clone(),
@@ -2411,8 +2434,11 @@ async fn spawn_iroh_download(
                                     title: record.title.clone(),
                                     install_path: record.install_path.clone(),
                                     size_bytes: tracked.record.total_bytes,
-                                    playtime_seconds: 0,
-                                    last_played_at: None,
+                                    playtime_seconds: existing
+                                        .as_ref()
+                                        .map(|g| g.playtime_seconds)
+                                        .unwrap_or(0),
+                                    last_played_at: existing.and_then(|g| g.last_played_at),
                                     installed_at: Utc::now(),
                                 };
                                 if let Err(err) = state.store.upsert_installed_game(&installed_rec) {
@@ -2431,6 +2457,7 @@ async fn spawn_iroh_download(
                                 tracked.peers = used_peers.len();
                             }
                             Err(err_msg) => {
+                                verify_err_msg = Some(err_msg.clone());
                                 tracked.record.state = "error".to_string();
                                 tracked.record.error_message = Some(err_msg);
                                 tracked.download_speed_bps = 0;
@@ -2502,8 +2529,16 @@ async fn spawn_iroh_download(
 
                 let views = state.build_download_views().await;
                 emit_if_window_exists(&app, "downloads-updated", views);
-                if library_changed && let Ok(installed) = state.build_installed_views() {
-                    emit_if_window_exists(&app, "library-updated", installed);
+                if verified_ok {
+                    if let Some(pending) = state.take_pending_game_update(&download_id) {
+                        state.complete_pending_game_update(&app, pending).await;
+                    } else if library_changed && let Ok(installed) = state.build_installed_views() {
+                        emit_if_window_exists(&app, "library-updated", installed);
+                    }
+                } else if let Some(ref err_msg) = verify_err_msg {
+                    state
+                        .fail_pending_game_update(&app, &download_id, err_msg)
+                        .await;
                 }
             }
             Err(P2pError::Cancelled) => {
@@ -2512,7 +2547,7 @@ async fn spawn_iroh_download(
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
                         tracked.finalizing = false;
-        tracked.record.state = "paused".to_string();
+                        tracked.record.state = "paused".to_string();
                         tracked.download_speed_bps = 0;
                         tracked.peers = 0;
                         tracked.record.updated_at = Utc::now();
@@ -2559,15 +2594,20 @@ async fn spawn_iroh_download(
                 }
 
                 if !fell_back_to_bt {
+                    let err_text = err.to_string();
                     let mut guard = state.downloads.write().await;
                     if let Some(tracked) = guard.get_mut(&download_id) {
                         tracked.record.state = "error".to_string();
-                        tracked.record.error_message = Some(err.to_string());
+                        tracked.record.error_message = Some(err_text.clone());
                         tracked.download_speed_bps = 0;
                         tracked.peers = 0;
                         tracked.record.updated_at = Utc::now();
                         let _ = state.store.upsert_download(&tracked.record);
                     }
+                    drop(guard);
+                    state
+                        .fail_pending_game_update(&app, &download_id, &err_text)
+                        .await;
                 }
                 let views = state.build_download_views().await;
                 emit_if_window_exists(&app, "downloads-updated", views);
@@ -4729,6 +4769,557 @@ pub async fn get_game_completion_time(
     Ok(fetch_game_completion_time(&title, resolved_app_id).await)
 }
 
+pub fn validate_game_update_input(
+    download_uri: &str,
+    new_version: &str,
+) -> Result<(String, String), String> {
+    let clean_version = new_version.trim();
+    if clean_version.is_empty() {
+        return Err("target version cannot be empty".to_string());
+    }
+    if clean_version.chars().count() > 128 || clean_version.chars().any(|c| c.is_control()) {
+        return Err("target version is invalid".to_string());
+    }
+
+    let clean_uri = download_uri.trim();
+    if clean_uri.is_empty() {
+        return Err("download URI cannot be empty".to_string());
+    }
+    if clean_uri.len() > 8192 || clean_uri.chars().any(|c| c.is_control()) {
+        return Err("download URI is invalid or too long".to_string());
+    }
+
+    if let Some(rest) = clean_uri.strip_prefix("magnet:?") {
+        if rest.trim().is_empty() {
+            return Err("magnet URI is missing query parameters".to_string());
+        }
+        return Ok((clean_uri.to_string(), clean_version.to_string()));
+    }
+
+    if clean_uri.starts_with("https://") || clean_uri.starts_with("http://") {
+        validate_artwork_url(clean_uri)?;
+        return Ok((clean_uri.to_string(), clean_version.to_string()));
+    }
+
+    if let Some(raw_node) = clean_uri.strip_prefix("iroh:") {
+        let node_id = IrohNode::parse_node_id(raw_node)
+            .map_err(|e| format!("invalid iroh update URI: {e}"))?;
+        return Ok((format!("iroh:{node_id}"), clean_version.to_string()));
+    }
+
+    Err(
+        "unsupported update download URI: expected magnet:?, https://, http://, or iroh:"
+            .to_string(),
+    )
+}
+
+fn pause_enabled_mods_blocking(
+    store: &Store,
+    source_id: &str,
+    game_id: &str,
+    install_dir: &Path,
+) -> Vec<String> {
+    let mods = match store.list_installed_mods(source_id, game_id) {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(
+                game_id = %game_id,
+                error = %err,
+                "failed to list installed mods before game update"
+            );
+            return Vec::new();
+        }
+    };
+    let mut paused = Vec::new();
+    for item in mods {
+        if !item.enabled {
+            continue;
+        }
+        match opendepot_runner::mods::set_mod_enabled(install_dir, &item.mod_id, false) {
+            Ok(()) => {
+                if let Err(err) = store.set_mod_enabled(source_id, game_id, &item.mod_id, false) {
+                    warn!(
+                        game_id = %game_id,
+                        mod_id = %item.mod_id,
+                        error = %err,
+                        "failed to persist disabled mod state before game update"
+                    );
+                } else {
+                    paused.push(item.mod_id);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    game_id = %game_id,
+                    mod_id = %item.mod_id,
+                    error = %err,
+                    "failed to pause mod before game update"
+                );
+            }
+        }
+    }
+    paused
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_game_update_download(
+    app: &AppHandle,
+    state: &AppState,
+    installed: &InstalledGameRecord,
+    uri: &str,
+    target_version: &str,
+    install_dir: &Path,
+    selected_files: Option<Vec<usize>>,
+    pending: PendingGameUpdate,
+) -> Result<String, String> {
+    tokio::fs::create_dir_all(install_dir)
+        .await
+        .map_err(|e| format!("failed to prepare update directory: {e}"))?;
+
+    let download_id = format!(
+        "dl-upd-{}-{}",
+        installed.game_id,
+        Utc::now().timestamp_millis()
+    );
+
+    if uri.starts_with("magnet:?") {
+        let engine = state.ensure_engine().await?;
+        let chosen_files = if let Some(indices) = selected_files.filter(|v| !v.is_empty()) {
+            Some(indices)
+        } else {
+            let smart_filter = state.settings.read().await.smart_repack_filter;
+            if smart_filter {
+                let languages = resolve_repack_languages(state, None).await;
+                let lang_refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+                match engine
+                    .inspect_magnet_files(uri, &lang_refs, Duration::from_secs(5))
+                    .await
+                {
+                    Ok(files) if files.iter().any(|f| f.is_optional_repack) => {
+                        let chosen = select_smart_repack_indices(&files, &lang_refs);
+                        if chosen.is_empty() {
+                            None
+                        } else {
+                            Some(chosen)
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        let progress = engine
+            .add_magnet_with_files(uri, install_dir.to_path_buf(), Vec::new(), chosen_files)
+            .await
+            .map_err(|e| format!("failed to start update magnet download: {e}"))?;
+
+        let record = DownloadRecord {
+            download_id: download_id.clone(),
+            source_id: installed.source_id.clone(),
+            game_id: installed.game_id.clone(),
+            title: installed.title.clone(),
+            version: target_version.to_string(),
+            platform: installed.platform.clone(),
+            infohash: progress.infohash,
+            state: "downloading".to_string(),
+            progress_percent: progress.progress_percent,
+            downloaded_bytes: progress.downloaded_bytes,
+            total_bytes: progress.total_bytes,
+            install_path: install_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+
+        state.insert_pending_game_update(download_id.clone(), pending);
+
+        let tracked = TrackedDownload {
+            record,
+            download_speed_bps: progress.download_speed_bps,
+            upload_speed_bps: progress.upload_speed_bps,
+            peers: progress.peers,
+            connection_type: Some("internet_direct".to_string()),
+            target_folder_id: None,
+            external_download_key: None,
+            finalizing: false,
+        };
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(download_id.clone(), tracked);
+        }
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(app, "downloads-updated", all_views);
+        return Ok(download_id);
+    }
+
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        let record = DownloadRecord {
+            download_id: download_id.clone(),
+            source_id: installed.source_id.clone(),
+            game_id: installed.game_id.clone(),
+            title: installed.title.clone(),
+            version: target_version.to_string(),
+            platform: installed.platform.clone(),
+            infohash: format!("http:{uri}"),
+            state: "downloading".to_string(),
+            progress_percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            install_path: install_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+
+        state.insert_pending_game_update(download_id.clone(), pending);
+
+        let tracked = TrackedDownload {
+            record: record.clone(),
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            peers: 1,
+            connection_type: Some("http_seed".to_string()),
+            target_folder_id: None,
+            external_download_key: None,
+            finalizing: false,
+        };
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(download_id.clone(), tracked);
+        }
+
+        spawn_http_external_download(app.clone(), uri.to_string(), record, None).await;
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(app, "downloads-updated", all_views);
+        return Ok(download_id);
+    }
+
+    if let Some(raw_node_id) = uri.strip_prefix("iroh:") {
+        let node_id = IrohNode::parse_node_id(raw_node_id)
+            .map_err(|e| format!("invalid iroh update URI: {e}"))?;
+        let iroh_node = state.ensure_iroh_node().await?;
+        let manifest = state
+            .store
+            .get_manifest(
+                &installed.source_id,
+                &installed.game_id,
+                target_version,
+                &installed.platform,
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ManifestDocument {
+                payload: ManifestPayload {
+                    schema_version: SCHEMA_VERSION,
+                    source_id: installed.source_id.clone(),
+                    game_id: installed.game_id.clone(),
+                    title: installed.title.clone(),
+                    version: target_version.to_string(),
+                    platform: installed.platform.clone(),
+                    release_date: Utc::now(),
+                    metadata: GameMetadata {
+                        summary: String::new(),
+                        genres: Vec::new(),
+                        license: "External".to_string(),
+                        external_ids: ExternalIds {
+                            igdb: None,
+                            steam: None,
+                        },
+                        cover_url: None,
+                        hero_url: None,
+                        logo_url: None,
+                    },
+                    distribution: DistributionInfo {
+                        protocol: "iroh".to_string(),
+                        infohash_v1: None,
+                        infohash_v2: None,
+                        torrent_url: None,
+                        magnet_uri: None,
+                        iroh_node_id: Some(node_id.clone()),
+                        web_seeds: Vec::new(),
+                        total_size_bytes: installed.size_bytes,
+                        critical_files: Vec::new(),
+                        files_manifest: Vec::new(),
+                    },
+                    launch: LaunchConfig {
+                        executable: "game.exe".to_string(),
+                        args: Vec::new(),
+                        working_dir: ".".to_string(),
+                        env: BTreeMap::new(),
+                        prerequisites: Vec::new(),
+                        linux_compat: None,
+                        save_paths: Vec::new(),
+                    },
+                    mods: Vec::new(),
+                },
+                attestations: Vec::new(),
+            });
+
+        let revocations = state
+            .store
+            .get_revocations(&installed.source_id)
+            .ok()
+            .flatten();
+
+        let record = DownloadRecord {
+            download_id: download_id.clone(),
+            source_id: installed.source_id.clone(),
+            game_id: installed.game_id.clone(),
+            title: installed.title.clone(),
+            version: target_version.to_string(),
+            platform: installed.platform.clone(),
+            infohash: format!("iroh:{node_id}"),
+            state: "downloading".to_string(),
+            progress_percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: manifest.payload.distribution.total_size_bytes,
+            install_path: install_dir.to_string_lossy().to_string(),
+            error_message: None,
+            updated_at: Utc::now(),
+        };
+
+        state
+            .store
+            .upsert_download(&record)
+            .map_err(|e| e.to_string())?;
+
+        state.insert_pending_game_update(download_id.clone(), pending);
+
+        let initial_conn = Some(map_connection_type(
+            &iroh_node.connection_kind_for_peer(&node_id),
+        ));
+        let tracked = TrackedDownload {
+            record: record.clone(),
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            peers: 1,
+            connection_type: initial_conn,
+            target_folder_id: None,
+            external_download_key: None,
+            finalizing: false,
+        };
+        {
+            let mut guard = state.downloads.write().await;
+            guard.insert(download_id.clone(), tracked);
+        }
+
+        spawn_iroh_download(
+            app.clone(),
+            iroh_node,
+            vec![node_id],
+            record,
+            manifest,
+            revocations,
+            Vec::new(),
+            true,
+        )
+        .await;
+
+        let all_views = state.build_download_views().await;
+        emit_if_window_exists(app, "downloads-updated", all_views);
+        return Ok(download_id);
+    }
+
+    Err("unsupported update download URI scheme".to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn start_game_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_id: String,
+    download_uri: String,
+    new_version: String,
+    source_id: Option<String>,
+    source_name: Option<String>,
+    target_dir: Option<String>,
+    selected_files: Option<Vec<usize>>,
+) -> Result<GameUpdateStartResult, String> {
+    let clean_game_id = game_id.trim();
+    if clean_game_id.is_empty() {
+        return Err("game_id cannot be empty".to_string());
+    }
+
+    let installed = {
+        let by_source = source_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| {
+                state
+                    .store
+                    .get_installed_game(sid, clean_game_id)
+                    .ok()
+                    .flatten()
+            });
+        match by_source {
+            Some(found) => found,
+            None => state
+                .store
+                .list_installed_games()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|g| g.game_id == clean_game_id)
+                .ok_or_else(|| format!("game is not installed: {clean_game_id}"))?,
+        }
+    };
+
+    let (clean_uri, clean_version) = validate_game_update_input(&download_uri, &new_version)?;
+    let existing_install_dir = expand_tilde_path(&installed.install_path);
+    let effective_install_dir = target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde_path)
+        .unwrap_or_else(|| existing_install_dir.clone());
+
+    let previous_version = installed.version.clone();
+
+    emit_game_update_progress(
+        &app,
+        &installed.game_id,
+        "backup_saves",
+        "Backing up save files before update",
+    );
+
+    let saves_backed_up = {
+        let save_dir =
+            resolve_save_dir_for_game(&state.store, &installed.source_id, &installed.game_id);
+        if let Some(dir) = save_dir
+            && dir.is_dir()
+        {
+            let device_id = state
+                .local_host
+                .iroh_node_id()
+                .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+            let device_name = {
+                let guard = state.social_store.lock().await;
+                guard.self_profile().display_name.clone()
+            };
+            let gid = installed.game_id.clone();
+            let backup_root = state.saves_backup_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                let snap = create_save_snapshot(&gid, &dir, &device_id, &device_name)
+                    .map_err(|e| e.to_string())?;
+                if snap.meta.file_count == 0 {
+                    return Ok::<bool, String>(false);
+                }
+                store_rolling_backup(&backup_root, &gid, &snap, DEFAULT_MAX_BACKUPS)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            })
+            .await
+            {
+                Ok(Ok(backed_up)) => backed_up,
+                Ok(Err(err)) => {
+                    warn!(
+                        game_id = %installed.game_id,
+                        error = %err,
+                        "pre-update save backup skipped"
+                    );
+                    false
+                }
+                Err(err) => {
+                    warn!(
+                        game_id = %installed.game_id,
+                        error = %err,
+                        "pre-update save backup task failed"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    };
+
+    emit_game_update_progress(
+        &app,
+        &installed.game_id,
+        "pause_mods",
+        "Pausing enabled local mods before update",
+    );
+
+    let paused_mod_ids = {
+        let store = Arc::clone(&state.store);
+        let sid = installed.source_id.clone();
+        let gid = installed.game_id.clone();
+        let dir = existing_install_dir.clone();
+        tokio::task::spawn_blocking(move || pause_enabled_mods_blocking(&store, &sid, &gid, &dir))
+            .await
+            .unwrap_or_default()
+    };
+
+    let pending = PendingGameUpdate {
+        source_id: installed.source_id.clone(),
+        game_id: installed.game_id.clone(),
+        install_dir: effective_install_dir.to_string_lossy().to_string(),
+        target_version: clean_version.clone(),
+        paused_mod_ids: paused_mod_ids.clone(),
+    };
+
+    let download_id = match start_game_update_download(
+        &app,
+        &state,
+        &installed,
+        &clean_uri,
+        &clean_version,
+        &effective_install_dir,
+        selected_files,
+        pending.clone(),
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            state
+                .restore_mods_and_emit_failed(
+                    &app,
+                    &pending,
+                    &format!("Failed to start update download: {err}"),
+                )
+                .await;
+            return Err(err);
+        }
+    };
+
+    let download_msg = match source_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("Downloading update {clean_version} from {name}"),
+        None => format!("Downloading update {clean_version}"),
+    };
+    emit_game_update_progress(&app, &installed.game_id, "downloading", download_msg);
+
+    Ok(GameUpdateStartResult {
+        download_id,
+        game_id: installed.game_id,
+        previous_version,
+        target_version: clean_version,
+        saves_backed_up,
+        mods_paused_count: paused_mod_ids.len() as u32,
+        paused_mod_ids,
+    })
+}
+
+#[tauri::command]
+pub async fn take_pending_deep_links(
+    state: State<'_, AppState>,
+) -> Result<Vec<DeepLinkPayloadView>, String> {
+    Ok(state.take_pending_deep_links())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4872,6 +5463,140 @@ mod tests {
             let err = read_validated_local_torrent_bytes(link.to_str().unwrap()).unwrap_err();
             assert!(err.contains("symlinks"));
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_game_update_uri_and_version_safely() {
+        let (uri, ver) = validate_game_update_input(
+            "  magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567  ",
+            "  v2.1.0  ",
+        )
+        .unwrap();
+        assert_eq!(
+            uri,
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        );
+        assert_eq!(ver, "v2.1.0");
+
+        let (https_uri, https_ver) = validate_game_update_input(
+            "https://cdn.example.org/releases/game-v2.zip",
+            "2.0.1",
+        )
+        .unwrap();
+        assert_eq!(https_uri, "https://cdn.example.org/releases/game-v2.zip");
+        assert_eq!(https_ver, "2.0.1");
+
+        assert!(validate_game_update_input("https://cdn.example.org/g.zip", "   ").is_err());
+        assert!(validate_game_update_input("http://127.0.0.1:8080/patch.zip", "1.2").is_err());
+        assert!(validate_game_update_input("http://169.254.169.254/latest", "1.2").is_err());
+        assert!(validate_game_update_input("file:///etc/passwd", "1.2").is_err());
+        assert!(validate_game_update_input("ftp://example.org/patch.zip", "1.2").is_err());
+        assert!(validate_game_update_input("magnet:?", "1.2").is_err());
+        assert!(validate_game_update_input("iroh:not-a-valid-node-id", "1.2").is_err());
+    }
+
+    #[test]
+    fn pending_game_update_lifecycle_pauses_restores_mods_and_updates_version() {
+        let base = std::env::temp_dir().join(format!(
+            "peerdeck-update-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        let mod_src = base.join("mod-src");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::create_dir_all(&mod_src).unwrap();
+        std::fs::write(mod_src.join("textures.pak"), b"hd-textures-v1").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let initial_played = Utc::now();
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "ext-fitgirl".to_string(),
+                game_id: "hades-ii".to_string(),
+                version: "1.0.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Hades II".to_string(),
+                install_path: game_dir.to_string_lossy().to_string(),
+                size_bytes: 4096,
+                playtime_seconds: 7200,
+                last_played_at: Some(initial_played),
+                installed_at: initial_played,
+            })
+            .unwrap();
+
+        let manifest = opendepot_runner::mods::install_mod_from_path(
+            &game_dir,
+            &mod_src,
+            "hd-pack",
+            "HD Pack",
+            "mods",
+        )
+        .unwrap();
+        assert!(game_dir.join("mods").join("textures.pak").is_file());
+
+        store
+            .upsert_installed_mod(&opendepot_store::InstalledModRecord {
+                source_id: "ext-fitgirl".to_string(),
+                game_id: "hades-ii".to_string(),
+                mod_id: manifest.mod_id.clone(),
+                name: manifest.name.clone(),
+                version: "local".to_string(),
+                target_subdir: manifest.target_subdir.clone(),
+                enabled: true,
+                install_path: game_dir.join("mods").to_string_lossy().to_string(),
+            })
+            .unwrap();
+
+        let paused = pause_enabled_mods_blocking(&store, "ext-fitgirl", "hades-ii", &game_dir);
+        assert_eq!(paused, vec!["hd-pack".to_string()]);
+        assert!(!game_dir.join("mods").join("textures.pak").exists());
+        let mods_while_updating = store.list_installed_mods("ext-fitgirl", "hades-ii").unwrap();
+        assert!(!mods_while_updating[0].enabled);
+
+        let pending_map: std::sync::Mutex<HashMap<String, PendingGameUpdate>> =
+            std::sync::Mutex::new(HashMap::new());
+        let pending = PendingGameUpdate {
+            source_id: "ext-fitgirl".to_string(),
+            game_id: "hades-ii".to_string(),
+            install_dir: game_dir.to_string_lossy().to_string(),
+            target_version: "1.2.0".to_string(),
+            paused_mod_ids: paused,
+        };
+        pending_map
+            .lock()
+            .unwrap()
+            .insert("dl-upd-1".to_string(), pending);
+
+        let taken = pending_map.lock().unwrap().remove("dl-upd-1").unwrap();
+        assert!(pending_map.lock().unwrap().is_empty());
+
+        let updated =
+            crate::state::apply_game_update_version_in_store(&store, &taken).unwrap();
+        assert!(updated);
+        let refreshed = store
+            .get_installed_game("ext-fitgirl", "hades-ii")
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.version, "1.2.0");
+        assert_eq!(refreshed.playtime_seconds, 7200);
+        assert!(refreshed.last_played_at.is_some());
+
+        let mut mod_ids_with_missing = taken.paused_mod_ids.clone();
+        mod_ids_with_missing.push("nonexistent-mod".to_string());
+        let restored = crate::state::restore_paused_mods_blocking(
+            &store,
+            &taken.source_id,
+            &taken.game_id,
+            &game_dir,
+            &mod_ids_with_missing,
+        );
+        assert_eq!(restored, 1);
+        assert!(game_dir.join("mods").join("textures.pak").is_file());
+        let mods_after = store.list_installed_mods("ext-fitgirl", "hades-ii").unwrap();
+        assert!(mods_after[0].enabled);
 
         let _ = std::fs::remove_dir_all(&base);
     }
