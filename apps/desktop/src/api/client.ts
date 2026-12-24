@@ -7581,6 +7581,7 @@ export async function subscribeTrayLaunchGame(
 
 const demoIncomingOfferListeners = new Set<(offer: TransferOfferView) => void>();
 const demoOffersUpdatedListeners = new Set<(offers: TransferOfferView[]) => void>();
+let demoTransferOfferQuerySeeded = false;
 
 function notifyDemoTransferOffers(offers: TransferOfferView[]): void {
   const snapshot = offers.map((item) => ({ ...item }));
@@ -7669,7 +7670,18 @@ export async function listPendingTransferOffers(): Promise<TransferOfferView[]> 
   if (isTauriRuntime()) {
     return invoke<TransferOfferView[]>("list_pending_transfer_offers");
   }
-  return getDemoStore().pendingTransferOffers.map((item) => ({ ...item }));
+  const store = getDemoStore();
+  if (
+    !demoTransferOfferQuerySeeded &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("demoTransferOffer") === "1"
+  ) {
+    demoTransferOfferQuerySeeded = true;
+    if (store.pendingTransferOffers.length === 0) {
+      queueDemoTransferOffer();
+    }
+  }
+  return store.pendingTransferOffers.map((item) => ({ ...item }));
 }
 
 export async function acceptTransferOffer(

@@ -17,6 +17,7 @@ import { SafeImage } from "./SafeImage";
 interface TransferOfferModalProps {
   offers: TransferOfferView[];
   libraryFolders: LibraryFolderView[];
+  suspended?: boolean;
   lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onAccept: (offer: TransferOfferView, targetDir?: string) => Promise<void>;
@@ -28,6 +29,7 @@ type FocusArea = "folders" | "actions";
 export function TransferOfferModal({
   offers,
   libraryFolders,
+  suspended = false,
   lang = "en",
   onRegisterLocalOverlay,
   onAccept,
@@ -35,6 +37,7 @@ export function TransferOfferModal({
 }: TransferOfferModalProps) {
   const t = createTranslator(lang);
   const offer = offers[0] ?? null;
+  const offerId = offer?.offer_id ?? null;
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [focusArea, setFocusArea] = useState<FocusArea>("actions");
   const [folderFocusIdx, setFolderFocusIdx] = useState(0);
@@ -46,19 +49,41 @@ export function TransferOfferModal({
     return idx >= 0 ? idx : 0;
   }, [libraryFolders]);
 
+  const libraryFoldersRef = useRef(libraryFolders);
+  libraryFoldersRef.current = libraryFolders;
+  const defaultFolderIndexRef = useRef(defaultFolderIndex);
+  defaultFolderIndexRef.current = defaultFolderIndex;
+
   useEffect(() => {
-    if (!offer) {
+    if (!offerId) {
       setBusyAction(null);
       return;
     }
-    const defaultFolder =
-      libraryFolders[defaultFolderIndex] ?? libraryFolders[0] ?? null;
+    const folders = libraryFoldersRef.current;
+    const defIdx = defaultFolderIndexRef.current;
+    const defaultFolder = folders[defIdx] ?? folders[0] ?? null;
     setSelectedFolderId(defaultFolder ? defaultFolder.folder_id : null);
-    setFolderFocusIdx(defaultFolderIndex);
+    setFolderFocusIdx(defIdx);
     setFocusArea("actions");
     setActionFocusIdx(1);
     setBusyAction(null);
-  }, [offer?.offer_id, libraryFolders, defaultFolderIndex]);
+  }, [offerId]);
+
+  useEffect(() => {
+    if (!offerId) {
+      return;
+    }
+    setSelectedFolderId((prev) => {
+      if (prev && libraryFolders.some((folder) => folder.folder_id === prev)) {
+        return prev;
+      }
+      const fallback = libraryFolders[defaultFolderIndex] ?? libraryFolders[0] ?? null;
+      return fallback ? fallback.folder_id : null;
+    });
+    setFolderFocusIdx((prev) =>
+      libraryFolders.length === 0 ? 0 : Math.min(prev, libraryFolders.length - 1)
+    );
+  }, [offerId, libraryFolders, defaultFolderIndex]);
 
   const selectedFolder = useMemo(
     () =>
@@ -188,17 +213,18 @@ export function TransferOfferModal({
   };
 
   useEffect(() => {
-    if (!offer) {
+    if (!offerId || suspended) {
       return;
     }
-    onRegisterLocalOverlay?.({
+    const overlayHandlers: LocalOverlayHandlers = {
       dismiss: () => navRef.current.dismiss(),
       onUp: () => navRef.current.onUp?.(),
       onDown: () => navRef.current.onDown?.(),
       onPrev: () => navRef.current.onPrev?.(),
       onNext: () => navRef.current.onNext?.(),
       onConfirm: () => navRef.current.onConfirm?.()
-    });
+    };
+    onRegisterLocalOverlay?.(overlayHandlers);
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -237,7 +263,7 @@ export function TransferOfferModal({
       window.removeEventListener("keydown", handleKeyDown, true);
       onRegisterLocalOverlay?.(null);
     };
-  }, [offer, onRegisterLocalOverlay]);
+  }, [offerId, suspended, onRegisterLocalOverlay]);
 
   if (!offer) {
     return null;

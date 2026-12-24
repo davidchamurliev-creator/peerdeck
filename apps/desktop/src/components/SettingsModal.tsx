@@ -56,7 +56,12 @@ import {
 import { ControllerLiveTester } from "./ControllerLiveTester";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import type { LocalOverlayHandlers } from "./HomeView";
-import { formatBytes, formatDateTime, truncateKey } from "../utils/format";
+import {
+  formatBytes,
+  formatCountLabel,
+  formatDateTime,
+  truncateKey
+} from "../utils/format";
 import {
   isHapticsEnabled,
   setHapticsEnabled,
@@ -140,12 +145,24 @@ function formatHourOption(hour: number): string {
   return `${String(hour).padStart(2, "0")}:00`;
 }
 
-function formatUptime(secs: number): string {
+function formatUptime(secs: number, lang: ResolvedUiLanguage): string {
   const safe = Math.max(0, Math.floor(secs));
   const days = Math.floor(safe / 86400);
   const hours = Math.floor((safe % 86400) / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const seconds = safe % 60;
+  if (lang === "ru") {
+    if (days > 0) {
+      return `${days}д ${hours}ч`;
+    }
+    if (hours > 0) {
+      return `${hours}ч ${minutes}м`;
+    }
+    if (minutes > 0) {
+      return `${minutes}м ${seconds}с`;
+    }
+    return `${seconds}с`;
+  }
   if (days > 0) {
     return `${days}d ${hours}h`;
   }
@@ -816,8 +833,16 @@ export function SettingsModal({
 
                           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--ps-text-secondary)" }}>
                             <span>
-                              Peerdeck {formatBytes(folder.peerdeck_bytes)}, {folder.game_count}{" "}
-                              {folder.game_count === 1 ? t("common.game") : t("common.games")}
+                              Peerdeck {formatBytes(folder.peerdeck_bytes)},{" "}
+                              {formatCountLabel(
+                                folder.game_count,
+                                effectiveLang,
+                                "game",
+                                "games",
+                                "игра",
+                                "игры",
+                                "игр"
+                              )}
                             </span>
                             <span>
                               {formatBytes(folder.free_bytes)} {t("welcome.free")}
@@ -984,13 +1009,18 @@ export function SettingsModal({
                           {t("runtime.uptime")}
                         </span>
                         <span className="ps-storage-diag-val">
-                          {formatUptime(runtimeMetrics.uptime_secs)}
+                          {formatUptime(runtimeMetrics.uptime_secs, effectiveLang)}
                         </span>
                         <span className="ps-runtime-hud-sub">
-                          {runtimeMetrics.lan_peers_count}{" "}
-                          {runtimeMetrics.lan_peers_count === 1
-                            ? t("common.peer")
-                            : t("common.peers")}
+                          {formatCountLabel(
+                            runtimeMetrics.lan_peers_count,
+                            effectiveLang,
+                            "peer",
+                            "peers",
+                            "пир",
+                            "пира",
+                            "пиров"
+                          )}
                         </span>
                       </div>
                     </div>
@@ -1860,7 +1890,7 @@ export function SettingsModal({
                       </div>
                       <button
                         type="button"
-                        className="ps-btn ps-btn-sm"
+                        className="ps-btn ps-btn-sm ps-nowrap-btn"
                         onClick={() => {
                           playConfirmChime();
                           onClose();
@@ -1885,7 +1915,7 @@ export function SettingsModal({
                       </div>
                       <button
                         type="button"
-                        className="ps-btn ps-btn-sm"
+                        className="ps-btn ps-btn-sm ps-nowrap-btn"
                         onClick={() => {
                           playConfirmChime();
                           onClose();
@@ -1930,7 +1960,7 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  <div className="ps-setting-row">
+                  <div className="ps-setting-row ps-controller-glyph-row">
                     <div>
                       <div style={{ fontSize: 14.5, fontWeight: 500 }}>
                         {t("controller.glyphStyleTitle")}
@@ -1940,7 +1970,7 @@ export function SettingsModal({
                       </div>
                     </div>
                     <div
-                      className="ps-segmented-pills"
+                      className="ps-segmented-pills ps-controller-glyph-pills"
                       role="radiogroup"
                       aria-label={t("controller.glyphStyleTitle")}
                     >
@@ -1999,22 +2029,28 @@ export function SettingsModal({
                             gamepad_deadzone: nextDz
                           }));
                         }}
-                        onMouseUp={() => {
+                        onMouseUp={(event) => {
                           playFocusTick();
                           persistControllerPatch({
-                            gamepad_deadzone: activeDeadzone
+                            gamepad_deadzone: clampGamepadDeadzone(
+                              Number(event.currentTarget.value) / 100
+                            )
                           });
                         }}
-                        onTouchEnd={() => {
+                        onTouchEnd={(event) => {
                           playFocusTick();
                           persistControllerPatch({
-                            gamepad_deadzone: activeDeadzone
+                            gamepad_deadzone: clampGamepadDeadzone(
+                              Number(event.currentTarget.value) / 100
+                            )
                           });
                         }}
-                        onKeyUp={() => {
+                        onKeyUp={(event) => {
                           playFocusTick();
                           persistControllerPatch({
-                            gamepad_deadzone: activeDeadzone
+                            gamepad_deadzone: clampGamepadDeadzone(
+                              Number(event.currentTarget.value) / 100
+                            )
                           });
                         }}
                         aria-label={t("controller.deadzoneTitle")}
@@ -2240,10 +2276,15 @@ export function SettingsModal({
                             : t("netdiag.inactive")}
                         </span>
                         <span className="ps-netdiag-sub">
-                          {networkDiag.lan_peers_count}{" "}
-                          {networkDiag.lan_peers_count === 1
-                            ? t("common.peer")
-                            : t("common.peers")}
+                          {formatCountLabel(
+                            networkDiag.lan_peers_count,
+                            effectiveLang,
+                            "peer",
+                            "peers",
+                            "пир",
+                            "пира",
+                            "пиров"
+                          )}
                         </span>
                       </div>
 
@@ -2256,8 +2297,15 @@ export function SettingsModal({
                             networkDiag.external_sources_count}
                         </span>
                         <span className="ps-netdiag-sub">
-                          {networkDiag.external_sources_count}{" "}
-                          {t("netdiag.externalShort")}
+                          {formatCountLabel(
+                            networkDiag.external_sources_count,
+                            effectiveLang,
+                            "external",
+                            "external",
+                            "внешний",
+                            "внешних",
+                            "внешних"
+                          )}
                         </span>
                       </div>
 
@@ -2508,7 +2556,16 @@ export function SettingsModal({
                   {daemonStatus.running
                     ? t("settings.daemonRunning")
                     : t("settings.daemonStopped")}
-                  , {daemonStatus.dht_nodes} {t("settings.dhtNodes")}
+                  ,{" "}
+                  {formatCountLabel(
+                    daemonStatus.dht_nodes,
+                    effectiveLang,
+                    "DHT node",
+                    "DHT nodes",
+                    "узел DHT",
+                    "узла DHT",
+                    "узлов DHT"
+                  )}
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>

@@ -5066,7 +5066,7 @@ struct PeerdeckBackupDocument {
     schema_version: Option<u32>,
     exported_at: String,
     #[serde(default)]
-    settings: Option<AppSettings>,
+    settings: Option<serde_json::Value>,
     #[serde(default)]
     peerdeck_sources: Vec<String>,
     #[serde(default)]
@@ -5160,7 +5160,30 @@ fn merge_restored_settings(
         return None;
     }
 
-    let mut next = doc.settings.clone().unwrap_or_else(|| current.clone());
+    let mut next = if let Some(ref raw_settings) = doc.settings {
+        if let Some(incoming_map) = raw_settings.as_object() {
+            let mut merged_val =
+                serde_json::to_value(current).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(merged_map) = merged_val.as_object_mut() {
+                for (key, val) in incoming_map {
+                    if key == "steamgriddb_api_key" {
+                        continue;
+                    }
+                    if key == "install_dir"
+                        && val.as_str().map(|s| s.trim().is_empty()).unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    merged_map.insert(key.clone(), val.clone());
+                }
+            }
+            serde_json::from_value::<AppSettings>(merged_val).unwrap_or_else(|_| current.clone())
+        } else {
+            current.clone()
+        }
+    } else {
+        current.clone()
+    };
     if next.install_dir.trim().is_empty() {
         next.install_dir = current.install_dir.clone();
     }
@@ -5348,7 +5371,10 @@ fn build_backup_json_from_store(
         controller_glyph_style: Some(sanitized_settings.controller_glyph_style.clone()),
         gamepad_deadzone: Some(sanitized_settings.gamepad_deadzone),
         gamepad_swap_confirm_cancel: Some(sanitized_settings.gamepad_swap_confirm_cancel),
-        settings: Some(sanitized_settings),
+        settings: Some(
+            serde_json::to_value(&sanitized_settings)
+                .map_err(|e| format!("failed to serialize backup settings: {e}"))?,
+        ),
         peerdeck_sources,
         external_sources,
         external_source_urls,
@@ -9096,5 +9122,33 @@ mod tests {
         assert_eq!(merged.default_moonlight_host, "10.0.0.5");
         assert_eq!(merged.max_seeding_ratio, 3.5);
         assert!(!merged.auto_sync_saves_on_exit);
+
+        let legacy_v1_backup = serde_json::json!({
+            "version": 1,
+            "exported_at": "2026-12-20T00:00:00Z",
+            "settings": {
+                "install_dir": "/restored/v1/games",
+                "seed_after_download": false,
+                "upload_limit_kbps": 1024,
+                "unload_webview_on_close": true,
+                "prefer_dht_fallback": false
+            }
+        })
+        .to_string();
+        let (v1_doc, _, _) =
+            parse_and_restore_backup_local(&store, &legacy_v1_backup).unwrap();
+        let merged_v1 = merge_restored_settings(&merged, &v1_doc).unwrap();
+        assert_eq!(merged_v1.install_dir, "/restored/v1/games");
+        assert!(!merged_v1.seed_after_download);
+        assert_eq!(merged_v1.upload_limit_kbps, 1024);
+        assert!(merged_v1.download_schedule.schedule_enabled);
+        assert_eq!(merged_v1.download_schedule.start_hour, 2);
+        assert_eq!(merged_v1.download_schedule.end_hour, 6);
+        assert_eq!(merged_v1.default_moonlight_host, "10.0.0.5");
+        assert_eq!(merged_v1.max_seeding_ratio, 3.5);
+        assert!(!merged_v1.auto_sync_saves_on_exit);
+        assert_eq!(merged_v1.controller_glyph_style, "playstation");
+        assert!((merged_v1.gamepad_deadzone - 0.10).abs() < 1e-6);
+        assert!(merged_v1.gamepad_swap_confirm_cancel);
     }
 }

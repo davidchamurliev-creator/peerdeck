@@ -1085,7 +1085,8 @@ export type ActivityFeedEventKind =
   | "game_played"
   | "trophy_unlocked"
   | "mod_installed"
-  | "friend_added";
+  | "friend_added"
+  | "lan_transfer_sent";
 
 export interface ActivityFeedItemView {
   id: number;

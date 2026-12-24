@@ -1741,7 +1741,7 @@ select::-ms-expand {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px var(--ps-pad-x) 72px;
+  padding: 14px var(--ps-pad-x) 96px;
 }
 
 .ps-host-inner {
@@ -10739,6 +10739,28 @@ button.ps-hub-card,
 
 .ps-controller-card .ps-setting-row:last-of-type {
   border-bottom: none;
+}
+
+.ps-controller-glyph-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ps-controller-glyph-pills {
+  width: 100%;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.ps-controller-glyph-pills .ps-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ps-nowrap-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ps-controller-tester {

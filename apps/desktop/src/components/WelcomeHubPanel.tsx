@@ -18,6 +18,7 @@ import {
   Puzzle,
   RefreshCw,
   RotateCcw,
+  Send,
   ShoppingBag,
   SlidersHorizontal,
   UserPlus,
@@ -1175,6 +1176,10 @@ export function WelcomeHubPanel({
             return t("welcome.activity.mod_installed");
           case "friend_added":
             return t("welcome.activity.friend_added");
+          case "lan_transfer_sent":
+            return t("welcome.activity.lan_transfer_sent");
+          default:
+            return t("welcome.activity.game_played");
         }
       };
 
@@ -1192,6 +1197,10 @@ export function WelcomeHubPanel({
             return <Puzzle size={13} strokeWidth={1.8} />;
           case "friend_added":
             return <UserPlus size={13} strokeWidth={1.8} />;
+          case "lan_transfer_sent":
+            return <Send size={13} strokeWidth={1.8} />;
+          default:
+            return <Activity size={13} strokeWidth={1.8} />;
         }
       };
 

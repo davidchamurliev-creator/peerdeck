@@ -250,6 +250,7 @@ export function App() {
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   const keyboardOverlayRef = useRef<LocalOverlayHandlers | null>(null);
   const localOverlayRef = useRef<LocalOverlayHandlers | null>(null);
+  const localOverlayStackRef = useRef<LocalOverlayHandlers[]>([]);
   const modalNavRef = useRef<NavigationHandlers | null>(null);
   const homeNavRef = useRef<NavigationHandlers | null>(null);
 
@@ -262,7 +263,15 @@ export function App() {
 
   const registerLocalOverlay = useCallback(
     (handlers: LocalOverlayHandlers | null) => {
-      localOverlayRef.current = handlers;
+      const stack = localOverlayStackRef.current;
+      if (handlers) {
+        stack.push(handlers);
+        localOverlayRef.current = handlers;
+      } else {
+        stack.pop();
+        localOverlayRef.current =
+          stack.length > 0 ? stack[stack.length - 1] : null;
+      }
     },
     []
   );
@@ -4156,6 +4165,14 @@ export function App() {
           <TransferOfferModal
             offers={pendingTransferOffers}
             libraryFolders={libraryFolders}
+            suspended={
+              virtualKeyboard !== null ||
+              shortcutsOpen ||
+              onboardingOpen ||
+              powerCountdown !== null ||
+              launchWarningTarget !== null ||
+              activeSaveConflict !== null
+            }
             lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onAccept={handleAcceptTransferOffer}
@@ -4247,7 +4264,15 @@ export function App() {
         {commandPaletteOpen && (
           <CommandPaletteModal
             open={commandPaletteOpen}
-            suspended={virtualKeyboard !== null || shortcutsOpen || onboardingOpen}
+            suspended={
+              virtualKeyboard !== null ||
+              shortcutsOpen ||
+              onboardingOpen ||
+              pendingTransferOffers.length > 0 ||
+              powerCountdown !== null ||
+              launchWarningTarget !== null ||
+              activeSaveConflict !== null
+            }
             installedGames={installedGames}
             wishlist={wishlist}
             friends={social?.friends ?? []}
