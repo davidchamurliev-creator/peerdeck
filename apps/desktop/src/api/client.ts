@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActivityFeedItemView,
   AddLocalGameRequest,
   AppSettings,
   ArtworkCandidate,
@@ -14,6 +15,7 @@ import type {
   CollectionExportResult,
   CollectionImportResult,
   CompatRunnerInfo,
+  ControllerBatteryView,
   DaemonStatus,
   DailyPlaytimePointView,
   DatabaseOptimizeResult,
@@ -56,6 +58,8 @@ import type {
   MediaGalleryItemView,
   MoonlightLaunchResult,
   MoonlightStatusView,
+  NetworkDiagnosticsView,
+  NetworkProbeResultView,
   PeerdeckCircleView,
   PlaySessionView,
   PlaytimeAnalyticsView,
@@ -148,6 +152,9 @@ interface DemoStore {
   demoStartedAtMs: number;
   sqliteDbBytes: number;
   sqliteWalBytes: number;
+  controllers: ControllerBatteryView[];
+  activityFeed: ActivityFeedItemView[];
+  lastNetworkProbe: NetworkProbeResultView | null;
 }
 
 function normalizeDemoTitle(title: string): string {
@@ -1906,7 +1913,52 @@ function createInitialDemoStore(): DemoStore {
     },
     demoStartedAtMs: Date.now() - 4_320_000,
     sqliteDbBytes: 6_840_000,
-    sqliteWalBytes: 1_520_000
+    sqliteWalBytes: 1_520_000,
+    controllers: [
+      {
+        id: "demo-dualsense-1",
+        name: "DualSense Wireless Controller",
+        controller_type: "dualsense",
+        battery_percent: 82,
+        is_charging: false,
+        is_wired: false
+      }
+    ],
+    activityFeed: [
+      {
+        id: 104,
+        event_kind: "trophy_unlocked",
+        game_id: "starlight-foundry",
+        game_title: "Starlight Foundry",
+        detail: "Orbital Logistics Master (Gold)",
+        created_at: new Date(Date.now() - 22 * 60_000).toISOString()
+      },
+      {
+        id: 103,
+        event_kind: "game_played",
+        game_id: "vector-drift-zero",
+        game_title: "Vector Drift Zero",
+        detail: "1h 15m session recorded",
+        created_at: new Date(Date.now() - 3 * 3_600_000).toISOString()
+      },
+      {
+        id: 102,
+        event_kind: "mod_installed",
+        game_id: "starlight-foundry",
+        game_title: "Starlight Foundry",
+        detail: "Telemetry HUD Pro v1.1.0",
+        created_at: new Date(Date.now() - 19 * 3_600_000).toISOString()
+      },
+      {
+        id: 101,
+        event_kind: "game_installed",
+        game_id: "starlight-foundry",
+        game_title: "Starlight Foundry",
+        detail: "v1.4.2 verified by 3 curators",
+        created_at: new Date(Date.now() - 46 * 3_600_000).toISOString()
+      }
+    ],
+    lastNetworkProbe: null
   };
 }
 
@@ -6553,4 +6605,79 @@ export async function optimizeDatabase(): Promise<DatabaseOptimizeResult> {
     reclaimed_bytes: reclaimedBytes,
     wal_checkpointed: hadWal
   };
+}
+
+export async function getControllerBatteryList(): Promise<
+  ControllerBatteryView[]
+> {
+  if (isTauriRuntime()) {
+    return invoke<ControllerBatteryView[]>("get_controller_battery_list");
+  }
+  const store = getDemoStore();
+  return store.controllers.map((item) => ({ ...item }));
+}
+
+export async function listActivityFeed(
+  limit = 12
+): Promise<ActivityFeedItemView[]> {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 12)));
+  if (isTauriRuntime()) {
+    return invoke<ActivityFeedItemView[]>("list_activity_feed", {
+      limit: safeLimit
+    });
+  }
+  const store = getDemoStore();
+  return store.activityFeed.slice(0, safeLimit).map((item) => ({ ...item }));
+}
+
+export async function getNetworkDiagnostics(): Promise<NetworkDiagnosticsView> {
+  if (isTauriRuntime()) {
+    return invoke<NetworkDiagnosticsView>("get_network_diagnostics");
+  }
+  const store = getDemoStore();
+  const peerdeckSources = store.sources.filter(
+    (s) => s.source_kind !== "external_json"
+  ).length;
+  const externalSources = store.sources.filter(
+    (s) => s.source_kind === "external_json"
+  ).length;
+  return {
+    node_id: store.social.node_id,
+    iroh_online: store.shareInfo.iroh_online,
+    nat_mode: store.shareInfo.iroh_online ? "direct" : "offline",
+    relay_url: "https://euw1-1.relay.iroh.network/",
+    lan_discovery_active: true,
+    lan_peers_count: store.lanPeers.length,
+    active_swarm_peers: Math.max(3, store.uploadPeers.length + 2),
+    connected_sources_count: peerdeckSources,
+    external_sources_count: externalSources,
+    total_downloaded_bytes: 18_420_000_000,
+    total_uploaded_bytes: 6_180_000_000,
+    tracker_probe_ok: store.lastNetworkProbe?.udp_tracker_ok ?? true,
+    tracker_probe_ms: store.lastNetworkProbe?.udp_tracker_ms ?? 42
+  };
+}
+
+export async function runNetworkReachabilityProbe(): Promise<NetworkProbeResultView> {
+  if (isTauriRuntime()) {
+    return invoke<NetworkProbeResultView>("run_network_reachability_probe");
+  }
+  const store = getDemoStore();
+  const result: NetworkProbeResultView = {
+    iroh_ready: store.shareInfo.iroh_online,
+    lan_udp_ready: true,
+    udp_tracker_ok: true,
+    udp_tracker_ms: 42,
+    https_metadata_ok: true,
+    https_metadata_ms: 118,
+    checked_at: new Date().toISOString()
+  };
+  store.lastNetworkProbe = result;
+  return { ...result };
+}
+
+export async function openSaveFolder(gameId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("open_save_folder", { gameId });
+  }
 }

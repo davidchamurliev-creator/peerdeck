@@ -8257,3 +8257,423 @@ button.ps-hub-card,
     width: min(700px, calc(100vw - 96px));
   }
 }
+
+.ps-welcome-ctrl-type {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ps-text-muted);
+  letter-spacing: 0.02em;
+}
+
+.ps-welcome-ctrl-battery-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.ps-welcome-ctrl-battery-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ps-welcome-ctrl-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+}
+
+.ps-welcome-ctrl-secondary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ps-hairline);
+  font-size: 12px;
+  color: var(--ps-text-secondary);
+}
+
+.ps-welcome-ctrl-secondary-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-welcome-ctrl-secondary-val {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--ps-white);
+}
+
+.ps-welcome-activity-card {
+  gap: 10px;
+}
+
+.ps-welcome-feed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 152px;
+  overflow-y: auto;
+  margin-top: auto;
+  padding-right: 2px;
+}
+
+.ps-welcome-feed-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ps-text);
+  text-align: left;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.ps-welcome-feed-row.jumpable {
+  cursor: pointer;
+}
+
+.ps-welcome-feed-row.jumpable:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.ps-welcome-feed-row.jumpable:focus-visible {
+  outline: 2px solid var(--ps-white);
+  outline-offset: 1px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ps-welcome-feed-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ps-white);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.ps-welcome-feed-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ps-welcome-feed-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ps-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-welcome-feed-detail {
+  font-size: 11.5px;
+  color: var(--ps-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-welcome-feed-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ps-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ps-dock-battery-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(18, 20, 26, 0.84);
+  backdrop-filter: blur(24px);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: var(--ps-white);
+  font-size: 12px;
+  max-width: min(440px, calc(100vw - 48px));
+}
+
+.ps-dock-battery-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.ps-dock-battery-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ps-white);
+}
+
+.ps-dock-battery-bar {
+  width: 34px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  overflow: hidden;
+  display: inline-block;
+}
+
+.ps-dock-battery-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ps-white);
+}
+
+.ps-dock-battery-pct {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-dock-controller-inline-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-launch-presets-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.ps-launch-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ps-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease, border-color 130ms ease;
+}
+
+.ps-launch-preset-chip:hover {
+  background: rgba(255, 255, 255, 0.11);
+  color: var(--ps-white);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.ps-launch-preset-chip.active {
+  background: var(--ps-white);
+  border-color: var(--ps-white);
+  color: var(--ps-bg);
+}
+
+.ps-launch-preset-chip:focus-visible {
+  outline: 2px solid var(--ps-white);
+  outline-offset: 2px;
+}
+
+.ps-launch-preset-flag {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.ps-launch-preset-chip.active .ps-launch-preset-flag {
+  opacity: 0.78;
+}
+
+.ps-netdiag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.ps-netdiag-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ps-netdiag-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ps-netdiag-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(10, 11, 14, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  min-width: 0;
+}
+
+.ps-netdiag-status-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.ps-netdiag-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--ps-white);
+}
+
+.ps-netdiag-status-pill.ok {
+  background: var(--ps-white);
+  color: var(--ps-bg);
+}
+
+.ps-netdiag-status-pill.relay {
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: var(--ps-white);
+}
+
+.ps-netdiag-status-pill.offline {
+  background: rgba(220, 82, 82, 0.16);
+  border: 1px solid rgba(220, 82, 82, 0.34);
+  color: #f3c4c4;
+}
+
+.ps-netdiag-node-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ps-netdiag-copy-btn {
+  padding: 4px 7px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.ps-netdiag-val {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ps-white);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-netdiag-sub {
+  font-size: 11.5px;
+  color: var(--ps-text-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-netdiag-probe-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ps-hairline);
+}
+
+.ps-netdiag-probe-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ps-netdiag-probe-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ps-white);
+}
+
+.ps-netdiag-probe-chip.ok svg {
+  color: #86efac;
+  flex-shrink: 0;
+}
+
+.ps-netdiag-probe-chip.fail {
+  border-color: rgba(220, 82, 82, 0.34);
+  background: rgba(220, 82, 82, 0.1);
+  color: #f3c4c4;
+}
+
+.ps-netdiag-probe-chip.fail svg {
+  color: #f3c4c4;
+  flex-shrink: 0;
+}
+
+.ps-netdiag-probe-foot {
+  font-size: 11.5px;
+  color: var(--ps-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .ps-netdiag-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .ps-netdiag-grid,
+  .ps-netdiag-probe-grid {
+    grid-template-columns: 1fr;
+  }
+}

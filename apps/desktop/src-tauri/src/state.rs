@@ -140,6 +140,7 @@ pub struct AppState {
     pub prev_active_downloads_for_power: StdMutex<usize>,
     pub last_applied_schedule_limit_kbps: StdMutex<Option<u64>>,
     pub source_sync_errors: StdMutex<HashMap<String, String>>,
+    pub last_tracker_probe: StdMutex<Option<(bool, Option<u64>)>>,
     pub unload_webview_on_close: AtomicBool,
     pub allow_exit: AtomicBool,
     pub tray_active: AtomicBool,
@@ -243,6 +244,7 @@ impl AppState {
             prev_active_downloads_for_power: StdMutex::new(0),
             last_applied_schedule_limit_kbps: StdMutex::new(None),
             source_sync_errors: StdMutex::new(HashMap::new()),
+            last_tracker_probe: StdMutex::new(None),
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
             allow_exit: AtomicBool::new(false),
             tray_active: AtomicBool::new(false),
@@ -388,6 +390,19 @@ impl AppState {
                 pending.paused_mod_ids.len()
             )
         };
+        let updated_title = self
+            .store
+            .get_installed_game(&pending.source_id, &pending.game_id)
+            .ok()
+            .flatten()
+            .map(|g| g.title)
+            .unwrap_or_else(|| pending.game_id.clone());
+        let _ = self.store.record_activity_event(
+            "game_updated",
+            Some(&pending.game_id),
+            &updated_title,
+            &format!("Updated to {}", pending.target_version),
+        );
         emit_game_update_progress(app, &pending.game_id, "completed", completion_msg);
         if let Ok(installed_views) = self.build_installed_views() {
             emit_if_window_exists(app, "library-updated", installed_views);
@@ -2062,8 +2077,17 @@ pub fn file_to_data_url(path: &Path) -> Option<String> {
 }
 
 pub fn file_to_data_url_and_dimensions(path: &Path) -> Option<(String, u32, u32)> {
+    const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_IMAGE_BYTES
+    {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
     let mime = if bytes.len() >= 8
@@ -2537,6 +2561,7 @@ pub fn spawn_download_poller(app: AppHandle) {
                                             .get_installed_game(&record.source_id, &record.game_id)
                                             .ok()
                                             .flatten();
+                                        let was_installed = existing.is_some();
                                         let installed_rec = InstalledGameRecord {
                                             source_id: record.source_id.clone(),
                                             game_id: record.game_id.clone(),
@@ -2562,6 +2587,23 @@ pub fn spawn_download_poller(app: AppHandle) {
                                             );
                                         } else {
                                             library_changed = true;
+                                            let (kind, detail) = if was_installed {
+                                                (
+                                                    "game_updated",
+                                                    format!("Updated to {}", record.version),
+                                                )
+                                            } else {
+                                                (
+                                                    "game_installed",
+                                                    format!("Installed v{}", record.version),
+                                                )
+                                            };
+                                            let _ = state.store.record_activity_event(
+                                                kind,
+                                                Some(&record.game_id),
+                                                &record.title,
+                                                &detail,
+                                            );
                                         }
 
                                         if seed_after_download {

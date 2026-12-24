@@ -398,6 +398,7 @@ struct OpenDepotProtocolHandler {
     registry: Arc<RwLock<IrohShareRegistry>>,
     upload_limiter: Arc<BandwidthLimiter>,
     active_uploads: Arc<Mutex<HashMap<(String, String), ActiveUploadState>>>,
+    total_bytes_uploaded: Arc<AtomicU64>,
     peer_connections: Arc<Mutex<HashMap<String, PeerConnectionEntry>>>,
     channel_handlers: Arc<RwLock<HashMap<String, AppChannelHandler>>>,
 }
@@ -416,6 +417,7 @@ struct IrohNodeInner {
     download_limiter: Arc<BandwidthLimiter>,
     upload_limiter: Arc<BandwidthLimiter>,
     active_uploads: Arc<Mutex<HashMap<(String, String), ActiveUploadState>>>,
+    total_bytes_uploaded: Arc<AtomicU64>,
     peer_connections: Arc<Mutex<HashMap<String, PeerConnectionEntry>>>,
     channel_handlers: Arc<RwLock<HashMap<String, AppChannelHandler>>>,
 }
@@ -1211,6 +1213,9 @@ async fn handle_bi_stream(
                             return;
                         }
                         remaining -= n as u64;
+                        handler
+                            .total_bytes_uploaded
+                            .fetch_add(n as u64, Ordering::Relaxed);
                         let kind = record_peer_connection(&handler.peer_connections, &conn);
                         upload_guard.record_sent(n as u64, kind);
                         tokio::select! {
@@ -1936,6 +1941,7 @@ impl IrohNode {
         let download_limiter = Arc::new(BandwidthLimiter::new());
         let upload_limiter = Arc::new(BandwidthLimiter::new());
         let active_uploads = Arc::new(Mutex::new(HashMap::new()));
+        let total_bytes_uploaded = Arc::new(AtomicU64::new(0));
         let peer_connections = Arc::new(Mutex::new(HashMap::new()));
         let channel_handlers = Arc::new(RwLock::new(HashMap::new()));
 
@@ -1943,6 +1949,7 @@ impl IrohNode {
             registry: registry.clone(),
             upload_limiter: upload_limiter.clone(),
             active_uploads: active_uploads.clone(),
+            total_bytes_uploaded: total_bytes_uploaded.clone(),
             peer_connections: peer_connections.clone(),
             channel_handlers: channel_handlers.clone(),
         };
@@ -1959,6 +1966,7 @@ impl IrohNode {
                 download_limiter,
                 upload_limiter,
                 active_uploads,
+                total_bytes_uploaded,
                 peer_connections,
                 channel_handlers,
             }),
@@ -2012,6 +2020,49 @@ impl IrohNode {
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.inner.endpoint.addr()
+    }
+
+    pub fn total_bytes_uploaded(&self) -> u64 {
+        self.inner.total_bytes_uploaded.load(Ordering::Relaxed)
+    }
+
+    pub fn diagnostics_summary(&self) -> (Option<String>, String) {
+        let addr = self.inner.endpoint.addr();
+        let mut relay_url: Option<String> = None;
+        let mut has_public_ip = false;
+        let mut has_lan_ip = false;
+
+        for transport in &addr.addrs {
+            match transport {
+                TransportAddr::Relay(url) => {
+                    if relay_url.is_none() {
+                        relay_url = Some(url.to_string());
+                    }
+                }
+                TransportAddr::Ip(sock) => {
+                    if is_lan_ip(sock.ip()) {
+                        has_lan_ip = true;
+                    } else {
+                        has_public_ip = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let nat_mode = if has_public_ip {
+            "direct".to_string()
+        } else if has_lan_ip && relay_url.is_some() {
+            "nat_relay".to_string()
+        } else if relay_url.is_some() {
+            "relay_only".to_string()
+        } else if has_lan_ip {
+            "lan_only".to_string()
+        } else {
+            "offline".to_string()
+        };
+
+        (relay_url, nat_mode)
     }
 
     pub fn add_peer_addr(&self, addr: EndpointAddr) {

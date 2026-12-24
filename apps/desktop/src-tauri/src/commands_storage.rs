@@ -7,12 +7,12 @@ use chrono::{Local, Timelike, Utc};
 use directories::UserDirs;
 use opendepot_runner::{
     DownloadScheduleSettings, InstalledModManifest, LauncherGameEntry, PowerActionMode,
-    RunnerError, SystemHardwareSpecs, detect_battery_status, detect_moonlight_client,
-    detect_system_hardware_specs, discover_multi_launcher_games, discover_steam_installed_apps,
-    evaluate_requirements, inspect_drive_space, inspect_gog_game_dir, install_mod_from_path,
-    move_game_installation, open_in_file_manager, scan_executable_safety, set_mod_enabled,
-    spawn_moonlight_stream, uninstall_mod, validate_moonlight_app_name, validate_moonlight_host,
-    verify_all_files,
+    RunnerError, SystemHardwareSpecs, detect_battery_status, detect_controller_batteries,
+    detect_moonlight_client, detect_system_hardware_specs, discover_multi_launcher_games,
+    discover_steam_installed_apps, evaluate_requirements, inspect_drive_space,
+    inspect_gog_game_dir, install_mod_from_path, move_game_installation, open_in_file_manager,
+    scan_executable_safety, set_mod_enabled, spawn_moonlight_stream, uninstall_mod,
+    validate_moonlight_app_name, validate_moonlight_host, verify_all_files,
 };
 use opendepot_store::{
     GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
@@ -23,13 +23,14 @@ use tauri::{AppHandle, State};
 use walkdir::WalkDir;
 
 use crate::autostart;
+use crate::commands_social_saves::resolve_save_dir_by_game_id;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
     AppSettings, CacheCleanupResultView, CollectionExportResult, CollectionImportResult,
-    DatabaseOptimizeResult, DiscoveredPcGameView, DiskSpaceCheckView, ExecutableSafetyReportView,
-    GameProperties, HardwareCheckItem, HardwareCompatibilityView, InstalledGameView,
-    InstalledModView, LibraryFolderView, MoonlightLaunchResult, MoonlightStatusView,
-    PowerActionCountdownEvent, RuntimeMetricsView, StorageDiagnosticsView,
+    ControllerBatteryView, DatabaseOptimizeResult, DiscoveredPcGameView, DiskSpaceCheckView,
+    ExecutableSafetyReportView, GameProperties, HardwareCheckItem, HardwareCompatibilityView,
+    InstalledGameView, InstalledModView, LibraryFolderView, MoonlightLaunchResult,
+    MoonlightStatusView, PowerActionCountdownEvent, RuntimeMetricsView, StorageDiagnosticsView,
     SystemHardwareSpecsView, SystemPowerStatusView, UploadPeerView, VerifyResult,
 };
 use crate::state::{
@@ -1440,6 +1441,12 @@ pub async fn install_local_mod(
         .store
         .upsert_installed_mod(&record)
         .map_err(|e| e.to_string())?;
+    let _ = state.store.record_activity_event(
+        "mod_installed",
+        Some(&game_id),
+        &installed.title,
+        &format!("Installed mod {}", manifest.name),
+    );
 
     Ok(InstalledModView {
         source_id,
@@ -3118,6 +3125,64 @@ pub async fn optimize_database(
     })
 }
 
+#[tauri::command]
+pub async fn get_controller_battery_list() -> Result<Vec<ControllerBatteryView>, String> {
+    let detected = tokio::task::spawn_blocking(detect_controller_batteries)
+        .await
+        .map_err(|e| format!("controller battery detection task failed: {e}"))?;
+    Ok(detected
+        .into_iter()
+        .map(|item| ControllerBatteryView {
+            id: item.id,
+            name: item.name,
+            controller_type: item.controller_type,
+            battery_percent: item.battery_percent,
+            is_charging: item.is_charging,
+            is_wired: item.is_wired,
+        })
+        .collect())
+}
+
+fn validate_openable_save_dir(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return Err("Save folder path is empty".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("Save folder does not exist: {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err("Refusing to open symlinked save folder".to_string());
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!("Save path is not a directory: {}", path.display()));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("Failed to resolve save folder path: {e}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("Save path is not a directory: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+#[tauri::command]
+pub async fn open_save_folder(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<(), String> {
+    let trimmed = game_id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("game_id cannot be empty".to_string());
+    }
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || {
+        let resolved = resolve_save_dir_by_game_id(&store, &trimmed)
+            .ok_or_else(|| format!("No save folder configured or detected for {trimmed}"))?;
+        let valid_dir = validate_openable_save_dir(&resolved)?;
+        open_in_file_manager(&valid_dir).map_err(|e| format!("failed to open save folder: {e}"))
+    })
+    .await
+    .map_err(|e| format!("save folder open task failed: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3737,5 +3802,30 @@ mod tests {
             resolve_moonlight_app_name_for_game(&store, "hollow-knight", Some("Desktop")).unwrap(),
             "Desktop"
         );
+    }
+
+    #[test]
+    fn validate_openable_save_dir_checks_exists_directory_and_rejects_symlinks() {
+        assert!(validate_openable_save_dir(Path::new("")).is_err());
+
+        let dir = unique_test_dir("open-save-folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let save_dir = dir.join("saves");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let file_path = dir.join("not-a-dir.sav");
+        std::fs::write(&file_path, b"data").unwrap();
+
+        assert!(validate_openable_save_dir(&save_dir).is_ok());
+        assert!(validate_openable_save_dir(&file_path).is_err());
+        assert!(validate_openable_save_dir(&dir.join("missing")).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("symlink-saves");
+            std::os::unix::fs::symlink(&save_dir, &link_path).unwrap();
+            assert!(validate_openable_save_dir(&link_path).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

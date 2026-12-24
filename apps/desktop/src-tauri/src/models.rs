@@ -1009,4 +1009,52 @@ pub struct DatabaseOptimizeResult {
     pub wal_checkpointed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControllerBatteryView {
+    pub id: String,
+    pub name: String,
+    pub controller_type: String,
+    pub battery_percent: Option<u8>,
+    pub is_charging: bool,
+    pub is_wired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityFeedItemView {
+    pub id: i64,
+    pub event_kind: String,
+    pub game_id: Option<String>,
+    pub game_title: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkDiagnosticsView {
+    pub node_id: String,
+    pub iroh_online: bool,
+    pub nat_mode: String,
+    pub relay_url: Option<String>,
+    pub lan_discovery_active: bool,
+    pub lan_peers_count: u32,
+    pub active_swarm_peers: u32,
+    pub connected_sources_count: u32,
+    pub external_sources_count: u32,
+    pub total_downloaded_bytes: u64,
+    pub total_uploaded_bytes: u64,
+    pub tracker_probe_ok: Option<bool>,
+    pub tracker_probe_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkProbeResultView {
+    pub iroh_ready: bool,
+    pub lan_udp_ready: bool,
+    pub udp_tracker_ok: bool,
+    pub udp_tracker_ms: Option<u64>,
+    pub https_metadata_ok: bool,
+    pub https_metadata_ms: Option<u64>,
+    pub checked_at: String,
+}
+
 pub use crate::deep_links::DeepLinkPayloadView;

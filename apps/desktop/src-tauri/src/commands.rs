@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use opendepot_p2p::{
@@ -49,14 +50,14 @@ use crate::installer::{
 use crate::local_host::probe_lan_peers;
 use crate::metadata::validate_artwork_url;
 use crate::models::{
-    AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
-    CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DeepLinkPayloadView,
-    DownloadOptionView, DownloadView, GameCompletionTimeView, GameDetailView, GameNewsItemView,
-    GameSwarmStatusView, GameUpdateNoticeView, GameUpdateStartResult, GamingActivitySummaryView,
-    HydratedMetadataView, InstalledGameView, LaunchResult, LocalTorrentInspectView,
-    MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceReputationView, SourceView,
-    StoreGameGroupView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult,
-    WishlistEntryView,
+    ActivityFeedItemView, AppSettings, AttestationView, BackupImportSummaryView,
+    BulkSourceImportResult, CatalogEntryView, DaemonStatus, DailyPlaytimePointView,
+    DeepLinkPayloadView, DownloadOptionView, DownloadView, GameCompletionTimeView, GameDetailView,
+    GameNewsItemView, GameSwarmStatusView, GameUpdateNoticeView, GameUpdateStartResult,
+    GamingActivitySummaryView, HydratedMetadataView, InstalledGameView, LaunchResult,
+    LocalTorrentInspectView, MagnetHealthView, NetworkDiagnosticsView, NetworkProbeResultView,
+    PlaySessionView, PlaytimeAnalyticsView, SourceReputationView, SourceView, StoreGameGroupView,
+    StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -1278,6 +1279,12 @@ pub async fn launch_game(
     let _ = state
         .store
         .add_playtime(&source_id, &game_id, 0, Utc::now());
+    let _ = state.store.record_activity_event(
+        "game_played",
+        Some(&game_id),
+        &installed.title,
+        "Launched game",
+    );
     if let Ok(views) = state.build_installed_views() {
         emit_if_window_exists(&app, "library-updated", views);
     }
@@ -2453,6 +2460,7 @@ async fn spawn_iroh_download(
 
                 let seed_after_download = state.settings.read().await.seed_after_download;
                 let mut library_changed = false;
+                let mut was_previously_installed = false;
                 let mut verified_ok = false;
                 let mut verify_err_msg: Option<String> = None;
                 {
@@ -2466,6 +2474,7 @@ async fn spawn_iroh_download(
                                     .get_installed_game(&record.source_id, &record.game_id)
                                     .ok()
                                     .flatten();
+                                was_previously_installed = existing.is_some();
                                 let installed_rec = InstalledGameRecord {
                                     source_id: record.source_id.clone(),
                                     game_id: record.game_id.clone(),
@@ -2572,8 +2581,21 @@ async fn spawn_iroh_download(
                 if verified_ok {
                     if let Some(pending) = state.take_pending_game_update(&download_id) {
                         state.complete_pending_game_update(&app, pending).await;
-                    } else if library_changed && let Ok(installed) = state.build_installed_views() {
-                        emit_if_window_exists(&app, "library-updated", installed);
+                    } else if library_changed {
+                        let (kind, detail) = if was_previously_installed {
+                            ("game_updated", format!("Updated to {}", record.version))
+                        } else {
+                            ("game_installed", format!("Installed v{}", record.version))
+                        };
+                        let _ = state.store.record_activity_event(
+                            kind,
+                            Some(&record.game_id),
+                            &record.title,
+                            &detail,
+                        );
+                        if let Ok(installed) = state.build_installed_views() {
+                            emit_if_window_exists(&app, "library-updated", installed);
+                        }
                     }
                 } else if let Some(ref err_msg) = verify_err_msg {
                     state
@@ -5543,6 +5565,218 @@ pub async fn get_source_reputation_report(
     })
     .await
     .map_err(|e| format!("source reputation task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_activity_feed(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<ActivityFeedItemView>, String> {
+    let effective_limit = limit.unwrap_or(30) as usize;
+    let store = Arc::clone(&state.store);
+    let records = tokio::task::spawn_blocking(move || store.list_activity_events(effective_limit))
+        .await
+        .map_err(|e| format!("activity feed query task failed: {e}"))?
+        .map_err(|e| format!("failed to load activity feed: {e}"))?;
+
+    Ok(records
+        .into_iter()
+        .map(|rec| ActivityFeedItemView {
+            id: rec.id,
+            event_kind: rec.event_kind,
+            game_id: rec.game_id,
+            game_title: rec.game_title,
+            detail: rec.detail,
+            created_at: rec.created_at,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn get_network_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<NetworkDiagnosticsView, String> {
+    let maybe_node = state.iroh.lock().await.clone();
+    let (node_id, iroh_online, nat_mode, relay_url, active_upload_count, total_uploaded_bytes) =
+        if let Some(node) = maybe_node {
+            let (relay, nat) = node.diagnostics_summary();
+            let uploads = node.active_upload_peers().await;
+            let unique_upload_peers: HashSet<String> =
+                uploads.into_iter().map(|u| u.peer_node_id).collect();
+            (
+                node.node_id(),
+                true,
+                nat,
+                relay,
+                unique_upload_peers.len(),
+                node.total_bytes_uploaded(),
+            )
+        } else {
+            let fallback_id = state
+                .local_host
+                .iroh_node_id()
+                .unwrap_or_else(|| hex::encode(state.social_signing_key.verifying_key().to_bytes()));
+            (fallback_id, false, "offline".to_string(), None, 0, 0)
+        };
+
+    let lan_discovery_active = state.lan_discovery.is_active();
+    let lan_peers_count = state.lan_discovery.list_peers().await.len() as u32;
+
+    let store_clone = Arc::clone(&state.store);
+    let (connected_sources_count, external_sources_count, persisted_downloads) =
+        tokio::task::spawn_blocking(move || {
+            let native_count = store_clone
+                .list_sources()
+                .map(|v| v.len() as u32)
+                .unwrap_or(0);
+            let ext_count = store_clone
+                .list_external_sources()
+                .map(|v| v.len() as u32)
+                .unwrap_or(0);
+            let dls = store_clone.list_downloads().unwrap_or_default();
+            (native_count, ext_count, dls)
+        })
+        .await
+        .map_err(|e| format!("network diagnostics store task failed: {e}"))?;
+
+    let mut downloaded_by_id: HashMap<String, u64> = HashMap::new();
+    for rec in persisted_downloads {
+        downloaded_by_id.insert(rec.download_id, rec.downloaded_bytes);
+    }
+
+    let mut active_download_peers: usize = 0;
+    {
+        let guard = state.downloads.read().await;
+        for (id, tracked) in guard.iter() {
+            let entry = downloaded_by_id.entry(id.clone()).or_insert(0);
+            *entry = (*entry).max(tracked.record.downloaded_bytes);
+            if matches!(
+                tracked.record.state.as_str(),
+                "downloading" | "seeding" | "verifying"
+            ) {
+                active_download_peers = active_download_peers.saturating_add(tracked.peers);
+            }
+        }
+    }
+
+    let total_downloaded_bytes: u64 = downloaded_by_id
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let active_swarm_peers =
+        active_download_peers.saturating_add(active_upload_count).min(u32::MAX as usize) as u32;
+
+    let (tracker_probe_ok, tracker_probe_ms) = state
+        .last_tracker_probe
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .map(|(ok, ms)| (Some(ok), ms))
+        .unwrap_or((None, None));
+
+    Ok(NetworkDiagnosticsView {
+        node_id,
+        iroh_online,
+        nat_mode,
+        relay_url,
+        lan_discovery_active,
+        lan_peers_count,
+        active_swarm_peers,
+        connected_sources_count,
+        external_sources_count,
+        total_downloaded_bytes,
+        total_uploaded_bytes,
+        tracker_probe_ok,
+        tracker_probe_ms,
+    })
+}
+
+async fn probe_udp_tracker_connect(host_port: &str, timeout: Duration) -> (bool, Option<u64>) {
+    let started = Instant::now();
+    let work = async {
+        let mut addrs = tokio::net::lookup_host(host_port).await.ok()?;
+        let target: SocketAddr = addrs.next()?;
+        let bind_addr = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+        socket.connect(target).await.ok()?;
+
+        let tx_id: u32 = (Utc::now().timestamp_subsec_nanos() ^ std::process::id()).max(1);
+        let mut req = [0u8; 16];
+        req[0..8].copy_from_slice(&0x0000_0417_2710_1980u64.to_be_bytes());
+        req[8..12].copy_from_slice(&0u32.to_be_bytes());
+        req[12..16].copy_from_slice(&tx_id.to_be_bytes());
+
+        socket.send(&req).await.ok()?;
+
+        let mut resp = [0u8; 32];
+        let n = socket.recv(&mut resp).await.ok()?;
+        if n < 16 {
+            return None;
+        }
+        let action = u32::from_be_bytes([resp[0], resp[1], resp[2], resp[3]]);
+        let resp_tx = u32::from_be_bytes([resp[4], resp[5], resp[6], resp[7]]);
+        if action == 0 && resp_tx == tx_id {
+            Some(started.elapsed().as_millis() as u64)
+        } else {
+            None
+        }
+    };
+
+    match tokio::time::timeout(timeout, work).await {
+        Ok(Some(ms)) => (true, Some(ms)),
+        _ => (false, None),
+    }
+}
+
+async fn probe_https_metadata_head(url: &str, timeout: Duration) -> (bool, Option<u64>) {
+    let started = Instant::now();
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("PeerDeck/2.2")
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+    else {
+        return (false, None);
+    };
+
+    match tokio::time::timeout(timeout, client.head(url).send()).await {
+        Ok(Ok(resp)) if !resp.status().is_server_error() => {
+            (true, Some(started.elapsed().as_millis() as u64))
+        }
+        _ => (false, None),
+    }
+}
+
+#[tauri::command]
+pub async fn run_network_reachability_probe(
+    state: State<'_, AppState>,
+) -> Result<NetworkProbeResultView, String> {
+    let probe_timeout = Duration::from_millis(2500);
+    let iroh_ready = state.iroh.lock().await.is_some();
+    let lan_udp_ready = state.lan_discovery.is_active();
+
+    let ((udp_tracker_ok, udp_tracker_ms), (https_metadata_ok, https_metadata_ms)) = tokio::join!(
+        probe_udp_tracker_connect("tracker.opentrackr.org:1337", probe_timeout),
+        probe_https_metadata_head("https://store.steampowered.com", probe_timeout),
+    );
+
+    if let Ok(mut guard) = state.last_tracker_probe.lock() {
+        *guard = Some((udp_tracker_ok, udp_tracker_ms));
+    }
+
+    Ok(NetworkProbeResultView {
+        iroh_ready,
+        lan_udp_ready,
+        udp_tracker_ok,
+        udp_tracker_ms,
+        https_metadata_ok,
+        https_metadata_ms,
+        checked_at: Utc::now().to_rfc3339(),
+    })
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ import {
   Check,
   CloudUpload,
   Copy,
+  ExternalLink,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -75,6 +76,59 @@ const DEFAULT_RUNNER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: "Native", label: "Native" },
   { value: "Auto", label: "Auto (Best Available Runner)" }
 ];
+
+interface LaunchPresetDef {
+  id: string;
+  labelKey:
+    | "props.preset.skipIntro"
+    | "props.preset.borderless"
+    | "props.preset.dx11"
+    | "props.preset.dx12"
+    | "props.preset.highPriority";
+  flags: readonly string[];
+}
+
+const LAUNCH_PRESETS: readonly LaunchPresetDef[] = [
+  { id: "skip-intro", labelKey: "props.preset.skipIntro", flags: ["-nointro"] },
+  {
+    id: "borderless",
+    labelKey: "props.preset.borderless",
+    flags: ["-windowed", "-noborder"]
+  },
+  { id: "dx11", labelKey: "props.preset.dx11", flags: ["-dx11"] },
+  { id: "dx12", labelKey: "props.preset.dx12", flags: ["-dx12"] },
+  { id: "high", labelKey: "props.preset.highPriority", flags: ["-high"] }
+];
+
+function parseLaunchTokens(raw: string): string[] {
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
+function hasLaunchPreset(raw: string, flags: readonly string[]): boolean {
+  const lowerTokens = new Set(
+    parseLaunchTokens(raw).map((token) => token.toLowerCase())
+  );
+  return flags.every((flag) => lowerTokens.has(flag.toLowerCase()));
+}
+
+function toggleLaunchPreset(raw: string, flags: readonly string[]): string {
+  const tokens = parseLaunchTokens(raw);
+  const flagSet = new Set(flags.map((flag) => flag.toLowerCase()));
+  if (hasLaunchPreset(raw, flags)) {
+    return tokens
+      .filter((token) => !flagSet.has(token.toLowerCase()))
+      .join(" ");
+  }
+  const existingLower = new Set(tokens.map((token) => token.toLowerCase()));
+  const next = [...tokens];
+  for (const flag of flags) {
+    if (!existingLower.has(flag.toLowerCase())) {
+      next.push(flag);
+      existingLower.add(flag.toLowerCase());
+    }
+  }
+  return next.join(" ");
+}
 
 function renderInlineMarkdown(text: string): ReactNode[] {
   const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -210,6 +264,7 @@ export function GamePropertiesModal({
   const [syncingSaves, setSyncingSaves] = useState(false);
   const [restoringBackupId, setRestoringBackupId] = useState<string | null>(null);
   const [detectingSaveFolder, setDetectingSaveFolder] = useState(false);
+  const [openingSaveFolder, setOpeningSaveFolder] = useState(false);
   const [saveConflict, setSaveConflict] = useState<SaveConflictView | null>(null);
 
   const [trophies, setTrophies] = useState<GameTrophiesView | null>(null);
@@ -674,6 +729,24 @@ export function GamePropertiesModal({
     }
   };
 
+  const handleOpenSaveFolder = async () => {
+    if (openingSaveFolder) {
+      return;
+    }
+    setOpeningSaveFolder(true);
+    try {
+      await api.openSaveFolder(game.game_id);
+      onNotify("info", t("saves.openedFolderToast"));
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : t("saves.openFolderFailed")
+      );
+    } finally {
+      setOpeningSaveFolder(false);
+    }
+  };
+
   const handleSyncSaves = async () => {
     setSyncingSaves(true);
     try {
@@ -987,8 +1060,44 @@ export function GamePropertiesModal({
                       onChange={(event) =>
                         setProps({ ...props, launch_options: event.target.value })
                       }
-                      placeholder="--skip-intro --fullscreen"
+                      placeholder="-nointro -windowed -noborder"
                     />
+                    <div
+                      className="ps-launch-presets-row"
+                      role="group"
+                      aria-label={t("props.launchPresets")}
+                    >
+                      {LAUNCH_PRESETS.map((preset) => {
+                        const active = hasLaunchPreset(
+                          props.launch_options,
+                          preset.flags
+                        );
+                        const flagText = preset.flags.join(" ");
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`ps-launch-preset-chip ${active ? "active" : ""}`}
+                            aria-pressed={active}
+                            title={flagText}
+                            onClick={() =>
+                              setProps({
+                                ...props,
+                                launch_options: toggleLaunchPreset(
+                                  props.launch_options,
+                                  preset.flags
+                                )
+                              })
+                            }
+                          >
+                            <span>{t(preset.labelKey)}</span>
+                            <span className="ps-launch-preset-flag ps-mono">
+                              {flagText}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
@@ -1431,6 +1540,18 @@ export function GamePropertiesModal({
                       >
                         <Search size={14} />
                         <span>{detectingSaveFolder ? "Detecting..." : "Auto-Detect"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ps-btn"
+                        style={{ flexShrink: 0 }}
+                        disabled={openingSaveFolder}
+                        onClick={() => {
+                          handleOpenSaveFolder().catch(() => {});
+                        }}
+                      >
+                        <ExternalLink size={14} />
+                        <span>{t("saves.openSaveFolder")}</span>
                       </button>
                       <button
                         type="button"

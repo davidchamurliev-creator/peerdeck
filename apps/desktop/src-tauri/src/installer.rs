@@ -1942,6 +1942,7 @@ pub async fn finalize_external_download(
         error!(error = %err, "failed to save synthesized external manifest");
     }
 
+    let was_installed = existing_installed.is_some();
     let installed_rec = InstalledGameRecord {
         source_id: effective_source_id,
         game_id: effective_game_id,
@@ -1999,8 +2000,21 @@ pub async fn finalize_external_download(
     emit_if_window_exists(app, "downloads-updated", dl_views);
     if let Some(pending) = pending_update {
         state.complete_pending_game_update(app, pending).await;
-    } else if library_changed && let Ok(installed_views) = state.build_installed_views() {
-        emit_if_window_exists(app, "library-updated", installed_views);
+    } else if library_changed {
+        let (kind, detail) = if was_installed {
+            ("game_updated", format!("Updated to {}", installed_rec.version))
+        } else {
+            ("game_installed", "Installed to library".to_string())
+        };
+        let _ = state.store.record_activity_event(
+            kind,
+            Some(&installed_rec.game_id),
+            &installed_rec.title,
+            &detail,
+        );
+        if let Ok(installed_views) = state.build_installed_views() {
+            emit_if_window_exists(app, "library-updated", installed_views);
+        }
     }
 }
 

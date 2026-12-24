@@ -300,6 +300,19 @@ pub struct NativeSourceHealthStats {
     pub swarm_peers_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityEventRecord {
+    pub id: i64,
+    pub event_kind: String,
+    pub game_id: Option<String>,
+    pub game_title: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+const MAX_ACTIVITY_EVENTS: i64 = 200;
+const GAME_PLAYED_DEDUP_MINUTES: i64 = 30;
+
 pub struct Store {
     conn: Mutex<Connection>,
     db_path: Option<PathBuf>,
@@ -624,7 +637,18 @@ impl Store {
                 steam_app_id INTEGER,
                 added_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_wishlist_added_at ON wishlist(added_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_wishlist_added_at ON wishlist(added_at DESC);
+
+            CREATE TABLE IF NOT EXISTS activity_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_kind TEXT NOT NULL,
+                game_id TEXT,
+                game_title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_activity_events_created_at
+                ON activity_events(created_at DESC);",
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
         ensure_column_exists(&conn, "game_properties", "moonlight_app_name", "TEXT")?;
@@ -2524,6 +2548,110 @@ impl Store {
         stats.swarm_peers_count = usize::try_from(swarm_count).unwrap_or(0);
 
         Ok(stats)
+    }
+
+    pub fn record_activity_event(
+        &self,
+        event_kind: &str,
+        game_id: Option<&str>,
+        game_title: &str,
+        detail: &str,
+    ) -> Result<i64, StoreError> {
+        self.record_activity_event_at(event_kind, game_id, game_title, detail, Utc::now())
+    }
+
+    fn record_activity_event_at(
+        &self,
+        event_kind: &str,
+        game_id: Option<&str>,
+        game_title: &str,
+        detail: &str,
+        now: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        let clean_kind = event_kind.trim();
+        let clean_game_id = game_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_title = game_title.trim();
+        let clean_detail = detail.trim();
+
+        let conn = self.lock_conn()?;
+
+        if clean_kind == "game_played"
+            && let Some(gid) = clean_game_id
+        {
+            let latest: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, created_at
+                     FROM activity_events
+                     WHERE event_kind = 'game_played' AND game_id = ?1
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1",
+                    params![gid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((existing_id, prev_created_raw)) = latest
+                && let Ok(prev_dt) = parse_timestamp(&prev_created_raw)
+            {
+                let elapsed = now.signed_duration_since(prev_dt);
+                if elapsed >= chrono::Duration::zero()
+                    && elapsed < chrono::Duration::minutes(GAME_PLAYED_DEDUP_MINUTES)
+                {
+                    return Ok(existing_id);
+                }
+            }
+        }
+
+        let created_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+        conn.execute(
+            "INSERT INTO activity_events (event_kind, game_id, game_title, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![clean_kind, clean_game_id, clean_title, clean_detail, created_at],
+        )?;
+        let inserted_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "DELETE FROM activity_events
+             WHERE id NOT IN (
+                 SELECT id
+                 FROM activity_events
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1
+             )",
+            params![MAX_ACTIVITY_EVENTS],
+        )?;
+
+        Ok(inserted_id)
+    }
+
+    pub fn list_activity_events(&self, limit: usize) -> Result<Vec<ActivityEventRecord>, StoreError> {
+        let effective_limit = if limit == 0 {
+            30usize
+        } else {
+            limit.clamp(1, 100)
+        };
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, event_kind, game_id, game_title, detail, created_at
+             FROM activity_events
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![effective_limit as i64], |row| {
+            Ok(ActivityEventRecord {
+                id: row.get(0)?,
+                event_kind: row.get(1)?,
+                game_id: row.get(2)?,
+                game_title: row.get(3)?,
+                detail: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
     }
 }
 
@@ -6593,5 +6721,95 @@ mod tests {
 
         assert_eq!(store.count_installed_games().unwrap(), 0);
         assert_eq!(store.count_catalog_releases().unwrap(), 0);
+    }
+
+    #[test]
+    fn activity_events_record_dedup_order_and_prune_to_200_rows() {
+        let store = Store::open_in_memory().unwrap();
+        let t0 = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let id1 = store
+            .record_activity_event_at("game_played", Some("hades"), "Hades", "Launched game", t0)
+            .unwrap();
+        let id_dup = store
+            .record_activity_event_at(
+                "game_played",
+                Some("hades"),
+                "Hades",
+                "Launched again",
+                t0 + Duration::minutes(15),
+            )
+            .unwrap();
+        assert_eq!(id1, id_dup);
+
+        let id_other_game = store
+            .record_activity_event_at(
+                "game_played",
+                Some("celeste"),
+                "Celeste",
+                "Launched game",
+                t0 + Duration::minutes(16),
+            )
+            .unwrap();
+        assert_ne!(id_other_game, id1);
+
+        let id_after_window = store
+            .record_activity_event_at(
+                "game_played",
+                Some("hades"),
+                "Hades",
+                "Second session",
+                t0 + Duration::minutes(31),
+            )
+            .unwrap();
+        assert_ne!(id_after_window, id1);
+
+        let id_friend = store
+            .record_activity_event_at(
+                "friend_added",
+                None,
+                "Alex",
+                "Added Alex to friends",
+                t0 + Duration::minutes(32),
+            )
+            .unwrap();
+
+        let listed = store.list_activity_events(10).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed[0].id, id_friend);
+        assert_eq!(listed[0].event_kind, "friend_added");
+        assert_eq!(listed[0].game_id, None);
+        assert_eq!(listed[1].id, id_after_window);
+        assert_eq!(listed[2].id, id_other_game);
+        assert_eq!(listed[3].id, id1);
+
+        let store_prune = Store::open_in_memory().unwrap();
+        for i in 0..225 {
+            store_prune
+                .record_activity_event_at(
+                    "trophy_unlocked",
+                    Some("elden-ring"),
+                    "Elden Ring",
+                    &format!("Trophy {i}"),
+                    t0 + Duration::seconds(i),
+                )
+                .unwrap();
+        }
+        let total_rows: i64 = {
+            let conn = store_prune.lock_conn().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM activity_events", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(total_rows, 200);
+
+        let capped = store_prune.list_activity_events(500).unwrap();
+        assert_eq!(capped.len(), 100);
+        assert_eq!(capped[0].detail, "Trophy 224");
+        assert_eq!(capped[99].detail, "Trophy 125");
+
+        let default_limit = store_prune.list_activity_events(0).unwrap();
+        assert_eq!(default_limit.len(), 30);
     }
 }

@@ -16,7 +16,7 @@ use opendepot_social::{PresenceActivity, SocialStore};
 use opendepot_store::{CachedGameMetadata, Store, clean_release_title, normalize_game_title};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 use tracing::debug;
@@ -28,7 +28,7 @@ use crate::models::{
     GameTrophiesView, GameTrophyProgressRow, RecentTrophyUnlockView, TrophyShowcaseView, TrophyView,
 };
 use crate::state::{
-    emit_if_window_exists, resolve_artwork_display_url_for_dir, validate_safe_id_segment,
+    AppState, emit_if_window_exists, resolve_artwork_display_url_for_dir, validate_safe_id_segment,
 };
 
 pub const CHANNEL_TROPHIES: &str = "peerdeck/trophies/v1";
@@ -1007,7 +1007,16 @@ pub fn emit_trophy_unlocked_events(
     game_title: &str,
     events: &[TrophyUnlockedEvent],
 ) {
+    let maybe_state = app.try_state::<AppState>();
     for event in events {
+        if let Some(ref state) = maybe_state {
+            let _ = state.store.record_activity_event(
+                "trophy_unlocked",
+                Some(&event.game_id),
+                game_title,
+                &format!("Unlocked {}", event.trophy.title),
+            );
+        }
         emit_if_window_exists(
             app,
             "trophy-unlocked",

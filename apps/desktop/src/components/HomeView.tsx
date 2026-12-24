@@ -1357,6 +1357,12 @@ export function HomeView({
             onOpenMediaGallery={onOpenMediaGallery}
             onOpenDownloads={onOpenDownloads}
             onOpenStore={onOpenStore}
+            onSelectGame={(game) => {
+              playConfirmChime();
+              onSetHubExpanded(false);
+              onSelectTileId(getGameKey(game.source_id, game.game_id));
+              onSetFocusZone("rail");
+            }}
             onOpenProperties={onOpenProperties}
             onAddIroh={onAddIroh}
             onAddHttps={onAddHttps}

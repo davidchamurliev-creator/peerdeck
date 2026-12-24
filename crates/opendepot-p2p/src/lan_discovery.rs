@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -177,6 +178,7 @@ pub fn prune_stale_lan_peers_at(
 pub struct LanDiscoveryService {
     peers: Arc<RwLock<HashMap<String, LanPeerRecord>>>,
     local_info: Arc<RwLock<LanPeerAnnouncement>>,
+    active: Arc<AtomicBool>,
 }
 
 impl LanDiscoveryService {
@@ -191,7 +193,12 @@ impl LanDiscoveryService {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
             local_info: Arc::new(RwLock::new(announcement)),
+            active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
     }
 
     pub async fn update_local_info(
@@ -264,6 +271,7 @@ impl LanDiscoveryService {
         if let Err(err) = socket.set_broadcast(true) {
             warn!(error = %err, "failed to enable UDP broadcast on LAN discovery socket");
         }
+        self.active.store(true, Ordering::Relaxed);
 
         let broadcast_target = SocketAddr::from((Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT));
         let mut interval = tokio::time::interval(Duration::from_secs(LAN_BEACON_INTERVAL_SECS));

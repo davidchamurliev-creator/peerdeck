@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -32,11 +33,30 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() as u64 > max_bytes {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
         return None;
     }
     Some(bytes)
+}
+
+fn sanitize_install_dir(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if Path::new(&normalized)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 fn sanitize_rel_executable(raw: &str) -> Option<String> {
@@ -141,7 +161,7 @@ pub fn parse_epic_manifest_bytes(bytes: &[u8]) -> Option<LauncherGameEntry> {
 
     let title = non_empty_json_string(obj.get("DisplayName"))?;
     let install_location = non_empty_json_string(obj.get("InstallLocation"))?;
-    let install_dir = PathBuf::from(&install_location);
+    let install_dir = sanitize_install_dir(&install_location)?;
     let executable_rel = non_empty_json_string(obj.get("LaunchExecutable"))
         .and_then(|raw| extract_executable_rel(&raw, &install_dir));
     let version = non_empty_json_string(obj.get("AppVersionString"));
@@ -262,7 +282,7 @@ fn parse_heroic_entry_object(
     }
     let install_path = non_empty_json_string(obj.get("install_path"))
         .or_else(|| non_empty_json_string(obj.get("installPath")))?;
-    let install_dir = PathBuf::from(&install_path);
+    let install_dir = sanitize_install_dir(&install_path)?;
 
     let external_id = non_empty_json_string(obj.get("app_name"))
         .or_else(|| non_empty_json_string(obj.get("appName")))
@@ -467,7 +487,7 @@ pub fn parse_lutris_yml_str(content: &str) -> Option<LauncherGameEntry> {
 
     let title = name?;
     let directory = top_directory.or(game_directory)?;
-    let install_dir = PathBuf::from(&directory);
+    let install_dir = sanitize_install_dir(&directory)?;
     let executable_rel = game_exe
         .or(fallback_exe)
         .and_then(|raw| extract_executable_rel(&raw, &install_dir));
@@ -636,13 +656,16 @@ fn scan_heroic_config_dir(config_dir: &Path) -> Vec<LauncherGameEntry> {
     if !is_safe_real_dir(config_dir) {
         return Vec::new();
     }
-    let candidates = [
-        config_dir
-            .join("legendaryConfig")
-            .join("legendary")
-            .join("installed.json"),
-        config_dir.join("gog_store").join("installed.json"),
-    ];
+    let mut candidates = Vec::new();
+    let legendary_cfg = config_dir.join("legendaryConfig");
+    let legendary_sub = legendary_cfg.join("legendary");
+    if is_safe_real_dir(&legendary_cfg) && is_safe_real_dir(&legendary_sub) {
+        candidates.push(legendary_sub.join("installed.json"));
+    }
+    let gog_store = config_dir.join("gog_store");
+    if is_safe_real_dir(&gog_store) {
+        candidates.push(gog_store.join("installed.json"));
+    }
 
     let mut results = Vec::new();
     for path in candidates {

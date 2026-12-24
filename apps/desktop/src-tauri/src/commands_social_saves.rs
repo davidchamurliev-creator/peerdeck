@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use opendepot_p2p::{AppChannelHandler, IrohNode};
 use opendepot_saves::{
-    DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision,
+    DEFAULT_MAX_BACKUPS, SaveSnapshotBundle, SaveSnapshotMeta, SaveSyncDecision, SavesError,
     auto_detect_save_folder as detect_engine_save_folder, compare_snapshots, create_save_snapshot,
     delete_screenshot as saves_delete_screenshot, detect_known_save_dir,
     import_screenshot as saves_import_screenshot, list_backups,
@@ -441,7 +441,7 @@ pub fn resolve_save_dir_for_game(
     detect_engine_save_folder(game_id, &title, current_os, steam_app_id)
 }
 
-fn resolve_save_dir_by_game_id(store: &Store, game_id: &str) -> Option<PathBuf> {
+pub fn resolve_save_dir_by_game_id(store: &Store, game_id: &str) -> Option<PathBuf> {
     if let Ok(installed_list) = store.list_installed_games()
         && let Some(found) = installed_list.into_iter().find(|g| g.game_id == game_id)
         && let Some(dir) = resolve_save_dir_for_game(store, &found.source_id, game_id)
@@ -1330,6 +1330,95 @@ pub async fn import_screenshot(
     .map_err(|e| format!("import screenshot task failed: {e}"))?
 }
 
+fn delete_unindexed_media_by_id(
+    screenshots_root: &Path,
+    game_id: &str,
+    screenshot_id: &str,
+) -> Result<bool, String> {
+    validate_safe_id_segment(game_id)?;
+    let trimmed_id = screenshot_id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(false);
+    }
+    let canonical_root = fs::canonicalize(screenshots_root)
+        .map_err(|e| format!("screenshots directory is not available: {e}"))?;
+    let game_dir = screenshots_root.join(game_id);
+    let Ok(dir_meta) = fs::symlink_metadata(&game_dir) else {
+        return Ok(false);
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Ok(false);
+    }
+    let canonical_game_dir = fs::canonicalize(&game_dir)
+        .map_err(|e| format!("unable to resolve game screenshots folder: {e}"))?;
+    if !canonical_game_dir.starts_with(&canonical_root) {
+        return Err("game screenshots directory escapes Peerdeck screenshots root".to_string());
+    }
+    let Ok(entries) = fs::read_dir(&game_dir) else {
+        return Ok(false);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_supported_media_extension(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let id_seed = format!("{game_id}/{file_name}");
+        let synthetic_id = blake3::hash(id_seed.as_bytes()).to_hex()[..16].to_string();
+        if synthetic_id != trimmed_id {
+            continue;
+        }
+        let canonical_file = fs::canonicalize(&path)
+            .map_err(|e| format!("unable to resolve media file path: {e}"))?;
+        if !canonical_file.starts_with(&canonical_game_dir) {
+            return Err("media file escapes Peerdeck screenshots directory".to_string());
+        }
+        fs::remove_file(&canonical_file)
+            .map_err(|e| format!("failed to delete media file: {e}"))?;
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            for sidecar_name in [format!("{stem}.meta.json"), format!("{file_name}.meta.json")] {
+                let sidecar = game_dir.join(sidecar_name);
+                if let Ok(sc_meta) = fs::symlink_metadata(&sidecar)
+                    && !sc_meta.file_type().is_symlink()
+                    && sc_meta.is_file()
+                    && let Ok(sc_canon) = fs::canonicalize(&sidecar)
+                    && sc_canon.starts_with(&canonical_game_dir)
+                {
+                    let _ = fs::remove_file(sc_canon);
+                }
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn delete_screenshot_blocking(
+    screenshots_root: &Path,
+    game_id: &str,
+    screenshot_id: &str,
+) -> Result<(), String> {
+    match saves_delete_screenshot(screenshots_root, game_id, screenshot_id) {
+        Ok(()) => Ok(()),
+        Err(SavesError::ScreenshotNotFound(_)) => {
+            if delete_unindexed_media_by_id(screenshots_root, game_id, screenshot_id)? {
+                Ok(())
+            } else {
+                Err(format!("failed to delete screenshot: screenshot not found: {screenshot_id}"))
+            }
+        }
+        Err(err) => Err(format!("failed to delete screenshot: {err}")),
+    }
+}
+
 #[tauri::command]
 pub async fn delete_screenshot(
     state: State<'_, AppState>,
@@ -1337,10 +1426,9 @@ pub async fn delete_screenshot(
     screenshot_id: String,
 ) -> Result<(), String> {
     let root = state.screenshots_dir.clone();
-    tokio::task::spawn_blocking(move || saves_delete_screenshot(&root, &game_id, &screenshot_id))
+    tokio::task::spawn_blocking(move || delete_screenshot_blocking(&root, &game_id, &screenshot_id))
         .await
         .map_err(|e| format!("delete screenshot task failed: {e}"))?
-        .map_err(|e| format!("failed to delete screenshot: {e}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2004,6 +2092,12 @@ pub async fn add_friend(
             .add_friend(&normalized_node_id, &fallback_label, pinned_pk)
             .map_err(|e| e.to_string())?;
     }
+    let _ = state.store.record_activity_event(
+        "friend_added",
+        None,
+        &fallback_label,
+        &format!("Added {fallback_label} to friends"),
+    );
     let activity = state.current_activity.read().await.clone();
     state.broadcast_presence(activity).await;
     let view = build_social_state_view(&state).await?;
@@ -3038,6 +3132,36 @@ mod tests {
             );
             assert!(link_res.is_err());
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_screenshot_blocking_removes_unindexed_gallery_item_and_sidecar() {
+        let root = unique_temp_dir("media-delete-unindexed");
+        let screenshots_root = root.join("screenshots");
+        let game_dir = screenshots_root.join("celeste");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let img_path = game_dir.join("trophy-golden.png");
+        let sidecar_path = game_dir.join("trophy-golden.meta.json");
+        fs::write(&img_path, minimal_png_bytes(640, 360)).unwrap();
+        fs::write(
+            &sidecar_path,
+            br#"{"is_trophy_souvenir": true, "trophy_name": "Golden"}"#,
+        )
+        .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let items = list_all_media_gallery_blocking(&screenshots_root, &store).unwrap();
+        assert_eq!(items.len(), 1);
+        let target_id = items[0].id.clone();
+
+        delete_screenshot_blocking(&screenshots_root, "celeste", &target_id).unwrap();
+        assert!(!img_path.exists());
+        assert!(!sidecar_path.exists());
+
+        assert!(delete_screenshot_blocking(&screenshots_root, "../escape", &target_id).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

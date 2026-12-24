@@ -958,6 +958,71 @@ export interface DatabaseOptimizeResult {
   wal_checkpointed: boolean;
 }
 
+export type ControllerHardwareType =
+  | "dualsense"
+  | "dualshock4"
+  | "xbox"
+  | "generic";
+
+export interface ControllerBatteryView {
+  id: string;
+  name: string;
+  controller_type: ControllerHardwareType;
+  battery_percent: number | null;
+  is_charging: boolean;
+  is_wired: boolean;
+}
+
+export type ActivityFeedEventKind =
+  | "game_installed"
+  | "game_updated"
+  | "game_played"
+  | "trophy_unlocked"
+  | "mod_installed"
+  | "friend_added";
+
+export interface ActivityFeedItemView {
+  id: number;
+  event_kind: ActivityFeedEventKind;
+  game_id: string | null;
+  game_title: string;
+  detail: string;
+  created_at: string;
+}
+
+export type NetworkNatMode =
+  | "direct"
+  | "nat_relay"
+  | "relay_only"
+  | "lan_only"
+  | "offline";
+
+export interface NetworkDiagnosticsView {
+  node_id: string;
+  iroh_online: boolean;
+  nat_mode: NetworkNatMode;
+  relay_url: string | null;
+  lan_discovery_active: boolean;
+  lan_peers_count: number;
+  active_swarm_peers: number;
+  connected_sources_count: number;
+  external_sources_count: number;
+  total_downloaded_bytes: number;
+  total_uploaded_bytes: number;
+  tracker_probe_ok: boolean | null;
+  tracker_probe_ms: number | null;
+}
+
+export interface NetworkProbeResultView {
+  iroh_ready: boolean;
+  lan_udp_ready: boolean;
+  udp_tracker_ok: boolean;
+  udp_tracker_ms: number | null;
+  https_metadata_ok: boolean;
+  https_metadata_ms: number | null;
+  checked_at: string;
+}
+
 export type NavSection = "games" | "host";
 
 export type SettingsSection = "storage" | "downloads" | "updates" | "system";

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ArrowDownToLine,
   Award,
   Battery,
   BatteryCharging,
+  Cable,
   Camera,
   ChevronLeft,
   ChevronRight,
@@ -12,9 +14,13 @@ import {
   Gamepad2,
   HardDrive,
   ImagePlus,
+  Play,
+  Puzzle,
+  RefreshCw,
   RotateCcw,
   ShoppingBag,
   SlidersHorizontal,
+  UserPlus,
   Users,
   X
 } from "lucide-react";
@@ -22,7 +28,11 @@ import * as api from "../api/client";
 import type { GamepadStatus } from "../hooks/useGamepad";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type {
+  ActivityFeedEventKind,
+  ActivityFeedItemView,
   CatalogEntryView,
+  ControllerBatteryView,
+  ControllerHardwareType,
   DownloadView,
   GamingActivitySummaryView,
   InstalledGameView,
@@ -34,7 +44,12 @@ import type {
   TrophyTier,
   UploadPeerView
 } from "../types/opendepot";
-import { formatBytes, formatDateTime, formatSpeed } from "../utils/format";
+import {
+  formatBytes,
+  formatDateTime,
+  formatRelativeDate,
+  formatSpeed
+} from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { LocalOverlayHandlers, NavigationHandlers } from "./HomeView";
@@ -48,6 +63,7 @@ export type WelcomeWidgetId =
   | "storage"
   | "friends"
   | "trophies"
+  | "activity"
   | "downloads"
   | "media"
   | "controller"
@@ -135,6 +151,7 @@ const ALL_WIDGET_IDS: WelcomeWidgetId[] = [
   "storage",
   "friends",
   "trophies",
+  "activity",
   "downloads",
   "media",
   "controller",
@@ -155,6 +172,7 @@ export function createDefaultWelcomeHubConfig(sourcesCount: number): WelcomeHubC
       storage: true,
       friends: true,
       trophies: true,
+      activity: true,
       downloads: true,
       media: true,
       controller: true,
@@ -258,6 +276,7 @@ interface WelcomeHubPanelProps {
   onOpenMediaGallery?: () => void;
   onOpenDownloads: () => void;
   onOpenStore: () => void;
+  onSelectGame?: (game: InstalledGameView) => void;
   onOpenProperties: (game: InstalledGameView, tab: PropertiesTab) => void;
   onAddIroh: (code: string) => Promise<void>;
   onAddHttps: (url: string) => Promise<void>;
@@ -299,6 +318,7 @@ export function WelcomeHubPanel({
   onOpenMediaGallery,
   onOpenDownloads,
   onOpenStore,
+  onSelectGame,
   onOpenProperties,
   onAddIroh,
   onAddHttps,
@@ -331,6 +351,8 @@ export function WelcomeHubPanel({
   const [connecting, setConnecting] = useState(false);
   const [activitySummary, setActivitySummary] =
     useState<GamingActivitySummaryView | null>(null);
+  const [osControllers, setOsControllers] = useState<ControllerBatteryView[]>([]);
+  const [activityFeed, setActivityFeed] = useState<ActivityFeedItemView[]>([]);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const widgetRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -352,6 +374,14 @@ export function WelcomeHubPanel({
   }, [installedGames]);
 
   const topInstalledGame = sortedInstalled[0] ?? null;
+
+  const installedByGameId = useMemo(() => {
+    const map = new Map<string, InstalledGameView>();
+    for (const game of sortedInstalled) {
+      map.set(game.game_id, game);
+    }
+    return map;
+  }, [sortedInstalled]);
 
   useEffect(() => {
     onBackdropChange(config.backdrop);
@@ -461,6 +491,41 @@ export function WelcomeHubPanel({
       active = false;
     };
   }, [sortedInstalled]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listActivityFeed(12)
+      .then((items) => {
+        if (active) {
+          setActivityFeed(items);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [sortedInstalled, refreshVersion]);
+
+  useEffect(() => {
+    let active = true;
+    const pollControllers = () => {
+      api
+        .getControllerBatteryList()
+        .then((list) => {
+          if (active) {
+            setOsControllers(list);
+          }
+        })
+        .catch(() => {});
+    };
+    pollControllers();
+    const timer = window.setInterval(pollControllers, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -748,6 +813,20 @@ export function WelcomeHubPanel({
       case "trophies":
         onOpenTrophiesShowcase("games");
         break;
+      case "activity": {
+        const firstMatch = activityFeed.find(
+          (item) => item.game_id !== null && installedByGameId.has(item.game_id)
+        );
+        if (firstMatch && firstMatch.game_id && onSelectGame) {
+          const targetGame = installedByGameId.get(firstMatch.game_id);
+          if (targetGame) {
+            onSelectGame(targetGame);
+            break;
+          }
+        }
+        onOpenTrophiesShowcase("activity");
+        break;
+      }
       case "downloads":
         onOpenDownloads();
         break;
@@ -777,7 +856,10 @@ export function WelcomeHubPanel({
     onOpenProperties,
     onOpenDownloads,
     recentShots.length,
-    onOpenStore
+    onOpenStore,
+    activityFeed,
+    installedByGameId,
+    onSelectGame
   ]);
 
   const navHandlersRef = useRef<NavigationHandlers>({});
@@ -1071,6 +1153,116 @@ export function WelcomeHubPanel({
       );
     }
 
+    if (id === "activity") {
+      const formatEventKindLabel = (kind: ActivityFeedEventKind): string => {
+        switch (kind) {
+          case "game_installed":
+            return t("welcome.activity.game_installed");
+          case "game_updated":
+            return t("welcome.activity.game_updated");
+          case "game_played":
+            return t("welcome.activity.game_played");
+          case "trophy_unlocked":
+            return t("welcome.activity.trophy_unlocked");
+          case "mod_installed":
+            return t("welcome.activity.mod_installed");
+          case "friend_added":
+            return t("welcome.activity.friend_added");
+        }
+      };
+
+      const renderEventIcon = (kind: ActivityFeedEventKind) => {
+        switch (kind) {
+          case "game_installed":
+            return <ArrowDownToLine size={13} strokeWidth={1.8} />;
+          case "game_updated":
+            return <RefreshCw size={13} strokeWidth={1.8} />;
+          case "game_played":
+            return <Play size={13} strokeWidth={1.8} />;
+          case "trophy_unlocked":
+            return <Award size={13} strokeWidth={1.8} />;
+          case "mod_installed":
+            return <Puzzle size={13} strokeWidth={1.8} />;
+          case "friend_added":
+            return <UserPlus size={13} strokeWidth={1.8} />;
+        }
+      };
+
+      return (
+        <div
+          key={id}
+          ref={(el) => {
+            widgetRefs.current[idx] = el;
+          }}
+          className={`ps-welcome-card static ps-welcome-activity-card ${focusedCard ? "focused" : ""}`}
+          onMouseEnter={() => {
+            if (isFocused) {
+              setFocusIdx(idx);
+            }
+          }}
+        >
+          <div className="ps-welcome-card-head">
+            <Activity size={16} strokeWidth={1.7} />
+            <span>{t("welcome.widget.activity")}</span>
+          </div>
+          {activityFeed.length === 0 ? (
+            <div className="ps-welcome-sub">{t("welcome.activity.empty")}</div>
+          ) : (
+            <div className="ps-welcome-feed-list">
+              {activityFeed.map((item) => {
+                const matchedGame = item.game_id
+                  ? installedByGameId.get(item.game_id) ?? null
+                  : null;
+                const kindLabel = formatEventKindLabel(item.event_kind);
+                const subtitle = item.detail
+                  ? `${kindLabel}, ${item.detail}`
+                  : kindLabel;
+                const relTime = formatRelativeDate(item.created_at);
+
+                if (matchedGame && onSelectGame) {
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="ps-welcome-feed-row jumpable"
+                      onClick={() => onSelectGame(matchedGame)}
+                      title={`${item.game_title}: ${t("welcome.activity.jumpToGame")}`}
+                    >
+                      <span className="ps-welcome-feed-icon" aria-hidden="true">
+                        {renderEventIcon(item.event_kind)}
+                      </span>
+                      <span className="ps-welcome-feed-text">
+                        <span className="ps-welcome-feed-title">
+                          {item.game_title}
+                        </span>
+                        <span className="ps-welcome-feed-detail">{subtitle}</span>
+                      </span>
+                      <span className="ps-welcome-feed-time">{relTime}</span>
+                    </button>
+                  );
+                }
+
+                return (
+                  <div key={item.id} className="ps-welcome-feed-row">
+                    <span className="ps-welcome-feed-icon" aria-hidden="true">
+                      {renderEventIcon(item.event_kind)}
+                    </span>
+                    <span className="ps-welcome-feed-text">
+                      <span className="ps-welcome-feed-title">
+                        {item.game_title}
+                      </span>
+                      <span className="ps-welcome-feed-detail">{subtitle}</span>
+                    </span>
+                    <span className="ps-welcome-feed-time">{relTime}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     if (id === "downloads") {
       const lead = activeDownloads[0] ?? null;
       return (
@@ -1215,6 +1407,26 @@ export function WelcomeHubPanel({
     }
 
     if (id === "controller") {
+      const primaryController = osControllers[0] ?? null;
+      const secondaryController = osControllers[1] ?? null;
+      const formatControllerType = (kind: ControllerHardwareType): string => {
+        switch (kind) {
+          case "dualsense":
+            return t("welcome.controller.type.dualsense");
+          case "dualshock4":
+            return t("welcome.controller.type.dualshock4");
+          case "xbox":
+            return t("welcome.controller.type.xbox");
+          case "generic":
+            return t("welcome.controller.type.generic");
+        }
+      };
+
+      const clampedBattery =
+        primaryController && primaryController.battery_percent !== null
+          ? Math.max(0, Math.min(100, Math.round(primaryController.battery_percent)))
+          : null;
+
       return (
         <div
           key={id}
@@ -1231,29 +1443,96 @@ export function WelcomeHubPanel({
           <div className="ps-welcome-card-head">
             <Gamepad2 size={16} strokeWidth={1.7} />
             <span>{t("welcome.widget.controller")}</span>
-          </div>
-          <div className="ps-welcome-metric-sm">
-            {gamepadStatus.connected
-              ? cleanControllerName(gamepadStatus.name)
-              : t("cc.keyboardMouse")}
-          </div>
-          <div className="ps-welcome-system-row">
-            <span className="ps-welcome-sub">
-              {gamepadStatus.connected
-                ? t("welcome.controllerReady")
-                : t("welcome.connectController")}
-            </span>
-            {battery && (
-              <span className="ps-welcome-battery">
-                {battery.charging ? (
-                  <BatteryCharging size={15} strokeWidth={1.7} />
-                ) : (
-                  <Battery size={15} strokeWidth={1.7} />
-                )}
-                <span>{battery.percent}%</span>
+            {primaryController && (
+              <span className="ps-welcome-ctrl-type">
+                {formatControllerType(primaryController.controller_type)}
               </span>
             )}
           </div>
+
+          {primaryController ? (
+            <>
+              <div className="ps-welcome-metric-sm">{primaryController.name}</div>
+              {clampedBattery !== null ? (
+                <div className="ps-welcome-ctrl-battery-block">
+                  <div className="ps-welcome-ctrl-battery-meta">
+                    <span className="ps-welcome-battery">
+                      {primaryController.is_charging ? (
+                        <BatteryCharging size={15} strokeWidth={1.75} />
+                      ) : (
+                        <Battery size={15} strokeWidth={1.75} />
+                      )}
+                      <span>{clampedBattery}%</span>
+                    </span>
+                    <span className="ps-welcome-ctrl-status-pill">
+                      {primaryController.is_charging
+                        ? t("welcome.controller.charging")
+                        : primaryController.is_wired
+                        ? t("welcome.controller.wired")
+                        : t("welcome.controller.wireless")}
+                    </span>
+                  </div>
+                  <div className="ps-progress-track">
+                    <div
+                      className="ps-progress-fill"
+                      style={{ width: `${clampedBattery}%` }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="ps-welcome-system-row">
+                  <span className="ps-welcome-sub">
+                    {t("welcome.controllerReady")}
+                  </span>
+                  {primaryController.is_wired && (
+                    <span className="ps-welcome-ctrl-status-pill">
+                      <Cable size={12} strokeWidth={1.8} />
+                      <span>{t("welcome.controller.wired")}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+              {secondaryController && (
+                <div className="ps-welcome-ctrl-secondary">
+                  <span className="ps-welcome-ctrl-secondary-name">
+                    {secondaryController.name}
+                  </span>
+                  <span className="ps-welcome-ctrl-secondary-val">
+                    {secondaryController.battery_percent !== null
+                      ? `${Math.round(secondaryController.battery_percent)}%`
+                      : secondaryController.is_wired
+                      ? t("welcome.controller.wired")
+                      : t("welcome.controllerReady")}
+                  </span>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="ps-welcome-metric-sm">
+                {gamepadStatus.connected
+                  ? cleanControllerName(gamepadStatus.name)
+                  : t("cc.keyboardMouse")}
+              </div>
+              <div className="ps-welcome-system-row">
+                <span className="ps-welcome-sub">
+                  {gamepadStatus.connected
+                    ? t("welcome.controllerReady")
+                    : t("welcome.connectController")}
+                </span>
+                {battery && (
+                  <span className="ps-welcome-battery">
+                    {battery.charging ? (
+                      <BatteryCharging size={15} strokeWidth={1.7} />
+                    ) : (
+                      <Battery size={15} strokeWidth={1.7} />
+                    )}
+                    <span>{battery.percent}%</span>
+                  </span>
+                )}
+              </div>
+            </>
+          )}
         </div>
       );
     }
@@ -1330,6 +1609,8 @@ export function WelcomeHubPanel({
         return t("welcome.widget.friends");
       case "trophies":
         return t("welcome.widget.trophies");
+      case "activity":
+        return t("welcome.widget.activity");
       case "downloads":
         return t("welcome.widget.downloads");
       case "media":

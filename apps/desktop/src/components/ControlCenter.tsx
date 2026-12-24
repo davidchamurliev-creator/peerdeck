@@ -3,6 +3,9 @@ import {
   AppWindow,
   ArrowDownToLine,
   Award,
+  Battery,
+  BatteryCharging,
+  Cable,
   Camera,
   Gamepad2,
   Home,
@@ -16,8 +19,12 @@ import {
   Volume2,
   VolumeX
 } from "lucide-react";
+import * as api from "../api/client";
 import type { GamepadStatus } from "../hooks/useGamepad";
-import type { InstalledGameView } from "../types/opendepot";
+import type {
+  ControllerBatteryView,
+  InstalledGameView
+} from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import {
@@ -127,12 +134,36 @@ export function ControlCenter({
   const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
     getSoundPrefs()
   );
+  const [osControllers, setOsControllers] = useState<ControllerBatteryView[]>([]);
 
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
     return subscribeSoundPrefs(setLocalSoundPrefs);
   }, []);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    let active = true;
+    const poll = () => {
+      api
+        .getControllerBatteryList()
+        .then((list) => {
+          if (active) {
+            setOsControllers(list);
+          }
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -432,7 +463,13 @@ export function ControlCenter({
   }
 
   const focusedItemId = DOCK_ORDER[focusedIdx] ?? "home";
-  const controllerLabel = gamepadStatus.connected
+  const primaryController = osControllers[0] ?? null;
+  const primaryBatteryController =
+    osControllers.find((item) => item.battery_percent !== null) ?? null;
+  const hasAnyController = Boolean(primaryController) || gamepadStatus.connected;
+  const controllerLabel = primaryController
+    ? primaryController.name
+    : gamepadStatus.connected
     ? gamepadStatus.name || t("cc.controllerConnected")
     : t("cc.keyboardMouse");
 
@@ -484,6 +521,44 @@ export function ControlCenter({
         className="ps-dock-anchor"
         onClick={(event) => event.stopPropagation()}
       >
+        {primaryBatteryController &&
+          primaryBatteryController.battery_percent !== null && (
+            <div
+              className="ps-dock-battery-pill"
+              role="status"
+              aria-label={`${t("cc.batteryLabel")}: ${Math.round(primaryBatteryController.battery_percent)}%`}
+            >
+              <Gamepad2 size={14} strokeWidth={1.75} />
+              <span className="ps-dock-battery-name">
+                {primaryBatteryController.name}
+              </span>
+              <span className="ps-dock-battery-meter">
+                {primaryBatteryController.is_charging ? (
+                  <BatteryCharging size={14} strokeWidth={1.75} />
+                ) : (
+                  <Battery size={14} strokeWidth={1.75} />
+                )}
+                <span className="ps-dock-battery-bar" aria-hidden="true">
+                  <span
+                    className="ps-dock-battery-bar-fill"
+                    style={{
+                      width: `${Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          Math.round(primaryBatteryController.battery_percent)
+                        )
+                      )}%`
+                    }}
+                  />
+                </span>
+                <span className="ps-dock-battery-pct">
+                  {Math.round(primaryBatteryController.battery_percent)}%
+                </span>
+              </span>
+            </div>
+          )}
+
         {switcherOpen && (
           <div
             className="ps-dock-popover ps-dock-switcher"
@@ -556,7 +631,7 @@ export function ControlCenter({
             aria-label={t("cc.controller")}
           >
             <div className="ps-dock-controller-row">
-              {gamepadStatus.connected ? (
+              {hasAnyController ? (
                 <Gamepad2 size={18} strokeWidth={1.7} />
               ) : (
                 <Keyboard size={18} strokeWidth={1.7} />
@@ -564,9 +639,36 @@ export function ControlCenter({
               <div className="ps-dock-controller-text">
                 <span className="ps-dock-controller-name">{controllerLabel}</span>
                 <span className="ps-dock-controller-sub">
-                  {gamepadStatus.connected
-                    ? t("cc.activeInput")
-                    : t("cc.keyboardHint")}
+                  {primaryController ? (
+                    primaryController.battery_percent !== null ? (
+                      <span className="ps-dock-controller-inline-meta">
+                        {primaryController.is_charging ? (
+                          <BatteryCharging size={13} strokeWidth={1.75} />
+                        ) : (
+                          <Battery size={13} strokeWidth={1.75} />
+                        )}
+                        <span>
+                          {Math.round(primaryController.battery_percent)}%
+                          {primaryController.is_charging
+                            ? `, ${t("welcome.controller.charging")}`
+                            : primaryController.is_wired
+                            ? `, ${t("welcome.controller.wired")}`
+                            : ""}
+                        </span>
+                      </span>
+                    ) : primaryController.is_wired ? (
+                      <span className="ps-dock-controller-inline-meta">
+                        <Cable size={13} strokeWidth={1.75} />
+                        <span>{t("welcome.controller.wired")}</span>
+                      </span>
+                    ) : (
+                      t("cc.activeInput")
+                    )
+                  ) : gamepadStatus.connected ? (
+                    t("cc.activeInput")
+                  ) : (
+                    t("cc.keyboardHint")
+                  )}
                 </span>
               </div>
             </div>
@@ -725,7 +827,7 @@ export function ControlCenter({
             aria-expanded={controllerInfoOpen}
             title={controllerLabel}
           >
-            {gamepadStatus.connected ? (
+            {hasAnyController ? (
               <Gamepad2 size={20} strokeWidth={1.75} />
             ) : (
               <Keyboard size={20} strokeWidth={1.75} />

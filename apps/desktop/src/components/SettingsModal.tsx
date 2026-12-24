@@ -14,6 +14,7 @@ import {
   Download,
   FolderOpen,
   Gamepad2,
+  Globe,
   HardDrive,
   Keyboard,
   Plus,
@@ -22,7 +23,9 @@ import {
   Save,
   Trash2,
   Upload,
-  X
+  Wifi,
+  X,
+  XCircle
 } from "lucide-react";
 import * as api from "../api/client";
 import type { UpdaterController } from "../hooks/useUpdater";
@@ -34,13 +37,16 @@ import type {
   InstalledGameView,
   LibraryFolderView,
   MoonlightStatusView,
+  NetworkDiagnosticsView,
+  NetworkNatMode,
+  NetworkProbeResultView,
   RuntimeMetricsView,
   SettingsSection,
   StorageDiagnosticsView,
   SystemPowerStatusView
 } from "../types/opendepot";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
-import { formatBytes } from "../utils/format";
+import { formatBytes, formatDateTime, truncateKey } from "../utils/format";
 import {
   isHapticsEnabled,
   setHapticsEnabled,
@@ -186,6 +192,14 @@ export function SettingsModal({
     useState<MoonlightStatusView | null>(null);
   const [moonlightHostDraft, setMoonlightHostDraft] = useState("");
   const [savingMoonlightHost, setSavingMoonlightHost] = useState(false);
+  const [networkDiag, setNetworkDiag] = useState<NetworkDiagnosticsView | null>(
+    null
+  );
+  const [loadingNetworkDiag, setLoadingNetworkDiag] = useState(false);
+  const [networkProbe, setNetworkProbe] =
+    useState<NetworkProbeResultView | null>(null);
+  const [probingNetwork, setProbingNetwork] = useState(false);
+  const [nodeIdCopied, setNodeIdCopied] = useState(false);
   const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
     getSoundPrefs()
   );
@@ -276,16 +290,28 @@ export function SettingsModal({
       return;
     }
     let active = true;
-    api
-      .getMoonlightStatus()
-      .then((status) => {
+    setLoadingNetworkDiag(true);
+    Promise.all([
+      api.getMoonlightStatus().catch(() => null),
+      api.getNetworkDiagnostics().catch(() => null)
+    ])
+      .then(([status, netDiag]) => {
         if (!active) {
           return;
         }
-        setMoonlightStatus(status);
-        setMoonlightHostDraft(status.default_host);
+        if (status) {
+          setMoonlightStatus(status);
+          setMoonlightHostDraft(status.default_host);
+        }
+        if (netDiag) {
+          setNetworkDiag(netDiag);
+        }
       })
-      .catch(() => {});
+      .finally(() => {
+        if (active) {
+          setLoadingNetworkDiag(false);
+        }
+      });
     return () => {
       active = false;
     };
@@ -410,6 +436,57 @@ export function SettingsModal({
     effectiveLang,
     onNotify
   ]);
+
+  const handleRunNetworkProbe = useCallback(async () => {
+    if (probingNetwork) {
+      return;
+    }
+    setProbingNetwork(true);
+    try {
+      const probe = await api.runNetworkReachabilityProbe();
+      setNetworkProbe(probe);
+      const refreshed = await api.getNetworkDiagnostics().catch(() => null);
+      if (refreshed) {
+        setNetworkDiag(refreshed);
+      }
+      playConfirmChime();
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : t("netdiag.probeFailed")
+      );
+    } finally {
+      setProbingNetwork(false);
+    }
+  }, [probingNetwork, effectiveLang, onNotify]);
+
+  const handleCopyNodeId = useCallback(async () => {
+    if (!networkDiag?.node_id || !navigator.clipboard) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(networkDiag.node_id);
+      setNodeIdCopied(true);
+      playFocusTick();
+      onNotify?.("success", t("netdiag.nodeIdCopied"));
+      window.setTimeout(() => setNodeIdCopied(false), 1800);
+    } catch {
+      onNotify?.("error", "Unable to copy Node ID.");
+    }
+  }, [networkDiag?.node_id, effectiveLang, onNotify]);
+
+  const formatNatLabel = (mode: NetworkNatMode, online: boolean): string => {
+    if (!online || mode === "offline") {
+      return t("netdiag.nat.offline");
+    }
+    if (mode === "direct") {
+      return t("netdiag.nat.direct");
+    }
+    if (mode === "lan_only") {
+      return t("netdiag.nat.lanOnly");
+    }
+    return t("netdiag.nat.relay");
+  };
 
   if (!open) {
     return null;
@@ -1727,6 +1804,243 @@ export function SettingsModal({
                   </div>
 
                   <div className="ps-moonlight-note">{t("moonlight.note")}</div>
+                </div>
+
+                <div className="ps-netdiag-card">
+                  <div className="ps-netdiag-head">
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                      <Globe size={17} strokeWidth={1.8} style={{ marginTop: 2, flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: 15.5, fontWeight: 500 }}>
+                          {t("netdiag.title")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("netdiag.desc")}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-primary ps-btn-sm"
+                      disabled={probingNetwork || loadingNetworkDiag}
+                      onClick={() => {
+                        handleRunNetworkProbe().catch(() => {});
+                      }}
+                    >
+                      <Wifi size={13} />
+                      <span>
+                        {probingNetwork
+                          ? t("netdiag.checking")
+                          : t("netdiag.runCheck")}
+                      </span>
+                    </button>
+                  </div>
+
+                  {loadingNetworkDiag && !networkDiag ? (
+                    <div style={{ fontSize: 13, color: "var(--ps-text-muted)" }}>
+                      {t("common.loading")}
+                    </div>
+                  ) : networkDiag ? (
+                    <div className="ps-netdiag-grid">
+                      <div className="ps-netdiag-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("netdiag.irohStatus")}
+                        </span>
+                        <div className="ps-netdiag-status-line">
+                          <span
+                            className={`ps-netdiag-status-pill ${
+                              networkDiag.iroh_online &&
+                              networkDiag.nat_mode === "direct"
+                                ? "ok"
+                                : networkDiag.iroh_online
+                                ? "relay"
+                                : "offline"
+                            }`}
+                          >
+                            {formatNatLabel(
+                              networkDiag.nat_mode,
+                              networkDiag.iroh_online
+                            )}
+                          </span>
+                        </div>
+                        {networkDiag.relay_url && (
+                          <span className="ps-netdiag-sub ps-mono">
+                            {networkDiag.relay_url.replace(/^https?:\/\//, "").replace(/\/$/, "")}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="ps-netdiag-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("netdiag.nodeId")}
+                        </span>
+                        <div className="ps-netdiag-node-row">
+                          <span
+                            className="ps-netdiag-val ps-mono"
+                            title={networkDiag.node_id}
+                          >
+                            {truncateKey(networkDiag.node_id, 10, 6)}
+                          </span>
+                          <button
+                            type="button"
+                            className="ps-btn ps-btn-ghost ps-btn-sm ps-netdiag-copy-btn"
+                            onClick={() => {
+                              handleCopyNodeId().catch(() => {});
+                            }}
+                            aria-label={t("netdiag.copyNodeId")}
+                            title={t("netdiag.copyNodeId")}
+                          >
+                            {nodeIdCopied ? <Check size={12} /> : <Copy size={12} />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="ps-netdiag-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("netdiag.lanDiscovery")}
+                        </span>
+                        <span className="ps-netdiag-val">
+                          {networkDiag.lan_discovery_active
+                            ? t("netdiag.active")
+                            : t("netdiag.inactive")}
+                        </span>
+                        <span className="ps-netdiag-sub">
+                          {networkDiag.lan_peers_count}{" "}
+                          {networkDiag.lan_peers_count === 1
+                            ? t("common.peer")
+                            : t("common.peers")}
+                        </span>
+                      </div>
+
+                      <div className="ps-netdiag-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("netdiag.connectedSources")}
+                        </span>
+                        <span className="ps-netdiag-val">
+                          {networkDiag.connected_sources_count +
+                            networkDiag.external_sources_count}
+                        </span>
+                        <span className="ps-netdiag-sub">
+                          {networkDiag.external_sources_count}{" "}
+                          {t("netdiag.externalShort")}
+                        </span>
+                      </div>
+
+                      <div className="ps-netdiag-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("netdiag.swarmPeers")}
+                        </span>
+                        <span className="ps-netdiag-val">
+                          {networkDiag.active_swarm_peers}
+                        </span>
+                        {networkDiag.tracker_probe_ok !== null && (
+                          <span className="ps-netdiag-sub">
+                            {networkDiag.tracker_probe_ok
+                              ? networkDiag.tracker_probe_ms !== null
+                                ? `${t("netdiag.probeTrackers")}: ${networkDiag.tracker_probe_ms}ms`
+                                : `${t("netdiag.probeTrackers")}: ${t("netdiag.ready")}`
+                              : `${t("netdiag.probeTrackers")}: ${t("netdiag.unreachable")}`}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="ps-netdiag-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("netdiag.transferred")}
+                        </span>
+                        <span className="ps-netdiag-val">
+                          {formatBytes(networkDiag.total_downloaded_bytes)} /{" "}
+                          {formatBytes(networkDiag.total_uploaded_bytes)}
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {networkProbe && (
+                    <div className="ps-netdiag-probe-panel" role="status">
+                      <div className="ps-netdiag-probe-grid">
+                        <div
+                          className={`ps-netdiag-probe-chip ${
+                            networkProbe.iroh_ready ? "ok" : "fail"
+                          }`}
+                        >
+                          {networkProbe.iroh_ready ? (
+                            <CheckCircle2 size={14} strokeWidth={1.8} />
+                          ) : (
+                            <XCircle size={14} strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {t("netdiag.probeIroh")}:{" "}
+                            {networkProbe.iroh_ready
+                              ? t("netdiag.ready")
+                              : t("netdiag.unreachable")}
+                          </span>
+                        </div>
+
+                        <div
+                          className={`ps-netdiag-probe-chip ${
+                            networkProbe.lan_udp_ready ? "ok" : "fail"
+                          }`}
+                        >
+                          {networkProbe.lan_udp_ready ? (
+                            <CheckCircle2 size={14} strokeWidth={1.8} />
+                          ) : (
+                            <XCircle size={14} strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {t("netdiag.probeLanUdp")}:{" "}
+                            {networkProbe.lan_udp_ready
+                              ? t("netdiag.ready")
+                              : t("netdiag.unreachable")}
+                          </span>
+                        </div>
+
+                        <div
+                          className={`ps-netdiag-probe-chip ${
+                            networkProbe.udp_tracker_ok ? "ok" : "fail"
+                          }`}
+                        >
+                          {networkProbe.udp_tracker_ok ? (
+                            <CheckCircle2 size={14} strokeWidth={1.8} />
+                          ) : (
+                            <XCircle size={14} strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {t("netdiag.probeTrackers")}:{" "}
+                            {networkProbe.udp_tracker_ok
+                              ? networkProbe.udp_tracker_ms !== null
+                                ? `${networkProbe.udp_tracker_ms}ms`
+                                : t("netdiag.ready")
+                              : t("netdiag.unreachable")}
+                          </span>
+                        </div>
+
+                        <div
+                          className={`ps-netdiag-probe-chip ${
+                            networkProbe.https_metadata_ok ? "ok" : "fail"
+                          }`}
+                        >
+                          {networkProbe.https_metadata_ok ? (
+                            <CheckCircle2 size={14} strokeWidth={1.8} />
+                          ) : (
+                            <XCircle size={14} strokeWidth={1.8} />
+                          )}
+                          <span>
+                            {t("netdiag.probeMetadata")}:{" "}
+                            {networkProbe.https_metadata_ok
+                              ? networkProbe.https_metadata_ms !== null
+                                ? `${networkProbe.https_metadata_ms}ms`
+                                : t("netdiag.ready")
+                              : t("netdiag.unreachable")}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="ps-netdiag-probe-foot">
+                        {t("netdiag.checkedAt")}{" "}
+                        {formatDateTime(networkProbe.checked_at)}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="ps-field">

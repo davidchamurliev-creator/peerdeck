@@ -1,4 +1,5 @@
 pub mod compat;
+pub mod gamepad_battery;
 pub mod launchers;
 pub mod mods;
 pub mod power;
@@ -8,6 +9,10 @@ pub mod streaming;
 pub mod sys_specs;
 
 pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
+pub use gamepad_battery::{
+    ControllerBatteryInfo, classify_controller_type, detect_controller_batteries,
+    parse_linux_sysfs_power_entries, parse_macos_ioreg_controllers,
+};
 pub use launchers::{
     LauncherGameEntry, discover_multi_launcher_games, inspect_gog_game_dir,
     parse_epic_manifest_bytes, parse_gog_info_bytes, parse_heroic_installed_bytes,
