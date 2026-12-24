@@ -28,7 +28,11 @@ import type {
   SocialStateView,
   UnreadChatCountsView
 } from "../types/opendepot";
-import { formatDateTime, getCoverGradient } from "../utils/format";
+import {
+  formatCountLabel,
+  formatDateTime,
+  getCoverGradient
+} from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import { LanPeersStrip } from "./LanPeersStrip";
@@ -409,7 +413,7 @@ export function FriendsModal({
                       ? t("common.online")
                       : activeChatFriend.status === "away"
                       ? t("common.away")
-                      : `${t("friends.lastSeen")} ${formatDateTime(activeChatFriend.last_seen_at)}`}
+                      : `${t("friends.lastSeen")} ${formatDateTime(activeChatFriend.last_seen_at, lang)}`}
                   </div>
                 </div>
                 <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)" }}>
@@ -483,7 +487,7 @@ export function FriendsModal({
                           )}
 
                           <div className="ps-chat-meta">
-                            <span>{formatDateTime(msg.sent_at)}</span>
+                            <span>{formatDateTime(msg.sent_at, lang)}</span>
                             {msg.is_self && (
                               <span>
                                 {msg.delivered
@@ -934,7 +938,7 @@ export function FriendsModal({
                                   ? t("common.online")
                                   : friend.status === "away"
                                   ? t("common.away")
-                                  : `${t("friends.lastSeen")} ${formatDateTime(friend.last_seen_at)}`}
+                                  : `${t("friends.lastSeen")} ${formatDateTime(friend.last_seen_at, lang)}`}
                               </div>
                               {trophyEntry && (
                                 <div className="ps-friend-trophy-line">
@@ -942,7 +946,23 @@ export function FriendsModal({
                                     ? t("friends.loadingTrophies")
                                     : trophyEntry === "offline"
                                     ? t("common.offline")
-                                    : `${t("friends.level")} ${trophyEntry.level}, ${trophyEntry.platinum_count} ${trophyEntry.platinum_count === 1 ? t("friends.platinum") : t("friends.platinums")}, ${trophyEntry.total_unlocked} ${trophyEntry.total_unlocked === 1 ? t("friends.trophy") : t("friends.trophies")}`}
+                                    : `${t("friends.level")} ${trophyEntry.level}, ${formatCountLabel(
+                                        trophyEntry.platinum_count,
+                                        lang,
+                                        "Platinum",
+                                        "Platinums",
+                                        "платина",
+                                        "платины",
+                                        "платин"
+                                      )}, ${formatCountLabel(
+                                        trophyEntry.total_unlocked,
+                                        lang,
+                                        "Trophy",
+                                        "Trophies",
+                                        "приз",
+                                        "приза",
+                                        "призов"
+                                      )}`}
                                 </div>
                               )}
                             </div>

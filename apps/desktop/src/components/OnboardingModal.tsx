@@ -825,7 +825,7 @@ export function OnboardingModal({
                               <span>{formatBytes(item.size_bytes)}</span>
                             )}
                             {item.playtime_seconds && item.playtime_seconds > 0 ? (
-                              <span>{formatHubPlaytime(item.playtime_seconds)}</span>
+                              <span>{formatHubPlaytime(item.playtime_seconds, lang)}</span>
                             ) : null}
                           </span>
                         </span>

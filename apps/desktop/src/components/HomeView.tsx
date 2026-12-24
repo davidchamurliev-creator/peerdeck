@@ -41,7 +41,11 @@ import type {
   StoreGameGroupView,
   UploadPeerView
 } from "../types/opendepot";
-import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import {
+  formatCountLabel,
+  formatHubPlaytime,
+  getCoverGradient
+} from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import {
   cancelSmoothHorizontalScroll,
@@ -1956,7 +1960,7 @@ export function HomeView({
                     <div className="ps-hero-stat-block">
                       <span className="ps-hero-stat-label">{t("home.played")}</span>
                       <span className="ps-hero-stat-value">
-                        {formatHubPlaytime(activeGame.playtimeSeconds)}
+                        {formatHubPlaytime(activeGame.playtimeSeconds, lang)}
                       </span>
                     </div>
                     {heroTrophiesTotal > 0 && (
@@ -2089,10 +2093,25 @@ export function HomeView({
                     ) : (
                       <>
                         <p className="ps-hero-subtitle">
-                          {catalogCount.toLocaleString()}{" "}
-                          {catalogCount === 1 ? t("common.game") : t("common.games")}{" "}
-                          {t("home.readyFrom")} {sources.length}{" "}
-                          {sources.length === 1 ? t("common.source") : t("common.sources")}
+                          {formatCountLabel(
+                            catalogCount,
+                            lang,
+                            "game",
+                            "games",
+                            "игра",
+                            "игры",
+                            "игр"
+                          )}{" "}
+                          {t("home.readyFrom")}{" "}
+                          {formatCountLabel(
+                            sources.length,
+                            lang,
+                            "source",
+                            "sources",
+                            "источника",
+                            "источников",
+                            "источников"
+                          )}
                         </p>
                         {quickConnectOpen ? (
                           <form className="ps-inline-connect" onSubmit={handleQuickConnect}>

@@ -10,7 +10,12 @@ import {
 } from "lucide-react";
 import * as api from "../api/client";
 import type { MediaGalleryItemView } from "../types/opendepot";
-import { formatBytes, formatDateOnly, formatDateTime } from "../utils/format";
+import {
+  formatBytes,
+  formatCountLabel,
+  formatDateOnly,
+  formatDateTime
+} from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import type { LocalOverlayHandlers } from "./HomeView";
@@ -367,7 +372,23 @@ export function MediaGalleryModal({
   const summarySubtitle =
     items.length === 0
       ? t("media.subtitleEmpty")
-      : `${items.length} ${items.length === 1 ? t("media.captureSingular") : t("media.capturePlural")}, ${souvenirCount} ${souvenirCount === 1 ? t("media.souvenirSingular") : t("media.souvenirPlural")}`;
+      : `${formatCountLabel(
+          items.length,
+          lang,
+          "capture",
+          "captures",
+          "снимок",
+          "снимка",
+          "снимков"
+        )}, ${formatCountLabel(
+          souvenirCount,
+          lang,
+          "trophy souvenir",
+          "trophy souvenirs",
+          "снимок приза",
+          "снимка призов",
+          "снимков призов"
+        )}`;
 
   return (
     <div
@@ -523,7 +544,7 @@ export function MediaGalleryModal({
                             ? `${item.width}x${item.height}`
                             : formatBytes(item.size_bytes)}
                         </span>
-                        <span>{formatDateOnly(item.captured_at)}</span>
+                        <span>{formatDateOnly(item.captured_at, lang)}</span>
                       </div>
                     </div>
                   </button>
@@ -570,7 +591,7 @@ export function MediaGalleryModal({
                   ? `${activeItem.width}x${activeItem.height}, `
                   : ""}
                 {formatBytes(activeItem.size_bytes)},{" "}
-                {formatDateTime(activeItem.captured_at)}
+                {formatDateTime(activeItem.captured_at, lang)}
               </span>
             </div>
 

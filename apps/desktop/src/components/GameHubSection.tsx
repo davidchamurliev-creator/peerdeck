@@ -45,6 +45,7 @@ import type {
   TrophyTier
 } from "../types/opendepot";
 import {
+  formatCountLabel,
   formatDateOnly,
   formatDateTime,
   formatHubPlaytime,
@@ -144,18 +145,24 @@ function buildNewsParagraphs(raw: string): string[] {
     .filter(Boolean);
 }
 
-function formatUnixRelative(dateUnix: number): string {
+function formatUnixRelative(
+  dateUnix: number,
+  lang: ResolvedUiLanguage
+): string {
   if (!Number.isFinite(dateUnix) || dateUnix <= 0) {
     return "";
   }
-  return formatRelativeDate(new Date(dateUnix * 1000).toISOString());
+  return formatRelativeDate(new Date(dateUnix * 1000).toISOString(), lang);
 }
 
-function formatUnixDateTime(dateUnix: number): string {
+function formatUnixDateTime(
+  dateUnix: number,
+  lang: ResolvedUiLanguage
+): string {
   if (!Number.isFinite(dateUnix) || dateUnix <= 0) {
     return "";
   }
-  return formatDateTime(new Date(dateUnix * 1000).toISOString());
+  return formatDateTime(new Date(dateUnix * 1000).toISOString(), lang);
 }
 
 function isSafeHttpsUrl(raw: string): boolean {
@@ -304,6 +311,36 @@ export function GameHubSection({
       smoothScrollHorizontalTo(rail, rail.scrollLeft + delta, 280);
     }
   }, []);
+
+  const glideCardIfClipped = useCallback(
+    (rowIdx: number, cardIdx: number) => {
+      const rail = railRefs.current[rowIdx];
+      const card = cardRefs.current[rowIdx]?.[cardIdx];
+      if (!rail || !card || rail.scrollWidth <= rail.clientWidth + 2) {
+        return;
+      }
+      const railRect = rail.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      if (
+        cardRect.right > railRect.right - 12 ||
+        cardRect.left < railRect.left + 12
+      ) {
+        scrollCardIntoHorizontalView(rowIdx, cardIdx);
+      }
+    },
+    [scrollCardIntoHorizontalView]
+  );
+
+  const handleCardHover = useCallback(
+    (rowIdx: number, cardIdx: number) => {
+      if (isFocused) {
+        setFocusedRow(rowIdx);
+        setFocusedCard(cardIdx);
+      }
+      glideCardIfClipped(rowIdx, cardIdx);
+    },
+    [isFocused, glideCardIfClipped]
+  );
 
   useEffect(() => {
     let active = true;
@@ -647,7 +684,7 @@ export function GameHubSection({
         return;
       }
       setTrophies(synced);
-      onNotify("success", "Trophies synced");
+      onNotify("success", t("props.trophiesSyncedToast"));
     } catch (error) {
       if (activeGameKeyRef.current === requestGameKey) {
         onNotify(
@@ -684,7 +721,7 @@ export function GameHubSection({
         );
         onNotify(
           "info",
-          `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`
+          `${updated.name} ${updated.enabled ? t("mods.enabledToast") : t("mods.disabledRestoredToast")}`
         );
       } catch (error) {
         if (activeGameKeyRef.current === requestGameKey) {
@@ -1179,12 +1216,8 @@ export function GameHubSection({
             <div
               ref={(el) => setCardRef(primaryRowIdx, 0, el)}
               className={`ps-hub-card ps-hub-update-card ${isCardFocused(primaryRowIdx, 0) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(primaryRowIdx);
-                  setFocusedCard(0);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(primaryRowIdx, 0)}
+              onClickCapture={() => glideCardIfClipped(primaryRowIdx, 0)}
             >
               <div className="ps-hub-card-kicker">
                 <ArrowUpCircle size={14} strokeWidth={1.75} />
@@ -1195,7 +1228,7 @@ export function GameHubSection({
               </div>
               <div className="ps-hub-card-sub">
                 {updateNotice.latest_source_name},{" "}
-                {formatDateOnly(updateNotice.latest_upload_date)}
+                {formatDateOnly(updateNotice.latest_upload_date, lang)}
               </div>
               <div className="ps-hub-card-actions">
                 {onStartGameUpdate && (
@@ -1238,12 +1271,8 @@ export function GameHubSection({
           <div
             ref={(el) => setCardRef(primaryRowIdx, row0Offset, el)}
             className={`ps-hub-card ps-hub-trophy-summary ${game.installedRecord ? "interactive" : "static"} ${isCardFocused(primaryRowIdx, row0Offset) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(primaryRowIdx);
-                setFocusedCard(row0Offset);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(primaryRowIdx, row0Offset)}
+            onClickCapture={() => glideCardIfClipped(primaryRowIdx, row0Offset)}
             onClick={() => {
               if (game.installedRecord) {
                 onOpenProperties(game.installedRecord, "trophies");
@@ -1296,12 +1325,8 @@ export function GameHubSection({
             ref={(el) => setCardRef(primaryRowIdx, row0Offset + 1, el)}
             type="button"
             className={`ps-hub-card ps-hub-info-card ${isCardFocused(primaryRowIdx, row0Offset + 1) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(primaryRowIdx);
-                setFocusedCard(row0Offset + 1);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(primaryRowIdx, row0Offset + 1)}
+            onClickCapture={() => glideCardIfClipped(primaryRowIdx, row0Offset + 1)}
             onClick={() => {
               if (game.installedRecord) {
                 onOpenProperties(game.installedRecord, "general");
@@ -1313,7 +1338,7 @@ export function GameHubSection({
               <span>{t("hub.playtime")}</span>
             </div>
             <div className="ps-hub-card-value">
-              {formatHubPlaytime(game.playtimeSeconds)}
+              {formatHubPlaytime(game.playtimeSeconds, lang)}
             </div>
             <div className="ps-hub-card-sub">
               {game.installed
@@ -1326,12 +1351,8 @@ export function GameHubSection({
             ref={(el) => setCardRef(primaryRowIdx, row0Offset + 2, el)}
             type="button"
             className={`ps-hub-card ps-hub-info-card ps-hub-spark-card ${isCardFocused(primaryRowIdx, row0Offset + 2) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(primaryRowIdx);
-                setFocusedCard(row0Offset + 2);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(primaryRowIdx, row0Offset + 2)}
+            onClickCapture={() => glideCardIfClipped(primaryRowIdx, row0Offset + 2)}
             onClick={() => {
               if (game.installedRecord) {
                 onOpenProperties(game.installedRecord, "general");
@@ -1367,8 +1388,8 @@ export function GameHubSection({
                       style={{ height: `${heightPct}%` }}
                       title={
                         pt.seconds > 0
-                          ? `${pt.date}, ${formatHubPlaytime(pt.seconds)}`
-                          : `${pt.date}, 0 min`
+                          ? `${pt.date}, ${formatHubPlaytime(pt.seconds, lang)}`
+                          : `${pt.date}, 0 ${t("activity.minShort")}`
                       }
                     />
                   );
@@ -1378,12 +1399,20 @@ export function GameHubSection({
             <div className="ps-hub-card-footer-row">
               <span className="ps-hub-card-value-sm">
                 {playtimeAnalytics && playtimeAnalytics.last_14_days_seconds > 0
-                  ? formatHubPlaytime(playtimeAnalytics.last_14_days_seconds)
+                  ? formatHubPlaytime(playtimeAnalytics.last_14_days_seconds, lang)
                   : t("hub.noRecentPlay")}
               </span>
               <span className="ps-hub-card-sub">
                 {playtimeAnalytics
-                  ? `${playtimeAnalytics.session_count} ${playtimeAnalytics.session_count === 1 ? t("hub.session") : t("hub.sessions")}`
+                  ? formatCountLabel(
+                      playtimeAnalytics.session_count,
+                      lang,
+                      "session",
+                      "sessions",
+                      "сессия",
+                      "сессии",
+                      "сессий"
+                    )
                   : t("hub.last14Days")}
               </span>
             </div>
@@ -1393,12 +1422,8 @@ export function GameHubSection({
             ref={(el) => setCardRef(primaryRowIdx, row0Offset + 3, el)}
             type="button"
             className={`ps-hub-card ps-hub-info-card ${isCardFocused(primaryRowIdx, row0Offset + 3) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(primaryRowIdx);
-                setFocusedCard(row0Offset + 3);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(primaryRowIdx, row0Offset + 3)}
+            onClickCapture={() => glideCardIfClipped(primaryRowIdx, row0Offset + 3)}
             onClick={() => {
               if (game.installedRecord) {
                 onOpenProperties(game.installedRecord, "general");
@@ -1409,11 +1434,11 @@ export function GameHubSection({
               <span>{t("hub.lastPlayed")}</span>
             </div>
             <div className="ps-hub-card-value">
-              {formatRelativeDate(game.lastPlayedAt)}
+              {formatRelativeDate(game.lastPlayedAt, lang)}
             </div>
             <div className="ps-hub-card-sub">
               {game.lastPlayedAt
-                ? formatDateOnly(game.lastPlayedAt)
+                ? formatDateOnly(game.lastPlayedAt, lang)
                 : t("hub.noSessionsYet")}
             </div>
           </button>
@@ -1423,12 +1448,8 @@ export function GameHubSection({
               ref={(el) => setCardRef(primaryRowIdx, row0Offset + 4, el)}
               type="button"
               className={`ps-hub-card ps-hub-sessions-card ${isCardFocused(primaryRowIdx, row0Offset + 4) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(primaryRowIdx);
-                  setFocusedCard(row0Offset + 4);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(primaryRowIdx, row0Offset + 4)}
+              onClickCapture={() => glideCardIfClipped(primaryRowIdx, row0Offset + 4)}
               onClick={() => {
                 if (game.installedRecord) {
                   onOpenProperties(game.installedRecord, "general");
@@ -1454,7 +1475,8 @@ export function GameHubSection({
                   </span>
                   <span className="ps-hub-sessions-stat-val">
                     {formatSessionDuration(
-                      sessionHistory?.average_session_seconds ?? 0
+                      sessionHistory?.average_session_seconds ?? 0,
+                      lang
                     )}
                   </span>
                 </div>
@@ -1464,7 +1486,8 @@ export function GameHubSection({
                   </span>
                   <span className="ps-hub-sessions-stat-val">
                     {formatSessionDuration(
-                      sessionHistory?.longest_session_seconds ?? 0
+                      sessionHistory?.longest_session_seconds ?? 0,
+                      lang
                     )}
                   </span>
                 </div>
@@ -1474,10 +1497,10 @@ export function GameHubSection({
                   sessionHistory.sessions.slice(0, 3).map((session) => (
                     <div key={session.id} className="ps-hub-session-row">
                       <span className="ps-hub-session-date">
-                        {formatRelativeDate(session.started_at)}
+                        {formatRelativeDate(session.started_at, lang)}
                       </span>
                       <span className="ps-hub-session-dur">
-                        {formatSessionDuration(session.duration_seconds)}
+                        {formatSessionDuration(session.duration_seconds, lang)}
                       </span>
                     </div>
                   ))
@@ -1496,18 +1519,14 @@ export function GameHubSection({
             const iconSrc = trophy.unlocked
               ? trophy.icon_url
               : (trophy.icon_gray_url ?? trophy.icon_url);
-            const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
+            const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true, lang);
             return (
               <div
                 key={trophy.trophy_id}
                 ref={(el) => setCardRef(primaryRowIdx, cardIdx, el)}
                 className={`ps-hub-card ps-hub-trophy-card interactive ${trophy.unlocked ? "" : "locked"} ${isCardFocused(primaryRowIdx, cardIdx) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (isFocused) {
-                    setFocusedRow(primaryRowIdx);
-                    setFocusedCard(cardIdx);
-                  }
-                }}
+                onMouseEnter={() => handleCardHover(primaryRowIdx, cardIdx)}
+                onClickCapture={() => glideCardIfClipped(primaryRowIdx, cardIdx)}
                 onClick={(event) => {
                   if ((event.target as HTMLElement).closest(".ps-trophy-spoiler-btn")) {
                     return;
@@ -1542,7 +1561,7 @@ export function GameHubSection({
                       {isMasked
                         ? t("trophies.hiddenTrophy")
                         : trophy.unlocked
-                          ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at)}`
+                          ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at, lang)}`
                           : `${t("hub.progress")} ${trophy.progress_current} / ${trophy.progress_target}`}
                     </span>
                   </div>
@@ -1652,12 +1671,8 @@ export function GameHubSection({
               ref={(el) => setCardRef(mediaRowIdx, idx, el)}
               type="button"
               className={`ps-hub-card ps-hub-media-card ${isCardFocused(mediaRowIdx, idx) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(mediaRowIdx);
-                  setFocusedCard(idx);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(mediaRowIdx, idx)}
+              onClickCapture={() => glideCardIfClipped(mediaRowIdx, idx)}
               onClick={() => setLightboxIndex(idx)}
             >
               <div className="ps-hub-media-thumb">
@@ -1672,7 +1687,7 @@ export function GameHubSection({
                   {shot.caption || `${game.title} ${t("hub.capture")}`}
                 </span>
                 <span className="ps-hub-media-sub">
-                  {formatDateTime(shot.captured_at)}
+                  {formatDateTime(shot.captured_at, lang)}
                 </span>
               </div>
             </button>
@@ -1683,12 +1698,8 @@ export function GameHubSection({
               ref={(el) => setCardRef(mediaRowIdx, screenshots.length, el)}
               type="button"
               className={`ps-hub-card ps-hub-action-card ${isCardFocused(mediaRowIdx, screenshots.length) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(mediaRowIdx);
-                  setFocusedCard(screenshots.length);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(mediaRowIdx, screenshots.length)}
+              onClickCapture={() => glideCardIfClipped(mediaRowIdx, screenshots.length)}
               onClick={() => onOpenProperties(game.installedRecord!, "screenshots")}
             >
               <Plus size={24} strokeWidth={1.6} />
@@ -1703,12 +1714,8 @@ export function GameHubSection({
             <div
               ref={(el) => setCardRef(mediaRowIdx, screenshots.length, el)}
               className={`ps-hub-card ps-hub-info-card static ${isCardFocused(mediaRowIdx, screenshots.length) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(mediaRowIdx);
-                  setFocusedCard(screenshots.length);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(mediaRowIdx, screenshots.length)}
+              onClickCapture={() => glideCardIfClipped(mediaRowIdx, screenshots.length)}
             >
               <div className="ps-hub-card-value-sm">{t("hub.noScreenshotsYet")}</div>
               <div className="ps-hub-card-sub">{t("hub.capturesAfterInstall")}</div>
@@ -1740,12 +1747,8 @@ export function GameHubSection({
                 ref={(el) => setCardRef(newsRowIdx, idx, el)}
                 type="button"
                 className={`ps-hub-card ps-hub-news-card ${isCardFocused(newsRowIdx, idx) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (isFocused) {
-                    setFocusedRow(newsRowIdx);
-                    setFocusedCard(idx);
-                  }
-                }}
+                onMouseEnter={() => handleCardHover(newsRowIdx, idx)}
+                onClickCapture={() => glideCardIfClipped(newsRowIdx, idx)}
                 onClick={() => setActiveNewsItem(item)}
               >
                 <div className="ps-hub-news-head">
@@ -1754,7 +1757,7 @@ export function GameHubSection({
                     <span>{item.feed_label || t("hub.officialNews")}</span>
                   </span>
                   <span className="ps-hub-news-date">
-                    {formatUnixRelative(item.date_unix)}
+                    {formatUnixRelative(item.date_unix, lang)}
                   </span>
                 </div>
                 <div className="ps-hub-news-title">{item.title}</div>
@@ -1787,12 +1790,8 @@ export function GameHubSection({
           <div
             ref={(el) => setCardRef(notesRowIdx, 0, el)}
             className={`ps-hub-card ps-hub-info-card ps-hub-info-wide ${game.installedRecord ? "interactive" : "static"} ${isCardFocused(notesRowIdx, 0) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(notesRowIdx);
-                setFocusedCard(0);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(notesRowIdx, 0)}
+            onClickCapture={() => glideCardIfClipped(notesRowIdx, 0)}
             onClick={
               game.installedRecord
                 ? () => onOpenProperties(game.installedRecord!, "saves")
@@ -1807,7 +1806,15 @@ export function GameHubSection({
               {!game.installed
                 ? t("hub.availableAfterInstall")
                 : backups.length > 0
-                  ? `${backups.length} ${backups.length === 1 ? t("hub.backup") : t("hub.backups")}`
+                  ? formatCountLabel(
+                      backups.length,
+                      lang,
+                      "backup",
+                      "backups",
+                      "копия",
+                      "копии",
+                      "копий"
+                    )
                   : loading
                     ? t("hub.loadingSaves")
                     : t("hub.noBackupsYet")}
@@ -1815,7 +1822,7 @@ export function GameHubSection({
             <div className="ps-hub-card-footer-row">
               <span className="ps-hub-card-sub">
                 {backups[0]
-                  ? `${t("hub.latest")} ${formatRelativeDate(backups[0].created_at)}`
+                  ? `${t("hub.latest")} ${formatRelativeDate(backups[0].created_at, lang)}`
                   : t("hub.encryptedSnapshots")}
               </span>
               {game.installed && (
@@ -1838,12 +1845,8 @@ export function GameHubSection({
           <div
             ref={(el) => setCardRef(notesRowIdx, 1, el)}
             className={`ps-hub-card ps-hub-note-card ${isCardFocused(notesRowIdx, 1) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(notesRowIdx);
-                setFocusedCard(1);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(notesRowIdx, 1)}
+            onClickCapture={() => glideCardIfClipped(notesRowIdx, 1)}
           >
             <div className="ps-hub-card-kicker">
               <FileText size={14} strokeWidth={1.7} />
@@ -1893,12 +1896,8 @@ export function GameHubSection({
                 key={mod.mod_id}
                 ref={(el) => setCardRef(notesRowIdx, cardIdx, el)}
                 className={`ps-hub-card ps-hub-addon-card interactive ${isCardFocused(notesRowIdx, cardIdx) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (isFocused) {
-                    setFocusedRow(notesRowIdx);
-                    setFocusedCard(cardIdx);
-                  }
-                }}
+                onMouseEnter={() => handleCardHover(notesRowIdx, cardIdx)}
+                onClickCapture={() => glideCardIfClipped(notesRowIdx, cardIdx)}
                 onClick={() => handleToggleMod(mod)}
               >
                 <div
@@ -1937,12 +1936,8 @@ export function GameHubSection({
               ref={(el) => setCardRef(notesRowIdx, mods.length + 2, el)}
               type="button"
               className={`ps-hub-card ps-hub-addon-manage ${isCardFocused(notesRowIdx, mods.length + 2) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(notesRowIdx);
-                  setFocusedCard(mods.length + 2);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(notesRowIdx, mods.length + 2)}
+              onClickCapture={() => glideCardIfClipped(notesRowIdx, mods.length + 2)}
               onClick={() => onOpenProperties(game.installedRecord!, "mods")}
             >
               <Puzzle size={24} strokeWidth={1.6} />
@@ -1957,12 +1952,8 @@ export function GameHubSection({
             <div
               ref={(el) => setCardRef(notesRowIdx, mods.length + 2, el)}
               className={`ps-hub-card ps-hub-info-card static ${isCardFocused(notesRowIdx, mods.length + 2) ? "focused" : ""}`}
-              onMouseEnter={() => {
-                if (isFocused) {
-                  setFocusedRow(notesRowIdx);
-                  setFocusedCard(mods.length + 2);
-                }
-              }}
+              onMouseEnter={() => handleCardHover(notesRowIdx, mods.length + 2)}
+              onClickCapture={() => glideCardIfClipped(notesRowIdx, mods.length + 2)}
             >
               <div className="ps-hub-card-value-sm">{t("hub.modsAfterInstall")}</div>
               <div className="ps-hub-card-sub">{t("hub.modsAfterInstallDesc")}</div>
@@ -1991,12 +1982,8 @@ export function GameHubSection({
           <div
             ref={(el) => setCardRef(friendsRowIdx, 0, el)}
             className={`ps-hub-card ps-hub-note-card ${isCardFocused(friendsRowIdx, 0) ? "focused" : ""}`}
-            onMouseEnter={() => {
-              if (isFocused) {
-                setFocusedRow(friendsRowIdx);
-                setFocusedCard(0);
-              }
-            }}
+            onMouseEnter={() => handleCardHover(friendsRowIdx, 0)}
+            onClickCapture={() => glideCardIfClipped(friendsRowIdx, 0)}
           >
             <div className="ps-hub-card-kicker">
               {game.revoked ? (
@@ -2012,7 +1999,15 @@ export function GameHubSection({
             <div className="ps-hub-card-sub ps-hub-clamp-2">
               {t("hub.curators")}: {curatorsList}
               {swarmStatus && swarmStatus.swarm_peers_count > 0
-                ? `, ${t("hub.swarm")}: ${swarmStatus.swarm_peers_count} ${swarmStatus.swarm_peers_count === 1 ? t("common.peer") : t("common.peers")}`
+                ? `, ${t("hub.swarm")}: ${formatCountLabel(
+                    swarmStatus.swarm_peers_count,
+                    lang,
+                    "peer",
+                    "peers",
+                    "пир",
+                    "пира",
+                    "пиров"
+                  )}`
                 : ""}
               {swarmStatus?.self_seeding ? `, ${t("hub.reseedingActive")}` : ""}
             </div>
@@ -2044,12 +2039,8 @@ export function GameHubSection({
                 ref={(el) => setCardRef(friendsRowIdx, idx + 1, el)}
                 type="button"
                 className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsRowIdx, idx + 1) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (isFocused) {
-                    setFocusedRow(friendsRowIdx);
-                    setFocusedCard(idx + 1);
-                  }
-                }}
+                onMouseEnter={() => handleCardHover(friendsRowIdx, idx + 1)}
+                onClickCapture={() => glideCardIfClipped(friendsRowIdx, idx + 1)}
                 onClick={onOpenFriends}
               >
                 <span className="ps-avatar">
@@ -2072,12 +2063,8 @@ export function GameHubSection({
               <div
                 ref={(el) => setCardRef(friendsRowIdx, 1, el)}
                 className={`ps-hub-card ps-hub-info-card ps-hub-info-wide interactive ${isCardFocused(friendsRowIdx, 1) ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  if (isFocused) {
-                    setFocusedRow(friendsRowIdx);
-                    setFocusedCard(1);
-                  }
-                }}
+                onMouseEnter={() => handleCardHover(friendsRowIdx, 1)}
+                onClickCapture={() => glideCardIfClipped(friendsRowIdx, 1)}
                 onClick={onOpenFriends}
               >
                 <div className="ps-hub-card-kicker">
@@ -2110,12 +2097,8 @@ export function GameHubSection({
                   ref={(el) => setCardRef(friendsRowIdx, idx + 2, el)}
                   type="button"
                   className={`ps-hub-card ps-hub-friend-card ${isCardFocused(friendsRowIdx, idx + 2) ? "focused" : ""}`}
-                  onMouseEnter={() => {
-                    if (isFocused) {
-                      setFocusedRow(friendsRowIdx);
-                      setFocusedCard(idx + 2);
-                    }
-                  }}
+                  onMouseEnter={() => handleCardHover(friendsRowIdx, idx + 2)}
+                  onClickCapture={() => glideCardIfClipped(friendsRowIdx, idx + 2)}
                   onClick={onOpenFriends}
                 >
                   <span className="ps-avatar">
@@ -2141,7 +2124,7 @@ export function GameHubSection({
           className="ps-lightbox"
           role="dialog"
           aria-modal="true"
-          aria-label="Screenshot viewer"
+          aria-label={t("hub.screenshots")}
           onClick={() => setLightboxIndex(null)}
         >
           <img
@@ -2151,9 +2134,11 @@ export function GameHubSection({
           />
           <div className="ps-lightbox-bar" onClick={(e) => e.stopPropagation()}>
             <div className="ps-lightbox-meta">
-              <strong>{activeShot.caption || `${game.title} Capture`}</strong>
+              <strong>
+                {activeShot.caption || `${game.title} ${t("hub.capture")}`}
+              </strong>
               <span>
-                {formatDateTime(activeShot.captured_at)}, {activeShot.width}x
+                {formatDateTime(activeShot.captured_at, lang)}, {activeShot.width}x
                 {activeShot.height}
               </span>
             </div>
@@ -2169,7 +2154,7 @@ export function GameHubSection({
                         prev === null ? null : Math.max(0, prev - 1)
                       )
                     }
-                    aria-label="Previous screenshot"
+                    aria-label={t("media.prev")}
                   >
                     <ChevronLeft size={16} />
                   </button>
@@ -2184,7 +2169,7 @@ export function GameHubSection({
                           : Math.min(screenshots.length - 1, prev + 1)
                       )
                     }
-                    aria-label="Next screenshot"
+                    aria-label={t("media.next")}
                   >
                     <ChevronRight size={16} />
                   </button>
@@ -2194,7 +2179,7 @@ export function GameHubSection({
                 type="button"
                 className="ps-icon-btn"
                 onClick={() => setLightboxIndex(null)}
-                aria-label="Close preview"
+                aria-label={t("common.close")}
               >
                 <X size={16} />
               </button>
@@ -2228,7 +2213,7 @@ export function GameHubSection({
                   </span>
                 )}
                 {activeNewsItem.date_unix > 0 && (
-                  <span>{formatUnixDateTime(activeNewsItem.date_unix)}</span>
+                  <span>{formatUnixDateTime(activeNewsItem.date_unix, lang)}</span>
                 )}
               </div>
               <button

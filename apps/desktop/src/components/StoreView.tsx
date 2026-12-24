@@ -22,7 +22,7 @@ import type {
   StoreGameGroupView,
   WishlistEntryView
 } from "../types/opendepot";
-import { formatBytes, getCoverGradient } from "../utils/format";
+import { formatBytes, formatCountLabel, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
@@ -244,20 +244,16 @@ export function StoreView({
     };
   }, [open, sources, catalogVersion]);
 
-  const formatSourcesCount = (count: number): string => {
-    if (lang === "ru") {
-      const mod100 = count % 100;
-      const mod10 = count % 10;
-      if (mod10 === 1 && mod100 !== 11) {
-        return `${count} ${t("common.source")}`;
-      }
-      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
-        return `${count} ${t("store.sourcesCount")}`;
-      }
-      return `${count} ${t("store.sourcesCountMany")}`;
-    }
-    return `${count} ${count === 1 ? t("common.source") : t("store.sourcesCount")}`;
-  };
+  const formatSourcesCount = (count: number): string =>
+    formatCountLabel(
+      count,
+      lang,
+      t("common.source"),
+      t("common.sources"),
+      "источник",
+      "источника",
+      "источников"
+    );
 
   const formatReputationBadge = (badge: SourceReputationBadge): string => {
     switch (badge) {
@@ -1228,8 +1224,15 @@ export function StoreView({
           <h1 className="ps-section-title">{t("store.title")}</h1>
           {totalCount > 0 && (
             <span className="ps-store-meta-count">
-              {totalCount.toLocaleString()}{" "}
-              {totalCount === 1 ? t("common.game") : t("common.games")}
+              {formatCountLabel(
+                totalCount,
+                lang,
+                "game",
+                "games",
+                "игра",
+                "игры",
+                "игр"
+              )}
             </span>
           )}
         </div>
@@ -1647,10 +1650,15 @@ export function StoreView({
             const spotlightArt =
               activeSpotlight.hero_url || activeSpotlight.cover_url || null;
             const spotlightGradient = getCoverGradient(activeSpotlight.title);
-            const releaseWord =
-              activeSpotlight.option_count === 1
-                ? t("store.spotlightRelease")
-                : t("store.spotlightReleases");
+            const releaseLabel = formatCountLabel(
+              activeSpotlight.option_count,
+              lang,
+              "release",
+              "releases",
+              "релиз",
+              "релиза",
+              "релизов"
+            );
             return (
               <section
                 ref={spotlightWrapRef}
@@ -1681,7 +1689,7 @@ export function StoreView({
                     </h2>
                     <div className="ps-store-spotlight-meta">
                       <span className="ps-store-spotlight-pill">
-                        {activeSpotlight.option_count} {releaseWord}
+                        {releaseLabel}
                       </span>
                       {(activeSpotlight.source_count ?? 1) > 1 && (
                         <span className="ps-store-spotlight-pill ps-store-sources-pill">
@@ -1776,14 +1784,18 @@ export function StoreView({
                         const gradient = getCoverGradient(group.title);
                         const isFocused = navActive && idx === focusedIdx;
                         const sourceCount = group.source_count ?? 1;
-                        const releaseWord =
-                          group.option_count === 1
-                            ? t("store.spotlightRelease")
-                            : t("store.spotlightReleases");
                         const subText = group.installed
                           ? t("store.installed")
                           : group.option_count > 1
-                            ? `${group.option_count} ${releaseWord}`
+                            ? formatCountLabel(
+                                group.option_count,
+                                lang,
+                                "release",
+                                "releases",
+                                "релиз",
+                                "релиза",
+                                "релизов"
+                              )
                             : group.primary_source_name;
 
                         return (

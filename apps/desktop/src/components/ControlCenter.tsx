@@ -627,7 +627,7 @@ export function ControlCenter({
                       <div className="ps-dock-switcher-meta">
                         <span className="ps-dock-switcher-name">{game.title}</span>
                         <span className="ps-dock-switcher-time">
-                          {formatHubPlaytime(game.playtime_seconds)}
+                          {formatHubPlaytime(game.playtime_seconds, lang)}
                         </span>
                       </div>
                     </button>

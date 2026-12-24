@@ -22,6 +22,7 @@ import type {
 import {
   formatBytes,
   formatConnectionLabel,
+  formatCountLabel,
   formatSpeed,
   getCoverGradient
 } from "../utils/format";
@@ -305,7 +306,15 @@ export function HostView({
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                           v{game.version}, {formatBytes(game.size_bytes)}
                           {remoteSeeders > 0
-                            ? `, ${remoteSeeders} ${remoteSeeders === 1 ? t("host.swarmPeer") : t("host.swarmPeers")}`
+                            ? `, ${formatCountLabel(
+                                remoteSeeders,
+                                lang,
+                                "swarm peer",
+                                "swarm peers",
+                                "пир роя",
+                                "пира роя",
+                                "пиров роя"
+                              )}`
                             : ""}
                           {!localSeeding ? `, ${t("host.swarmHostedOnly")}` : ""}
                         </div>
@@ -375,7 +384,7 @@ export function HostView({
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 14.5, fontWeight: 500 }}>{peer.display_name}</div>
                     <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                      {peer.game_title}, {formatConnectionLabel(peer.connection_type)}
+                      {peer.game_title}, {formatConnectionLabel(peer.connection_type, lang)}
                     </div>
                   </div>
                   <div style={{ textAlign: "right", flexShrink: 0 }}>

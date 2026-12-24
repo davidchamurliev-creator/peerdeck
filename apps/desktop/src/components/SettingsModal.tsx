@@ -2147,7 +2147,7 @@ export function SettingsModal({
                       </div>
                       <div className="ps-netdiag-probe-foot">
                         {t("netdiag.checkedAt")}{" "}
-                        {formatDateTime(networkProbe.checked_at)}
+                        {formatDateTime(networkProbe.checked_at, lang)}
                       </div>
                     </div>
                   )}

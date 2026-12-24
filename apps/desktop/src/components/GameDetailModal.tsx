@@ -17,34 +17,39 @@ import {
   getCoverGradient,
   truncateKey
 } from "../utils/format";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { SafeImage } from "./SafeImage";
 
 interface GameDetailModalProps {
   detail: GameDetailView | null;
   loading: boolean;
   activeDownload?: DownloadView;
+  lang?: ResolvedUiLanguage;
   onClose: () => void;
   onRequestInstall: (detail: GameDetailView) => void;
   onLaunch: (sourceId: string, gameId: string) => Promise<void>;
   onOpenDownloads: () => void;
 }
 
-function formatTrustLabel(status: GameDetailView["trust_status"]): string {
+function formatTrustLabel(
+  status: GameDetailView["trust_status"],
+  t: ReturnType<typeof createTranslator>
+): string {
   switch (status) {
     case "verified":
-      return "Verified";
+      return t("hub.trust.verified");
     case "external":
-      return "External Source";
+      return t("hub.trust.external");
     case "insufficient_quorum":
-      return "Low Quorum";
+      return t("hub.trust.pendingQuorum");
     case "revoked":
-      return "Revoked";
+      return t("hub.trust.revoked");
     case "expired":
-      return "Expired";
+      return t("hub.trust.expired");
     case "invalid_signature":
-      return "Invalid Signature";
+      return t("hub.trust.revoked");
     case "rollback_detected":
-      return "Rollback Detected";
+      return t("hub.trust.rollback");
   }
 }
 
@@ -52,11 +57,13 @@ export function GameDetailModal({
   detail,
   loading,
   activeDownload,
+  lang = "en",
   onClose,
   onRequestInstall,
   onLaunch,
   onOpenDownloads
 }: GameDetailModalProps) {
+  const t = createTranslator(lang);
   const [trustExpanded, setTrustExpanded] = useState(false);
 
   useEffect(() => {
@@ -225,21 +232,21 @@ export function GameDetailModal({
 
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 16 }}>
                 <div>
-                  <div className="ps-label">Platform</div>
+                  <div className="ps-label">{t("detail.platform")}</div>
                   <div style={{ marginTop: 4, fontSize: 14 }}>{detail.platform}</div>
                 </div>
                 <div>
-                  <div className="ps-label">License</div>
+                  <div className="ps-label">{t("detail.license")}</div>
                   <div style={{ marginTop: 4, fontSize: 14 }}>{detail.license}</div>
                 </div>
                 <div>
-                  <div className="ps-label">Released</div>
-                  <div style={{ marginTop: 4, fontSize: 14 }}>{formatDateOnly(detail.release_date)}</div>
+                  <div className="ps-label">{t("detail.released")}</div>
+                  <div style={{ marginTop: 4, fontSize: 14 }}>{formatDateOnly(detail.release_date, lang)}</div>
                 </div>
                 <div>
-                  <div className="ps-label">Genres</div>
+                  <div className="ps-label">{t("detail.genres")}</div>
                   <div style={{ marginTop: 4, fontSize: 14 }}>
-                    {detail.genres.length > 0 ? detail.genres.join(", ") : "General"}
+                    {detail.genres.length > 0 ? detail.genres.join(", ") : t("detail.generalGenre")}
                   </div>
                 </div>
               </div>
@@ -248,10 +255,11 @@ export function GameDetailModal({
                 <div style={{ borderTop: "1px solid var(--ps-hairline)", paddingTop: 18, display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                     <div style={{ fontSize: 16, fontWeight: 500 }}>
-                      Trust Passport ({formatTrustLabel(detail.trust_status)})
+                      {t("detail.trustPassport")} ({formatTrustLabel(detail.trust_status, t)})
                     </div>
                     <div style={{ fontSize: 13, color: "var(--ps-text-secondary)" }}>
-                      {detail.valid_attestations} of {detail.required_attestations} curator signatures
+                      {detail.valid_attestations} {t("sheet.of")} {detail.required_attestations}{" "}
+                      {t("detail.curatorSignatures")}
                     </div>
                   </div>
 
@@ -261,7 +269,7 @@ export function GameDetailModal({
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                           <span style={{ fontSize: 14, fontWeight: 500 }}>{att.curator_label}</span>
                           <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
-                            {truncateKey(att.key_id)}, {formatDateTime(att.checked_at)}
+                            {truncateKey(att.key_id)}, {formatDateTime(att.checked_at, lang)}
                           </span>
                         </div>
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)" }}>
@@ -277,7 +285,7 @@ export function GameDetailModal({
                   </div>
 
                   <div className="ps-code-line">
-                    <span className="ps-label">Infohash</span>
+                    <span className="ps-label">{t("detail.infohash")}</span>
                     <span className="ps-code-value">{detail.infohash}</span>
                   </div>
                 </div>

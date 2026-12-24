@@ -1,4 +1,42 @@
-import type { ConnectionType } from "../types/opendepot";
+import type { ConnectionType, TrophyTier } from "../types/opendepot";
+import type { ResolvedUiLanguage } from "./i18n";
+
+export function pluralizeRu(
+  count: number,
+  one: string,
+  few: string,
+  many: string
+): string {
+  const abs = Math.abs(Math.trunc(count));
+  const mod100 = abs % 100;
+  const mod10 = abs % 10;
+  if (mod100 >= 11 && mod100 <= 14) {
+    return many;
+  }
+  if (mod10 === 1) {
+    return one;
+  }
+  if (mod10 >= 2 && mod10 <= 4) {
+    return few;
+  }
+  return many;
+}
+
+export function formatCountLabel(
+  count: number,
+  lang: ResolvedUiLanguage,
+  enOne: string,
+  enMany: string,
+  ruOne: string,
+  ruFew: string,
+  ruMany: string
+): string {
+  const formattedCount = count.toLocaleString(lang === "ru" ? "ru-RU" : "en-US");
+  if (lang === "ru") {
+    return `${formattedCount} ${pluralizeRu(count, ruOne, ruFew, ruMany)}`;
+  }
+  return `${formattedCount} ${Math.abs(count) === 1 ? enOne : enMany}`;
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -22,50 +60,67 @@ export function formatSpeed(bps: number): string {
   return `${formatBytes(bps)}/s`;
 }
 
-export function formatPlaytime(seconds: number): string {
+export function formatPlaytime(
+  seconds: number,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!Number.isFinite(seconds) || seconds <= 0) {
-    return "Never played";
+    return lang === "ru" ? "Не запускалась" : "Never played";
   }
   const totalMinutes = Math.floor(seconds / 60);
   if (totalMinutes < 60) {
-    return `${Math.max(1, totalMinutes)} min`;
+    const mins = Math.max(1, totalMinutes);
+    return lang === "ru" ? `${mins} мин` : `${mins} min`;
   }
   const hours = Math.floor(totalMinutes / 60);
   const mins = totalMinutes % 60;
   if (mins === 0) {
-    return `${hours} hr`;
+    return lang === "ru" ? `${hours} ч` : `${hours} hr`;
   }
-  return `${hours} hr ${mins} min`;
+  return lang === "ru" ? `${hours} ч ${mins} мин` : `${hours} hr ${mins} min`;
 }
 
-export function formatHubPlaytime(seconds: number): string {
+export function formatHubPlaytime(
+  seconds: number,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!Number.isFinite(seconds) || seconds <= 0) {
-    return "Not played yet";
+    return lang === "ru" ? "Не запускалась" : "Never played";
   }
   const totalMinutes = Math.floor(seconds / 60);
   if (totalMinutes < 60) {
-    return `${Math.max(1, totalMinutes)} min`;
+    const mins = Math.max(1, totalMinutes);
+    return lang === "ru" ? `${mins} мин` : `${mins} min`;
   }
   const hours = seconds / 3600;
-  return `${hours.toFixed(1)} hrs`;
+  return lang === "ru" ? `${hours.toFixed(1)} ч` : `${hours.toFixed(1)} hrs`;
 }
 
-export function formatSessionDuration(seconds: number): string {
+export function formatSessionDuration(
+  seconds: number,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!Number.isFinite(seconds) || seconds <= 0) {
-    return "0m";
+    return lang === "ru" ? "0 мин" : "0m";
   }
   const totalMinutes = Math.max(1, Math.round(seconds / 60));
   if (totalMinutes < 60) {
-    return `${totalMinutes}m`;
+    return lang === "ru" ? `${totalMinutes} мин` : `${totalMinutes}m`;
   }
   const hours = Math.floor(totalMinutes / 60);
   const mins = totalMinutes % 60;
+  if (lang === "ru") {
+    return mins > 0 ? `${hours} ч ${mins} мин` : `${hours} ч`;
+  }
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
-export function formatRelativeDate(iso: string | null): string {
+export function formatRelativeDate(
+  iso: string | null,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!iso) {
-    return "Never";
+    return lang === "ru" ? "Никогда" : "Never";
   }
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
@@ -73,38 +128,44 @@ export function formatRelativeDate(iso: string | null): string {
   }
   const diffMs = Date.now() - date.getTime();
   if (diffMs < 0) {
-    return formatDateOnly(iso);
+    return formatDateOnly(iso, lang);
   }
   const diffMinutes = Math.floor(diffMs / 60000);
   if (diffMinutes < 2) {
-    return "Just now";
+    return lang === "ru" ? "только что" : "Just now";
   }
   if (diffMinutes < 60) {
-    return `${diffMinutes} min ago`;
+    return lang === "ru" ? `${diffMinutes} мин назад` : `${diffMinutes} min ago`;
   }
   const diffHours = Math.floor(diffMinutes / 60);
   if (diffHours < 24) {
+    if (lang === "ru") {
+      return `${diffHours} ч назад`;
+    }
     return diffHours === 1 ? "1 hr ago" : `${diffHours} hrs ago`;
   }
   const diffDays = Math.floor(diffHours / 24);
   if (diffDays === 1) {
-    return "Yesterday";
+    return lang === "ru" ? "вчера" : "Yesterday";
   }
   if (diffDays < 7) {
-    return `${diffDays} days ago`;
+    return lang === "ru" ? `${diffDays} дн назад` : `${diffDays} days ago`;
   }
-  return formatDateOnly(iso);
+  return formatDateOnly(iso, lang);
 }
 
-export function formatDateTime(iso: string | null): string {
+export function formatDateTime(
+  iso: string | null,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!iso) {
-    return "Never";
+    return lang === "ru" ? "Никогда" : "Never";
   }
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
     return iso;
   }
-  return new Intl.DateTimeFormat("en-US", {
+  return new Intl.DateTimeFormat(lang === "ru" ? "ru-RU" : "en-US", {
     year: "numeric",
     month: "short",
     day: "numeric",
@@ -113,15 +174,18 @@ export function formatDateTime(iso: string | null): string {
   }).format(date);
 }
 
-export function formatDateOnly(iso: string | null): string {
+export function formatDateOnly(
+  iso: string | null,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!iso) {
-    return "Unknown";
+    return lang === "ru" ? "Неизвестно" : "Unknown";
   }
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
     return iso;
   }
-  return new Intl.DateTimeFormat("en-US", {
+  return new Intl.DateTimeFormat(lang === "ru" ? "ru-RU" : "en-US", {
     year: "numeric",
     month: "short",
     day: "numeric"
@@ -135,18 +199,21 @@ export function truncateKey(key: string, head = 12, tail = 8): string {
   return `${key.slice(0, head)}...${key.slice(-tail)}`;
 }
 
-export function formatConnectionLabel(type?: ConnectionType): string {
+export function formatConnectionLabel(
+  type?: ConnectionType,
+  lang: ResolvedUiLanguage = "en"
+): string {
   switch (type) {
     case "lan_direct":
-      return "LAN Direct";
+      return lang === "ru" ? "Локальная сеть" : "LAN Direct";
     case "internet_direct":
-      return "Internet Direct";
+      return lang === "ru" ? "Прямой P2P" : "Internet Direct";
     case "encrypted_relay":
-      return "Encrypted Relay";
+      return lang === "ru" ? "Шифр. ретранслятор" : "Encrypted Relay";
     case "http_seed":
-      return "HTTPS Seed";
+      return lang === "ru" ? "HTTPS-зеркало" : "HTTPS Seed";
     default:
-      return "Internet Direct";
+      return lang === "ru" ? "Прямой P2P" : "Internet Direct";
   }
 }
 
@@ -189,59 +256,93 @@ export function getCoverGradient(seed: string): {
   };
 }
 
-export function getTrophyRarityTier(rarityPercent: number): string {
+export function getTrophyRarityTier(
+  rarityPercent: number,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (rarityPercent < 5) {
-    return "Ultra Rare";
+    return lang === "ru" ? "Ультраредкий" : "Ultra Rare";
   }
   if (rarityPercent < 15) {
-    return "Very Rare";
+    return lang === "ru" ? "Очень редкий" : "Very Rare";
   }
   if (rarityPercent < 35) {
-    return "Rare";
+    return lang === "ru" ? "Редкий" : "Rare";
   }
-  return "Common";
+  return lang === "ru" ? "Обычный" : "Common";
 }
 
-export function formatTrophyRarity(rarityPercent: number, percentFirst = false): string {
+export function formatTrophyRarity(
+  rarityPercent: number,
+  percentFirst = false,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!Number.isFinite(rarityPercent) || rarityPercent <= 0) {
     return "";
   }
-  const tier = getTrophyRarityTier(rarityPercent);
+  const tier = getTrophyRarityTier(rarityPercent, lang);
   const pctText = `${rarityPercent.toFixed(1)}%`;
-  if (tier === "Common") {
-    return percentFirst ? `${pctText} Common` : `Common ${pctText}`;
-  }
   return percentFirst ? `${pctText} ${tier}` : `${tier} ${pctText}`;
 }
 
-export function formatReviewCount(count: number): string {
+export function formatTrophyTier(
+  tier: TrophyTier | string,
+  lang: ResolvedUiLanguage = "en"
+): string {
+  switch (tier.toLowerCase()) {
+    case "platinum":
+      return lang === "ru" ? "Платина" : "Platinum";
+    case "gold":
+      return lang === "ru" ? "Золото" : "Gold";
+    case "silver":
+      return lang === "ru" ? "Серебро" : "Silver";
+    default:
+      return lang === "ru" ? "Бронза" : "Bronze";
+  }
+}
+
+export function formatReviewCount(
+  count: number,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!Number.isFinite(count) || count <= 0) {
     return "0";
   }
   if (count >= 1_000_000) {
-    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    const val = (count / 1_000_000).toFixed(1).replace(/\.0$/, "");
+    return lang === "ru" ? `${val} млн` : `${val}M`;
   }
   if (count >= 1_000) {
-    return `${Math.round(count / 1_000)}k`;
+    const val = Math.round(count / 1_000);
+    return lang === "ru" ? `${val} тыс.` : `${val}k`;
   }
-  return count.toLocaleString();
+  return count.toLocaleString(lang === "ru" ? "ru-RU" : "en-US");
 }
 
-export function formatEtaSeconds(seconds: number): string {
+export function formatEtaSeconds(
+  seconds: number,
+  lang: ResolvedUiLanguage = "en"
+): string {
   if (!Number.isFinite(seconds) || seconds <= 0) {
-    return "0s";
+    return lang === "ru" ? "0 с" : "0s";
   }
   const rounded = Math.ceil(seconds);
   if (rounded < 60) {
-    return `${rounded}s`;
+    return lang === "ru" ? `${rounded} с` : `${rounded}s`;
   }
   const minutes = Math.floor(rounded / 60);
   const remSec = rounded % 60;
   if (minutes < 60) {
+    if (lang === "ru") {
+      return remSec > 0 ? `${minutes} мин ${remSec} с` : `${minutes} мин`;
+    }
     return remSec > 0 ? `${minutes}m ${remSec}s` : `${minutes}m`;
   }
   const hours = Math.floor(minutes / 60);
   const remMin = minutes % 60;
+  if (lang === "ru") {
+    return remMin > 0 ? `${hours} ч ${remMin} мин` : `${hours} ч`;
+  }
   return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
 }
 

@@ -19,7 +19,11 @@ import type {
   InstalledGameView,
   PlayStatus
 } from "../types/opendepot";
-import { formatHubPlaytime, getCoverGradient } from "../utils/format";
+import {
+  formatCountLabel,
+  formatHubPlaytime,
+  getCoverGradient
+} from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
@@ -493,9 +497,15 @@ export function AllGamesView({
         const count = updatedCount > 0 ? updatedCount : gameIds.length;
         onNotify?.(
           "success",
-          `${t("library.batch.updatedToast")} ${count} ${
-            count === 1 ? t("common.game") : t("common.games")
-          }`
+          `${t("library.batch.updatedToast")} ${formatCountLabel(
+            count,
+            lang,
+            "game",
+            "games",
+            "игру",
+            "игры",
+            "игр"
+          )}`
         );
       } catch (error) {
         onNotify?.(
@@ -528,9 +538,15 @@ export function AllGamesView({
       playConfirmChime();
       onNotify?.(
         "success",
-        `${t("collections.exportedToast")}: ${result.collection_name} (${result.game_count} ${
-          result.game_count === 1 ? t("common.game") : t("common.games")
-        }), ${result.path}`
+        `${t("collections.exportedToast")}: ${result.collection_name} (${formatCountLabel(
+          result.game_count,
+          lang,
+          "game",
+          "games",
+          "игра",
+          "игры",
+          "игр"
+        )}), ${result.path}`
       );
     } catch (error) {
       onNotify?.(
@@ -923,8 +939,15 @@ export function AllGamesView({
           </button>
           <h1 className="ps-section-title">{t("library.title")}</h1>
           <span className="ps-store-meta-count">
-            {filtered.length}{" "}
-            {filtered.length === 1 ? t("common.game") : t("common.games")}
+            {formatCountLabel(
+              filtered.length,
+              lang,
+              "game",
+              "games",
+              "игра",
+              "игры",
+              "игр"
+            )}
           </span>
         </div>
 
@@ -1306,17 +1329,21 @@ export function AllGamesView({
                   `${trophiesUnlocked} / ${trophiesTotal} ${t("library.trophiesWord")}`
                 );
               } else if (game.playtimeSeconds > 0) {
-                subParts.push(formatHubPlaytime(game.playtimeSeconds));
+                subParts.push(formatHubPlaytime(game.playtimeSeconds, lang));
               } else if (filter === "seeding") {
                 subParts.push(t("library.seeding"));
               }
               if (isFiltering && gameCollectionCount > 0) {
                 subParts.push(
-                  `${gameCollectionCount} ${
-                    gameCollectionCount === 1
-                      ? t("collections.singular")
-                      : t("collections.plural")
-                  }`
+                  formatCountLabel(
+                    gameCollectionCount,
+                    lang,
+                    "collection",
+                    "collections",
+                    "коллекция",
+                    "коллекции",
+                    "коллекций"
+                  )
                 );
               }
               const quietSub = subParts.join(", ");

@@ -43,6 +43,7 @@ import type {
 import {
   extractReleaseTags,
   formatBytes,
+  formatCountLabel,
   formatDateOnly,
   formatReviewCount,
   getCoverGradient
@@ -1093,7 +1094,7 @@ export function StoreGameSheet({
                     {richDetails.review_summary ?? t("sheet.positive")}
                     {typeof richDetails.review_count === "number" &&
                     richDetails.review_count > 0
-                      ? `, ${formatReviewCount(richDetails.review_count)} ${t("sheet.reviews")}`
+                      ? `, ${formatReviewCount(richDetails.review_count, lang)} ${t("sheet.reviews")}`
                       : ""}
                   </span>
                 )}
@@ -1113,7 +1114,7 @@ export function StoreGameSheet({
                 )}
                 {richDetails.developer && <span>{richDetails.developer}</span>}
                 {richDetails.release_date && (
-                  <span>{formatDateOnly(richDetails.release_date)}</span>
+                  <span>{formatDateOnly(richDetails.release_date, lang)}</span>
                 )}
                 {typeof richDetails.metacritic_score === "number" &&
                   richDetails.metacritic_score > 0 && (
@@ -1353,7 +1354,7 @@ export function StoreGameSheet({
                 <div className="ps-update-banner-kicker">
                   <span>{t("updates.available")}</span>
                   <span>{updateNotice.latest_source_name}</span>
-                  <span>{formatDateOnly(updateNotice.latest_upload_date)}</span>
+                  <span>{formatDateOnly(updateNotice.latest_upload_date, lang)}</span>
                 </div>
                 <div className="ps-update-banner-title">
                   {updateNotice.latest_raw_title}
@@ -1500,8 +1501,15 @@ export function StoreGameSheet({
                   {t("sheet.officialScreenshots")}
                 </h3>
                 <span className="ps-store-options-count">
-                  {screenshots.length}{" "}
-                  {screenshots.length === 1 ? t("sheet.capture") : t("sheet.captures")}
+                  {formatCountLabel(
+                    screenshots.length,
+                    lang,
+                    "capture",
+                    "captures",
+                    "скриншот",
+                    "скриншота",
+                    "скриншотов"
+                  )}
                 </span>
               </div>
               <div className="ps-store-screenshots-rail" role="list">
@@ -1530,7 +1538,15 @@ export function StoreGameSheet({
             <span className="ps-store-options-count">
               {loadingOptions
                 ? t("common.loading")
-                : `${rankedOptions.length} ${rankedOptions.length === 1 ? t("common.source") : t("common.sources")}`}
+                : formatCountLabel(
+                    rankedOptions.length,
+                    lang,
+                    "source",
+                    "sources",
+                    "источник",
+                    "источника",
+                    "источников"
+                  )}
             </span>
           </div>
 
@@ -1613,7 +1629,7 @@ export function StoreGameSheet({
                     opt.file_size_text.trim() ||
                     (opt.file_size_bytes > 0 ? formatBytes(opt.file_size_bytes) : "");
                   const dateDisplay = opt.upload_date
-                    ? formatDateOnly(opt.upload_date)
+                    ? formatDateOnly(opt.upload_date, lang)
                     : "";
                   const canInstallRow =
                     (opt.trust_status === "verified" && Boolean(opt.game_id)) ||
@@ -1685,8 +1701,15 @@ export function StoreGameSheet({
                               <span
                                 className={`ps-store-seeds ${health.seeders > 0 ? "live" : "dead"}`}
                               >
-                                {health.seeders}{" "}
-                                {health.seeders === 1 ? t("sheet.seed") : t("sheet.seeds")}
+                                {formatCountLabel(
+                                  health.seeders,
+                                  lang,
+                                  "seed",
+                                  "seeds",
+                                  "сид",
+                                  "сида",
+                                  "сидов"
+                                )}
                               </span>
                             )}
                           </div>
@@ -1973,7 +1996,7 @@ export function StoreGameSheet({
                           : Math.min(screenshots.length - 1, prev + 1)
                       )
                     }
-                    aria-label="Next"
+                    aria-label={t("media.next")}
                   >
                     <ChevronRight size={16} />
                   </button>

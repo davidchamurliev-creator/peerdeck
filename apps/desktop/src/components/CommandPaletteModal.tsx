@@ -138,7 +138,7 @@ export function CommandPaletteModal({
         title: game.title,
         subtitle:
           game.playtime_seconds > 0
-            ? `v${game.version}, ${formatHubPlaytime(game.playtime_seconds)}`
+            ? `v${game.version}, ${formatHubPlaytime(game.playtime_seconds, lang)}`
             : `v${game.version}`,
         badge: t("cmd.jumpToGame"),
         coverUrl: game.cover_url,

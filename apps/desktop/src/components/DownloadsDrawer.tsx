@@ -448,7 +448,7 @@ export function DownloadsDrawer({
               <span>
                 {t("downloads.eta")}:{" "}
                 {networkStats.etaSeconds !== null
-                  ? formatEtaSeconds(networkStats.etaSeconds)
+                  ? formatEtaSeconds(networkStats.etaSeconds, lang)
                   : t("downloads.idle")}
               </span>
             </div>

@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import { Award, X } from "lucide-react";
 import type { TrophyView } from "../types/opendepot";
-import { formatTrophyRarity } from "../utils/format";
+import { formatTrophyRarity, formatTrophyTier } from "../utils/format";
 import { triggerGamepadHaptic } from "../utils/haptics";
+import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { SafeImage } from "./SafeImage";
 
 export interface TrophyNotification {
@@ -13,10 +14,16 @@ export interface TrophyNotification {
 
 interface TrophyToastProps {
   notification: TrophyNotification | null;
+  lang?: ResolvedUiLanguage;
   onDismiss: () => void;
 }
 
-export function TrophyToast({ notification, onDismiss }: TrophyToastProps) {
+export function TrophyToast({
+  notification,
+  lang = "en",
+  onDismiss
+}: TrophyToastProps) {
+  const t = createTranslator(lang);
   useEffect(() => {
     if (!notification) {
       return;
@@ -31,9 +38,8 @@ export function TrophyToast({ notification, onDismiss }: TrophyToastProps) {
   }
 
   const { gameTitle, trophy } = notification;
-  const tierLabel =
-    trophy.tier.charAt(0).toUpperCase() + trophy.tier.slice(1) + " Trophy";
-  const rarityLabel = formatTrophyRarity(trophy.rarity_percent);
+  const tierLabel = `${formatTrophyTier(trophy.tier, lang)} ${t("props.trophySuffix")}`;
+  const rarityLabel = formatTrophyRarity(trophy.rarity_percent, false, lang);
 
   return (
     <div className="ps-trophy-toast" role="status" aria-live="polite">

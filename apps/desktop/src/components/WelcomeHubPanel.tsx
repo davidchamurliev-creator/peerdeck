@@ -46,9 +46,11 @@ import type {
 } from "../types/opendepot";
 import {
   formatBytes,
+  formatCountLabel,
   formatDateTime,
   formatRelativeDate,
-  formatSpeed
+  formatSpeed,
+  pluralizeRu
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
@@ -284,9 +286,9 @@ interface WelcomeHubPanelProps {
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
-function cleanControllerName(raw: string | null): string {
+function cleanControllerName(raw: string | null, fallbackLabel: string): string {
   if (!raw) {
-    return "Keyboard and Mouse";
+    return fallbackLabel;
   }
   const cleaned = raw.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
   return cleaned || raw;
@@ -1070,10 +1072,15 @@ export function WelcomeHubPanel({
             <span>{t("welcome.widget.friends")}</span>
           </div>
           <div className="ps-welcome-metric">
-            {onlineFriends.length}{" "}
-            {onlineFriends.length === 1
-              ? t("welcome.friendOnline")
-              : t("welcome.friendsOnline")}
+            {formatCountLabel(
+              onlineFriends.length,
+              lang,
+              "friend online",
+              "friends online",
+              "друг в сети",
+              "друга в сети",
+              "друзей в сети"
+            )}
           </div>
           {onlineFriends.length === 0 ? (
             <div className="ps-welcome-sub">{t("welcome.noFriendsOnline")}</div>
@@ -1217,7 +1224,7 @@ export function WelcomeHubPanel({
                 const subtitle = item.detail
                   ? `${kindLabel}, ${item.detail}`
                   : kindLabel;
-                const relTime = formatRelativeDate(item.created_at);
+                const relTime = formatRelativeDate(item.created_at, lang);
 
                 if (matchedGame && onSelectGame) {
                   return (
@@ -1312,8 +1319,16 @@ export function WelcomeHubPanel({
             <>
               <div className="ps-welcome-metric">{t("welcome.allClear")}</div>
               <div className="ps-welcome-sub">
-                {seedingCount} {t("welcome.seeding")}, {uploadPeers.length}{" "}
-                {uploadPeers.length === 1 ? t("common.peer") : t("common.peers")}{" "}
+                {seedingCount} {t("welcome.seeding")},{" "}
+                {formatCountLabel(
+                  uploadPeers.length,
+                  lang,
+                  "peer",
+                  "peers",
+                  "пир",
+                  "пира",
+                  "пиров"
+                )}{" "}
                 {t("welcome.connected")}
               </div>
             </>
@@ -1371,10 +1386,15 @@ export function WelcomeHubPanel({
             <span>{t("welcome.widget.media")}</span>
             {totalMediaCount > 0 && (
               <span className="ps-welcome-media-count">
-                {totalMediaCount}{" "}
-                {totalMediaCount === 1
-                  ? t("media.captureSingular")
-                  : t("media.capturePlural")}
+                {formatCountLabel(
+                  totalMediaCount,
+                  lang,
+                  "capture",
+                  "captures",
+                  "снимок",
+                  "снимка",
+                  "снимков"
+                )}
               </span>
             )}
           </div>
@@ -1511,7 +1531,7 @@ export function WelcomeHubPanel({
             <>
               <div className="ps-welcome-metric-sm">
                 {gamepadStatus.connected
-                  ? cleanControllerName(gamepadStatus.name)
+                  ? cleanControllerName(gamepadStatus.name, t("cc.keyboardMouse"))
                   : t("cc.keyboardMouse")}
               </div>
               <div className="ps-welcome-system-row">
@@ -1568,8 +1588,25 @@ export function WelcomeHubPanel({
           <span>{t("welcome.widget.store")}</span>
         </div>
         <div className="ps-welcome-sub">
-          {catalogCount} {catalogCount === 1 ? t("common.game") : t("common.games")},{" "}
-          {sources.length} {sources.length === 1 ? t("common.source") : t("common.sources")}
+          {formatCountLabel(
+            catalogCount,
+            lang,
+            "game",
+            "games",
+            "игра",
+            "игры",
+            "игр"
+          )}
+          ,{" "}
+          {formatCountLabel(
+            sources.length,
+            lang,
+            "source",
+            "sources",
+            "источник",
+            "источника",
+            "источников"
+          )}
           {catalog[0] ? `, ${t("welcome.latest")} ${catalog[0].title}` : ""}
         </div>
         <form
@@ -1671,7 +1708,14 @@ export function WelcomeHubPanel({
                 <span className="ps-welcome-activity-item">
                   <Flame size={13} strokeWidth={1.8} />
                   <span>
-                    {activitySummary.current_streak_days} {t("activity.dayStreak")}
+                    {lang === "ru"
+                      ? `${activitySummary.current_streak_days} ${pluralizeRu(
+                          activitySummary.current_streak_days,
+                          "день подряд",
+                          "дня подряд",
+                          "дней подряд"
+                        )}`
+                      : `${activitySummary.current_streak_days} ${t("activity.dayStreak")}`}
                   </span>
                 </span>
               )}
@@ -1731,15 +1775,12 @@ export function WelcomeHubPanel({
                     const dataUrl = await resizeWallpaperFile(file);
                     const stored = saveCustomWelcomeWallpaper(dataUrl);
                     if (!stored) {
-                      onNotify(
-                        "error",
-                        "Image is too large for browser storage. Try a smaller image."
-                      );
+                      onNotify("error", t("welcome.wallpaperTooLarge"));
                       return;
                     }
                     onCustomWallpaperChange(dataUrl);
                     updateConfig((prev) => ({ ...prev, backdrop: "custom" }));
-                    onNotify("success", "Custom Welcome wallpaper updated.");
+                    onNotify("success", t("welcome.customWallpaperUpdated"));
                   } catch (error) {
                     onNotify(
                       "error",
@@ -1768,7 +1809,7 @@ export function WelcomeHubPanel({
                     if (config.backdrop === "custom") {
                       updateConfig((prev) => ({ ...prev, backdrop: "obsidian" }));
                     }
-                    onNotify("info", "Custom wallpaper cleared.");
+                    onNotify("info", t("welcome.customWallpaperCleared"));
                   }}
                 >
                   {t("common.clear")}
@@ -1855,7 +1896,7 @@ export function WelcomeHubPanel({
             <div className="ps-lightbox-meta">
               <strong>{lightboxShot.caption || lightboxShot.gameTitle}</strong>
               <span>
-                {lightboxShot.gameTitle}, {formatDateTime(lightboxShot.captured_at)}
+                {lightboxShot.gameTitle}, {formatDateTime(lightboxShot.captured_at, lang)}
               </span>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1870,7 +1911,7 @@ export function WelcomeHubPanel({
                         prev === null ? null : Math.max(0, prev - 1)
                       )
                     }
-                    aria-label={t("common.back")}
+                    aria-label={t("media.prev")}
                   >
                     <ChevronLeft size={16} />
                   </button>
@@ -1885,7 +1926,7 @@ export function WelcomeHubPanel({
                           : Math.min(recentShots.length - 1, prev + 1)
                       )
                     }
-                    aria-label="Next"
+                    aria-label={t("media.next")}
                   >
                     <ChevronRight size={16} />
                   </button>

@@ -24,11 +24,13 @@ import type {
   TrophyView
 } from "../types/opendepot";
 import {
+  formatCountLabel,
   formatDateOnly,
   formatRelativeDate,
   formatSessionDuration,
   formatTrophyRarity,
-  getCoverGradient
+  getCoverGradient,
+  pluralizeRu
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playConfirmChime, playFocusTick } from "../utils/sound";
@@ -343,6 +345,7 @@ async function renderWrapUpPng(
   activity: GamingActivitySummaryView | null,
   sessionHistory: GameSessionHistoryView | null,
   playerName: string,
+  lang: ResolvedUiLanguage,
   labels: {
     header: string;
     totalPlaytime: string;
@@ -444,7 +447,7 @@ async function renderWrapUpPng(
   const statCards = [
     {
       kicker: labels.totalPlaytime.toUpperCase(),
-      value: formatSessionDuration(totalSeconds),
+      value: formatSessionDuration(totalSeconds, lang),
       sub: formatDurationHours(totalSeconds)
     },
     {
@@ -452,18 +455,35 @@ async function renderWrapUpPng(
       value: `${sessionsCount}`,
       sub:
         sessionHistory && sessionHistory.longest_session_seconds > 0
-          ? formatSessionDuration(sessionHistory.longest_session_seconds)
-          : `${sessionsCount === 1 ? labels.session : labels.sessions}`
+          ? formatSessionDuration(sessionHistory.longest_session_seconds, lang)
+          : lang === "ru"
+            ? pluralizeRu(sessionsCount, "сессия", "сессии", "сессий")
+            : sessionsCount === 1
+              ? labels.session
+              : labels.sessions
     },
     {
       kicker: labels.trophyLevel.toUpperCase(),
       value: `${showcase.level}`,
-      sub: `${showcase.platinum_count} ${labels.platinums}`
+      sub: formatCountLabel(
+        showcase.platinum_count,
+        lang,
+        "Platinum",
+        "Platinums",
+        "платина",
+        "платины",
+        "платин"
+      )
     },
     {
       kicker: labels.longestStreak.toUpperCase(),
       value: `${longestStreak}`,
-      sub: longestStreak === 1 ? labels.day : labels.days
+      sub:
+        lang === "ru"
+          ? pluralizeRu(longestStreak, "день", "дня", "дней")
+          : longestStreak === 1
+            ? labels.day
+            : labels.days
     }
   ];
 
@@ -533,7 +553,15 @@ async function renderWrapUpPng(
       ctx.fillText(truncateCanvasText(ctx, game.title, boxW - 260), 126, y + 27);
 
       const gameHoursText = formatDurationHours(game.seconds);
-      const gameSessText = `${game.sessions} ${game.sessions === 1 ? labels.session : labels.sessions}`;
+      const gameSessText = formatCountLabel(
+        game.sessions,
+        lang,
+        labels.session,
+        labels.sessions,
+        "сессия",
+        "сессии",
+        "сессий"
+      );
       ctx.textAlign = "right";
       ctx.fillStyle = "#ffffff";
       ctx.font = `500 15px ${fontStack}`;
@@ -990,7 +1018,7 @@ export function TrophiesShowcaseModal({
     }
     setExportingWrapUp(true);
     try {
-      await renderWrapUpPng(showcase, activity, sessionHistory, playerName, {
+      await renderWrapUpPng(showcase, activity, sessionHistory, playerName, lang, {
         header: t("trophies.wrapUpHeader"),
         totalPlaytime: t("trophies.wrapUpTotalPlaytime"),
         sessionsPlayed: t("trophies.wrapUpSessionsPlayed"),
@@ -1026,7 +1054,7 @@ export function TrophiesShowcaseModal({
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label="Trophies Showcase"
+        aria-label={t("trophies.title")}
       >
         <div className="ps-modal-header">
           <h2 className="ps-modal-title">{t("trophies.title")}</h2>
@@ -1427,7 +1455,8 @@ export function TrophiesShowcaseModal({
                           const isMasked = isHiddenLocked && !isRevealed;
                           const rarityText = formatTrophyRarity(
                             item.rarity_percent,
-                            true
+                            true,
+                            lang
                           );
                           return (
                             <div
@@ -1472,7 +1501,7 @@ export function TrophiesShowcaseModal({
                                   <span className="ps-trophy-recent-date">
                                     {isMasked
                                       ? t("trophies.hiddenTrophy")
-                                      : formatDateOnly(item.unlocked_at)}
+                                      : formatDateOnly(item.unlocked_at, lang)}
                                   </span>
                                 </div>
                                 {isMasked ? (
@@ -1538,7 +1567,8 @@ export function TrophiesShowcaseModal({
                             const isMasked = !isRevealed;
                             const rarityText = formatTrophyRarity(
                               entry.trophy.rarity_percent,
-                              true
+                              true,
+                              lang
                             );
                             return (
                               <div
@@ -1644,9 +1674,16 @@ export function TrophiesShowcaseModal({
                         <span className="ps-activity-stat-value">
                           {activity.current_streak_days}{" "}
                           <span className="ps-activity-stat-unit">
-                            {activity.current_streak_days === 1
-                              ? t("activity.day")
-                              : t("activity.days")}
+                            {lang === "ru"
+                              ? pluralizeRu(
+                                  activity.current_streak_days,
+                                  "день",
+                                  "дня",
+                                  "дней"
+                                )
+                              : activity.current_streak_days === 1
+                                ? t("activity.day")
+                                : t("activity.days")}
                           </span>
                         </span>
                       </div>
@@ -1659,9 +1696,16 @@ export function TrophiesShowcaseModal({
                         <span className="ps-activity-stat-value">
                           {activity.longest_streak_days}{" "}
                           <span className="ps-activity-stat-unit">
-                            {activity.longest_streak_days === 1
-                              ? t("activity.day")
-                              : t("activity.days")}
+                            {lang === "ru"
+                              ? pluralizeRu(
+                                  activity.longest_streak_days,
+                                  "день",
+                                  "дня",
+                                  "дней"
+                                )
+                              : activity.longest_streak_days === 1
+                                ? t("activity.day")
+                                : t("activity.days")}
                           </span>
                         </span>
                       </div>
@@ -1732,10 +1776,15 @@ export function TrophiesShowcaseModal({
                             row.seconds > 0 && row.seconds < 3600
                               ? `${Math.max(1, Math.round(row.seconds / 60))} ${t("activity.minShort")}`
                               : `${(row.seconds / 3600).toFixed(1).replace(/\.0$/, "")} ${t("activity.hoursShort")}`;
-                          const sessionLabel =
-                            row.sessions === 1
-                              ? t("hub.session")
-                              : t("hub.sessions");
+                          const sessionLabel = formatCountLabel(
+                            row.sessions,
+                            lang,
+                            "session",
+                            "sessions",
+                            "сессия",
+                            "сессии",
+                            "сессий"
+                          );
 
                           return (
                             <button
@@ -1788,9 +1837,7 @@ export function TrophiesShowcaseModal({
                                   />
                                 </div>
                                 <div className="ps-trophy-game-meta">
-                                  <span>
-                                    {row.sessions} {sessionLabel}
-                                  </span>
+                                  <span>{sessionLabel}</span>
                                   {activity.total_seconds_30d > 0 && (
                                     <span>
                                       {Math.round(
@@ -1829,7 +1876,8 @@ export function TrophiesShowcaseModal({
                               {t("hub.avgSession")}:{" "}
                               <strong>
                                 {formatSessionDuration(
-                                  sessionHistory.average_session_seconds
+                                  sessionHistory.average_session_seconds,
+                                  lang
                                 )}
                               </strong>
                             </span>
@@ -1837,7 +1885,8 @@ export function TrophiesShowcaseModal({
                               {t("hub.longestSession")}:{" "}
                               <strong>
                                 {formatSessionDuration(
-                                  sessionHistory.longest_session_seconds
+                                  sessionHistory.longest_session_seconds,
+                                  lang
                                 )}
                               </strong>
                             </span>
@@ -1866,12 +1915,12 @@ export function TrophiesShowcaseModal({
                                   {session.game_title}
                                 </span>
                                 <span className="ps-session-log-date">
-                                  {formatRelativeDate(session.started_at)},{" "}
-                                  {formatDateOnly(session.started_at)}
+                                  {formatRelativeDate(session.started_at, lang)},{" "}
+                                  {formatDateOnly(session.started_at, lang)}
                                 </span>
                               </div>
                               <span className="ps-session-log-dur">
-                                {formatSessionDuration(session.duration_seconds)}
+                                {formatSessionDuration(session.duration_seconds, lang)}
                               </span>
                             </div>
                           ))}

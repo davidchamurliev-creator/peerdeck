@@ -3,7 +3,7 @@ import type {
   MagnetHealthView,
   SourceReputationView
 } from "../types/opendepot";
-import { extractReleaseTags } from "./format";
+import { extractReleaseTags, formatCountLabel } from "./format";
 import { createTranslator, type ResolvedUiLanguage } from "./i18n";
 
 export type StoreOption = DownloadOptionView;
@@ -260,7 +260,15 @@ export function rankStoreReleases(
     reasons.push(t("rank.verifiedSwarm"));
   } else if (recommended.protocol === "magnet" && topMeta && topMeta.seeders > 0) {
     reasons.push(
-      `${topMeta.seeders} ${topMeta.seeders === 1 ? t("rank.liveSeed") : t("rank.liveSeeds")}`
+      formatCountLabel(
+        topMeta.seeders,
+        lang,
+        "live seed",
+        "live seeds",
+        "сид онлайн",
+        "сида онлайн",
+        "сидов онлайн"
+      )
     );
   } else if (recommended.protocol === "http") {
     reasons.push(t("rank.directMirror"));

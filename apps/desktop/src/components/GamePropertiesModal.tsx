@@ -50,8 +50,10 @@ import type {
 } from "../types/opendepot";
 import {
   formatBytes,
+  formatCountLabel,
   formatDateTime,
   formatTrophyRarity,
+  formatTrophyTier,
   getCoverGradient
 } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
@@ -75,9 +77,12 @@ interface GamePropertiesModalProps {
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
-const DEFAULT_RUNNER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "Native", label: "Native" },
-  { value: "Auto", label: "Auto (Best Available Runner)" }
+const DEFAULT_RUNNER_OPTIONS: ReadonlyArray<{
+  value: string;
+  labelKey: "props.runnerNative" | "props.runnerAuto";
+}> = [
+  { value: "Native", labelKey: "props.runnerNative" },
+  { value: "Auto", labelKey: "props.runnerAuto" }
 ];
 
 const PLAY_STATUS_OPTIONS: ReadonlyArray<{
@@ -170,10 +175,10 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   });
 }
 
-function renderSafeMarkdown(markdown: string): ReactNode {
+function renderSafeMarkdown(markdown: string, emptyText: string): ReactNode {
   const trimmed = markdown.trim();
   if (!trimmed) {
-    return <div style={{ color: "var(--ps-text-muted)" }}>No notes written yet.</div>;
+    return <div style={{ color: "var(--ps-text-muted)" }}>{emptyText}</div>;
   }
   const lines = trimmed.split(/\r?\n/);
   const blocks: ReactNode[] = [];
@@ -464,7 +469,7 @@ export function GamePropertiesModal({
       setProps(saved);
       onNotesSaved?.(saved.game_id, saved.notes);
       await onUpdated();
-      onNotify("success", `Saved properties for ${saved.title}.`);
+      onNotify("success", `${t("props.savedToast")} ${saved.title}.`);
     } catch (error) {
       onNotify(
         "error",
@@ -495,7 +500,7 @@ export function GamePropertiesModal({
           : prev
       );
       await onUpdated();
-      onNotify("success", `Detected executable: ${detected}`);
+      onNotify("success", `${t("props.detectedExeToast")}: ${detected}`);
     } catch (error) {
       onNotify(
         "error",
@@ -591,7 +596,7 @@ export function GamePropertiesModal({
       setProps({ ...props, is_local_share: false });
       await onUpdated();
       onClose();
-      onNotify("info", `${props.title} is no longer shared.`);
+      onNotify("info", `${props.title} ${t("props.unsharedToast")}`);
     } catch (error) {
       onNotify(
         "error",
@@ -741,12 +746,9 @@ export function GamePropertiesModal({
         setProps((prev) =>
           prev ? { ...prev, save_folder_path: detected } : prev
         );
-        onNotify("success", "Detected save folder");
+        onNotify("success", t("props.detectedSaveFolderToast"));
       } else {
-        onNotify(
-          "info",
-          "No save folder detected yet. Choose manually or launch the game once."
-        );
+        onNotify("info", t("props.noSaveFolderToast"));
       }
     } catch (error) {
       onNotify(
@@ -812,7 +814,7 @@ export function GamePropertiesModal({
       const synced = await api.syncGameTrophies(game.source_id, game.game_id);
       setTrophies(synced);
       await onUpdated();
-      onNotify("success", "Trophies synced");
+      onNotify("success", t("props.trophiesSyncedToast"));
     } catch (error) {
       onNotify(
         "error",
@@ -864,7 +866,7 @@ export function GamePropertiesModal({
       }
       const created = await api.importScreenshot(game.game_id, file);
       setScreenshots((prev) => [created, ...prev]);
-      onNotify("success", "Screenshot imported.");
+      onNotify("success", t("props.screenshotImportedToast"));
     } catch (error) {
       onNotify(
         "error",
@@ -882,7 +884,7 @@ export function GamePropertiesModal({
       if (lightboxShot?.screenshot_id === screenshotId) {
         setLightboxShot(null);
       }
-      onNotify("info", "Screenshot deleted.");
+      onNotify("info", t("props.screenshotDeletedToast"));
     } catch (error) {
       onNotify(
         "error",
@@ -999,13 +1001,13 @@ export function GamePropertiesModal({
     label: string;
     icon: typeof Settings2;
   }> = [
-    { id: "general", label: "General", icon: Settings2 },
-    { id: "artwork", label: "Artwork", icon: Image },
-    { id: "saves", label: "Saves", icon: CloudUpload },
-    { id: "trophies", label: "Trophies", icon: Award },
-    { id: "screenshots", label: "Screenshots", icon: Camera },
-    { id: "mods", label: "Mods", icon: Puzzle },
-    { id: "notes", label: "Notes", icon: FileText }
+    { id: "general", label: t("props.tab.general"), icon: Settings2 },
+    { id: "artwork", label: t("props.tab.artwork"), icon: Image },
+    { id: "saves", label: t("props.tab.saves"), icon: CloudUpload },
+    { id: "trophies", label: t("props.tab.trophies"), icon: Award },
+    { id: "screenshots", label: t("props.tab.screenshots"), icon: Camera },
+    { id: "mods", label: t("props.tab.mods"), icon: Puzzle },
+    { id: "notes", label: t("props.tab.notes"), icon: FileText }
   ];
 
   const isPinned = pinnedNotesGameId === game.game_id;
@@ -1017,7 +1019,7 @@ export function GamePropertiesModal({
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label={`${game.title} properties`}
+        aria-label={`${game.title} ${t("menu.properties")}`}
       >
         <div className="ps-modal-header">
           <div>
@@ -1027,7 +1029,7 @@ export function GamePropertiesModal({
             type="button"
             className="ps-icon-btn"
             onClick={onClose}
-            aria-label="Close properties"
+            aria-label={t("common.close")}
           >
             <X size={17} />
           </button>
@@ -1053,7 +1055,7 @@ export function GamePropertiesModal({
         <div className="ps-modal-body">
           {loading || !props ? (
             <div style={{ padding: 40, textAlign: "center", color: "var(--ps-text-secondary)" }}>
-              Loading properties...
+              {t("props.loading")}
             </div>
           ) : (
             <>
@@ -1061,7 +1063,7 @@ export function GamePropertiesModal({
                 <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                     <div className="ps-field">
-                      <label className="ps-label">Display Title</label>
+                      <label className="ps-label">{t("props.displayTitle")}</label>
                       <input
                         className="ps-input"
                         value={props.title}
@@ -1071,12 +1073,12 @@ export function GamePropertiesModal({
                       />
                     </div>
                     <div className="ps-field">
-                      <label className="ps-label">Collections (comma separated)</label>
+                      <label className="ps-label">{t("props.collectionsLabel")}</label>
                       <input
                         className="ps-input"
                         value={collectionsInput}
                         onChange={(event) => setCollectionsInput(event.target.value)}
-                        placeholder="Co-op Night, Backlog"
+                        placeholder={t("props.collectionsPlaceholder")}
                       />
                     </div>
                   </div>
@@ -1163,7 +1165,7 @@ export function GamePropertiesModal({
                   </div>
 
                   <div className="ps-field">
-                    <label className="ps-label">Launch Options</label>
+                    <label className="ps-label">{t("props.launchOptions")}</label>
                     <input
                       className="ps-input ps-mono"
                       value={props.launch_options}
@@ -1212,7 +1214,7 @@ export function GamePropertiesModal({
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                     <div className="ps-field">
-                      <label className="ps-label">Environment Variables</label>
+                      <label className="ps-label">{t("props.envVars")}</label>
                       <input
                         className="ps-input ps-mono"
                         value={props.env_vars}
@@ -1223,7 +1225,7 @@ export function GamePropertiesModal({
                       />
                     </div>
                     <div className="ps-field">
-                      <label className="ps-label">Custom Executable</label>
+                      <label className="ps-label">{t("props.customExecutable")}</label>
                       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                         <input
                           className="ps-input ps-mono"
@@ -1246,7 +1248,9 @@ export function GamePropertiesModal({
                         >
                           <Search size={13} />
                           <span>
-                            {rescanningExe ? "Scanning..." : "Auto-Detect Executable"}
+                            {rescanningExe
+                              ? t("common.scanning")
+                              : t("props.autoDetectExe")}
                           </span>
                         </button>
                       </div>
@@ -1255,7 +1259,7 @@ export function GamePropertiesModal({
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignItems: "end" }}>
                     <div className="ps-field">
-                      <label className="ps-label">Compatibility Runner</label>
+                      <label className="ps-label">{t("props.compatRunner")}</label>
                       <select
                         className="ps-select"
                         value={props.proton_version ?? "Native"}
@@ -1265,7 +1269,7 @@ export function GamePropertiesModal({
                       >
                         {DEFAULT_RUNNER_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>
-                            {opt.label}
+                            {t(opt.labelKey)}
                           </option>
                         ))}
                         {compatRunners.map((runner) => (
@@ -1293,7 +1297,9 @@ export function GamePropertiesModal({
                           color={props.favorite ? "#ffffff" : "rgba(255,255,255,0.45)"}
                           fill={props.favorite ? "#ffffff" : "none"}
                         />
-                        <span style={{ fontSize: 14, fontWeight: 400 }}>Favorite</span>
+                        <span style={{ fontSize: 14, fontWeight: 400 }}>
+                          {t("props.favorite")}
+                        </span>
                       </div>
                       <button
                         type="button"
@@ -1301,7 +1307,7 @@ export function GamePropertiesModal({
                         onClick={() =>
                           setProps({ ...props, favorite: !props.favorite })
                         }
-                        aria-label="Toggle favorite"
+                        aria-label={t("props.toggleFavorite")}
                       />
                     </div>
                   </div>
@@ -1394,7 +1400,7 @@ export function GamePropertiesModal({
                           </span>
                           <span className="ps-safety-scanned-at">
                             {t("safety.scannedAt")}{" "}
-                            {formatDateTime(safetyReport.scanned_at)}
+                            {formatDateTime(safetyReport.scanned_at, lang)}
                           </span>
                         </div>
 
@@ -1457,9 +1463,11 @@ export function GamePropertiesModal({
                   {props.is_local_share && (
                     <div className="ps-surface-block" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                       <div>
-                        <div style={{ fontWeight: 500, fontSize: 14.5 }}>Shared from this PC</div>
+                        <div style={{ fontWeight: 500, fontSize: 14.5 }}>
+                          {t("props.sharedFromPc")}
+                        </div>
                         <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                          Stop sharing at any time without deleting local files.
+                          {t("props.sharedFromPcDesc")}
                         </div>
                       </div>
                       <button
@@ -1467,7 +1475,7 @@ export function GamePropertiesModal({
                         className="ps-btn ps-btn-danger ps-btn-sm"
                         onClick={handleUnshareLocal}
                       >
-                        Unshare
+                        {t("host.unshare")}
                       </button>
                     </div>
                   )}
@@ -1478,7 +1486,9 @@ export function GamePropertiesModal({
                 <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
                   <div style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 16 }}>
                     <div>
-                      <div className="ps-label" style={{ marginBottom: 8 }}>Cover</div>
+                      <div className="ps-label" style={{ marginBottom: 8 }}>
+                        {t("props.coverLabel")}
+                      </div>
                       <div
                         style={{
                           height: 196,
@@ -1491,11 +1501,11 @@ export function GamePropertiesModal({
                       >
                         <SafeImage
                           src={props.cover_url}
-                          alt="Cover preview"
+                          alt={t("props.coverLabel")}
                           style={{ width: "100%", height: "100%", objectFit: "cover" }}
                           fallback={
                             <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
-                              No Cover
+                              {t("props.noCover")}
                             </span>
                           }
                         />
@@ -1503,7 +1513,9 @@ export function GamePropertiesModal({
                     </div>
 
                     <div>
-                      <div className="ps-label" style={{ marginBottom: 8 }}>Hero Backdrop</div>
+                      <div className="ps-label" style={{ marginBottom: 8 }}>
+                        {t("props.heroBackdrop")}
+                      </div>
                       <div
                         style={{
                           height: 196,
@@ -1516,11 +1528,11 @@ export function GamePropertiesModal({
                       >
                         <SafeImage
                           src={props.hero_url}
-                          alt="Hero preview"
+                          alt={t("props.heroBackdrop")}
                           style={{ width: "100%", height: "100%", objectFit: "cover" }}
                           fallback={
                             <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
-                              No Hero Art
+                              {t("props.noHeroArt")}
                             </span>
                           }
                         />
@@ -1536,7 +1548,9 @@ export function GamePropertiesModal({
                       onClick={handleAutoFetchArt}
                     >
                       <Sparkles size={14} />
-                      <span>{autoFetchingArt ? "Fetching..." : "Auto-Fetch"}</span>
+                      <span>
+                        {autoFetchingArt ? t("props.fetching") : t("props.autoFetch")}
+                      </span>
                     </button>
                     <input
                       className="ps-input"
@@ -1549,7 +1563,7 @@ export function GamePropertiesModal({
                           handleSearchArt();
                         }
                       }}
-                      placeholder="Search Steam Store or SteamGridDB..."
+                      placeholder={t("addGame.artworkSearchPlaceholder")}
                     />
                     <button
                       type="button"
@@ -1558,7 +1572,9 @@ export function GamePropertiesModal({
                       onClick={handleSearchArt}
                     >
                       <Search size={14} />
-                      <span>{searchingArt ? "Searching..." : "Search"}</span>
+                      <span>
+                        {searchingArt ? t("common.searching") : t("common.search")}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1566,7 +1582,7 @@ export function GamePropertiesModal({
                       onClick={() => handleUploadCustomArt("cover")}
                     >
                       <Upload size={14} />
-                      <span>Cover</span>
+                      <span>{t("addGame.coverPrefix")}</span>
                     </button>
                     <button
                       type="button"
@@ -1574,7 +1590,7 @@ export function GamePropertiesModal({
                       onClick={() => handleUploadCustomArt("hero")}
                     >
                       <ImagePlus size={14} />
-                      <span>Hero</span>
+                      <span>{t("addGame.heroPrefix")}</span>
                     </button>
                   </div>
 
@@ -1607,7 +1623,7 @@ export function GamePropertiesModal({
                                 {cand.provider}
                               </div>
                               <div style={{ fontSize: 11, color: "var(--ps-text-muted)" }}>
-                                Apply cover and hero
+                                {t("props.applyCoverHero")}
                               </div>
                             </div>
                           </button>
@@ -1621,7 +1637,7 @@ export function GamePropertiesModal({
               {tab === "saves" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
                   <div className="ps-field">
-                    <label className="ps-label">Save Folder Path</label>
+                    <label className="ps-label">{t("props.saveFolderPath")}</label>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                       <input
                         className="ps-input ps-mono"
@@ -1639,7 +1655,7 @@ export function GamePropertiesModal({
                         onClick={handleChooseSaveFolder}
                       >
                         <FolderOpen size={14} />
-                        <span>Choose Folder</span>
+                        <span>{t("props.chooseFolder")}</span>
                       </button>
                       <button
                         type="button"
@@ -1649,7 +1665,11 @@ export function GamePropertiesModal({
                         onClick={handleAutoDetectSaveFolder}
                       >
                         <Search size={14} />
-                        <span>{detectingSaveFolder ? "Detecting..." : "Auto-Detect"}</span>
+                        <span>
+                          {detectingSaveFolder
+                            ? t("props.detecting")
+                            : t("props.autoDetect")}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -1671,7 +1691,9 @@ export function GamePropertiesModal({
                         onClick={handleSyncSaves}
                       >
                         <CloudUpload size={15} />
-                        <span>{syncingSaves ? "Syncing..." : "Sync Saves"}</span>
+                        <span>
+                          {syncingSaves ? t("hub.syncing") : t("props.syncSaves")}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -1715,7 +1737,7 @@ export function GamePropertiesModal({
                           <div className="ps-surface-block">
                             <div className="ps-label">{t("saves.thisPcLocal")}</div>
                             <div style={{ fontWeight: 500, marginTop: 6 }}>
-                              {formatDateTime((pendingSaveConflict ?? saveConflict)!.local_updated_at)}
+                              {formatDateTime((pendingSaveConflict ?? saveConflict)!.local_updated_at, lang)}
                             </div>
                             <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
                               {formatBytes((pendingSaveConflict ?? saveConflict)!.local_size_bytes)}
@@ -1734,7 +1756,7 @@ export function GamePropertiesModal({
                               {(pendingSaveConflict ?? saveConflict)!.remote_device_name}
                             </div>
                             <div style={{ fontWeight: 500, marginTop: 6 }}>
-                              {formatDateTime((pendingSaveConflict ?? saveConflict)!.remote_updated_at)}
+                              {formatDateTime((pendingSaveConflict ?? saveConflict)!.remote_updated_at, lang)}
                             </div>
                             <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
                               {formatBytes((pendingSaveConflict ?? saveConflict)!.remote_size_bytes)}
@@ -1766,13 +1788,23 @@ export function GamePropertiesModal({
                           <div key={bak.backup_id} className="ps-row-item">
                             <div>
                               <div style={{ fontWeight: 500, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
-                                <span>{formatDateTime(bak.created_at)}</span>
+                                <span>{formatDateTime(bak.created_at, lang)}</span>
                                 <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)", fontWeight: 400 }}>
                                   #{index + 1}
                                 </span>
                               </div>
                               <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                                {bak.device_name}, {bak.file_count} {t("saves.filesWord")}, {formatBytes(bak.size_bytes)}
+                                {bak.device_name},{" "}
+                                {formatCountLabel(
+                                  bak.file_count,
+                                  lang,
+                                  "file",
+                                  "files",
+                                  "файл",
+                                  "файла",
+                                  "файлов"
+                                )}
+                                , {formatBytes(bak.size_bytes)}
                               </div>
                             </div>
                             <button
@@ -1804,13 +1836,13 @@ export function GamePropertiesModal({
                     <div>
                       <div style={{ fontSize: 18, fontWeight: 400 }}>
                         {trophies
-                          ? `${trophies.unlocked_count} / ${trophies.total_count} Trophies`
-                          : "Trophies"}
+                          ? `${trophies.unlocked_count} / ${trophies.total_count} ${t("trophies.title")}`
+                          : t("trophies.title")}
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
                         {trophies && trophies.total_count > 0
-                          ? `${Math.round((trophies.unlocked_count / Math.max(1, trophies.total_count)) * 100)}% complete`
-                          : "No trophy definitions available for this title yet."}
+                          ? `${Math.round((trophies.unlocked_count / Math.max(1, trophies.total_count)) * 100)}% ${t("hub.complete")}`
+                          : t("props.noTrophiesTitle")}
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1822,7 +1854,9 @@ export function GamePropertiesModal({
                       >
                         <RefreshCw size={13} />
                         <span>
-                          {syncingTrophies ? "Syncing..." : "Sync and Fetch Trophies"}
+                          {syncingTrophies
+                            ? t("hub.syncing")
+                            : t("props.syncAndFetchTrophies")}
                         </span>
                       </button>
                       {trophies?.trophies[0] && (
@@ -1832,12 +1866,12 @@ export function GamePropertiesModal({
                           onClick={() =>
                             onTriggerTrophyToast(
                               game.title,
-                              trophies.trophies.find((t) => t.unlocked) ?? trophies.trophies[0]
+                              trophies.trophies.find((item) => item.unlocked) ?? trophies.trophies[0]
                             )
                           }
                         >
                           <Sparkles size={13} />
-                          <span>Preview Toast</span>
+                          <span>{t("props.previewToast")}</span>
                         </button>
                       )}
                     </div>
@@ -1845,7 +1879,7 @@ export function GamePropertiesModal({
 
                   {!trophies || trophies.trophies.length === 0 ? (
                     <div style={{ fontSize: 14, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
-                      No trophy definitions available for this title yet.
+                      {t("props.noTrophiesTitle")}
                     </div>
                   ) : (
                     <div className="ps-row-list">
@@ -1863,7 +1897,7 @@ export function GamePropertiesModal({
                         const iconSrc = trophy.unlocked
                           ? trophy.icon_url
                           : (trophy.icon_gray_url ?? trophy.icon_url);
-                        const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
+                        const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true, lang);
                         return (
                           <div
                             key={trophy.trophy_id}
@@ -1893,7 +1927,7 @@ export function GamePropertiesModal({
                                     {isMasked ? t("trophies.hiddenTrophy") : trophy.title}
                                   </span>
                                   <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
-                                    <span style={{ textTransform: "capitalize" }}>{trophy.tier}</span>
+                                    <span>{formatTrophyTier(trophy.tier, lang)}</span>
                                     {rarityLabel ? `, ${rarityLabel}` : ""}
                                   </span>
                                 </div>
@@ -1925,10 +1959,10 @@ export function GamePropertiesModal({
                             <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6, flexShrink: 0 }}>
                               <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", textAlign: "right" }}>
                                 {trophy.unlocked
-                                  ? formatDateTime(trophy.unlocked_at)
+                                  ? formatDateTime(trophy.unlocked_at, lang)
                                   : isMasked
                                     ? t("trophies.hiddenTrophy")
-                                    : "Locked"}
+                                    : t("props.locked")}
                               </div>
                               {isHiddenLocked && (
                                 <button
@@ -1965,20 +1999,22 @@ export function GamePropertiesModal({
               {tab === "screenshots" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span className="ps-label">Media Gallery ({screenshots.length})</span>
+                    <span className="ps-label">
+                      {t("media.title")} ({screenshots.length})
+                    </span>
                     <button
                       type="button"
                       className="ps-btn ps-btn-primary ps-btn-sm"
                       onClick={handleImportScreenshot}
                     >
                       <Upload size={14} />
-                      <span>Import Screenshot</span>
+                      <span>{t("hub.importScreenshot")}</span>
                     </button>
                   </div>
 
                   {screenshots.length === 0 ? (
                     <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
-                      No screenshots captured yet.
+                      {t("props.noScreenshotsCaptured")}
                     </div>
                   ) : (
                     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(230px, 1fr))", gap: 14 }}>
@@ -2019,7 +2055,7 @@ export function GamePropertiesModal({
                                     fontSize: 12
                                   }}
                                 >
-                                  Preview unavailable
+                                  {t("props.previewUnavailable")}
                                 </div>
                               }
                             />
@@ -2037,7 +2073,7 @@ export function GamePropertiesModal({
                               type="button"
                               className="ps-btn ps-btn-ghost ps-btn-sm"
                               onClick={() => handleDeleteScreenshot(shot.screenshot_id)}
-                              aria-label="Delete screenshot"
+                              aria-label={t("props.deleteScreenshot")}
                             >
                               <Trash2 size={13} />
                             </button>
@@ -2250,14 +2286,14 @@ export function GamePropertiesModal({
                         className={`ps-btn ps-btn-sm ${!notesPreview ? "ps-btn-primary" : ""}`}
                         onClick={() => setNotesPreview(false)}
                       >
-                        Edit
+                        {t("props.notesEdit")}
                       </button>
                       <button
                         type="button"
                         className={`ps-btn ps-btn-sm ${notesPreview ? "ps-btn-primary" : ""}`}
                         onClick={() => setNotesPreview(true)}
                       >
-                        Preview
+                        {t("props.notesPreview")}
                       </button>
                     </div>
 
@@ -2267,7 +2303,9 @@ export function GamePropertiesModal({
                       onClick={() => onTogglePinNotes(game, props.notes)}
                     >
                       <Pin size={13} />
-                      <span>{isPinned ? "Unpin Notes" : "Pin Floating Notes"}</span>
+                      <span>
+                        {isPinned ? t("props.unpinNotes") : t("props.pinFloatingNotes")}
+                      </span>
                     </button>
                   </div>
 
@@ -2276,7 +2314,7 @@ export function GamePropertiesModal({
                       className="ps-surface-block ps-selectable"
                       style={{ minHeight: 220, lineHeight: 1.65, fontSize: 14 }}
                     >
-                      {renderSafeMarkdown(props.notes)}
+                      {renderSafeMarkdown(props.notes, t("props.notesEmpty"))}
                     </div>
                   ) : (
                     <textarea
@@ -2286,7 +2324,7 @@ export function GamePropertiesModal({
                       onChange={(event) =>
                         setProps({ ...props, notes: event.target.value })
                       }
-                      placeholder="# Build Notes&#10;- Keep track of quests, loadouts, or co-op goals"
+                      placeholder={t("props.notesPlaceholder")}
                     />
                   )}
                 </div>
@@ -2297,7 +2335,7 @@ export function GamePropertiesModal({
 
         <div className="ps-modal-footer">
           <button type="button" className="ps-btn ps-btn-ghost" onClick={onClose}>
-            Close
+            {t("common.close")}
           </button>
           {(tab === "general" || tab === "saves" || tab === "notes") && (
             <button
@@ -2307,7 +2345,7 @@ export function GamePropertiesModal({
               onClick={handleSaveProperties}
             >
               <Save size={15} />
-              <span>{saving ? "Saving..." : "Save Changes"}</span>
+              <span>{saving ? t("settings.saving") : t("settings.saveChanges")}</span>
             </button>
           )}
         </div>
@@ -2331,21 +2369,22 @@ export function GamePropertiesModal({
                 onClick={(event) => event.stopPropagation()}
                 style={{ padding: 32, color: "var(--ps-text-secondary)" }}
               >
-                Unable to load full-resolution screenshot.
+                {t("props.unableLoadFullShot")}
               </div>
             }
           />
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
             <span style={{ fontWeight: 500, fontSize: 15 }}>{lightboxShot.caption}</span>
             <span style={{ fontSize: 13, color: "var(--ps-text-secondary)" }}>
-              {lightboxShot.width}x{lightboxShot.height}, {formatDateTime(lightboxShot.captured_at)}
+              {lightboxShot.width}x{lightboxShot.height},{" "}
+              {formatDateTime(lightboxShot.captured_at, lang)}
             </span>
             <button
               type="button"
               className="ps-btn ps-btn-sm"
               onClick={() => setLightboxShot(null)}
             >
-              Close
+              {t("common.close")}
             </button>
           </div>
         </div>

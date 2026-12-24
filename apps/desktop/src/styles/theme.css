@@ -10747,10 +10747,35 @@ button.ps-hub-card,
   }
 }
 
+@keyframes ps-modal-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ps-modal,
+.ps-cmd-modal,
+.ps-store-sheet,
+.ps-vk-modal {
+  animation: ps-modal-rise 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ps-img-skeleton {
     animation: none;
     background: #151820;
+  }
+
+  .ps-modal,
+  .ps-cmd-modal,
+  .ps-store-sheet,
+  .ps-vk-modal {
+    animation: none;
   }
 
   :where(.ps-safe-img),

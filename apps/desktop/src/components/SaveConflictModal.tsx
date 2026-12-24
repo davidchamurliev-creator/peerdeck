@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CloudDownload, HardDrive, X } from "lucide-react";
 import type { SaveConflictView } from "../types/opendepot";
-import { formatBytes, formatDateTime } from "../utils/format";
+import { formatBytes, formatCountLabel, formatDateTime } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
 import type { LocalOverlayHandlers } from "./HomeView";
@@ -223,7 +223,7 @@ export function SaveConflictModal({
                 <div className="ps-save-conflict-row">
                   <span className="ps-save-conflict-key">{t("saves.updatedAt")}</span>
                   <span className="ps-save-conflict-val">
-                    {formatDateTime(conflict.local_updated_at)}
+                    {formatDateTime(conflict.local_updated_at, lang)}
                   </span>
                 </div>
                 <div className="ps-save-conflict-row">
@@ -236,7 +236,15 @@ export function SaveConflictModal({
                   <div className="ps-save-conflict-row">
                     <span className="ps-save-conflict-key">{t("saves.fileCount")}</span>
                     <span className="ps-save-conflict-val">
-                      {conflict.local_file_count} {t("saves.filesWord")}
+                      {formatCountLabel(
+                        conflict.local_file_count,
+                        lang,
+                        "file",
+                        "files",
+                        "файл",
+                        "файла",
+                        "файлов"
+                      )}
                     </span>
                   </div>
                 )}
@@ -264,7 +272,7 @@ export function SaveConflictModal({
                 <div className="ps-save-conflict-row">
                   <span className="ps-save-conflict-key">{t("saves.updatedAt")}</span>
                   <span className="ps-save-conflict-val">
-                    {formatDateTime(conflict.remote_updated_at)}
+                    {formatDateTime(conflict.remote_updated_at, lang)}
                   </span>
                 </div>
                 <div className="ps-save-conflict-row">
@@ -277,7 +285,15 @@ export function SaveConflictModal({
                   <div className="ps-save-conflict-row">
                     <span className="ps-save-conflict-key">{t("saves.fileCount")}</span>
                     <span className="ps-save-conflict-val">
-                      {conflict.remote_file_count} {t("saves.filesWord")}
+                      {formatCountLabel(
+                        conflict.remote_file_count,
+                        lang,
+                        "file",
+                        "files",
+                        "файл",
+                        "файла",
+                        "файлов"
+                      )}
                     </span>
                   </div>
                 )}

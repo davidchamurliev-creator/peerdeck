@@ -3913,6 +3913,7 @@ export function App() {
             detail={detailGame}
             loading={detailLoading}
             activeDownload={detailActiveDownload}
+            lang={uiLang}
             onClose={() => {
               setDetailGame(null);
               setDetailLoading(false);
@@ -4207,6 +4208,7 @@ export function App() {
 
       <TrophyToast
         notification={trophyNotification}
+        lang={uiLang}
         onDismiss={() => setTrophyNotification(null)}
       />
 
