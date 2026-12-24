@@ -4057,7 +4057,7 @@ export function App() {
         {commandPaletteOpen && (
           <CommandPaletteModal
             open={commandPaletteOpen}
-            suspended={virtualKeyboard !== null}
+            suspended={virtualKeyboard !== null || shortcutsOpen || onboardingOpen}
             installedGames={installedGames}
             wishlist={wishlist}
             friends={social?.friends ?? []}
@@ -4143,6 +4143,7 @@ export function App() {
         {shortcutsOpen && (
           <ShortcutsModal
             open={shortcutsOpen}
+            suspended={virtualKeyboard !== null}
             lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setShortcutsOpen(false)}

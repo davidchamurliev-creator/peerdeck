@@ -4102,12 +4102,17 @@ pub async fn switch_download_mirror(
         expand_tilde_path(&old_record.install_path)
     };
 
-    let effective_source_id = new_source_id
+    let effective_source_id = match new_source_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| old_record.source_id.clone());
+    {
+        Some(raw) => {
+            validate_safe_id_segment(raw)?;
+            raw.to_string()
+        }
+        None => old_record.source_id.clone(),
+    };
     let source_label = new_source_name
         .as_deref()
         .map(str::trim)

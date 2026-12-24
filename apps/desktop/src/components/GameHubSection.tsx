@@ -1508,7 +1508,10 @@ export function GameHubSection({
                     setFocusedCard(cardIdx);
                   }
                 }}
-                onClick={() => {
+                onClick={(event) => {
+                  if ((event.target as HTMLElement).closest(".ps-trophy-spoiler-btn")) {
+                    return;
+                  }
                   if (game.installedRecord) {
                     onOpenProperties(game.installedRecord, "trophies");
                   }
@@ -1562,6 +1565,9 @@ export function GameHubSection({
                     <button
                       type="button"
                       className="ps-trophy-spoiler-btn"
+                      onMouseDown={(event) => {
+                        event.stopPropagation();
+                      }}
                       onClick={(event) => {
                         event.stopPropagation();
                         toggleRevealTrophy(trophy.trophy_id);

@@ -7,6 +7,7 @@ import type { LocalOverlayHandlers } from "./HomeView";
 
 interface ShortcutsModalProps {
   open: boolean;
+  suspended?: boolean;
   lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
@@ -20,6 +21,7 @@ interface ShortcutRow {
 
 export function ShortcutsModal({
   open,
+  suspended = false,
   lang = "en",
   onRegisterLocalOverlay,
   onClose
@@ -48,7 +50,7 @@ export function ShortcutsModal({
   };
 
   useEffect(() => {
-    if (!open) {
+    if (!open || suspended) {
       return;
     }
     onRegisterLocalOverlay({
@@ -60,10 +62,10 @@ export function ShortcutsModal({
     return () => {
       onRegisterLocalOverlay(null);
     };
-  }, [open, onRegisterLocalOverlay]);
+  }, [open, suspended, onRegisterLocalOverlay]);
 
   useEffect(() => {
-    if (!open) {
+    if (!open || suspended) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -83,7 +85,7 @@ export function ShortcutsModal({
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [open]);
+  }, [open, suspended]);
 
   if (!open) {
     return null;

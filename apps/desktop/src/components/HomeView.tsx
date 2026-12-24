@@ -1692,9 +1692,9 @@ export function HomeView({
         className={`ps-home ps-home-game-mode ${miniBarVisible ? "mini-bar-visible" : ""}`}
         aria-label="Games Home"
       >
+        {miniBarVisible && (
         <div
-          className={`ps-hub-mini-bar ${miniBarVisible ? "visible" : ""}`}
-          aria-hidden={!miniBarVisible}
+          className="ps-hub-mini-bar visible"
         >
           <div className="ps-hub-sticky-left">
             <div className="ps-hub-cover-thumb">
@@ -1821,6 +1821,7 @@ export function HomeView({
             {menuAnchor === "mini" && renderContextMenu("ps-hub-context-menu")}
           </div>
         </div>
+        )}
 
         <div
           ref={hubScrollRef}
