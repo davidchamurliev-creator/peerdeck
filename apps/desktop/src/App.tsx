@@ -200,7 +200,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferred_repack_languages: ["english", "russian"],
   ui_language: "auto",
   auto_sync_external_sources: true,
-  auto_sync_saves_on_exit: true
+  auto_sync_saves_on_exit: true,
+  controller_glyph_style: "auto",
+  gamepad_deadzone: 0.24,
+  gamepad_swap_confirm_cancel: false
 };
 
 const DEFAULT_DAEMON: DaemonStatus = {
@@ -2825,6 +2828,9 @@ export function App() {
         setFocusZone("rail");
       }
     }
+  }, {
+    deadzone: settings.gamepad_deadzone ?? 0.24,
+    swapConfirmCancel: Boolean(settings.gamepad_swap_confirm_cancel)
   });
 
   const toggleFullscreen = useCallback(async () => {
@@ -3822,10 +3828,13 @@ export function App() {
             folders={libraryFolders}
             installedGames={installedGames}
             updater={updater}
+            gamepadStatus={gamepadStatus}
             lang={uiLang}
             onClose={() => setSettingsOpen(false)}
             onSaveSettings={handleSaveSettings}
+            onUpdateSettingsLive={handleUpdateSettingsLive}
             onChangeUiLanguage={handleChangeUiLanguage}
+            onRegisterLocalOverlay={registerLocalOverlay}
             onPickFolder={api.pickFolder}
             onAddFolder={async (label, path) => {
               try {
@@ -4146,6 +4155,9 @@ export function App() {
             open={shortcutsOpen}
             suspended={virtualKeyboard !== null}
             lang={uiLang}
+            gamepadStatus={gamepadStatus}
+            controllerGlyphStyle={settings.controller_glyph_style}
+            swapConfirmCancel={Boolean(settings.gamepad_swap_confirm_cancel)}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setShortcutsOpen(false)}
           />
@@ -4195,6 +4207,8 @@ export function App() {
 
       <PSPromptBar
         gamepadStatus={gamepadStatus}
+        controllerGlyphStyle={settings.controller_glyph_style}
+        swapConfirmCancel={Boolean(settings.gamepad_swap_confirm_cancel)}
         section={section}
         focusZone={focusZone}
         activeTileKind={activeTile?.kind ?? null}

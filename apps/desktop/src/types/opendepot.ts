@@ -264,6 +264,8 @@ export interface DownloadView {
   priority?: number;
 }
 
+export type ControllerGlyphStyle = "auto" | "playstation" | "xbox" | "nintendo";
+
 export interface AppSettings {
   install_dir: string;
   seed_after_download: boolean;
@@ -283,6 +285,9 @@ export interface AppSettings {
   auto_sync_saves_on_exit?: boolean;
   download_schedule?: DownloadScheduleSettings;
   default_moonlight_host?: string;
+  controller_glyph_style?: ControllerGlyphStyle;
+  gamepad_deadzone?: number;
+  gamepad_swap_confirm_cancel?: boolean;
 }
 
 export interface SyncResult {

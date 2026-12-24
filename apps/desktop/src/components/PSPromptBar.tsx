@@ -1,9 +1,8 @@
 import type { GamepadStatus } from "../hooks/useGamepad";
-import type { NavSection } from "../types/opendepot";
+import type { ControllerGlyphStyle, NavSection } from "../types/opendepot";
+import { resolveControllerGlyphs } from "../utils/controllerGlyphs";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import type { HomeFocusZone } from "./HomeView";
-
-type PromptDevice = "playstation" | "xbox" | "keyboard";
 
 interface PromptHint {
   key: string;
@@ -13,6 +12,8 @@ interface PromptHint {
 
 interface PSPromptBarProps {
   gamepadStatus: GamepadStatus;
+  controllerGlyphStyle?: ControllerGlyphStyle;
+  swapConfirmCancel?: boolean;
   section: NavSection;
   focusZone: HomeFocusZone;
   activeTileKind: "store" | "welcome" | "game" | "library" | null;
@@ -24,50 +25,10 @@ interface PSPromptBarProps {
   lang?: ResolvedUiLanguage;
 }
 
-const PLAYSTATION_PATTERN = /dualsense|dualshock|054c|sony|playstation/i;
-
-function detectPromptDevice(status: GamepadStatus): PromptDevice {
-  if (!status.connected) {
-    return "keyboard";
-  }
-  if (PLAYSTATION_PATTERN.test(status.name ?? "")) {
-    return "playstation";
-  }
-  return "xbox";
-}
-
-function getGlyphs(device: PromptDevice): {
-  confirm: string;
-  back: string;
-  menu: string;
-  down: string;
-} {
-  if (device === "playstation") {
-    return {
-      confirm: "X",
-      back: "O",
-      menu: "Options",
-      down: "Down"
-    };
-  }
-  if (device === "xbox") {
-    return {
-      confirm: "A",
-      back: "B",
-      menu: "Menu",
-      down: "Down"
-    };
-  }
-  return {
-    confirm: "Enter",
-    back: "Esc",
-    menu: "Tab",
-    down: "Down"
-  };
-}
-
 export function PSPromptBar({
   gamepadStatus,
+  controllerGlyphStyle = "auto",
+  swapConfirmCancel = false,
   section,
   focusZone,
   activeTileKind,
@@ -82,8 +43,29 @@ export function PSPromptBar({
     return null;
   }
   const t = createTranslator(lang);
-  const device = detectPromptDevice(gamepadStatus);
-  const glyphs = getGlyphs(device);
+  const useKeyboard =
+    (controllerGlyphStyle === "auto" || !controllerGlyphStyle) &&
+    !gamepadStatus.connected;
+
+  const padGlyphs = resolveControllerGlyphs(
+    controllerGlyphStyle,
+    gamepadStatus,
+    swapConfirmCancel
+  );
+
+  const glyphs = useKeyboard
+    ? {
+        confirm: "Enter",
+        back: "Esc",
+        menu: "Tab",
+        down: "↓"
+      }
+    : {
+        confirm: padGlyphs.confirm,
+        back: padGlyphs.back,
+        menu: padGlyphs.menu,
+        down: padGlyphs.down
+      };
 
   const hints: PromptHint[] = [];
 
@@ -144,7 +126,7 @@ export function PSPromptBar({
       {hints.map((hint) => (
         <span key={hint.key} className="ps-prompt-item">
           <span
-            className={`ps-prompt-glyph ${device === "keyboard" ? "key" : "pad"}`}
+            className={`ps-prompt-glyph ${useKeyboard ? "key" : "pad"}`}
           >
             {hint.glyph}
           </span>

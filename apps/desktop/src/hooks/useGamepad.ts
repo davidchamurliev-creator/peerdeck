@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isTauriRuntime } from "../api/client";
+import {
+  clampGamepadDeadzone,
+  DEFAULT_GAMEPAD_DEADZONE
+} from "../utils/controllerGlyphs";
 
 export type GamepadAction =
   | "left"
@@ -28,6 +32,11 @@ export interface GamepadHandlers {
   onNextTab?: () => void;
 }
 
+export interface GamepadOptions {
+  deadzone?: number;
+  swapConfirmCancel?: boolean;
+}
+
 export interface GamepadStatus {
   connected: boolean;
   name: string | null;
@@ -37,7 +46,6 @@ interface NativeGamepadEventPayload {
   action: GamepadAction;
 }
 
-const AXIS_THRESHOLD = 0.55;
 const REPEAT_COOLDOWN_MS = 210;
 const DEDUP_WINDOW_MS = 130;
 const SONY_PATTERN = /054c|dualsense|dualshock|wireless controller/i;
@@ -92,16 +100,16 @@ function decodeHatSwitch(hat: number | undefined): {
   return { up, right, down, left };
 }
 
-function hasLivePadActivity(pad: Gamepad): boolean {
+function hasLivePadActivity(pad: Gamepad, deadzone: number): boolean {
   for (let i = 0; i < pad.buttons.length; i += 1) {
     if (pad.buttons[i]?.pressed) {
       return true;
     }
   }
-  if (Math.abs(pad.axes[0] ?? 0) > AXIS_THRESHOLD) {
+  if (Math.abs(pad.axes[0] ?? 0) > deadzone) {
     return true;
   }
-  if (Math.abs(pad.axes[1] ?? 0) > AXIS_THRESHOLD) {
+  if (Math.abs(pad.axes[1] ?? 0) > deadzone) {
     return true;
   }
   if (pad.mapping !== "standard" && pad.axes.length > 9) {
@@ -113,7 +121,7 @@ function hasLivePadActivity(pad: Gamepad): boolean {
   return false;
 }
 
-function selectActiveWebPad(): Gamepad | null {
+function selectActiveWebPad(deadzone: number): Gamepad | null {
   if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") {
     return null;
   }
@@ -128,7 +136,7 @@ function selectActiveWebPad(): Gamepad | null {
   if (validPads.length === 0) {
     return null;
   }
-  const activePad = validPads.find((pad) => hasLivePadActivity(pad));
+  const activePad = validPads.find((pad) => hasLivePadActivity(pad, deadzone));
   if (activePad) {
     return activePad;
   }
@@ -136,9 +144,21 @@ function selectActiveWebPad(): Gamepad | null {
   return standardPad ?? validPads[0];
 }
 
-export function useGamepad(handlers: GamepadHandlers): GamepadStatus {
+export function useGamepad(
+  handlers: GamepadHandlers,
+  options?: GamepadOptions
+): GamepadStatus {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
+
+  const optionsRef = useRef<{ deadzone: number; swapConfirmCancel: boolean }>({
+    deadzone: DEFAULT_GAMEPAD_DEADZONE,
+    swapConfirmCancel: false
+  });
+  optionsRef.current = {
+    deadzone: clampGamepadDeadzone(options?.deadzone),
+    swapConfirmCancel: Boolean(options?.swapConfirmCancel)
+  };
 
   const [status, setStatus] = useState<GamepadStatus>({
     connected: false,
@@ -260,14 +280,16 @@ export function useGamepad(handlers: GamepadHandlers): GamepadStatus {
     };
 
     const handleConnectionEvent = () => {
-      syncWebStatus(selectActiveWebPad());
+      syncWebStatus(selectActiveWebPad(optionsRef.current.deadzone));
     };
 
     const poll = () => {
       if (cancelled) {
         return;
       }
-      const pad = selectActiveWebPad();
+      const deadzone = optionsRef.current.deadzone;
+      const swapConfirmCancel = optionsRef.current.swapConfirmCancel;
+      const pad = selectActiveWebPad(deadzone);
       syncWebStatus(pad);
 
       if (pad) {
@@ -283,19 +305,19 @@ export function useGamepad(handlers: GamepadHandlers): GamepadStatus {
 
         const left =
           Boolean(buttons[14]?.pressed) ||
-          (axes[0] ?? 0) < -AXIS_THRESHOLD ||
+          (axes[0] ?? 0) < -deadzone ||
           hat.left;
         const right =
           Boolean(buttons[15]?.pressed) ||
-          (axes[0] ?? 0) > AXIS_THRESHOLD ||
+          (axes[0] ?? 0) > deadzone ||
           hat.right;
         const up =
           Boolean(buttons[12]?.pressed) ||
-          (axes[1] ?? 0) < -AXIS_THRESHOLD ||
+          (axes[1] ?? 0) < -deadzone ||
           hat.up;
         const down =
           Boolean(buttons[13]?.pressed) ||
-          (axes[1] ?? 0) > AXIS_THRESHOLD ||
+          (axes[1] ?? 0) > deadzone ||
           hat.down;
 
         fireRepeatable("left", "left", left, now);
@@ -303,12 +325,18 @@ export function useGamepad(handlers: GamepadHandlers): GamepadStatus {
         fireRepeatable("up", "up", up, now);
         fireRepeatable("down", "down", down, now);
 
-        const confirmPressed = isSonyNonStandard
+        const rawConfirmPressed = isSonyNonStandard
           ? Boolean(buttons[1]?.pressed)
           : Boolean(buttons[0]?.pressed);
-        const backPressed = isSonyNonStandard
+        const rawBackPressed = isSonyNonStandard
           ? Boolean(buttons[2]?.pressed)
           : Boolean(buttons[1]?.pressed);
+        const confirmPressed = swapConfirmCancel
+          ? rawBackPressed
+          : rawConfirmPressed;
+        const backPressed = swapConfirmCancel
+          ? rawConfirmPressed
+          : rawBackPressed;
         const secondaryPressed = isSonyNonStandard
           ? Boolean(buttons[0]?.pressed)
           : Boolean(buttons[2]?.pressed);

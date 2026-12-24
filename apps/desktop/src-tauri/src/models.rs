@@ -20,6 +20,14 @@ fn default_ui_language() -> String {
     "auto".to_string()
 }
 
+fn default_controller_glyph_style() -> String {
+    "auto".to_string()
+}
+
+fn default_gamepad_deadzone() -> f32 {
+    0.24
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceView {
     pub source_id: String,
@@ -167,6 +175,12 @@ pub struct AppSettings {
     pub max_seeding_ratio: f64,
     #[serde(default = "default_true")]
     pub auto_sync_saves_on_exit: bool,
+    #[serde(default = "default_controller_glyph_style")]
+    pub controller_glyph_style: String,
+    #[serde(default = "default_gamepad_deadzone")]
+    pub gamepad_deadzone: f32,
+    #[serde(default)]
+    pub gamepad_swap_confirm_cancel: bool,
 }
 
 impl Default for AppSettings {
@@ -190,6 +204,9 @@ impl Default for AppSettings {
             default_moonlight_host: String::new(),
             max_seeding_ratio: 0.0,
             auto_sync_saves_on_exit: true,
+            controller_glyph_style: default_controller_glyph_style(),
+            gamepad_deadzone: default_gamepad_deadzone(),
+            gamepad_swap_confirm_cancel: false,
         }
     }
 }

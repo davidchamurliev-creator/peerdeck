@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef } from "react";
 import { Command, Compass, Gamepad2, X } from "lucide-react";
+import type { GamepadStatus } from "../hooks/useGamepad";
+import type { ControllerGlyphStyle } from "../types/opendepot";
+import { resolveControllerGlyphs } from "../utils/controllerGlyphs";
 import { triggerGamepadHaptic } from "../utils/haptics";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick } from "../utils/sound";
@@ -9,6 +12,9 @@ interface ShortcutsModalProps {
   open: boolean;
   suspended?: boolean;
   lang?: ResolvedUiLanguage;
+  gamepadStatus?: GamepadStatus;
+  controllerGlyphStyle?: ControllerGlyphStyle;
+  swapConfirmCancel?: boolean;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
 }
@@ -23,6 +29,9 @@ export function ShortcutsModal({
   open,
   suspended = false,
   lang = "en",
+  gamepadStatus,
+  controllerGlyphStyle = "auto",
+  swapConfirmCancel = false,
   onRegisterLocalOverlay,
   onClose
 }: ShortcutsModalProps) {
@@ -91,6 +100,12 @@ export function ShortcutsModal({
     return null;
   }
 
+  const glyphs = resolveControllerGlyphs(
+    controllerGlyphStyle,
+    gamepadStatus,
+    swapConfirmCancel
+  );
+
   const navigationRows: ShortcutRow[] = [
     {
       id: "nav-move",
@@ -99,17 +114,17 @@ export function ShortcutsModal({
     },
     {
       id: "nav-confirm",
-      keys: [t("shortcuts.nav.confirm.keys")],
+      keys: [`Enter / ${glyphs.confirm}`],
       description: t("shortcuts.nav.confirm.desc")
     },
     {
       id: "nav-back",
-      keys: [t("shortcuts.nav.back.keys")],
+      keys: [`Esc / ${glyphs.back}`],
       description: t("shortcuts.nav.back.desc")
     },
     {
       id: "nav-tabs",
-      keys: [t("shortcuts.nav.tabs.keys")],
+      keys: [`${glyphs.l1} / ${glyphs.r1}`],
       description: t("shortcuts.nav.tabs.desc")
     },
     {
@@ -160,12 +175,12 @@ export function ShortcutsModal({
     },
     {
       id: "media-vk-delete",
-      keys: [t("shortcuts.media.vkDelete.keys")],
+      keys: [`${glyphs.secondary} / Backspace`],
       description: t("shortcuts.media.vkDelete.desc")
     },
     {
       id: "media-vk-space",
-      keys: [t("shortcuts.media.vkSpace.keys")],
+      keys: [`${glyphs.tertiary} / ${t("shortcuts.spaceKey")}`],
       description: t("shortcuts.media.vkSpace.desc")
     }
   ];
@@ -252,7 +267,10 @@ export function ShortcutsModal({
         </div>
 
         <div className="ps-shortcuts-footer">
-          <span className="ps-shortcuts-footer-text">{t("shortcuts.footerHint")}</span>
+          <span className="ps-shortcuts-footer-text">
+            {t("shortcuts.footerPrefix")} Esc {t("shortcuts.orWord")} {glyphs.back}
+            {t("shortcuts.footerSuffix")}
+          </span>
           <button
             type="button"
             className="ps-btn ps-btn-primary ps-btn-sm"

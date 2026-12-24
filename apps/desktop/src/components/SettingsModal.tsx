@@ -30,10 +30,12 @@ import {
   XCircle
 } from "lucide-react";
 import * as api from "../api/client";
+import type { GamepadStatus } from "../hooks/useGamepad";
 import type { UpdaterController } from "../hooks/useUpdater";
 import type {
   AfterQueueAction,
   AppSettings,
+  ControllerGlyphStyle,
   DaemonStatus,
   DownloadScheduleSettings,
   InstalledGameView,
@@ -47,7 +49,13 @@ import type {
   StorageDiagnosticsView,
   SystemPowerStatusView
 } from "../types/opendepot";
+import {
+  clampGamepadDeadzone,
+  resolveControllerGlyphs
+} from "../utils/controllerGlyphs";
+import { ControllerLiveTester } from "./ControllerLiveTester";
 import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
+import type { LocalOverlayHandlers } from "./HomeView";
 import { formatBytes, formatDateTime, truncateKey } from "../utils/format";
 import {
   isHapticsEnabled,
@@ -81,10 +89,13 @@ interface SettingsModalProps {
   folders: LibraryFolderView[];
   installedGames: InstalledGameView[];
   updater: UpdaterController;
+  gamepadStatus?: GamepadStatus;
   lang?: ResolvedUiLanguage;
   onClose: () => void;
   onSaveSettings: (next: AppSettings, autostart: boolean) => Promise<void>;
+  onUpdateSettingsLive?: (next: AppSettings) => Promise<void>;
   onChangeUiLanguage?: (nextLang: string) => Promise<void>;
+  onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onPickFolder: () => Promise<string | null>;
   onAddFolder: (label: string, path: string) => Promise<void>;
   onRemoveFolder: (folderId: string) => Promise<void>;
@@ -156,10 +167,13 @@ export function SettingsModal({
   folders,
   installedGames,
   updater,
+  gamepadStatus,
   lang = "en",
   onClose,
   onSaveSettings,
+  onUpdateSettingsLive,
   onChangeUiLanguage,
+  onRegisterLocalOverlay,
   onPickFolder,
   onAddFolder,
   onRemoveFolder,
@@ -217,6 +231,7 @@ export function SettingsModal({
   const [hapticsOn, setLocalHapticsOn] = useState<boolean>(() =>
     isHapticsEnabled()
   );
+  const [liveTesterOpen, setLiveTesterOpen] = useState(false);
   const [scheduleDraft, setScheduleDraft] = useState<DownloadScheduleSettings>(
     DEFAULT_DOWNLOAD_SCHEDULE
   );
@@ -250,9 +265,31 @@ export function SettingsModal({
       setLocalSoundPrefs(getSoundPrefs());
       setLocalSoundTheme(getSoundTheme());
       setLocalHapticsOn(isHapticsEnabled());
+      setLiveTesterOpen(false);
     }
     wasOpenRef.current = open;
   }, [open, initialSection, settings, autostartEnabled]);
+
+  useEffect(() => {
+    if (!open || section !== "system" || !liveTesterOpen || !onRegisterLocalOverlay) {
+      return;
+    }
+    onRegisterLocalOverlay({
+      dismiss: () => {},
+      onPrev: () => {},
+      onNext: () => {},
+      onUp: () => {},
+      onDown: () => {},
+      onConfirm: () => {},
+      onSecondary: () => {},
+      onTertiary: () => {},
+      onPrevTab: () => {},
+      onNextTab: () => {}
+    });
+    return () => {
+      onRegisterLocalOverlay(null);
+    };
+  }, [open, section, liveTesterOpen, onRegisterLocalOverlay]);
 
   useEffect(() => {
     if (open && panelRef.current) {
@@ -495,6 +532,36 @@ export function SettingsModal({
     }
     return t("netdiag.nat.relay");
   };
+
+  const activeGlyphStyle: ControllerGlyphStyle =
+    draft.controller_glyph_style ?? "auto";
+  const activeDeadzone = clampGamepadDeadzone(draft.gamepad_deadzone);
+  const activeSwapConfirmCancel = Boolean(draft.gamepad_swap_confirm_cancel);
+  const resolvedGlyphs = resolveControllerGlyphs(
+    activeGlyphStyle,
+    gamepadStatus,
+    activeSwapConfirmCancel
+  );
+
+  const persistControllerPatch = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setDraft((prev) => ({ ...prev, ...patch }));
+      onUpdateSettingsLive?.({
+        ...settings,
+        controller_glyph_style: activeGlyphStyle,
+        gamepad_deadzone: activeDeadzone,
+        gamepad_swap_confirm_cancel: activeSwapConfirmCancel,
+        ...patch
+      }).catch(() => {});
+    },
+    [
+      settings,
+      activeGlyphStyle,
+      activeDeadzone,
+      activeSwapConfirmCancel,
+      onUpdateSettingsLive
+    ]
+  );
 
   if (!open) {
     return null;
@@ -1829,6 +1896,164 @@ export function SettingsModal({
                         <span>{t("settings.shortcutsBtn")}</span>
                       </button>
                     </div>
+                  )}
+                </div>
+
+                <div className="ps-controller-card">
+                  <div className="ps-controller-head">
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                      <Gamepad2 size={17} strokeWidth={1.8} style={{ marginTop: 2, flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: 15.5, fontWeight: 500 }}>
+                          {t("controller.profileTitle")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("controller.profileDesc")}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-btn ps-btn-sm ${liveTesterOpen ? "ps-btn-primary" : ""}`}
+                      aria-expanded={liveTesterOpen}
+                      onClick={() => {
+                        playFocusTick();
+                        setLiveTesterOpen((prev) => !prev);
+                      }}
+                    >
+                      <Gamepad2 size={14} />
+                      <span>
+                        {liveTesterOpen
+                          ? t("controller.closeLiveTester")
+                          : t("controller.openLiveTester")}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("controller.glyphStyleTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("controller.glyphStyleDesc")}
+                      </div>
+                    </div>
+                    <div
+                      className="ps-segmented-pills"
+                      role="radiogroup"
+                      aria-label={t("controller.glyphStyleTitle")}
+                    >
+                      {(
+                        [
+                          { id: "auto", label: t("controller.style.auto") },
+                          { id: "playstation", label: "PlayStation" },
+                          { id: "xbox", label: "Xbox" },
+                          { id: "nintendo", label: "Nintendo" }
+                        ] as ReadonlyArray<{ id: ControllerGlyphStyle; label: string }>
+                      ).map((option) => (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={activeGlyphStyle === option.id}
+                          className={`ps-btn ps-btn-sm ${
+                            activeGlyphStyle === option.id ? "ps-btn-primary" : ""
+                          }`}
+                          onClick={() => {
+                            playFocusTick();
+                            persistControllerPatch({
+                              controller_glyph_style: option.id
+                            });
+                          }}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("controller.deadzoneTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("controller.deadzoneDesc")}
+                      </div>
+                    </div>
+                    <div className="ps-volume-control">
+                      <input
+                        type="range"
+                        min={10}
+                        max={50}
+                        step={1}
+                        className="ps-range"
+                        value={Math.round(activeDeadzone * 100)}
+                        onChange={(event) => {
+                          const nextDz = clampGamepadDeadzone(
+                            Number(event.target.value) / 100
+                          );
+                          setDraft((prev) => ({
+                            ...prev,
+                            gamepad_deadzone: nextDz
+                          }));
+                        }}
+                        onMouseUp={() => {
+                          playFocusTick();
+                          persistControllerPatch({
+                            gamepad_deadzone: activeDeadzone
+                          });
+                        }}
+                        onTouchEnd={() => {
+                          playFocusTick();
+                          persistControllerPatch({
+                            gamepad_deadzone: activeDeadzone
+                          });
+                        }}
+                        onKeyUp={() => {
+                          playFocusTick();
+                          persistControllerPatch({
+                            gamepad_deadzone: activeDeadzone
+                          });
+                        }}
+                        aria-label={t("controller.deadzoneTitle")}
+                      />
+                      <span className="ps-volume-value">
+                        {Math.round(activeDeadzone * 100)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="ps-setting-row">
+                    <div>
+                      <div style={{ fontSize: 14.5, fontWeight: 500 }}>
+                        {t("controller.swapTitle")}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                        {t("controller.swapDescPrefix")} {resolvedGlyphs.confirm} /{" "}
+                        {resolvedGlyphs.back}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`ps-switch ${activeSwapConfirmCancel ? "on" : ""}`}
+                      onClick={() => {
+                        playFocusTick();
+                        persistControllerPatch({
+                          gamepad_swap_confirm_cancel: !activeSwapConfirmCancel
+                        });
+                      }}
+                      aria-label={t("controller.swapTitle")}
+                    />
+                  </div>
+
+                  {liveTesterOpen && (
+                    <ControllerLiveTester
+                      deadzone={activeDeadzone}
+                      glyphs={resolvedGlyphs}
+                      lang={effectiveLang}
+                    />
                   )}
                 </div>
 

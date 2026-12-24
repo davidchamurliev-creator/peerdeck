@@ -1593,7 +1593,10 @@ function createInitialDemoStore(): DemoStore {
     preferred_repack_languages: ["english", "russian"],
     ui_language: "auto",
     auto_sync_external_sources: true,
-    auto_sync_saves_on_exit: true
+    auto_sync_saves_on_exit: true,
+    controller_glyph_style: "auto",
+    gamepad_deadzone: 0.24,
+    gamepad_swap_confirm_cancel: false
   };
 
   const shareInfo: ShareInfo = {
@@ -2688,7 +2691,25 @@ export async function updateSettings(settings: AppSettings): Promise<AppSettings
     return invoke<AppSettings>("update_settings", { settings });
   }
   const store = getDemoStore();
-  store.settings = { ...settings };
+  const rawDeadzone = settings.gamepad_deadzone;
+  const clampedDeadzone =
+    typeof rawDeadzone === "number" && Number.isFinite(rawDeadzone)
+      ? Math.min(0.5, Math.max(0.1, Number(rawDeadzone.toFixed(2))))
+      : (store.settings.gamepad_deadzone ?? 0.24);
+  store.settings = {
+    ...store.settings,
+    ...settings,
+    controller_glyph_style:
+      settings.controller_glyph_style ??
+      store.settings.controller_glyph_style ??
+      "auto",
+    gamepad_deadzone: clampedDeadzone,
+    gamepad_swap_confirm_cancel: Boolean(
+      settings.gamepad_swap_confirm_cancel ??
+        store.settings.gamepad_swap_confirm_cancel ??
+        false
+    )
+  };
   return { ...store.settings };
 }
 

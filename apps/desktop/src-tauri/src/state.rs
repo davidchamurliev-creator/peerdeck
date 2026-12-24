@@ -54,6 +54,9 @@ use crate::swarm::{
 use crate::trophies_sync::{CHANNEL_TROPHIES, make_trophies_channel_handler};
 
 const SETTINGS_KEY: &str = "app_settings";
+pub const DEFAULT_GAMEPAD_DEADZONE: f32 = 0.24;
+pub const MIN_GAMEPAD_DEADZONE: f32 = 0.10;
+pub const MAX_GAMEPAD_DEADZONE: f32 = 0.50;
 
 #[derive(Debug, Clone)]
 pub struct TrackedDownload {
@@ -149,6 +152,8 @@ pub struct AppState {
     pub hydrating_store_keys: StdMutex<HashSet<String>>,
     pub last_tracker_probe: StdMutex<Option<(bool, Option<u64>)>>,
     pub unload_webview_on_close: AtomicBool,
+    pub gamepad_deadzone_milli: AtomicU32,
+    pub gamepad_swap_confirm_cancel: AtomicBool,
     pub allow_exit: AtomicBool,
     pub tray_active: AtomicBool,
     pub tray_recent_games: StdMutex<Vec<(String, String)>>,
@@ -177,6 +182,8 @@ impl AppState {
         let default_install_dir = data_dir.join("games").to_string_lossy().to_string();
         let settings = load_settings(&store, default_install_dir)?;
         let unload_webview_on_close = settings.unload_webview_on_close;
+        let gamepad_deadzone_milli = gamepad_deadzone_to_milli(settings.gamepad_deadzone);
+        let gamepad_swap_confirm_cancel = settings.gamepad_swap_confirm_cancel;
 
         ensure_default_library_folder_in_store(&store, &settings.install_dir)?;
 
@@ -256,6 +263,8 @@ impl AppState {
             hydrating_store_keys: StdMutex::new(HashSet::new()),
             last_tracker_probe: StdMutex::new(None),
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
+            gamepad_deadzone_milli: AtomicU32::new(gamepad_deadzone_milli),
+            gamepad_swap_confirm_cancel: AtomicBool::new(gamepad_swap_confirm_cancel),
             allow_exit: AtomicBool::new(false),
             tray_active: AtomicBool::new(false),
             tray_recent_games: StdMutex::new(Vec::new()),
@@ -857,13 +866,22 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    pub async fn save_settings(&self, next: AppSettings) -> Result<AppSettings, String> {
+    pub async fn save_settings(&self, mut next: AppSettings) -> Result<AppSettings, String> {
+        next.controller_glyph_style = sanitize_controller_glyph_style(&next.controller_glyph_style);
+        next.gamepad_deadzone =
+            sanitize_gamepad_deadzone(next.gamepad_deadzone).unwrap_or(DEFAULT_GAMEPAD_DEADZONE);
         let serialized = serde_json::to_string(&next).map_err(|e| e.to_string())?;
         self.store
             .set_setting(SETTINGS_KEY, &serialized)
             .map_err(|e| e.to_string())?;
         self.unload_webview_on_close
             .store(next.unload_webview_on_close, Ordering::SeqCst);
+        self.gamepad_deadzone_milli.store(
+            gamepad_deadzone_to_milli(next.gamepad_deadzone),
+            Ordering::Relaxed,
+        );
+        self.gamepad_swap_confirm_cancel
+            .store(next.gamepad_swap_confirm_cancel, Ordering::Relaxed);
         let (_, effective_dl) =
             effective_download_limit_for_settings(&next, Local::now().hour() as u8);
         self.apply_bandwidth_limits_live(effective_dl, next.upload_limit_kbps)
@@ -1781,6 +1799,28 @@ pub fn sanitize_max_seeding_ratio(raw: f64) -> Result<f64, String> {
     }
     let clamped = raw.clamp(0.0, 100.0);
     Ok(if clamped == 0.0 { 0.0 } else { clamped })
+}
+
+pub fn sanitize_controller_glyph_style(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto".to_string(),
+        "playstation" => "playstation".to_string(),
+        "xbox" => "xbox".to_string(),
+        "nintendo" => "nintendo".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+pub fn sanitize_gamepad_deadzone(raw: f32) -> Result<f32, String> {
+    if !raw.is_finite() {
+        return Err("gamepad_deadzone must be a finite number".to_string());
+    }
+    Ok(raw.clamp(MIN_GAMEPAD_DEADZONE, MAX_GAMEPAD_DEADZONE))
+}
+
+pub fn gamepad_deadzone_to_milli(deadzone: f32) -> u32 {
+    let clamped = sanitize_gamepad_deadzone(deadzone).unwrap_or(DEFAULT_GAMEPAD_DEADZONE);
+    (clamped * 1000.0).round() as u32
 }
 
 pub fn exceeds_seeding_ratio(
@@ -3055,7 +3095,10 @@ fn load_or_create_social_key(path: &Path) -> Result<opendepot_social::SigningKey
     Ok(key)
 }
 
-fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettings, String> {
+pub(crate) fn load_settings(
+    store: &Store,
+    default_install_dir: String,
+) -> Result<AppSettings, String> {
     if let Some(raw) = store
         .get_setting(SETTINGS_KEY)
         .map_err(|e| e.to_string())?
@@ -3063,6 +3106,10 @@ fn load_settings(store: &Store, default_install_dir: String) -> Result<AppSettin
     {
         parsed.max_seeding_ratio = sanitize_max_seeding_ratio(parsed.max_seeding_ratio)
             .unwrap_or(0.0);
+        parsed.controller_glyph_style =
+            sanitize_controller_glyph_style(&parsed.controller_glyph_style);
+        parsed.gamepad_deadzone = sanitize_gamepad_deadzone(parsed.gamepad_deadzone)
+            .unwrap_or(DEFAULT_GAMEPAD_DEADZONE);
         return Ok(parsed);
     }
     Ok(AppSettings {

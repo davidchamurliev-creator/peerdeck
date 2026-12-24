@@ -69,10 +69,11 @@ use crate::models::{
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
-    AppState, PendingGameUpdate, TrackedDownload, build_dht_config, catalog_entry_to_view,
-    current_os_name, emit_game_update_progress, emit_if_window_exists, expand_tilde_path,
-    external_source_to_view, find_revocation_reason, is_external_like_source_id,
-    is_iroh_transport_label, map_connection_type, normalize_dht_public_key,
+    AppState, DEFAULT_GAMEPAD_DEADZONE, PendingGameUpdate, TrackedDownload, build_dht_config,
+    catalog_entry_to_view, current_os_name, emit_game_update_progress, emit_if_window_exists,
+    expand_tilde_path, external_source_to_view, find_revocation_reason,
+    is_external_like_source_id, is_iroh_transport_label, map_connection_type,
+    normalize_dht_public_key, sanitize_controller_glyph_style, sanitize_gamepad_deadzone,
     sanitize_max_seeding_ratio, source_to_view, trust_status_to_string, validate_safe_id_segment,
 };
 use crate::swarm::{SwarmRpcRequest, announce_to_peers, collect_social_peer_ids};
@@ -2174,6 +2175,9 @@ pub async fn update_settings(
     settings.download_schedule = prev.download_schedule;
     settings.default_moonlight_host = prev.default_moonlight_host;
     settings.max_seeding_ratio = sanitize_max_seeding_ratio(settings.max_seeding_ratio)?;
+    settings.controller_glyph_style =
+        sanitize_controller_glyph_style(&settings.controller_glyph_style);
+    settings.gamepad_deadzone = sanitize_gamepad_deadzone(settings.gamepad_deadzone)?;
     if settings.autostart_minimized != prev.autostart_minimized
         && let Err(err) = autostart::set_autostart_enabled(settings.autostart_minimized, true)
     {
@@ -5072,6 +5076,12 @@ struct PeerdeckBackupDocument {
     max_seeding_ratio: Option<f64>,
     #[serde(default)]
     auto_sync_saves_on_exit: Option<bool>,
+    #[serde(default)]
+    controller_glyph_style: Option<String>,
+    #[serde(default)]
+    gamepad_deadzone: Option<f32>,
+    #[serde(default)]
+    gamepad_swap_confirm_cancel: Option<bool>,
 }
 
 fn resolve_backup_schema_version(doc: &PeerdeckBackupDocument) -> Result<u32, String> {
@@ -5133,7 +5143,10 @@ fn merge_restored_settings(
         || doc.download_schedule.is_some()
         || doc.default_moonlight_host.is_some()
         || doc.max_seeding_ratio.is_some()
-        || doc.auto_sync_saves_on_exit.is_some();
+        || doc.auto_sync_saves_on_exit.is_some()
+        || doc.controller_glyph_style.is_some()
+        || doc.gamepad_deadzone.is_some()
+        || doc.gamepad_swap_confirm_cancel.is_some();
     if !has_any {
         return None;
     }
@@ -5156,6 +5169,15 @@ fn merge_restored_settings(
     if let Some(auto_sync) = doc.auto_sync_saves_on_exit {
         next.auto_sync_saves_on_exit = auto_sync;
     }
+    if let Some(ref glyph_style) = doc.controller_glyph_style {
+        next.controller_glyph_style = glyph_style.clone();
+    }
+    if let Some(deadzone) = doc.gamepad_deadzone {
+        next.gamepad_deadzone = deadzone;
+    }
+    if let Some(swap) = doc.gamepad_swap_confirm_cancel {
+        next.gamepad_swap_confirm_cancel = swap;
+    }
 
     next.download_schedule = validate_and_normalize_schedule(next.download_schedule)
         .unwrap_or_else(|_| current.download_schedule.clone());
@@ -5170,6 +5192,9 @@ fn merge_restored_settings(
 
     next.max_seeding_ratio = sanitize_max_seeding_ratio(next.max_seeding_ratio)
         .unwrap_or(current.max_seeding_ratio);
+    next.controller_glyph_style = sanitize_controller_glyph_style(&next.controller_glyph_style);
+    next.gamepad_deadzone =
+        sanitize_gamepad_deadzone(next.gamepad_deadzone).unwrap_or(current.gamepad_deadzone);
 
     Some(next)
 }
@@ -5297,6 +5322,11 @@ fn build_backup_json_from_store(
 
     let mut sanitized_settings = settings.clone();
     sanitized_settings.steamgriddb_api_key = None;
+    sanitized_settings.controller_glyph_style =
+        sanitize_controller_glyph_style(&sanitized_settings.controller_glyph_style);
+    sanitized_settings.gamepad_deadzone =
+        sanitize_gamepad_deadzone(sanitized_settings.gamepad_deadzone)
+            .unwrap_or(DEFAULT_GAMEPAD_DEADZONE);
 
     let doc = PeerdeckBackupDocument {
         version: Some(2),
@@ -5306,6 +5336,9 @@ fn build_backup_json_from_store(
         default_moonlight_host: Some(sanitized_settings.default_moonlight_host.clone()),
         max_seeding_ratio: Some(sanitized_settings.max_seeding_ratio),
         auto_sync_saves_on_exit: Some(sanitized_settings.auto_sync_saves_on_exit),
+        controller_glyph_style: Some(sanitized_settings.controller_glyph_style.clone()),
+        gamepad_deadzone: Some(sanitized_settings.gamepad_deadzone),
+        gamepad_swap_confirm_cancel: Some(sanitized_settings.gamepad_swap_confirm_cancel),
         settings: Some(sanitized_settings),
         peerdeck_sources,
         external_sources,
@@ -7715,6 +7748,9 @@ mod tests {
             default_moonlight_host: "192.168.1.42".to_string(),
             max_seeding_ratio: 2.5,
             auto_sync_saves_on_exit: false,
+            controller_glyph_style: "nintendo".to_string(),
+            gamepad_deadzone: 0.32,
+            gamepad_swap_confirm_cancel: true,
             ..AppSettings::default()
         };
 
@@ -7779,6 +7815,9 @@ mod tests {
         assert_eq!(merged.default_moonlight_host, "192.168.1.42");
         assert_eq!(merged.max_seeding_ratio, 2.5);
         assert!(!merged.auto_sync_saves_on_exit);
+        assert_eq!(merged.controller_glyph_style, "nintendo");
+        assert!((merged.gamepad_deadzone - 0.32).abs() < 1e-6);
+        assert!(merged.gamepad_swap_confirm_cancel);
 
         let mut noisy_doc = doc.clone();
         noisy_doc.external_source_urls = vec![
@@ -7858,6 +7897,9 @@ mod tests {
         assert_eq!(merged.install_dir, "/keep-existing-dir");
         assert_eq!(merged.steamgriddb_api_key.as_deref(), Some("keep-my-key"));
         assert!(merged.auto_sync_saves_on_exit);
+        assert_eq!(merged.controller_glyph_style, "auto");
+        assert!((merged.gamepad_deadzone - 0.24).abs() < 1e-6);
+        assert!(!merged.gamepad_swap_confirm_cancel);
 
         let valid_ext = collect_valid_backup_external_urls(&doc, &HashSet::new());
         assert_eq!(
@@ -8953,5 +8995,96 @@ mod tests {
         );
         let ids: Vec<&str> = ranked.iter().map(|o| o.option_id.as_str()).collect();
         assert_eq!(ids, vec!["verified-magnet", "ext-magnet-older", "ext-http-newer"]);
+    }
+
+    #[test]
+    fn controller_profile_sanitization_load_settings_and_legacy_defaults() {
+        assert_eq!(sanitize_controller_glyph_style("auto"), "auto");
+        assert_eq!(sanitize_controller_glyph_style(" PlayStation "), "playstation");
+        assert_eq!(sanitize_controller_glyph_style("XBOX"), "xbox");
+        assert_eq!(sanitize_controller_glyph_style("Nintendo"), "nintendo");
+        assert_eq!(sanitize_controller_glyph_style("unknown-pad"), "auto");
+        assert_eq!(sanitize_controller_glyph_style(""), "auto");
+
+        assert!((sanitize_gamepad_deadzone(0.01).unwrap() - 0.10).abs() < 1e-6);
+        assert!((sanitize_gamepad_deadzone(0.10).unwrap() - 0.10).abs() < 1e-6);
+        assert!((sanitize_gamepad_deadzone(0.24).unwrap() - 0.24).abs() < 1e-6);
+        assert!((sanitize_gamepad_deadzone(0.50).unwrap() - 0.50).abs() < 1e-6);
+        assert!((sanitize_gamepad_deadzone(0.95).unwrap() - 0.50).abs() < 1e-6);
+        assert!(sanitize_gamepad_deadzone(f32::NAN).is_err());
+        assert!(sanitize_gamepad_deadzone(f32::INFINITY).is_err());
+        assert!(sanitize_gamepad_deadzone(f32::NEG_INFINITY).is_err());
+
+        assert_eq!(crate::state::gamepad_deadzone_to_milli(0.24), 240);
+        assert_eq!(crate::state::gamepad_deadzone_to_milli(0.01), 100);
+        assert_eq!(crate::state::gamepad_deadzone_to_milli(0.99), 500);
+        assert_eq!(crate::state::gamepad_deadzone_to_milli(f32::NAN), 240);
+
+        let legacy_json = r#"{
+            "install_dir": "/legacy/games",
+            "seed_after_download": true,
+            "upload_limit_kbps": 4096,
+            "unload_webview_on_close": true,
+            "prefer_dht_fallback": true
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.controller_glyph_style, "auto");
+        assert!((parsed.gamepad_deadzone - 0.24).abs() < 1e-6);
+        assert!(!parsed.gamepad_swap_confirm_cancel);
+
+        let store = Store::open_in_memory().unwrap();
+        let stored_json = serde_json::json!({
+            "install_dir": "/stored/games",
+            "seed_after_download": true,
+            "upload_limit_kbps": 2048,
+            "unload_webview_on_close": false,
+            "prefer_dht_fallback": true,
+            "download_schedule": {
+                "schedule_enabled": true,
+                "start_hour": 2,
+                "end_hour": 6,
+                "off_peak_download_kbps": 1024,
+                "pause_on_battery": true,
+                "after_queue_action": "sleep"
+            },
+            "default_moonlight_host": "10.0.0.5",
+            "max_seeding_ratio": 3.5,
+            "auto_sync_saves_on_exit": false,
+            "controller_glyph_style": "INVALID_STYLE",
+            "gamepad_deadzone": 0.99,
+            "gamepad_swap_confirm_cancel": true
+        })
+        .to_string();
+        store.set_setting("app_settings", &stored_json).unwrap();
+
+        let loaded = crate::state::load_settings(&store, "/fallback".to_string()).unwrap();
+        assert_eq!(loaded.controller_glyph_style, "auto");
+        assert!((loaded.gamepad_deadzone - 0.50).abs() < 1e-6);
+        assert!(loaded.gamepad_swap_confirm_cancel);
+        assert!(loaded.download_schedule.schedule_enabled);
+        assert_eq!(loaded.download_schedule.start_hour, 2);
+        assert_eq!(loaded.download_schedule.end_hour, 6);
+        assert_eq!(loaded.default_moonlight_host, "10.0.0.5");
+        assert_eq!(loaded.max_seeding_ratio, 3.5);
+        assert!(!loaded.auto_sync_saves_on_exit);
+
+        let backup_with_invalid_controller = serde_json::json!({
+            "version": 2,
+            "schema_version": 2,
+            "exported_at": "2026-12-24T00:00:00Z",
+            "controller_glyph_style": "PlayStation",
+            "gamepad_deadzone": 0.02,
+            "gamepad_swap_confirm_cancel": true
+        })
+        .to_string();
+        let (doc, _, _) =
+            parse_and_restore_backup_local(&store, &backup_with_invalid_controller).unwrap();
+        let merged = merge_restored_settings(&loaded, &doc).unwrap();
+        assert_eq!(merged.controller_glyph_style, "playstation");
+        assert!((merged.gamepad_deadzone - 0.10).abs() < 1e-6);
+        assert!(merged.gamepad_swap_confirm_cancel);
+        assert_eq!(merged.default_moonlight_host, "10.0.0.5");
+        assert_eq!(merged.max_seeding_ratio, 3.5);
+        assert!(!merged.auto_sync_saves_on_exit);
     }
 }
