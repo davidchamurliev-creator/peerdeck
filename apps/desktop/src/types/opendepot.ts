@@ -204,6 +204,22 @@ export interface GameDetailView extends CatalogEntryView {
   warnings: string[];
 }
 
+export type PlayStatus =
+  | ""
+  | "playing"
+  | "backlog"
+  | "completed"
+  | "perfect"
+  | "dropped";
+
+export interface BatchUpdateGamesParams {
+  gameIds: string[];
+  addCollection?: string | null;
+  removeCollection?: string | null;
+  playStatus?: PlayStatus | null;
+  favorite?: boolean | null;
+}
+
 export interface InstalledGameView {
   source_id: string;
   game_id: string;
@@ -224,6 +240,9 @@ export interface InstalledGameView {
   trophies_total?: number;
   favorite?: boolean;
   collections?: string[];
+  play_status?: PlayStatus;
+  personal_rating?: number;
+  installed_mods_count?: number;
 }
 
 export interface DownloadView {
@@ -417,6 +436,8 @@ export interface GameProperties {
   hero_url: string | null;
   is_local_share: boolean;
   moonlight_app_name?: string | null;
+  play_status?: PlayStatus;
+  personal_rating?: number;
 }
 
 export type GamePropertiesView = GameProperties;

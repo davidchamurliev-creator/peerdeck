@@ -16,7 +16,7 @@ use opendepot_runner::{
 };
 use opendepot_store::{
     GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
-    clean_release_title, normalize_game_title,
+    clamp_personal_rating, clean_release_title, normalize_game_title, validate_play_status,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -47,6 +47,8 @@ const MAX_STORAGE_DIAG_ENTRIES: usize = 25_000;
 const MAX_STORAGE_DIAG_DEPTH: usize = 6;
 const EXTRACT_STAGING_DIR_NAME: &str = ".peerdeck-extract";
 const METADATA_CACHE_RETENTION_DAYS: i64 = 14;
+const MAX_BATCH_UPDATE_GAMES: usize = 500;
+const MAX_BATCH_COLLECTION_NAME_LEN: usize = 64;
 
 static LOCAL_MOD_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -440,6 +442,8 @@ pub async fn get_game_properties(
         hero_url: state.resolve_artwork_display_url_with_mirrors(raw_hero, &source_mirrors),
         is_local_share,
         moonlight_app_name: stored_props.moonlight_app_name,
+        play_status: stored_props.play_status,
+        personal_rating: stored_props.personal_rating,
     })
 }
 
@@ -492,6 +496,9 @@ pub async fn update_game_properties(
         None => None,
     };
 
+    let play_status = validate_play_status(&properties.play_status).map_err(|e| e.to_string())?;
+    let personal_rating = clamp_personal_rating(properties.personal_rating);
+
     let record = GamePropertiesRecord {
         source_id: properties.source_id.clone(),
         game_id: properties.game_id.clone(),
@@ -512,6 +519,8 @@ pub async fn update_game_properties(
             .collect(),
         note_markdown: properties.notes.clone(),
         moonlight_app_name,
+        play_status,
+        personal_rating,
     };
 
     state
@@ -538,6 +547,141 @@ pub async fn update_game_properties(
     }
 
     get_game_properties(state, properties.source_id, properties.game_id).await
+}
+
+fn validate_batch_collection_name(raw: Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("collection name cannot be empty".to_string());
+            }
+            if trimmed.chars().count() > MAX_BATCH_COLLECTION_NAME_LEN {
+                return Err(format!(
+                    "collection name cannot exceed {MAX_BATCH_COLLECTION_NAME_LEN} characters"
+                ));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err("collection name cannot contain control characters".to_string());
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+pub(crate) fn batch_update_games_in_store(
+    store: &Store,
+    game_ids: Vec<String>,
+    add_collection: Option<String>,
+    remove_collection: Option<String>,
+    play_status: Option<String>,
+    favorite: Option<bool>,
+) -> Result<u32, String> {
+    if game_ids.len() > MAX_BATCH_UPDATE_GAMES {
+        return Err(format!(
+            "cannot update more than {MAX_BATCH_UPDATE_GAMES} games in a single batch"
+        ));
+    }
+
+    let add_col = validate_batch_collection_name(add_collection)?;
+    let remove_col = validate_batch_collection_name(remove_collection)?;
+    let validated_status = match play_status {
+        Some(raw) => Some(validate_play_status(&raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
+    let installed = store.list_installed_games().map_err(|e| e.to_string())?;
+    let installed_ids: HashSet<&str> = installed.iter().map(|g| g.game_id.as_str()).collect();
+
+    let mut target_ids = HashSet::with_capacity(game_ids.len());
+    for raw_id in game_ids {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err("game_id cannot be empty".to_string());
+        }
+        if !installed_ids.contains(trimmed) {
+            validate_safe_id_segment(trimmed)?;
+        }
+        target_ids.insert(trimmed.to_string());
+    }
+
+    if target_ids.is_empty()
+        || (add_col.is_none()
+            && remove_col.is_none()
+            && validated_status.is_none()
+            && favorite.is_none())
+    {
+        return Ok(0);
+    }
+
+    let mut updated_count = 0u32;
+    for inst in installed {
+        if !target_ids.contains(&inst.game_id) {
+            continue;
+        }
+        let mut props = store
+            .get_game_properties(&inst.source_id, &inst.game_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| GamePropertiesRecord {
+                source_id: inst.source_id.clone(),
+                game_id: inst.game_id.clone(),
+                ..Default::default()
+            });
+
+        if let Some(ref col) = add_col
+            && !props
+                .collections
+                .iter()
+                .any(|existing| existing.trim().eq_ignore_ascii_case(col))
+        {
+            props.collections.push(col.clone());
+        }
+        if let Some(ref col) = remove_col {
+            props
+                .collections
+                .retain(|existing| !existing.trim().eq_ignore_ascii_case(col));
+        }
+        if let Some(ref status) = validated_status {
+            props.play_status = status.clone();
+        }
+        if let Some(fav) = favorite {
+            props.favorite = fav;
+        }
+
+        store
+            .upsert_game_properties(&props)
+            .map_err(|e| e.to_string())?;
+        updated_count = updated_count.saturating_add(1);
+    }
+
+    Ok(updated_count)
+}
+
+#[tauri::command]
+pub async fn batch_update_games(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_ids: Vec<String>,
+    add_collection: Option<String>,
+    remove_collection: Option<String>,
+    play_status: Option<String>,
+    favorite: Option<bool>,
+) -> Result<u32, String> {
+    let updated = batch_update_games_in_store(
+        &state.store,
+        game_ids,
+        add_collection,
+        remove_collection,
+        play_status,
+        favorite,
+    )?;
+    if updated > 0
+        && let Ok(views) = state.build_installed_views()
+    {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1360,6 +1504,7 @@ pub async fn list_installed_mods(
 
 #[tauri::command]
 pub async fn install_local_mod(
+    app: AppHandle,
     state: State<'_, AppState>,
     source_id: String,
     game_id: String,
@@ -1448,6 +1593,9 @@ pub async fn install_local_mod(
         &installed.title,
         &format!("Installed mod {}", manifest.name),
     );
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
 
     Ok(InstalledModView {
         source_id,
@@ -1502,6 +1650,7 @@ pub async fn set_local_mod_enabled(
 
 #[tauri::command]
 pub async fn uninstall_local_mod(
+    app: AppHandle,
     state: State<'_, AppState>,
     source_id: String,
     game_id: String,
@@ -1525,6 +1674,9 @@ pub async fn uninstall_local_mod(
         .store
         .remove_installed_mod(&source_id, &game_id, &mod_id)
         .map_err(|e| e.to_string())?;
+    if let Ok(views) = state.build_installed_views() {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
 
     build_installed_mod_views(&state, &source_id, &game_id)
 }
@@ -2576,6 +2728,8 @@ fn import_collection_json_bytes(
                     collections: Vec::new(),
                     note_markdown: String::new(),
                     moonlight_app_name: None,
+                    play_status: String::new(),
+                    personal_rating: 0,
                 });
             if !props
                 .collections
@@ -3604,6 +3758,8 @@ mod tests {
                     collections: cols,
                     note_markdown: String::new(),
                     moonlight_app_name: None,
+                    play_status: String::new(),
+                    personal_rating: 0,
                 })
                 .unwrap();
         }
@@ -3889,6 +4045,183 @@ mod tests {
                 custom_controls: true,
                 macos_overlay_inset: false,
             }
+        );
+    }
+
+    #[test]
+    fn batch_update_games_applies_collections_status_favorite_and_validates_inputs() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        for (src, gid, title) in [
+            ("src-a", "hollow-knight", "Hollow Knight"),
+            ("src-a", "celeste", "Celeste"),
+            ("src-b", "hades", "Hades"),
+        ] {
+            store
+                .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                    source_id: src.to_string(),
+                    game_id: gid.to_string(),
+                    version: "1.0.0".to_string(),
+                    platform: "windows".to_string(),
+                    title: title.to_string(),
+                    install_path: format!("/games/{gid}"),
+                    size_bytes: 1024,
+                    playtime_seconds: 0,
+                    last_played_at: None,
+                    installed_at: now,
+                })
+                .unwrap();
+        }
+
+        store
+            .upsert_game_properties(&GamePropertiesRecord {
+                source_id: "src-a".to_string(),
+                game_id: "hollow-knight".to_string(),
+                collections: vec!["Indie".to_string(), "Keep".to_string()],
+                note_markdown: "Existing note".to_string(),
+                personal_rating: 5,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let updated = batch_update_games_in_store(
+            &store,
+            vec![
+                "hollow-knight".to_string(),
+                "celeste".to_string(),
+                "hollow-knight".to_string(),
+                "not-installed-game".to_string(),
+            ],
+            Some("  indie ".to_string()),
+            None,
+            Some("PLAYING".to_string()),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(updated, 2);
+
+        let hk = store
+            .get_game_properties("src-a", "hollow-knight")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hk.collections, vec!["Indie".to_string(), "Keep".to_string()]);
+        assert_eq!(hk.play_status, "playing");
+        assert!(hk.favorite);
+        assert_eq!(hk.note_markdown, "Existing note");
+        assert_eq!(hk.personal_rating, 5);
+
+        let celeste = store
+            .get_game_properties("src-a", "celeste")
+            .unwrap()
+            .unwrap();
+        assert_eq!(celeste.collections, vec!["indie".to_string()]);
+        assert_eq!(celeste.play_status, "playing");
+        assert!(celeste.favorite);
+
+        assert!(store.get_game_properties("src-b", "hades").unwrap().is_none());
+
+        let updated_second = batch_update_games_in_store(
+            &store,
+            vec!["hollow-knight".to_string(), "celeste".to_string()],
+            Some("Completed Shelf".to_string()),
+            Some("INDIE".to_string()),
+            Some("completed".to_string()),
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(updated_second, 2);
+
+        let hk_after = store
+            .get_game_properties("src-a", "hollow-knight")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hk_after.collections,
+            vec!["Keep".to_string(), "Completed Shelf".to_string()]
+        );
+        assert_eq!(hk_after.play_status, "completed");
+        assert!(!hk_after.favorite);
+
+        let celeste_after = store
+            .get_game_properties("src-a", "celeste")
+            .unwrap()
+            .unwrap();
+        assert_eq!(celeste_after.collections, vec!["Completed Shelf".to_string()]);
+        assert_eq!(celeste_after.play_status, "completed");
+        assert!(!celeste_after.favorite);
+
+        let cleared = batch_update_games_in_store(
+            &store,
+            vec!["celeste".to_string()],
+            None,
+            None,
+            Some("".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(
+            store
+                .get_game_properties("src-a", "celeste")
+                .unwrap()
+                .unwrap()
+                .play_status,
+            ""
+        );
+
+        assert!(
+            batch_update_games_in_store(
+                &store,
+                vec!["hollow-knight".to_string()],
+                None,
+                None,
+                Some("invalid-status".to_string()),
+                None,
+            )
+            .is_err()
+        );
+
+        assert!(
+            batch_update_games_in_store(
+                &store,
+                vec!["hollow-knight".to_string()],
+                Some("   ".to_string()),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        assert!(
+            batch_update_games_in_store(
+                &store,
+                vec!["hollow-knight".to_string()],
+                Some("a".repeat(MAX_BATCH_COLLECTION_NAME_LEN + 1)),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        assert!(
+            batch_update_games_in_store(
+                &store,
+                vec!["../escape".to_string()],
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .is_err()
+        );
+
+        let too_many: Vec<String> = (0..=MAX_BATCH_UPDATE_GAMES)
+            .map(|idx| format!("game-{idx}"))
+            .collect();
+        assert!(
+            batch_update_games_in_store(&store, too_many, None, None, None, Some(true)).is_err()
         );
     }
 }

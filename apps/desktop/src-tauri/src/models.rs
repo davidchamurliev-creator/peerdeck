@@ -105,6 +105,12 @@ pub struct InstalledGameView {
     pub trophies_total: usize,
     pub favorite: bool,
     pub collections: Vec<String>,
+    #[serde(default)]
+    pub play_status: String,
+    #[serde(default)]
+    pub personal_rating: u8,
+    #[serde(default)]
+    pub installed_mods_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +348,10 @@ pub struct GameProperties {
     pub is_local_share: bool,
     #[serde(default)]
     pub moonlight_app_name: Option<String>,
+    #[serde(default)]
+    pub play_status: String,
+    #[serde(default)]
+    pub personal_rating: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -225,6 +225,7 @@ fn main() {
             commands_storage::verify_all_game_files,
             commands_storage::get_game_properties,
             commands_storage::update_game_properties,
+            commands_storage::batch_update_games,
             commands_storage::list_active_upload_peers,
             commands_storage::set_bandwidth_limits,
             commands_storage::get_autostart_enabled,

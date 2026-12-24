@@ -1584,6 +1584,10 @@ impl AppState {
             .into_iter()
             .map(|p| ((p.source_id.clone(), p.game_id.clone()), p))
             .collect();
+        let mod_counts = self
+            .store
+            .count_installed_mods_by_game()
+            .unwrap_or_default();
         let shared_ids: HashSet<String> = self
             .local_host
             .load_local_games()
@@ -1689,6 +1693,10 @@ impl AppState {
             .unwrap_or((0, 0));
 
             let is_local_share = shared_ids.contains(&rec.game_id);
+            let installed_mods_count = mod_counts
+                .get(&(rec.source_id.clone(), rec.game_id.clone()))
+                .copied()
+                .unwrap_or(0);
 
             views.push(InstalledGameView {
                 source_id: rec.source_id,
@@ -1710,6 +1718,9 @@ impl AppState {
                 trophies_total,
                 favorite: props.map(|p| p.favorite).unwrap_or(false),
                 collections: props.map(|p| p.collections.clone()).unwrap_or_default(),
+                play_status: props.map(|p| p.play_status.clone()).unwrap_or_default(),
+                personal_rating: props.map(|p| p.personal_rating).unwrap_or(0),
+                installed_mods_count,
             });
         }
 

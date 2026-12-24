@@ -3322,6 +3322,7 @@ export function App() {
             }
             games={allUnifiedGames}
             downloads={downloads}
+            updateNotices={gameUpdates}
             lang={uiLang}
             onRegisterModalNav={registerModalNav}
             onRegisterLocalOverlay={registerLocalOverlay}
@@ -3337,6 +3338,7 @@ export function App() {
             onToggleFavorite={handleToggleFavorite}
             onUpdateGameCollections={handleUpdateGameCollections}
             onCollectionImported={refreshAll}
+            onRefreshLibrary={refreshAll}
             onOpenVirtualKeyboard={openVirtualKeyboard}
             onNotify={pushToast}
           />

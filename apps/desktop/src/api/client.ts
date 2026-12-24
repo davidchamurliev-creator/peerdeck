@@ -6,6 +6,7 @@ import type {
   AppSettings,
   ArtworkCandidate,
   BackupImportSummaryView,
+  BatchUpdateGamesParams,
   BulkScanResult,
   BulkSourceImportResult,
   CacheCleanupResultView,
@@ -64,6 +65,7 @@ import type {
   PeerdeckCircleView,
   PlaySessionRecordView,
   PlaySessionView,
+  PlayStatus,
   PlaytimeAnalyticsView,
   PowerActionCountdownEvent,
   RecentTrophyUnlockView,
@@ -780,7 +782,10 @@ function createInitialDemoStore(): DemoStore {
       trophies_unlocked: 7,
       trophies_total: 12,
       favorite: true,
-      collections: ["Co-op Night", "Automation"]
+      collections: ["Co-op Night", "Automation"],
+      play_status: "playing",
+      personal_rating: 5,
+      installed_mods_count: 3
     },
     {
       source_id: "src-libre-arcade",
@@ -801,7 +806,10 @@ function createInitialDemoStore(): DemoStore {
       trophies_unlocked: 4,
       trophies_total: 10,
       favorite: true,
-      collections: ["Arcade"]
+      collections: ["Arcade"],
+      play_status: "completed",
+      personal_rating: 4,
+      installed_mods_count: 0
     },
     {
       source_id: "src-libre-arcade",
@@ -823,7 +831,10 @@ function createInitialDemoStore(): DemoStore {
       trophies_unlocked: 2,
       trophies_total: 8,
       favorite: false,
-      collections: ["Backlog"]
+      collections: ["Backlog"],
+      play_status: "backlog",
+      personal_rating: 0,
+      installed_mods_count: 0
     }
   ];
 
@@ -916,7 +927,9 @@ function createInitialDemoStore(): DemoStore {
       collections: ["Co-op Night", "Automation"],
       cover_url: starlightCover,
       hero_url: starlightHero,
-      is_local_share: true
+      is_local_share: true,
+      play_status: "playing",
+      personal_rating: 5
     },
     "vector-drift-zero": {
       source_id: "src-libre-arcade",
@@ -936,7 +949,9 @@ function createInitialDemoStore(): DemoStore {
       collections: ["Arcade"],
       cover_url: vectorCover,
       hero_url: vectorHero,
-      is_local_share: false
+      is_local_share: false,
+      play_status: "completed",
+      personal_rating: 4
     },
     "obsidian-protocol": {
       source_id: "src-libre-arcade",
@@ -956,7 +971,9 @@ function createInitialDemoStore(): DemoStore {
       collections: ["Backlog"],
       cover_url: obsidianCover,
       hero_url: obsidianHero,
-      is_local_share: false
+      is_local_share: false,
+      play_status: "backlog",
+      personal_rating: 0
     }
   };
 
@@ -2242,7 +2259,16 @@ export async function listInstalledGames(): Promise<InstalledGameView[]> {
   if (isTauriRuntime()) {
     return invoke<InstalledGameView[]>("list_installed_games");
   }
-  return getDemoStore().installed.map((item) => ({ ...item }));
+  const store = getDemoStore();
+  return store.installed.map((item) => {
+    const modKey = `${item.source_id}::${item.game_id}`;
+    const modsList = store.installedModsByGame[modKey];
+    return {
+      ...item,
+      collections: item.collections ? [...item.collections] : [],
+      installed_mods_count: modsList ? modsList.length : (item.installed_mods_count ?? 0)
+    };
+  });
 }
 
 export async function installGame(
@@ -3212,7 +3238,9 @@ export async function getGameProperties(
     cover_url: installed?.cover_url ?? catalog?.cover_url ?? null,
     hero_url: installed?.hero_url ?? catalog?.hero_url ?? null,
     is_local_share: installed?.is_local_share ?? false,
-    moonlight_app_name: null
+    moonlight_app_name: null,
+    play_status: installed?.play_status ?? "",
+    personal_rating: installed?.personal_rating ?? 0
   };
   store.propertiesByGame[gameId] = created;
   return { ...created };
@@ -3225,9 +3253,16 @@ export async function updateGameProperties(
     return invoke<GameProperties>("update_game_properties", { properties });
   }
   const store = getDemoStore();
+  const normalizedStatus: PlayStatus = properties.play_status ?? "";
+  const normalizedRating = Math.max(
+    0,
+    Math.min(5, Math.round(properties.personal_rating ?? 0))
+  );
   store.propertiesByGame[properties.game_id] = {
     ...properties,
-    collections: [...properties.collections]
+    collections: [...properties.collections],
+    play_status: normalizedStatus,
+    personal_rating: normalizedRating
   };
   store.installed = store.installed.map((item) =>
     item.source_id === properties.source_id && item.game_id === properties.game_id
@@ -3237,11 +3272,90 @@ export async function updateGameProperties(
           favorite: properties.favorite,
           collections: [...properties.collections],
           cover_url: properties.cover_url,
-          hero_url: properties.hero_url
+          hero_url: properties.hero_url,
+          play_status: normalizedStatus,
+          personal_rating: normalizedRating
         }
       : item
   );
   return { ...store.propertiesByGame[properties.game_id] };
+}
+
+export async function batchUpdateGames(
+  params: BatchUpdateGamesParams
+): Promise<number> {
+  const uniqueIds = Array.from(
+    new Set(params.gameIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) {
+    return 0;
+  }
+  const addCollection = params.addCollection?.trim() || null;
+  const removeCollection = params.removeCollection?.trim() || null;
+  const playStatus =
+    params.playStatus !== undefined && params.playStatus !== null
+      ? params.playStatus
+      : null;
+  const favorite =
+    typeof params.favorite === "boolean" ? params.favorite : null;
+
+  if (isTauriRuntime()) {
+    return invoke<number>("batch_update_games", {
+      gameIds: uniqueIds,
+      addCollection,
+      removeCollection,
+      playStatus,
+      favorite
+    });
+  }
+
+  const store = getDemoStore();
+  const targetSet = new Set(uniqueIds);
+  let updatedCount = 0;
+
+  store.installed = store.installed.map((item) => {
+    if (!targetSet.has(item.game_id)) {
+      return item;
+    }
+    updatedCount += 1;
+    let nextCollections = [...(item.collections ?? [])];
+    if (addCollection) {
+      const exists = nextCollections.some(
+        (c) => c.trim().toLowerCase() === addCollection.toLowerCase()
+      );
+      if (!exists) {
+        nextCollections.push(addCollection);
+      }
+    }
+    if (removeCollection) {
+      nextCollections = nextCollections.filter(
+        (c) => c.trim().toLowerCase() !== removeCollection.toLowerCase()
+      );
+    }
+    const nextStatus: PlayStatus =
+      playStatus !== null ? playStatus : (item.play_status ?? "");
+    const nextFavorite =
+      favorite !== null ? favorite : Boolean(item.favorite);
+
+    const existingProps = store.propertiesByGame[item.game_id];
+    if (existingProps) {
+      store.propertiesByGame[item.game_id] = {
+        ...existingProps,
+        collections: [...nextCollections],
+        play_status: nextStatus,
+        favorite: nextFavorite
+      };
+    }
+
+    return {
+      ...item,
+      collections: nextCollections,
+      play_status: nextStatus,
+      favorite: nextFavorite
+    };
+  });
+
+  return updatedCount;
 }
 
 export async function searchArtwork(query: string): Promise<ArtworkCandidate[]> {

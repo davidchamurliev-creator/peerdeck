@@ -21,6 +21,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Star,
   Users,
   X
 } from "lucide-react";
@@ -35,6 +36,7 @@ import type {
   GameTrophiesView,
   GameUpdateNoticeView,
   InstalledGameView,
+  PlayStatus,
   PlaytimeAnalyticsView,
   PropertiesTab,
   SaveBackupView,
@@ -171,6 +173,26 @@ function normalizeTitleLookup(title: string): string {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function formatPlayStatusLabel(
+  status: PlayStatus,
+  t: ReturnType<typeof createTranslator>
+): string {
+  switch (status) {
+    case "playing":
+      return t("status.playing");
+    case "backlog":
+      return t("status.backlog");
+    case "completed":
+      return t("status.completed");
+    case "perfect":
+      return t("status.perfect");
+    case "dropped":
+      return t("status.dropped");
+    default:
+      return "";
+  }
 }
 
 export function GameHubSection({
@@ -1065,6 +1087,18 @@ export function GameHubSection({
   const activeShot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
   const isPinned = pinnedNotesGameId === game.gameId;
   const effectiveActiveRow = isFocused ? focusedRow : activeVisualRow;
+  const effectivePlayStatus: PlayStatus =
+    properties?.play_status ?? game.installedRecord?.play_status ?? "";
+  const effectivePersonalRating = Math.max(
+    0,
+    Math.min(
+      5,
+      Math.round(
+        properties?.personal_rating ?? game.installedRecord?.personal_rating ?? 0
+      )
+    )
+  );
+  const playStatusLabel = formatPlayStatusLabel(effectivePlayStatus, t);
 
   const rowDepthClass = (rowIdx: number) => {
     const dist = Math.abs(rowIdx - effectiveActiveRow);
@@ -1090,7 +1124,40 @@ export function GameHubSection({
         className={`ps-hub-row ${rowDepthClass(primaryRowIdx)}`}
       >
         <div className="ps-hub-section-head">
-          <h2 className="ps-hub-section-title">{t("hub.overviewAndPlaytime")}</h2>
+          <div className="ps-hub-section-title-group">
+            <h2 className="ps-hub-section-title">{t("hub.overviewAndPlaytime")}</h2>
+            {(playStatusLabel || effectivePersonalRating > 0) &&
+              (game.installedRecord ? (
+                <button
+                  type="button"
+                  className="ps-hub-status-pill"
+                  onClick={() => {
+                    if (game.installedRecord) {
+                      playConfirmChime();
+                      onOpenProperties(game.installedRecord, "general");
+                    }
+                  }}
+                >
+                  {playStatusLabel && <span>{playStatusLabel}</span>}
+                  {effectivePersonalRating > 0 && (
+                    <span className="ps-hub-rating-inline">
+                      <Star size={11} strokeWidth={1.8} fill="currentColor" />
+                      <span>{effectivePersonalRating}/5</span>
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <span className="ps-hub-status-pill">
+                  {playStatusLabel && <span>{playStatusLabel}</span>}
+                  {effectivePersonalRating > 0 && (
+                    <span className="ps-hub-rating-inline">
+                      <Star size={11} strokeWidth={1.8} fill="currentColor" />
+                      <span>{effectivePersonalRating}/5</span>
+                    </span>
+                  )}
+                </span>
+              ))}
+          </div>
           {onOpenTrophiesShowcase && (
             <button
               type="button"

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
   Check,
+  CheckSquare,
   ChevronLeft,
   Download,
   Keyboard,
@@ -11,7 +12,13 @@ import {
   X
 } from "lucide-react";
 import * as api from "../api/client";
-import type { DownloadView, InstalledGameView } from "../types/opendepot";
+import type {
+  BatchUpdateGamesParams,
+  DownloadView,
+  GameUpdateNoticeView,
+  InstalledGameView,
+  PlayStatus
+} from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
@@ -24,15 +31,132 @@ import {
 } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
-type BuiltInFilter = "all" | "installed" | "favorites" | "seeding";
+type SmartShelfId =
+  | "all"
+  | "favorites"
+  | "playing"
+  | "backlog"
+  | "completed"
+  | "updates"
+  | "under10gb"
+  | "with_mods"
+  | "verified_swarm";
+type BuiltInFilter = SmartShelfId | "installed" | "seeding";
 type LibraryFilter = BuiltInFilter | `collection:${string}`;
 type LibrarySort = "recent" | "playtime" | "az" | "trophies";
+
+const TEN_GIB_BYTES = 10 * 1024 * 1024 * 1024;
+
+interface SmartShelfDef {
+  id: SmartShelfId;
+  labelKey:
+    | "library.shelf.all"
+    | "library.shelf.favorites"
+    | "library.shelf.playing"
+    | "library.shelf.backlog"
+    | "library.shelf.completed"
+    | "library.shelf.updates"
+    | "library.shelf.under10gb"
+    | "library.shelf.withMods"
+    | "library.shelf.verifiedSwarm";
+}
+
+const SMART_SHELVES: readonly SmartShelfDef[] = [
+  { id: "all", labelKey: "library.shelf.all" },
+  { id: "favorites", labelKey: "library.shelf.favorites" },
+  { id: "playing", labelKey: "library.shelf.playing" },
+  { id: "backlog", labelKey: "library.shelf.backlog" },
+  { id: "completed", labelKey: "library.shelf.completed" },
+  { id: "updates", labelKey: "library.shelf.updates" },
+  { id: "under10gb", labelKey: "library.shelf.under10gb" },
+  { id: "with_mods", labelKey: "library.shelf.withMods" },
+  { id: "verified_swarm", labelKey: "library.shelf.verifiedSwarm" }
+];
+
+function matchesUpdateNotice(
+  game: UnifiedGameItem,
+  updateNotices: GameUpdateNoticeView[]
+): boolean {
+  if (!game.installed || updateNotices.length === 0) {
+    return false;
+  }
+  const lowerTitle = game.title.trim().toLowerCase();
+  return updateNotices.some(
+    (item) =>
+      (item.source_id === game.sourceId && item.game_id === game.gameId) ||
+      item.title.trim().toLowerCase() === lowerTitle
+  );
+}
+
+function matchesSmartShelf(
+  game: UnifiedGameItem,
+  shelf: SmartShelfId,
+  updateNotices: GameUpdateNoticeView[]
+): boolean {
+  const rec = game.installedRecord;
+  switch (shelf) {
+    case "all":
+      return true;
+    case "favorites":
+      return Boolean(rec?.favorite);
+    case "playing":
+      return rec?.play_status === "playing";
+    case "backlog":
+      return Boolean(rec) && (rec!.playtime_seconds === 0 || rec!.play_status === "backlog");
+    case "completed": {
+      if (!rec) {
+        return false;
+      }
+      const perfectTrophies =
+        (rec.trophies_total ?? 0) > 0 &&
+        (rec.trophies_unlocked ?? 0) >= (rec.trophies_total ?? 0);
+      return (
+        rec.play_status === "completed" ||
+        rec.play_status === "perfect" ||
+        perfectTrophies
+      );
+    }
+    case "updates":
+      return matchesUpdateNotice(game, updateNotices);
+    case "under10gb": {
+      const size = rec?.size_bytes ?? game.sizeBytes;
+      return size > 0 && size <= TEN_GIB_BYTES;
+    }
+    case "with_mods":
+      return (rec?.installed_mods_count ?? 0) > 0;
+    case "verified_swarm": {
+      const trust = rec?.trust_status ?? game.catalogRecord?.trust_status;
+      return trust === "verified";
+    }
+  }
+}
+
+function formatPlayStatusLabel(
+  status: PlayStatus,
+  t: ReturnType<typeof createTranslator>
+): string {
+  switch (status) {
+    case "playing":
+      return t("status.playing");
+    case "backlog":
+      return t("status.backlog");
+    case "completed":
+      return t("status.completed");
+    case "perfect":
+      return t("status.perfect");
+    case "dropped":
+      return t("status.dropped");
+    default:
+      return "";
+  }
+}
 
 interface AllGamesViewProps {
   open: boolean;
   navActive?: boolean;
   games: UnifiedGameItem[];
   downloads: DownloadView[];
+  updateNotices?: GameUpdateNoticeView[];
   lang?: ResolvedUiLanguage;
   onRegisterModalNav?: (handlers: NavigationHandlers | null) => void;
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
@@ -44,6 +168,7 @@ interface AllGamesViewProps {
     nextCollections: string[]
   ) => Promise<void>;
   onCollectionImported?: () => Promise<void>;
+  onRefreshLibrary?: () => Promise<void>;
   onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
@@ -61,6 +186,7 @@ export function AllGamesView({
   navActive = open,
   games,
   downloads,
+  updateNotices = [],
   lang = "en",
   onRegisterModalNav,
   onRegisterLocalOverlay,
@@ -69,6 +195,7 @@ export function AllGamesView({
   onToggleFavorite,
   onUpdateGameCollections,
   onCollectionImported,
+  onRefreshLibrary,
   onOpenVirtualKeyboard,
   onNotify
 }: AllGamesViewProps) {
@@ -87,6 +214,9 @@ export function AllGamesView({
   const [importingCollection, setImportingCollection] = useState(false);
   const [importPathOpen, setImportPathOpen] = useState(false);
   const [importPathInput, setImportPathInput] = useState("");
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -146,28 +276,68 @@ export function AllGamesView({
     }
   }, [filter, collections]);
 
+  const smartShelfCounts = useMemo(() => {
+    const counts: Record<SmartShelfId, number> = {
+      all: games.length,
+      favorites: 0,
+      playing: 0,
+      backlog: 0,
+      completed: 0,
+      updates: 0,
+      under10gb: 0,
+      with_mods: 0,
+      verified_swarm: 0
+    };
+    for (const game of games) {
+      if (matchesSmartShelf(game, "favorites", updateNotices)) {
+        counts.favorites += 1;
+      }
+      if (matchesSmartShelf(game, "playing", updateNotices)) {
+        counts.playing += 1;
+      }
+      if (matchesSmartShelf(game, "backlog", updateNotices)) {
+        counts.backlog += 1;
+      }
+      if (matchesSmartShelf(game, "completed", updateNotices)) {
+        counts.completed += 1;
+      }
+      if (matchesSmartShelf(game, "updates", updateNotices)) {
+        counts.updates += 1;
+      }
+      if (matchesSmartShelf(game, "under10gb", updateNotices)) {
+        counts.under10gb += 1;
+      }
+      if (matchesSmartShelf(game, "with_mods", updateNotices)) {
+        counts.with_mods += 1;
+      }
+      if (matchesSmartShelf(game, "verified_swarm", updateNotices)) {
+        counts.verified_swarm += 1;
+      }
+    }
+    return counts;
+  }, [games, updateNotices]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const matched = games.filter((game) => {
-      if (filter === "installed" && !game.installed) {
-        return false;
-      }
-      if (filter === "favorites" && !game.installedRecord?.favorite) {
-        return false;
-      }
-      if (filter === "seeding") {
+      if (filter === "installed") {
+        if (!game.installed) {
+          return false;
+        }
+      } else if (filter === "seeding") {
         const isSeeding =
           seedingKeys.has(game.key) || Boolean(game.installedRecord?.is_local_share);
         if (!isSeeding) {
           return false;
         }
-      }
-      if (filter.startsWith("collection:")) {
+      } else if (filter.startsWith("collection:")) {
         const targetCollection = filter.slice("collection:".length);
         const gameCollections = game.installedRecord?.collections ?? [];
         if (!gameCollections.some((c) => c.trim() === targetCollection)) {
           return false;
         }
+      } else if (!matchesSmartShelf(game, filter as SmartShelfId, updateNotices)) {
+        return false;
       }
       if (q && !game.title.toLowerCase().includes(q)) {
         return false;
@@ -216,7 +386,7 @@ export function AllGamesView({
       }
       return a.title.localeCompare(b.title);
     });
-  }, [games, filter, sort, query, seedingKeys]);
+  }, [games, filter, sort, query, seedingKeys, updateNotices]);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -226,9 +396,118 @@ export function AllGamesView({
       setImportPathInput("");
       setNewCollectionName("");
       setSelectedAssignKeys({});
+      setSelectMode(false);
+      setSelectedIds(new Set());
     }
     wasOpenRef.current = open;
   }, [open]);
+
+  const visibleInstalledIds = useMemo(
+    () =>
+      filtered
+        .map((g) => g.installedRecord?.game_id ?? null)
+        .filter((id): id is string => Boolean(id)),
+    [filtered]
+  );
+
+  const allVisibleSelected = useMemo(
+    () =>
+      visibleInstalledIds.length > 0 &&
+      visibleInstalledIds.every((id) => selectedIds.has(id)),
+    [visibleInstalledIds, selectedIds]
+  );
+
+  const allSelectedFavorited = useMemo(() => {
+    if (selectedIds.size === 0) {
+      return false;
+    }
+    let matchedCount = 0;
+    for (const rec of installedGamesList) {
+      if (selectedIds.has(rec.game_id)) {
+        matchedCount += 1;
+        if (!rec.favorite) {
+          return false;
+        }
+      }
+    }
+    return matchedCount > 0;
+  }, [installedGamesList, selectedIds]);
+
+  const toggleSelectGame = useCallback(
+    (game: UnifiedGameItem) => {
+      const rec = game.installedRecord;
+      if (!rec) {
+        onNotify?.("info", t("library.batch.installedOnlyHint"));
+        return;
+      }
+      playFocusTick();
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(rec.game_id)) {
+          next.delete(rec.game_id);
+        } else {
+          next.add(rec.game_id);
+        }
+        return next;
+      });
+    },
+    [onNotify, lang]
+  );
+
+  const handleSelectAllVisible = useCallback(() => {
+    if (visibleInstalledIds.length === 0) {
+      return;
+    }
+    playFocusTick();
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const id of visibleInstalledIds) {
+          next.delete(id);
+        }
+      } else {
+        for (const id of visibleInstalledIds) {
+          next.add(id);
+        }
+      }
+      return next;
+    });
+  }, [visibleInstalledIds, allVisibleSelected]);
+
+  const runBatchUpdate = useCallback(
+    async (
+      update: Omit<BatchUpdateGamesParams, "gameIds">
+    ) => {
+      if (batchBusy || selectedIds.size === 0) {
+        return;
+      }
+      const gameIds = Array.from(selectedIds);
+      setBatchBusy(true);
+      try {
+        const updatedCount = await api.batchUpdateGames({
+          gameIds,
+          ...update
+        });
+        await (onRefreshLibrary ?? onCollectionImported)?.();
+        playConfirmChime();
+        const count = updatedCount > 0 ? updatedCount : gameIds.length;
+        onNotify?.(
+          "success",
+          `${t("library.batch.updatedToast")} ${count} ${
+            count === 1 ? t("common.game") : t("common.games")
+          }`
+        );
+      } catch (error) {
+        onNotify?.(
+          "error",
+          error instanceof Error ? error.message : t("library.batch.failedToast")
+        );
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [batchBusy, selectedIds, onRefreshLibrary, onCollectionImported, onNotify, lang]
+  );
 
   const activeCollectionName = filter.startsWith("collection:")
     ? filter.slice("collection:".length)
@@ -460,10 +739,15 @@ export function AllGamesView({
     onDown: () => moveFocus(focusedIdx + getColumnCount()),
     onConfirm: () => {
       const target = filtered[focusedIdx];
-      if (target) {
-        playConfirmChime();
-        onSelectGame(target);
+      if (!target) {
+        return;
       }
+      if (selectMode) {
+        toggleSelectGame(target);
+        return;
+      }
+      playConfirmChime();
+      onSelectGame(target);
     }
   };
 
@@ -484,20 +768,35 @@ export function AllGamesView({
   }, [navActive, onRegisterModalNav]);
 
   useEffect(() => {
-    if (!navActive || (!creatorOpen && !importPathOpen)) {
+    if (!navActive || (!creatorOpen && !importPathOpen && !selectMode)) {
       return;
     }
-    onRegisterLocalOverlay?.({
-      dismiss: () => {
-        playBackTick();
-        setCreatorOpen(false);
-        setImportPathOpen(false);
-      }
-    });
+    if (creatorOpen || importPathOpen) {
+      onRegisterLocalOverlay?.({
+        dismiss: () => {
+          playBackTick();
+          setCreatorOpen(false);
+          setImportPathOpen(false);
+        }
+      });
+    } else if (selectMode) {
+      onRegisterLocalOverlay?.({
+        dismiss: () => {
+          playBackTick();
+          setSelectMode(false);
+          setSelectedIds(new Set());
+        },
+        onPrev: () => navActionsRef.current.onLeft?.(),
+        onNext: () => navActionsRef.current.onRight?.(),
+        onUp: () => navActionsRef.current.onUp?.(),
+        onDown: () => navActionsRef.current.onDown?.(),
+        onConfirm: () => navActionsRef.current.onConfirm?.()
+      });
+    }
     return () => {
       onRegisterLocalOverlay?.(null);
     };
-  }, [navActive, creatorOpen, importPathOpen, onRegisterLocalOverlay]);
+  }, [navActive, creatorOpen, importPathOpen, selectMode, onRegisterLocalOverlay]);
 
   useEffect(() => {
     if (!navActive) {
@@ -535,8 +834,22 @@ export function AllGamesView({
           event.preventDefault();
           target.blur();
           playBackTick();
-          onClose();
+          if (selectMode) {
+            setSelectMode(false);
+            setSelectedIds(new Set());
+          } else {
+            onClose();
+          }
         }
+        return;
+      }
+
+      if (selectMode && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        playBackTick();
+        setSelectMode(false);
+        setSelectedIds(new Set());
         return;
       }
 
@@ -556,12 +869,12 @@ export function AllGamesView({
         event.preventDefault();
         navActionsRef.current.onDown?.();
       } else if (event.key === "Enter") {
-        if (target && target.closest(".ps-collection-creator")) {
+        if (target && (target.closest(".ps-collection-creator") || target.closest(".ps-batch-bar"))) {
           return;
         }
         event.preventDefault();
         navActionsRef.current.onConfirm?.();
-      } else if (event.key === "f" || event.key === "F") {
+      } else if ((event.key === "f" || event.key === "F") && !selectMode) {
         const focusedGame = filtered[focusedIdx];
         if (focusedGame?.installedRecord) {
           event.preventDefault();
@@ -576,6 +889,7 @@ export function AllGamesView({
     navActive,
     creatorOpen,
     importPathOpen,
+    selectMode,
     filtered,
     focusedIdx,
     moveFocus,
@@ -615,6 +929,29 @@ export function AllGamesView({
         </div>
 
         <div className="ps-store-header-right">
+          <button
+            type="button"
+            className={`ps-store-filter-pill ps-batch-toggle-btn ${selectMode ? "active" : ""}`}
+            aria-pressed={selectMode}
+            onClick={() => {
+              playFocusTick();
+              if (selectMode) {
+                setSelectMode(false);
+                setSelectedIds(new Set());
+              } else {
+                setCreatorOpen(false);
+                setImportPathOpen(false);
+                setSelectMode(true);
+              }
+            }}
+          >
+            <CheckSquare size={14} strokeWidth={1.85} />
+            <span>
+              {selectMode
+                ? t("library.batch.doneBtn")
+                : t("library.batch.selectBtn")}
+            </span>
+          </button>
           <input
             className="ps-inline-input ps-store-search-input"
             value={query}
@@ -643,14 +980,41 @@ export function AllGamesView({
         </div>
       </div>
 
-      <div className="ps-overlay-body">
+      <div className={`ps-overlay-body ${selectMode ? "has-batch-bar" : ""}`}>
+        <div
+          className="ps-smart-shelves-strip"
+          role="tablist"
+          aria-label={t("library.shelvesAria")}
+        >
+          {SMART_SHELVES.map((shelf) => {
+            const active = filter === shelf.id;
+            const count = smartShelfCounts[shelf.id];
+            return (
+              <button
+                key={shelf.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`ps-smart-shelf-pill ${active ? "active" : ""}`}
+                onClick={() => {
+                  if (filter !== shelf.id) {
+                    playFocusTick();
+                  }
+                  setFilter(shelf.id);
+                }}
+              >
+                <span>{t(shelf.labelKey)}</span>
+                <span className="ps-smart-shelf-count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="ps-library-toolbar">
           <div className="ps-sources-strip" role="tablist" aria-label={t("library.title")}>
             {(
               [
-                { id: "all", label: t("library.filterAll") },
                 { id: "installed", label: t("library.filterInstalled") },
-                { id: "favorites", label: t("library.filterFavorites") },
                 { id: "seeding", label: t("library.filterSeeding") }
               ] as const
             ).map((item) => (
@@ -957,6 +1321,16 @@ export function AllGamesView({
               }
               const quietSub = subParts.join(", ");
 
+              const playStatus: PlayStatus = installedRecord?.play_status ?? "";
+              const playStatusLabel = formatPlayStatusLabel(playStatus, t);
+              const personalRating = Math.max(
+                0,
+                Math.min(5, Math.round(installedRecord?.personal_rating ?? 0))
+              );
+              const isSelected = Boolean(
+                installedRecord && selectedIds.has(installedRecord.game_id)
+              );
+
               return (
                 <div
                   key={game.key}
@@ -965,10 +1339,19 @@ export function AllGamesView({
                   }}
                   role="button"
                   tabIndex={0}
-                  className={`ps-poster-card ${isFocused ? "focused" : ""}`}
+                  aria-pressed={selectMode ? isSelected : undefined}
+                  className={`ps-poster-card ${isFocused ? "focused" : ""} ${
+                    selectMode ? "select-mode" : ""
+                  } ${isSelected ? "selected" : ""} ${
+                    selectMode && !installedRecord ? "select-disabled" : ""
+                  }`}
                   onMouseEnter={() => setFocusedIdx(idx)}
                   onClick={() => {
                     setFocusedIdx(idx);
+                    if (selectMode) {
+                      toggleSelectGame(game);
+                      return;
+                    }
                     playConfirmChime();
                     onSelectGame(game);
                   }}
@@ -980,6 +1363,10 @@ export function AllGamesView({
                       event.preventDefault();
                       event.stopPropagation();
                       setFocusedIdx(idx);
+                      if (selectMode) {
+                        toggleSelectGame(game);
+                        return;
+                      }
                       playConfirmChime();
                       onSelectGame(game);
                     }
@@ -999,7 +1386,15 @@ export function AllGamesView({
                         </div>
                       }
                     />
-                    {installedRecord && (
+                    {selectMode && installedRecord && (
+                      <span
+                        className={`ps-poster-select-check ${isSelected ? "checked" : ""}`}
+                        aria-hidden="true"
+                      >
+                        {isSelected && <Check size={13} strokeWidth={2.5} />}
+                      </span>
+                    )}
+                    {!selectMode && installedRecord && (
                       <button
                         type="button"
                         className={`ps-poster-fav-btn ${isFavorite ? "active" : ""}`}
@@ -1033,6 +1428,21 @@ export function AllGamesView({
                     )}
                   </div>
                   <span className="ps-poster-title">{game.title}</span>
+                  {(playStatusLabel || personalRating > 0) && (
+                    <div className="ps-poster-status-row">
+                      {playStatusLabel && (
+                        <span className="ps-poster-status-pill">
+                          {playStatusLabel}
+                        </span>
+                      )}
+                      {personalRating > 0 && (
+                        <span className="ps-poster-rating-pill">
+                          <Star size={10} strokeWidth={1.9} fill="currentColor" />
+                          <span>{personalRating}/5</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {quietSub && <span className="ps-poster-sub">{quietSub}</span>}
                 </div>
               );
@@ -1040,6 +1450,125 @@ export function AllGamesView({
           </div>
         )}
       </div>
+
+      {selectMode && (
+        <div
+          className="ps-batch-bar"
+          role="region"
+          aria-label={t("library.batch.selectBtn")}
+        >
+          <span className="ps-batch-count">
+            {selectedIds.size} {t("library.batch.selectedCount")}
+          </span>
+
+          <button
+            type="button"
+            className="ps-batch-btn"
+            disabled={batchBusy || visibleInstalledIds.length === 0}
+            onClick={handleSelectAllVisible}
+          >
+            {allVisibleSelected
+              ? t("library.batch.deselectVisible")
+              : t("library.batch.selectAllVisible")}
+          </button>
+
+          <select
+            className="ps-batch-select"
+            value=""
+            disabled={batchBusy || selectedIds.size === 0 || collections.length === 0}
+            aria-label={t("library.batch.addToCollection")}
+            onChange={(event) => {
+              const targetCollection = event.target.value;
+              if (!targetCollection) {
+                return;
+              }
+              runBatchUpdate({ addCollection: targetCollection }).catch(() => {});
+            }}
+          >
+            <option value="">
+              {collections.length > 0
+                ? t("library.batch.addToCollection")
+                : t("library.batch.noCollections")}
+            </option>
+            {collections.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="ps-batch-select"
+            value=""
+            disabled={batchBusy || selectedIds.size === 0}
+            aria-label={t("library.batch.setStatus")}
+            onChange={(event) => {
+              const val = event.target.value;
+              if (!val) {
+                return;
+              }
+              const nextStatus: PlayStatus =
+                val === "__clear__" ? "" : (val as PlayStatus);
+              runBatchUpdate({ playStatus: nextStatus }).catch(() => {});
+            }}
+          >
+            <option value="">{t("library.batch.setStatus")}</option>
+            <option value="playing">{t("status.playing")}</option>
+            <option value="backlog">{t("status.backlog")}</option>
+            <option value="completed">{t("status.completed")}</option>
+            <option value="perfect">{t("status.perfect")}</option>
+            <option value="dropped">{t("status.dropped")}</option>
+            <option value="__clear__">{t("library.batch.clearStatus")}</option>
+          </select>
+
+          <button
+            type="button"
+            className="ps-batch-btn"
+            disabled={batchBusy || selectedIds.size === 0}
+            onClick={() => {
+              runBatchUpdate({ favorite: !allSelectedFavorited }).catch(() => {});
+            }}
+          >
+            <Star
+              size={13}
+              strokeWidth={1.85}
+              fill={allSelectedFavorited ? "currentColor" : "none"}
+            />
+            <span>
+              {allSelectedFavorited
+                ? t("library.batch.unfavorite")
+                : t("library.batch.favorite")}
+            </span>
+          </button>
+
+          {selectedIds.size > 0 && (
+            <button
+              type="button"
+              className="ps-batch-btn"
+              disabled={batchBusy}
+              onClick={() => {
+                playBackTick();
+                setSelectedIds(new Set());
+              }}
+            >
+              {t("library.batch.clear")}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="ps-batch-done-btn"
+            disabled={batchBusy}
+            onClick={() => {
+              playBackTick();
+              setSelectMode(false);
+              setSelectedIds(new Set());
+            }}
+          >
+            {t("library.batch.doneBtn")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -41,6 +41,7 @@ import type {
   InstalledGameView,
   InstalledModView,
   MoonlightStatusView,
+  PlayStatus,
   PropertiesTab,
   SaveBackupView,
   SaveConflictView,
@@ -78,6 +79,26 @@ const DEFAULT_RUNNER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: "Native", label: "Native" },
   { value: "Auto", label: "Auto (Best Available Runner)" }
 ];
+
+const PLAY_STATUS_OPTIONS: ReadonlyArray<{
+  value: PlayStatus;
+  labelKey:
+    | "status.none"
+    | "status.playing"
+    | "status.backlog"
+    | "status.completed"
+    | "status.perfect"
+    | "status.dropped";
+}> = [
+  { value: "", labelKey: "status.none" },
+  { value: "playing", labelKey: "status.playing" },
+  { value: "backlog", labelKey: "status.backlog" },
+  { value: "completed", labelKey: "status.completed" },
+  { value: "perfect", labelKey: "status.perfect" },
+  { value: "dropped", labelKey: "status.dropped" }
+];
+
+const RATING_STARS = [1, 2, 3, 4, 5] as const;
 
 interface LaunchPresetDef {
   id: string;
@@ -424,7 +445,9 @@ export function GamePropertiesModal({
         .filter(Boolean);
       const saved = await api.updateGameProperties({
         ...props,
-        collections: parsedCollections
+        collections: parsedCollections,
+        play_status: props.play_status ?? "",
+        personal_rating: props.personal_rating ?? 0
       });
       if (saved.is_local_share) {
         await api
@@ -1055,6 +1078,87 @@ export function GamePropertiesModal({
                         onChange={(event) => setCollectionsInput(event.target.value)}
                         placeholder="Co-op Night, Backlog"
                       />
+                    </div>
+                  </div>
+
+                  <div className="ps-props-status-grid">
+                    <div className="ps-field">
+                      <span className="ps-label">{t("status.label")}</span>
+                      <div
+                        className="ps-status-segmented"
+                        role="radiogroup"
+                        aria-label={t("status.label")}
+                      >
+                        {PLAY_STATUS_OPTIONS.map((opt) => {
+                          const currentStatus: PlayStatus = props.play_status ?? "";
+                          const active = currentStatus === opt.value;
+                          return (
+                            <button
+                              key={opt.value || "none"}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              className={`ps-status-seg-btn ${active ? "active" : ""}`}
+                              onClick={() =>
+                                setProps({
+                                  ...props,
+                                  play_status: opt.value
+                                })
+                              }
+                            >
+                              {t(opt.labelKey)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="ps-field">
+                      <span className="ps-label">{t("rating.label")}</span>
+                      <div className="ps-rating-row">
+                        <div
+                          className="ps-rating-stars"
+                          role="group"
+                          aria-label={t("rating.label")}
+                        >
+                          {RATING_STARS.map((starValue) => {
+                            const currentRating = props.personal_rating ?? 0;
+                            const filled = starValue <= currentRating;
+                            const isCurrent = currentRating === starValue;
+                            return (
+                              <button
+                                key={starValue}
+                                type="button"
+                                className={`ps-rating-star-btn ${filled ? "filled" : ""}`}
+                                aria-label={`${t("rating.starAria")} ${starValue}/5`}
+                                aria-pressed={isCurrent}
+                                title={
+                                  isCurrent
+                                    ? t("rating.clearHint")
+                                    : `${starValue}/5`
+                                }
+                                onClick={() =>
+                                  setProps({
+                                    ...props,
+                                    personal_rating: isCurrent ? 0 : starValue
+                                  })
+                                }
+                              >
+                                <Star
+                                  size={18}
+                                  strokeWidth={1.7}
+                                  fill={filled ? "currentColor" : "none"}
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <span className="ps-rating-value">
+                          {(props.personal_rating ?? 0) > 0
+                            ? `${props.personal_rating}/5`
+                            : t("rating.notRated")}
+                        </span>
+                      </div>
                     </div>
                   </div>
 

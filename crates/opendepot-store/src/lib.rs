@@ -19,6 +19,30 @@ pub enum StoreError {
     LockPoisoned,
     #[error("invalid timestamp: {0}")]
     InvalidTimestamp(String),
+    #[error("invalid play status: {0}")]
+    InvalidPlayStatus(String),
+}
+
+pub const VALID_PLAY_STATUSES: &[&str] = &[
+    "",
+    "playing",
+    "backlog",
+    "completed",
+    "perfect",
+    "dropped",
+];
+
+pub fn validate_play_status(status: &str) -> Result<String, StoreError> {
+    let normalized = status.trim().to_ascii_lowercase();
+    if VALID_PLAY_STATUSES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(StoreError::InvalidPlayStatus(status.to_string()))
+    }
+}
+
+pub fn clamp_personal_rating(rating: u8) -> u8 {
+    rating.min(5)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -105,6 +129,10 @@ pub struct GamePropertiesRecord {
     pub note_markdown: String,
     #[serde(default)]
     pub moonlight_app_name: Option<String>,
+    #[serde(default)]
+    pub play_status: String,
+    #[serde(default)]
+    pub personal_rating: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -546,6 +574,8 @@ impl Store {
                 collections_json TEXT NOT NULL DEFAULT '[]',
                 note_markdown TEXT NOT NULL DEFAULT '',
                 moonlight_app_name TEXT,
+                play_status TEXT NOT NULL DEFAULT '',
+                personal_rating INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source_id, game_id)
             );
 
@@ -681,6 +711,18 @@ impl Store {
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
         ensure_column_exists(&conn, "game_properties", "moonlight_app_name", "TEXT")?;
+        ensure_column_exists(
+            &conn,
+            "game_properties",
+            "play_status",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "game_properties",
+            "personal_rating",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column_exists(
             &conn,
             "metadata_cache",
@@ -1366,6 +1408,8 @@ impl Store {
     }
 
     pub fn upsert_game_properties(&self, record: &GamePropertiesRecord) -> Result<(), StoreError> {
+        let play_status = validate_play_status(&record.play_status)?;
+        let personal_rating = i64::from(clamp_personal_rating(record.personal_rating));
         let conn = self.lock_conn()?;
         let env_json = serde_json::to_string(&record.env)?;
         let collections_json = serde_json::to_string(&record.collections)?;
@@ -1373,8 +1417,9 @@ impl Store {
             "INSERT INTO game_properties (
                 source_id, game_id, launch_args, env_json, custom_executable,
                 custom_cover_path, custom_hero_path, proton_version, save_dir_override,
-                favorite, hidden, collections_json, note_markdown, moonlight_app_name
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                favorite, hidden, collections_json, note_markdown, moonlight_app_name,
+                play_status, personal_rating
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(source_id, game_id) DO UPDATE SET
                 launch_args = excluded.launch_args,
                 env_json = excluded.env_json,
@@ -1387,7 +1432,9 @@ impl Store {
                 hidden = excluded.hidden,
                 collections_json = excluded.collections_json,
                 note_markdown = excluded.note_markdown,
-                moonlight_app_name = excluded.moonlight_app_name",
+                moonlight_app_name = excluded.moonlight_app_name,
+                play_status = excluded.play_status,
+                personal_rating = excluded.personal_rating",
             params![
                 record.source_id,
                 record.game_id,
@@ -1402,7 +1449,9 @@ impl Store {
                 bool_to_i64(record.hidden),
                 collections_json,
                 record.note_markdown,
-                record.moonlight_app_name
+                record.moonlight_app_name,
+                play_status,
+                personal_rating
             ],
         )?;
         Ok(())
@@ -1417,7 +1466,8 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT source_id, game_id, launch_args, env_json, custom_executable,
                     custom_cover_path, custom_hero_path, proton_version, save_dir_override,
-                    favorite, hidden, collections_json, note_markdown, moonlight_app_name
+                    favorite, hidden, collections_json, note_markdown, moonlight_app_name,
+                    play_status, personal_rating
              FROM game_properties
              WHERE source_id = ?1 AND game_id = ?2",
         )?;
@@ -1435,7 +1485,8 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT source_id, game_id, launch_args, env_json, custom_executable,
                     custom_cover_path, custom_hero_path, proton_version, save_dir_override,
-                    favorite, hidden, collections_json, note_markdown, moonlight_app_name
+                    favorite, hidden, collections_json, note_markdown, moonlight_app_name,
+                    play_status, personal_rating
              FROM game_properties
              ORDER BY source_id ASC, game_id ASC",
         )?;
@@ -1485,6 +1536,29 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![source_id, game_id], map_installed_mod_row)?;
         collect_rows(rows)
+    }
+
+    pub fn count_installed_mods_by_game(
+        &self,
+    ) -> Result<BTreeMap<(String, String), u32>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_id, game_id, COUNT(*)
+             FROM installed_mods
+             GROUP BY source_id, game_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let source_id: String = row.get(0)?;
+            let game_id: String = row.get(1)?;
+            let count: i64 = row.get(2)?;
+            Ok(((source_id, game_id), count.max(0) as u32))
+        })?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (key, count) = row?;
+            counts.insert(key, count);
+        }
+        Ok(counts)
     }
 
     pub fn set_mod_enabled(
@@ -3340,10 +3414,14 @@ fn map_game_properties_row(
     let collections_json: String = row.get(11)?;
     let note_markdown: String = row.get(12)?;
     let moonlight_app_name: Option<String> = row.get(13)?;
+    let raw_play_status: String = row.get(14)?;
+    let raw_personal_rating: i64 = row.get(15)?;
 
     Ok((|| {
         let env: BTreeMap<String, String> = serde_json::from_str(&env_json)?;
         let collections: Vec<String> = serde_json::from_str(&collections_json)?;
+        let play_status = validate_play_status(&raw_play_status).unwrap_or_default();
+        let personal_rating = raw_personal_rating.clamp(0, 5) as u8;
         Ok(GamePropertiesRecord {
             source_id,
             game_id,
@@ -3359,6 +3437,8 @@ fn map_game_properties_row(
             collections,
             note_markdown,
             moonlight_app_name,
+            play_status,
+            personal_rating,
         })
     })())
 }
@@ -4963,6 +5043,8 @@ mod tests {
             collections: vec!["RPG".to_string(), "Co-op".to_string()],
             note_markdown: "Finished act 1".to_string(),
             moonlight_app_name: Some("Game A Desktop".to_string()),
+            play_status: "playing".to_string(),
+            personal_rating: 5,
         };
         store.upsert_game_properties(&props).unwrap();
 
@@ -4983,8 +5065,173 @@ mod tests {
         let all = store.list_all_game_properties().unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].game_id, "game-a");
+        assert_eq!(all[0].play_status, "playing");
+        assert_eq!(all[0].personal_rating, 5);
         assert_eq!(all[1].game_id, "game-b");
         assert!(all[1].hidden);
+        assert_eq!(all[1].play_status, "");
+        assert_eq!(all[1].personal_rating, 0);
+    }
+
+    #[test]
+    fn play_status_and_personal_rating_validation_clamping_and_migration() {
+        let store = Store::open_in_memory().unwrap();
+        for status in VALID_PLAY_STATUSES {
+            let rec = GamePropertiesRecord {
+                source_id: "src-1".to_string(),
+                game_id: "game-status".to_string(),
+                play_status: (*status).to_string(),
+                personal_rating: 3,
+                ..GamePropertiesRecord::default()
+            };
+            store.upsert_game_properties(&rec).unwrap();
+            let loaded = store
+                .get_game_properties("src-1", "game-status")
+                .unwrap()
+                .unwrap();
+            assert_eq!(loaded.play_status, *status);
+            assert_eq!(loaded.personal_rating, 3);
+        }
+
+        let normalized_and_clamped = GamePropertiesRecord {
+            source_id: "src-1".to_string(),
+            game_id: "game-clamped".to_string(),
+            play_status: "  PERFECT ".to_string(),
+            personal_rating: 99,
+            ..GamePropertiesRecord::default()
+        };
+        store
+            .upsert_game_properties(&normalized_and_clamped)
+            .unwrap();
+        let loaded = store
+            .get_game_properties("src-1", "game-clamped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.play_status, "perfect");
+        assert_eq!(loaded.personal_rating, 5);
+
+        let invalid = GamePropertiesRecord {
+            source_id: "src-1".to_string(),
+            game_id: "game-invalid".to_string(),
+            play_status: "invalid_status".to_string(),
+            personal_rating: 4,
+            ..GamePropertiesRecord::default()
+        };
+        assert!(matches!(
+            store.upsert_game_properties(&invalid),
+            Err(StoreError::InvalidPlayStatus(_))
+        ));
+
+        let legacy_json = r#"{
+            "source_id": "src-1",
+            "game_id": "legacy-json",
+            "launch_args": "",
+            "env": {},
+            "custom_executable": null,
+            "custom_cover_path": null,
+            "custom_hero_path": null,
+            "proton_version": null,
+            "save_dir_override": null,
+            "favorite": false,
+            "hidden": false,
+            "collections": [],
+            "note_markdown": ""
+        }"#;
+        let parsed: GamePropertiesRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.play_status, "");
+        assert_eq!(parsed.personal_rating, 0);
+
+        let unique = format!(
+            "peerdeck-store-migration-{}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let db_path = std::env::temp_dir().join(unique);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE game_properties (
+                    source_id TEXT NOT NULL,
+                    game_id TEXT NOT NULL,
+                    launch_args TEXT NOT NULL DEFAULT '',
+                    env_json TEXT NOT NULL DEFAULT '{}',
+                    custom_executable TEXT,
+                    custom_cover_path TEXT,
+                    custom_hero_path TEXT,
+                    proton_version TEXT,
+                    save_dir_override TEXT,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    collections_json TEXT NOT NULL DEFAULT '[]',
+                    note_markdown TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (source_id, game_id)
+                );
+                INSERT INTO game_properties (source_id, game_id, favorite, note_markdown)
+                VALUES ('src-legacy', 'old-game', 1, 'migrated note');",
+            )
+            .unwrap();
+        }
+
+        let migrated_store = Store::open(&db_path).unwrap();
+        let migrated = migrated_store
+            .get_game_properties("src-legacy", "old-game")
+            .unwrap()
+            .unwrap();
+        assert!(migrated.favorite);
+        assert_eq!(migrated.note_markdown, "migrated note");
+        assert_eq!(migrated.play_status, "");
+        assert_eq!(migrated.personal_rating, 0);
+
+        let mut updated = migrated;
+        updated.play_status = "completed".to_string();
+        updated.personal_rating = 4;
+        migrated_store.upsert_game_properties(&updated).unwrap();
+        let reloaded = migrated_store
+            .get_game_properties("src-legacy", "old-game")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.play_status, "completed");
+        assert_eq!(reloaded.personal_rating, 4);
+
+        drop(migrated_store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn count_installed_mods_by_game_aggregates_counts() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.count_installed_mods_by_game().unwrap().is_empty());
+
+        for (src, gid, mid, enabled) in [
+            ("src-1", "game-a", "mod-1", true),
+            ("src-1", "game-a", "mod-2", false),
+            ("src-2", "game-b", "mod-1", true),
+        ] {
+            store
+                .upsert_installed_mod(&InstalledModRecord {
+                    source_id: src.to_string(),
+                    game_id: gid.to_string(),
+                    mod_id: mid.to_string(),
+                    name: mid.to_string(),
+                    version: "1.0.0".to_string(),
+                    target_subdir: "mods".to_string(),
+                    enabled,
+                    install_path: "/games/mods".to_string(),
+                })
+                .unwrap();
+        }
+
+        let counts = store.count_installed_mods_by_game().unwrap();
+        assert_eq!(
+            counts.get(&("src-1".to_string(), "game-a".to_string())),
+            Some(&2)
+        );
+        assert_eq!(
+            counts.get(&("src-2".to_string(), "game-b".to_string())),
+            Some(&1)
+        );
     }
 
     #[test]
