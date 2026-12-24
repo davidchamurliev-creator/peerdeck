@@ -153,6 +153,8 @@ pub struct AppSettings {
     pub auto_sync_external_sources: bool,
     #[serde(default)]
     pub download_schedule: DownloadScheduleSettings,
+    #[serde(default)]
+    pub default_moonlight_host: String,
 }
 
 impl Default for AppSettings {
@@ -173,6 +175,7 @@ impl Default for AppSettings {
             ui_language: default_ui_language(),
             auto_sync_external_sources: true,
             download_schedule: DownloadScheduleSettings::default(),
+            default_moonlight_host: String::new(),
         }
     }
 }
@@ -332,6 +335,8 @@ pub struct GameProperties {
     pub cover_url: Option<String>,
     pub hero_url: Option<String>,
     pub is_local_share: bool,
+    #[serde(default)]
+    pub moonlight_app_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -948,6 +953,42 @@ pub struct SystemPowerStatusView {
 pub struct PowerActionCountdownEvent {
     pub action: String,
     pub remaining_secs: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoonlightStatusView {
+    pub installed: bool,
+    pub executable_path: Option<String>,
+    pub default_host: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoonlightLaunchResult {
+    pub launched: bool,
+    pub host: String,
+    pub app_name: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeMetricsView {
+    pub process_memory_bytes: u64,
+    pub process_cpu_percent: f32,
+    pub uptime_secs: u64,
+    pub sqlite_db_bytes: u64,
+    pub sqlite_wal_bytes: u64,
+    pub installed_games_count: u32,
+    pub catalog_releases_count: u64,
+    pub active_downloads_count: u32,
+    pub lan_peers_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseOptimizeResult {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub wal_checkpointed: bool,
 }
 
 pub use crate::deep_links::DeepLinkPayloadView;

@@ -3,6 +3,7 @@ pub mod mods;
 pub mod power;
 pub mod safety;
 pub mod steam_vdf;
+pub mod streaming;
 pub mod sys_specs;
 
 pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
@@ -16,6 +17,10 @@ pub use steam_vdf::{
     SteamLibraryApp, discover_steam_installed_apps, discover_steam_playtime_seconds,
     find_local_steam_artwork, parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,
     parse_steam_localconfig_playtime_minutes,
+};
+pub use streaming::{
+    MoonlightBinary, build_moonlight_stream_args, detect_moonlight_client, spawn_moonlight_stream,
+    validate_moonlight_app_name, validate_moonlight_host,
 };
 pub use sys_specs::{
     HardwareCheckItem, HardwareCompatibilityReport, ParsedRequirements, SystemHardwareSpecs,

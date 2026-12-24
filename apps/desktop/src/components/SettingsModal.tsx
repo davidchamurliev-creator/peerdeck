@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   ArrowDownToLine,
   Battery,
   BatteryCharging,
+  Cast,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   Cpu,
+  Database,
   Download,
   FolderOpen,
   Gamepad2,
   HardDrive,
+  Keyboard,
   Plus,
   Power,
   RefreshCw,
@@ -29,10 +33,13 @@ import type {
   DownloadScheduleSettings,
   InstalledGameView,
   LibraryFolderView,
+  MoonlightStatusView,
+  RuntimeMetricsView,
   SettingsSection,
   StorageDiagnosticsView,
   SystemPowerStatusView
 } from "../types/opendepot";
+import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import { formatBytes } from "../utils/format";
 import {
   isHapticsEnabled,
@@ -88,6 +95,8 @@ interface SettingsModalProps {
     schedule: DownloadScheduleSettings,
     status: SystemPowerStatusView | null
   ) => void;
+  onMoonlightStatusChanged?: (status: MoonlightStatusView) => void;
+  onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -106,6 +115,24 @@ const DEFAULT_DOWNLOAD_SCHEDULE: DownloadScheduleSettings = {
 
 function formatHourOption(hour: number): string {
   return `${String(hour).padStart(2, "0")}:00`;
+}
+
+function formatUptime(secs: number): string {
+  const safe = Math.max(0, Math.floor(secs));
+  const days = Math.floor(safe / 86400);
+  const hours = Math.floor((safe % 86400) / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  if (days > 0) {
+    return `${days}d ${hours}h`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${seconds}s`;
+  }
+  return `${seconds}s`;
 }
 
 export function SettingsModal({
@@ -132,9 +159,12 @@ export function SettingsModal({
   onExportBackup,
   onImportBackup,
   onDownloadScheduleChanged,
+  onMoonlightStatusChanged,
+  onOpenVirtualKeyboard,
   onNotify
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [autoDraft, setAutoDraft] = useState(autostartEnabled);
   const [saving, setSaving] = useState(false);
@@ -147,6 +177,15 @@ export function SettingsModal({
   const [diagnostics, setDiagnostics] = useState<StorageDiagnosticsView | null>(null);
   const [loadingDiagnostics, setLoadingDiagnostics] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [runtimeMetrics, setRuntimeMetrics] = useState<RuntimeMetricsView | null>(
+    null
+  );
+  const [loadingMetrics, setLoadingMetrics] = useState(false);
+  const [optimizingDb, setOptimizingDb] = useState(false);
+  const [moonlightStatus, setMoonlightStatus] =
+    useState<MoonlightStatusView | null>(null);
+  const [moonlightHostDraft, setMoonlightHostDraft] = useState("");
+  const [savingMoonlightHost, setSavingMoonlightHost] = useState(false);
   const [soundPrefs, setLocalSoundPrefs] = useState<SoundPrefs>(() =>
     getSoundPrefs()
   );
@@ -194,24 +233,59 @@ export function SettingsModal({
   }, [open, initialSection, settings, autostartEnabled]);
 
   useEffect(() => {
+    if (open && panelRef.current) {
+      panelRef.current.scrollTop = 0;
+    }
+  }, [open, section]);
+
+  useEffect(() => {
     if (!open || section !== "storage") {
       return;
     }
     let active = true;
     setLoadingDiagnostics(true);
-    api
-      .getStorageDiagnostics()
-      .then((data) => {
-        if (active) {
-          setDiagnostics(data);
+    setLoadingMetrics(true);
+    Promise.all([
+      api.getStorageDiagnostics().catch(() => null),
+      api.getRuntimeMetrics().catch(() => null)
+    ])
+      .then(([diag, metrics]) => {
+        if (!active) {
+          return;
+        }
+        if (diag) {
+          setDiagnostics(diag);
+        }
+        if (metrics) {
+          setRuntimeMetrics(metrics);
         }
       })
-      .catch(() => {})
       .finally(() => {
         if (active) {
           setLoadingDiagnostics(false);
+          setLoadingMetrics(false);
         }
       });
+    return () => {
+      active = false;
+    };
+  }, [open, section]);
+
+  useEffect(() => {
+    if (!open || section !== "system") {
+      return;
+    }
+    let active = true;
+    api
+      .getMoonlightStatus()
+      .then((status) => {
+        if (!active) {
+          return;
+        }
+        setMoonlightStatus(status);
+        setMoonlightHostDraft(status.default_host);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -267,6 +341,75 @@ export function SettingsModal({
       setClearingCache(false);
     }
   }, [clearingCache, effectiveLang, onNotify]);
+
+  const handleOptimizeDatabase = useCallback(async () => {
+    if (optimizingDb) {
+      return;
+    }
+    setOptimizingDb(true);
+    try {
+      const result = await api.optimizeDatabase();
+      const [nextMetrics, nextDiag] = await Promise.all([
+        api.getRuntimeMetrics().catch(() => null),
+        api.getStorageDiagnostics().catch(() => null)
+      ]);
+      if (nextMetrics) {
+        setRuntimeMetrics(nextMetrics);
+      }
+      if (nextDiag) {
+        setDiagnostics(nextDiag);
+      }
+      playConfirmChime();
+      if (result.reclaimed_bytes > 0) {
+        const walNote = result.wal_checkpointed
+          ? ` (${t("runtime.walCheckpointed")})`
+          : "";
+        onNotify?.(
+          "success",
+          `${t("runtime.optimizedToast")} ${formatBytes(result.reclaimed_bytes)}${walNote}.`
+        );
+      } else {
+        onNotify?.("info", t("runtime.alreadyOptimalToast"));
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : "Failed to optimize database."
+      );
+    } finally {
+      setOptimizingDb(false);
+    }
+  }, [optimizingDb, effectiveLang, onNotify]);
+
+  const handleSaveMoonlightHost = useCallback(async () => {
+    if (savingMoonlightHost) {
+      return;
+    }
+    setSavingMoonlightHost(true);
+    try {
+      const updated = await api.setDefaultMoonlightHost(moonlightHostDraft);
+      setMoonlightStatus(updated);
+      setMoonlightHostDraft(updated.default_host);
+      onMoonlightStatusChanged?.(updated);
+      playConfirmChime();
+      onNotify?.("success", t("moonlight.hostSavedToast"));
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error
+          ? error.message
+          : "Failed to save Moonlight host."
+      );
+    } finally {
+      setSavingMoonlightHost(false);
+    }
+  }, [
+    savingMoonlightHost,
+    moonlightHostDraft,
+    onMoonlightStatusChanged,
+    effectiveLang,
+    onNotify
+  ]);
 
   if (!open) {
     return null;
@@ -378,7 +521,7 @@ export function SettingsModal({
             })}
           </nav>
 
-          <div className="ps-settings-panel">
+          <div className="ps-settings-panel" ref={panelRef}>
             {section === "storage" && (
               <>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
@@ -606,6 +749,99 @@ export function SettingsModal({
                         <span>{formatBytes(diagnostics.total_overhead_bytes)}</span>
                       </div>
                     </>
+                  ) : null}
+                </div>
+
+                <div className="ps-storage-diag-block ps-runtime-hud-block">
+                  <div className="ps-storage-diag-head">
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                      <Activity size={17} strokeWidth={1.8} style={{ marginTop: 2, flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: 16, fontWeight: 400 }}>
+                          {t("runtime.title")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("runtime.desc")}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-sm"
+                      disabled={optimizingDb || loadingMetrics}
+                      onClick={() => {
+                        handleOptimizeDatabase().catch(() => {});
+                      }}
+                    >
+                      <Database size={13} />
+                      <span>
+                        {optimizingDb
+                          ? t("runtime.optimizing")
+                          : t("runtime.optimizeBtn")}
+                      </span>
+                    </button>
+                  </div>
+
+                  {loadingMetrics && !runtimeMetrics ? (
+                    <div style={{ fontSize: 13, color: "var(--ps-text-muted)" }}>
+                      {t("common.loading")}
+                    </div>
+                  ) : runtimeMetrics ? (
+                    <div className="ps-runtime-hud-grid">
+                      <div className="ps-runtime-hud-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("runtime.appRam")}
+                        </span>
+                        <span className="ps-storage-diag-val">
+                          {formatBytes(runtimeMetrics.process_memory_bytes)}
+                        </span>
+                        <span className="ps-runtime-hud-sub">
+                          {t("runtime.cpuShort")}{" "}
+                          {runtimeMetrics.process_cpu_percent.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="ps-runtime-hud-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("runtime.sqliteDbWal")}
+                        </span>
+                        <span className="ps-storage-diag-val">
+                          {formatBytes(
+                            runtimeMetrics.sqlite_db_bytes +
+                              runtimeMetrics.sqlite_wal_bytes
+                          )}
+                        </span>
+                        <span className="ps-runtime-hud-sub">
+                          {t("runtime.walShort")}{" "}
+                          {formatBytes(runtimeMetrics.sqlite_wal_bytes)}
+                        </span>
+                      </div>
+                      <div className="ps-runtime-hud-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("runtime.catalogIndex")}
+                        </span>
+                        <span className="ps-storage-diag-val">
+                          {runtimeMetrics.catalog_releases_count.toLocaleString()}
+                        </span>
+                        <span className="ps-runtime-hud-sub">
+                          {runtimeMetrics.installed_games_count}{" "}
+                          {t("runtime.installedShort")}
+                        </span>
+                      </div>
+                      <div className="ps-runtime-hud-cell">
+                        <span className="ps-storage-diag-label">
+                          {t("runtime.uptime")}
+                        </span>
+                        <span className="ps-storage-diag-val">
+                          {formatUptime(runtimeMetrics.uptime_secs)}
+                        </span>
+                        <span className="ps-runtime-hud-sub">
+                          {runtimeMetrics.lan_peers_count}{" "}
+                          {runtimeMetrics.lan_peers_count === 1
+                            ? t("common.peer")
+                            : t("common.peers")}
+                        </span>
+                      </div>
+                    </div>
                   ) : null}
                 </div>
 
@@ -1407,6 +1643,90 @@ export function SettingsModal({
                       />
                     </div>
                   </div>
+                </div>
+
+                <div className="ps-moonlight-card">
+                  <div className="ps-moonlight-head">
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                      <Cast size={17} strokeWidth={1.8} style={{ marginTop: 2, flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: 15.5, fontWeight: 500 }}>
+                          {t("moonlight.title")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                          {t("moonlight.desc")}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`ps-moonlight-status-pill ${
+                        moonlightStatus?.installed ? "detected" : ""
+                      }`}
+                    >
+                      {moonlightStatus?.installed
+                        ? t("moonlight.detected")
+                        : t("moonlight.notInstalled")}
+                    </span>
+                  </div>
+
+                  {moonlightStatus?.executable_path && (
+                    <div className="ps-mono ps-moonlight-path">
+                      {moonlightStatus.executable_path}
+                    </div>
+                  )}
+
+                  <div className="ps-field">
+                    <label className="ps-label" htmlFor="ps-moonlight-host-input">
+                      {t("moonlight.defaultHostLabel")}
+                    </label>
+                    <div className="ps-moonlight-host-row">
+                      <input
+                        id="ps-moonlight-host-input"
+                        className="ps-input ps-mono"
+                        style={{ flex: 1, minWidth: 0 }}
+                        value={moonlightHostDraft}
+                        onChange={(event) =>
+                          setMoonlightHostDraft(event.target.value)
+                        }
+                        placeholder={t("moonlight.defaultHostPlaceholder")}
+                      />
+                      {onOpenVirtualKeyboard && (
+                        <button
+                          type="button"
+                          className="ps-vk-trigger-btn"
+                          title={t("vk.openButton")}
+                          aria-label={t("vk.openButton")}
+                          onClick={() =>
+                            onOpenVirtualKeyboard({
+                              title: t("moonlight.defaultHostLabel"),
+                              initialValue: moonlightHostDraft,
+                              placeholder: t("moonlight.defaultHostPlaceholder"),
+                              onSubmit: (val) => setMoonlightHostDraft(val)
+                            })
+                          }
+                        >
+                          <Keyboard size={15} strokeWidth={1.75} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ps-btn ps-btn-primary ps-btn-sm"
+                        disabled={savingMoonlightHost}
+                        onClick={() => {
+                          handleSaveMoonlightHost().catch(() => {});
+                        }}
+                      >
+                        <Save size={13} />
+                        <span>
+                          {savingMoonlightHost
+                            ? t("moonlight.savingHost")
+                            : t("moonlight.saveHost")}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="ps-moonlight-note">{t("moonlight.note")}</div>
                 </div>
 
                 <div className="ps-field">

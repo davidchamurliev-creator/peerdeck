@@ -4,6 +4,7 @@ import {
   ArrowUpCircle,
   Award,
   Camera,
+  Cast,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -73,6 +74,7 @@ interface GameHubSectionProps {
   pinnedNotesGameId: string | null;
   hubRefreshVersion: number;
   scrollRef: React.RefObject<HTMLDivElement | null>;
+  moonlightReady?: boolean;
   lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay: (handlers: LocalOverlayHandlers | null) => void;
   onRegisterHubNav?: (handlers: NavigationHandlers | null) => void;
@@ -81,6 +83,7 @@ interface GameHubSectionProps {
   onViewUpdateInStore?: (title: string) => void;
   onStartGameUpdate?: (notice: GameUpdateNoticeView) => Promise<void> | void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
+  onStreamGame?: (gameId: string, title?: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
@@ -189,6 +192,7 @@ export function GameHubSection({
   pinnedNotesGameId,
   hubRefreshVersion,
   scrollRef,
+  moonlightReady = false,
   lang = "en",
   onRegisterLocalOverlay,
   onRegisterHubNav,
@@ -197,6 +201,7 @@ export function GameHubSection({
   onViewUpdateInStore,
   onStartGameUpdate,
   onLaunchGame,
+  onStreamGame,
   onDownloadGame,
   onPauseDownload,
   onResumeDownload,
@@ -422,7 +427,18 @@ export function GameHubSection({
   const menuItems = useMemo<HubContextMenuItem[]>(() => {
     if (game.installedRecord) {
       const record = game.installedRecord;
-      return [
+      const items: HubContextMenuItem[] = [];
+      if (moonlightReady && onStreamGame && !game.revoked) {
+        items.push({
+          id: "stream",
+          label: t("moonlight.streamAction"),
+          icon: Cast,
+          onSelect: () => {
+            onStreamGame(game.gameId, game.title).catch(() => {});
+          }
+        });
+      }
+      items.push(
         {
           id: "properties",
           label: t("menu.properties"),
@@ -492,19 +508,29 @@ export function GameHubSection({
             onUninstallGame(game.sourceId, game.gameId).catch(() => {});
           }
         }
-      ];
+      );
+      return items;
     }
 
-    const items: HubContextMenuItem[] = [
-      {
-        id: "trust",
-        label: t("menu.trustAndSecurity"),
-        icon: ShieldCheck,
+    const items: HubContextMenuItem[] = [];
+    if (moonlightReady && onStreamGame && !game.revoked) {
+      items.push({
+        id: "stream",
+        label: t("moonlight.streamAction"),
+        icon: Cast,
         onSelect: () => {
-          onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
+          onStreamGame(game.gameId, game.title).catch(() => {});
         }
+      });
+    }
+    items.push({
+      id: "trust",
+      label: t("menu.trustAndSecurity"),
+      icon: ShieldCheck,
+      onSelect: () => {
+        onOpenTrustDetail(game.sourceId, game.gameId).catch(() => {});
       }
-    ];
+    });
     if (!game.revoked && activeDownload) {
       items.push({
         id: "transfer-toggle",
@@ -543,7 +569,9 @@ export function GameHubSection({
     onUninstallGame,
     onResumeDownload,
     onPauseDownload,
-    onDownloadGame
+    onDownloadGame,
+    moonlightReady,
+    onStreamGame
   ]);
 
   useEffect(() => {
@@ -1327,6 +1355,21 @@ export function GameHubSection({
                 onClick={() => onDownloadGame(game)}
               >
                 {t("home.download")}
+              </button>
+            )}
+
+            {moonlightReady && onStreamGame && !game.revoked && (
+              <button
+                type="button"
+                className="ps-hub-back-pill ps-hub-stream-pill"
+                onClick={() => {
+                  onStreamGame(game.gameId, game.title).catch(() => {});
+                }}
+                title={t("moonlight.streamBtn")}
+                aria-label={`${t("moonlight.streamAction")} ${game.title}`}
+              >
+                <Cast size={15} strokeWidth={1.8} />
+                <span>{t("moonlight.streamAction")}</span>
               </button>
             )}
 

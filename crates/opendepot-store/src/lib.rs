@@ -3,7 +3,7 @@ use opendepot_spec::{CatalogEntry, ManifestDocument, RevocationList, SourceDocum
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -103,6 +103,8 @@ pub struct GamePropertiesRecord {
     pub hidden: bool,
     pub collections: Vec<String>,
     pub note_markdown: String,
+    #[serde(default)]
+    pub moonlight_app_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -300,6 +302,7 @@ pub struct NativeSourceHealthStats {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
 }
 
 impl Store {
@@ -312,6 +315,7 @@ impl Store {
         let conn = Connection::open(path)?;
         let store = Self {
             conn: Mutex::new(conn),
+            db_path: Some(path.to_path_buf()),
         };
         store.init_schema()?;
         Ok(store)
@@ -321,9 +325,56 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         let store = Self {
             conn: Mutex::new(conn),
+            db_path: None,
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    pub fn database_file_sizes(&self) -> (u64, u64) {
+        let Some(ref path) = self.db_path else {
+            return (0, 0);
+        };
+        let db_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        (db_bytes, wal_bytes)
+    }
+
+    pub fn optimize_database(&self) -> Result<(u64, u64), StoreError> {
+        let (before_db, before_wal) = self.database_file_sizes();
+        let before_total = before_db.saturating_add(before_wal);
+        {
+            let conn = self.lock_conn()?;
+            conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                PRAGMA optimize;
+                VACUUM;
+                PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+        }
+        let (after_db, after_wal) = self.database_file_sizes();
+        let after_total = after_db.saturating_add(after_wal);
+        Ok((before_total, after_total))
+    }
+
+    pub fn count_installed_games(&self) -> Result<u32, StoreError> {
+        let conn = self.lock_conn()?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM installed_games", [], |row| row.get(0))?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub fn count_catalog_releases(&self) -> Result<u64, StoreError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM catalog_entries) + (SELECT COUNT(*) FROM external_downloads)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(i64_to_u64(count))
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
@@ -454,6 +505,7 @@ impl Store {
                 hidden INTEGER NOT NULL DEFAULT 0,
                 collections_json TEXT NOT NULL DEFAULT '[]',
                 note_markdown TEXT NOT NULL DEFAULT '',
+                moonlight_app_name TEXT,
                 PRIMARY KEY (source_id, game_id)
             );
 
@@ -575,6 +627,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_wishlist_added_at ON wishlist(added_at DESC);",
         )?;
         ensure_column_exists(&conn, "catalog_entries", "hero_url", "TEXT")?;
+        ensure_column_exists(&conn, "game_properties", "moonlight_app_name", "TEXT")?;
         ensure_column_exists(
             &conn,
             "metadata_cache",
@@ -1261,8 +1314,8 @@ impl Store {
             "INSERT INTO game_properties (
                 source_id, game_id, launch_args, env_json, custom_executable,
                 custom_cover_path, custom_hero_path, proton_version, save_dir_override,
-                favorite, hidden, collections_json, note_markdown
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                favorite, hidden, collections_json, note_markdown, moonlight_app_name
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(source_id, game_id) DO UPDATE SET
                 launch_args = excluded.launch_args,
                 env_json = excluded.env_json,
@@ -1274,7 +1327,8 @@ impl Store {
                 favorite = excluded.favorite,
                 hidden = excluded.hidden,
                 collections_json = excluded.collections_json,
-                note_markdown = excluded.note_markdown",
+                note_markdown = excluded.note_markdown,
+                moonlight_app_name = excluded.moonlight_app_name",
             params![
                 record.source_id,
                 record.game_id,
@@ -1288,7 +1342,8 @@ impl Store {
                 bool_to_i64(record.favorite),
                 bool_to_i64(record.hidden),
                 collections_json,
-                record.note_markdown
+                record.note_markdown,
+                record.moonlight_app_name
             ],
         )?;
         Ok(())
@@ -1303,7 +1358,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT source_id, game_id, launch_args, env_json, custom_executable,
                     custom_cover_path, custom_hero_path, proton_version, save_dir_override,
-                    favorite, hidden, collections_json, note_markdown
+                    favorite, hidden, collections_json, note_markdown, moonlight_app_name
              FROM game_properties
              WHERE source_id = ?1 AND game_id = ?2",
         )?;
@@ -1321,7 +1376,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT source_id, game_id, launch_args, env_json, custom_executable,
                     custom_cover_path, custom_hero_path, proton_version, save_dir_override,
-                    favorite, hidden, collections_json, note_markdown
+                    favorite, hidden, collections_json, note_markdown, moonlight_app_name
              FROM game_properties
              ORDER BY source_id ASC, game_id ASC",
         )?;
@@ -2868,6 +2923,7 @@ fn map_game_properties_row(
     let hidden: i64 = row.get(10)?;
     let collections_json: String = row.get(11)?;
     let note_markdown: String = row.get(12)?;
+    let moonlight_app_name: Option<String> = row.get(13)?;
 
     Ok((|| {
         let env: BTreeMap<String, String> = serde_json::from_str(&env_json)?;
@@ -2886,6 +2942,7 @@ fn map_game_properties_row(
             hidden: i64_to_bool(hidden),
             collections,
             note_markdown,
+            moonlight_app_name,
         })
     })())
 }
@@ -4422,6 +4479,7 @@ mod tests {
             hidden: false,
             collections: vec!["RPG".to_string(), "Co-op".to_string()],
             note_markdown: "Finished act 1".to_string(),
+            moonlight_app_name: Some("Game A Desktop".to_string()),
         };
         store.upsert_game_properties(&props).unwrap();
 
@@ -6499,5 +6557,41 @@ mod tests {
         assert_eq!(hades_notice.normalized_title, "hades");
 
         assert!(notices.iter().all(|n| n.game_id != "celeste"));
+    }
+
+    #[test]
+    fn optimize_database_checkpoints_wal_and_returns_valid_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("peerdeck-metrics.db");
+        let store = Store::open(&db_path).unwrap();
+
+        let big_payload = "x".repeat(4096);
+        for i in 0..80 {
+            store
+                .set_setting(&format!("temp-key-{i}"), &big_payload)
+                .unwrap();
+        }
+        let (db_before, wal_before) = store.database_file_sizes();
+        assert!(db_before > 0);
+        let total_before = db_before + wal_before;
+        assert!(total_before > 0);
+
+        {
+            let conn = store.lock_conn().unwrap();
+            conn.execute("DELETE FROM settings WHERE key LIKE 'temp-key-%'", [])
+                .unwrap();
+        }
+
+        let (before_bytes, after_bytes) = store.optimize_database().unwrap();
+        assert!(before_bytes > 0);
+        assert!(after_bytes > 0);
+        assert!(after_bytes <= before_bytes);
+
+        let (db_after, wal_after) = store.database_file_sizes();
+        assert_eq!(db_after + wal_after, after_bytes);
+        assert_eq!(wal_after, 0);
+
+        assert_eq!(store.count_installed_games().unwrap(), 0);
+        assert_eq!(store.count_catalog_releases().unwrap(), 0);
     }
 }

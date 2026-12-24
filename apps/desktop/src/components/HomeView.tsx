@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Award,
   Camera,
+  Cast,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -64,6 +65,10 @@ export interface LocalOverlayHandlers {
   onUp?: () => void;
   onDown?: () => void;
   onConfirm?: () => void;
+  onSecondary?: () => void;
+  onTertiary?: () => void;
+  onPrevTab?: () => void;
+  onNextTab?: () => void;
 }
 
 export interface NavigationHandlers {
@@ -243,6 +248,7 @@ interface HomeViewProps {
   pinnedNotesGameId: string | null;
   keyboardEnabled: boolean;
   customWelcomeWallpaper: string | null;
+  moonlightReady?: boolean;
   lang?: ResolvedUiLanguage;
   onWelcomeBackdropChange: (mode: WelcomeBackdropMode) => void;
   onCustomWelcomeWallpaperChange: (dataUrl: string | null) => void;
@@ -255,6 +261,7 @@ interface HomeViewProps {
   onOpenFriends: () => void;
   onOpenTrophiesShowcase: (tab?: TrophyShowcaseTab) => void;
   onLaunchGame: (sourceId: string, gameId: string) => Promise<void>;
+  onStreamGame?: (gameId: string, title?: string) => Promise<void>;
   onDownloadGame: (game: UnifiedGameItem) => Promise<void>;
   onPauseDownload: (downloadId: string) => Promise<void>;
   onResumeDownload: (downloadId: string) => Promise<void>;
@@ -303,6 +310,7 @@ export function HomeView({
   pinnedNotesGameId,
   keyboardEnabled,
   customWelcomeWallpaper,
+  moonlightReady = false,
   lang = "en",
   onWelcomeBackdropChange,
   onCustomWelcomeWallpaperChange,
@@ -315,6 +323,7 @@ export function HomeView({
   onOpenFriends,
   onOpenTrophiesShowcase,
   onLaunchGame,
+  onStreamGame,
   onDownloadGame,
   onPauseDownload,
   onResumeDownload,
@@ -496,6 +505,16 @@ export function HomeView({
     if (activeGame.installedRecord) {
       const record = activeGame.installedRecord;
       const items: HomeContextMenuItem[] = [];
+      if (moonlightReady && onStreamGame && !activeGame.revoked) {
+        items.push({
+          id: "stream",
+          label: t("moonlight.streamAction"),
+          icon: Cast,
+          onSelect: () => {
+            onStreamGame(activeGame.gameId, activeGame.title).catch(() => {});
+          }
+        });
+      }
       if (onToggleFavoriteGame) {
         items.push({
           id: "favorite",
@@ -598,16 +617,25 @@ export function HomeView({
       return items;
     }
 
-    const items: HomeContextMenuItem[] = [
-      {
-        id: "trust",
-        label: t("menu.trustAndSecurity"),
-        icon: ShieldCheck,
+    const items: HomeContextMenuItem[] = [];
+    if (moonlightReady && onStreamGame && !activeGame.revoked) {
+      items.push({
+        id: "stream",
+        label: t("moonlight.streamAction"),
+        icon: Cast,
         onSelect: () => {
-          onOpenTrustDetail(activeGame.sourceId, activeGame.gameId).catch(() => {});
+          onStreamGame(activeGame.gameId, activeGame.title).catch(() => {});
         }
+      });
+    }
+    items.push({
+      id: "trust",
+      label: t("menu.trustAndSecurity"),
+      icon: ShieldCheck,
+      onSelect: () => {
+        onOpenTrustDetail(activeGame.sourceId, activeGame.gameId).catch(() => {});
       }
-    ];
+    });
     if (!activeGame.revoked && activeGameDownload) {
       items.push({
         id: "transfer-toggle",
@@ -648,7 +676,9 @@ export function HomeView({
     onUpdateGameCollections,
     onResumeDownload,
     onPauseDownload,
-    onDownloadGame
+    onDownloadGame,
+    moonlightReady,
+    onStreamGame
   ]);
 
   useEffect(() => {
@@ -1781,6 +1811,7 @@ export function HomeView({
             pinnedNotesGameId={pinnedNotesGameId}
             hubRefreshVersion={hubRefreshVersion}
             scrollRef={hubScrollRef}
+            moonlightReady={moonlightReady}
             lang={lang}
             onRegisterLocalOverlay={onRegisterLocalOverlay}
             onRegisterHubNav={registerHubNav}
@@ -1788,6 +1819,7 @@ export function HomeView({
             onCollapse={() => onSetHubExpanded(false)}
             onViewUpdateInStore={onOpenStoreForTitle}
             onStartGameUpdate={onStartGameUpdate}
+            onStreamGame={onStreamGame}
             onLaunchGame={onLaunchGame}
             onDownloadGame={onDownloadGame}
             onPauseDownload={onPauseDownload}

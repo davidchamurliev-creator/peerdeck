@@ -4,6 +4,7 @@ import {
   Archive,
   Award,
   Camera,
+  Cast,
   Check,
   CloudUpload,
   Copy,
@@ -36,6 +37,7 @@ import type {
   GameTrophiesView,
   InstalledGameView,
   InstalledModView,
+  MoonlightStatusView,
   PropertiesTab,
   SaveBackupView,
   SaveConflictView,
@@ -226,6 +228,9 @@ export function GamePropertiesModal({
     useState<ExecutableSafetyReportView | null>(null);
   const [scanningSafety, setScanningSafety] = useState(false);
   const [shaCopied, setShaCopied] = useState(false);
+  const [moonlightStatus, setMoonlightStatus] =
+    useState<MoonlightStatusView | null>(null);
+  const [streamingMoonlight, setStreamingMoonlight] = useState(false);
   const loadRequestId = useRef(0);
 
   useEffect(() => {
@@ -266,7 +271,8 @@ export function GamePropertiesModal({
           loadedShots,
           loadedMods,
           loadedRunners,
-          loadedConflicts
+          loadedConflicts,
+          loadedMoonlight
         ] = await Promise.all([
           api.getGameProperties(target.source_id, target.game_id),
           api.listSaveBackups(target.game_id).catch(() => []),
@@ -274,7 +280,8 @@ export function GamePropertiesModal({
           api.listScreenshots(target.game_id).catch(() => []),
           api.listInstalledMods(target.source_id, target.game_id).catch(() => []),
           api.listCompatRunners().catch(() => []),
-          api.listPendingSaveConflicts().catch(() => [])
+          api.listPendingSaveConflicts().catch(() => []),
+          api.getMoonlightStatus().catch(() => null)
         ]);
         if (loadRequestId.current !== reqId) {
           return;
@@ -287,6 +294,7 @@ export function GamePropertiesModal({
         setScreenshots(loadedShots);
         setInstalledMods(loadedMods);
         setCompatRunners(loadedRunners);
+        setMoonlightStatus(loadedMoonlight);
         const matchingConflict =
           loadedConflicts.find((item) => item.game_id === target.game_id) ?? null;
         setSaveConflict(matchingConflict);
@@ -433,6 +441,33 @@ export function GamePropertiesModal({
       );
     } finally {
       setScanningSafety(false);
+    }
+  };
+
+  const handleStreamViaMoonlight = async () => {
+    if (!props || streamingMoonlight) {
+      return;
+    }
+    setStreamingMoonlight(true);
+    try {
+      const result = await api.launchMoonlightStream({
+        gameId: game.game_id,
+        host: moonlightStatus?.default_host?.trim() || null,
+        appName: props.moonlight_app_name?.trim() || props.title
+      });
+      onNotify(
+        result.launched ? "success" : "info",
+        result.message || `${t("moonlight.launchedToast")}: ${result.app_name}`
+      );
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error
+          ? error.message
+          : t("moonlight.launchFailedToast")
+      );
+    } finally {
+      setStreamingMoonlight(false);
     }
   };
 
@@ -1049,6 +1084,48 @@ export function GamePropertiesModal({
                         }
                         aria-label="Toggle favorite"
                       />
+                    </div>
+                  </div>
+
+                  <div className="ps-field">
+                    <label className="ps-label" htmlFor="ps-game-moonlight-app">
+                      {t("moonlight.appNameLabel")}
+                    </label>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <input
+                        id="ps-game-moonlight-app"
+                        className="ps-input"
+                        style={{ flex: 1, minWidth: 200 }}
+                        value={props.moonlight_app_name ?? ""}
+                        onChange={(event) =>
+                          setProps({
+                            ...props,
+                            moonlight_app_name: event.target.value || null
+                          })
+                        }
+                        placeholder={t("moonlight.appNamePlaceholder")}
+                      />
+                      {(moonlightStatus?.installed ||
+                        Boolean(moonlightStatus?.default_host?.trim())) && (
+                        <button
+                          type="button"
+                          className="ps-btn ps-btn-sm"
+                          disabled={streamingMoonlight}
+                          onClick={() => {
+                            handleStreamViaMoonlight().catch(() => {});
+                          }}
+                        >
+                          <Cast size={13} />
+                          <span>
+                            {streamingMoonlight
+                              ? t("moonlight.streaming")
+                              : t("moonlight.streamBtn")}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--ps-text-muted)", marginTop: 4 }}>
+                      {t("moonlight.appNameHint")}
                     </div>
                   </div>
 

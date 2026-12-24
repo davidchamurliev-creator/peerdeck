@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Local, Timelike, Utc};
 use directories::UserDirs;
 use opendepot_runner::{
     DownloadScheduleSettings, InstalledModManifest, PowerActionMode, RunnerError,
-    SystemHardwareSpecs, detect_battery_status, detect_system_hardware_specs,
-    discover_steam_installed_apps, evaluate_requirements, inspect_drive_space,
-    install_mod_from_path, move_game_installation, open_in_file_manager, scan_executable_safety,
-    set_mod_enabled, uninstall_mod, verify_all_files,
+    SystemHardwareSpecs, detect_battery_status, detect_moonlight_client,
+    detect_system_hardware_specs, discover_steam_installed_apps, evaluate_requirements,
+    inspect_drive_space, install_mod_from_path, move_game_installation, open_in_file_manager,
+    scan_executable_safety, set_mod_enabled, spawn_moonlight_stream, uninstall_mod,
+    validate_moonlight_app_name, validate_moonlight_host, verify_all_files,
 };
 use opendepot_store::{
     GamePropertiesRecord, InstalledModRecord, LibraryFolderRecord, Store, WishlistEntryRecord,
@@ -23,10 +25,11 @@ use crate::autostart;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
     AppSettings, CacheCleanupResultView, CollectionExportResult, CollectionImportResult,
-    DiscoveredPcGameView, DiskSpaceCheckView, ExecutableSafetyReportView, GameProperties,
-    HardwareCheckItem, HardwareCompatibilityView, InstalledGameView, InstalledModView,
-    LibraryFolderView, PowerActionCountdownEvent, StorageDiagnosticsView, SystemHardwareSpecsView,
-    SystemPowerStatusView, UploadPeerView, VerifyResult,
+    DatabaseOptimizeResult, DiscoveredPcGameView, DiskSpaceCheckView, ExecutableSafetyReportView,
+    GameProperties, HardwareCheckItem, HardwareCompatibilityView, InstalledGameView,
+    InstalledModView, LibraryFolderView, MoonlightLaunchResult, MoonlightStatusView,
+    PowerActionCountdownEvent, RuntimeMetricsView, StorageDiagnosticsView,
+    SystemHardwareSpecsView, SystemPowerStatusView, UploadPeerView, VerifyResult,
 };
 use crate::state::{
     AppState, effective_download_limit_for_settings, emit_if_window_exists, expand_tilde_path,
@@ -433,6 +436,7 @@ pub async fn get_game_properties(
         cover_url: state.resolve_artwork_display_url_with_mirrors(raw_cover, &source_mirrors),
         hero_url: state.resolve_artwork_display_url_with_mirrors(raw_hero, &source_mirrors),
         is_local_share,
+        moonlight_app_name: stored_props.moonlight_app_name,
     })
 }
 
@@ -475,6 +479,16 @@ pub async fn update_game_properties(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let moonlight_app_name = match properties
+        .moonlight_app_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_moonlight_app_name(raw)?),
+        None => None,
+    };
+
     let record = GamePropertiesRecord {
         source_id: properties.source_id.clone(),
         game_id: properties.game_id.clone(),
@@ -494,6 +508,7 @@ pub async fn update_game_properties(
             .filter(|c| !c.is_empty())
             .collect(),
         note_markdown: properties.notes.clone(),
+        moonlight_app_name,
     };
 
     state
@@ -2432,6 +2447,7 @@ fn import_collection_json_bytes(
                     hidden: false,
                     collections: Vec::new(),
                     note_markdown: String::new(),
+                    moonlight_app_name: None,
                 });
             if !props
                 .collections
@@ -2721,6 +2737,7 @@ pub async fn update_download_schedule(
     if saved.download_schedule.after_queue_action == "none"
         && state.power_countdown_remaining.load(Ordering::SeqCst) > 0
     {
+        state.power_countdown_gen.fetch_add(1, Ordering::SeqCst);
         state.power_countdown_cancel.store(true, Ordering::SeqCst);
         state.power_countdown_remaining.store(0, Ordering::SeqCst);
         emit_if_window_exists(
@@ -2765,6 +2782,7 @@ pub async fn cancel_power_action_countdown(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    state.power_countdown_gen.fetch_add(1, Ordering::SeqCst);
     let was_active = state.power_countdown_remaining.swap(0, Ordering::SeqCst) > 0;
     state.power_countdown_cancel.store(true, Ordering::SeqCst);
     if was_active {
@@ -2778,6 +2796,206 @@ pub async fn cancel_power_action_countdown(
         );
     }
     Ok(was_active)
+}
+
+fn resolve_moonlight_app_name_for_game(
+    store: &Store,
+    game_id: &str,
+    explicit_app_name: Option<&str>,
+) -> Result<String, String> {
+    if let Some(explicit) = explicit_app_name
+        && !explicit.trim().is_empty()
+    {
+        return validate_moonlight_app_name(explicit);
+    }
+
+    let trimmed_game_id = game_id.trim();
+    if let Ok(installed_list) = store.list_installed_games()
+        && let Some(installed) = installed_list
+            .into_iter()
+            .find(|g| g.game_id == trimmed_game_id)
+    {
+        if let Ok(Some(props)) = store.get_game_properties(&installed.source_id, &installed.game_id)
+            && let Some(override_name) = props
+                .moonlight_app_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        {
+            return validate_moonlight_app_name(override_name);
+        }
+        return validate_moonlight_app_name(&installed.title);
+    }
+
+    if !trimmed_game_id.is_empty() {
+        if let Ok(all_props) = store.list_all_game_properties()
+            && let Some(override_name) = all_props
+                .into_iter()
+                .find(|p| p.game_id == trimmed_game_id)
+                .and_then(|p| p.moonlight_app_name)
+                .filter(|s| !s.trim().is_empty())
+        {
+            return validate_moonlight_app_name(&override_name);
+        }
+
+        if let Ok(entries) = store.search_catalog("", None, None)
+            && let Some(entry) = entries
+                .into_iter()
+                .find(|e| e.entry.game_id == trimmed_game_id)
+        {
+            return validate_moonlight_app_name(&entry.entry.title);
+        }
+
+        return validate_moonlight_app_name(trimmed_game_id);
+    }
+
+    Err("Moonlight app name or game_id is required".to_string())
+}
+
+#[tauri::command]
+pub async fn get_moonlight_status(
+    state: State<'_, AppState>,
+) -> Result<MoonlightStatusView, String> {
+    let binary = tokio::task::spawn_blocking(detect_moonlight_client)
+        .await
+        .map_err(|e| format!("Moonlight detection task failed: {e}"))?;
+    let default_host = state.settings.read().await.default_moonlight_host.clone();
+    Ok(MoonlightStatusView {
+        installed: binary.is_some(),
+        executable_path: binary.map(|b| b.path.to_string_lossy().to_string()),
+        default_host,
+    })
+}
+
+#[tauri::command]
+pub async fn set_default_moonlight_host(
+    state: State<'_, AppState>,
+    host: String,
+) -> Result<MoonlightStatusView, String> {
+    let trimmed = host.trim();
+    let validated_host = if trimmed.is_empty() {
+        String::new()
+    } else {
+        validate_moonlight_host(trimmed)?
+    };
+    let mut cfg = state.settings.read().await.clone();
+    cfg.default_moonlight_host = validated_host.clone();
+    state.save_settings(cfg).await?;
+
+    let binary = tokio::task::spawn_blocking(detect_moonlight_client)
+        .await
+        .map_err(|e| format!("Moonlight detection task failed: {e}"))?;
+    Ok(MoonlightStatusView {
+        installed: binary.is_some(),
+        executable_path: binary.map(|b| b.path.to_string_lossy().to_string()),
+        default_host: validated_host,
+    })
+}
+
+#[tauri::command]
+pub async fn launch_moonlight_stream(
+    state: State<'_, AppState>,
+    game_id: Option<String>,
+    host: Option<String>,
+    app_name: Option<String>,
+) -> Result<MoonlightLaunchResult, String> {
+    let default_host = state.settings.read().await.default_moonlight_host.clone();
+    let raw_host = host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = default_host.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .ok_or_else(|| {
+            "Moonlight host is not configured. Set a default Moonlight host IP or hostname first."
+                .to_string()
+        })?;
+    let validated_host = validate_moonlight_host(raw_host)?;
+    let validated_app_name = resolve_moonlight_app_name_for_game(
+        &state.store,
+        game_id.as_deref().unwrap_or(""),
+        app_name.as_deref(),
+    )?;
+
+    let binary = tokio::task::spawn_blocking(detect_moonlight_client)
+        .await
+        .map_err(|e| format!("Moonlight detection task failed: {e}"))?
+        .ok_or_else(|| {
+            "Moonlight client is not installed. Install Moonlight Game Streaming to stream games."
+                .to_string()
+        })?;
+
+    let host_for_spawn = validated_host.clone();
+    let app_for_spawn = validated_app_name.clone();
+    tokio::task::spawn_blocking(move || {
+        spawn_moonlight_stream(&binary, &host_for_spawn, &app_for_spawn)
+    })
+    .await
+    .map_err(|e| format!("Moonlight launch task failed: {e}"))??;
+
+    Ok(MoonlightLaunchResult {
+        launched: true,
+        host: validated_host.clone(),
+        app_name: validated_app_name.clone(),
+        message: format!("Launched Moonlight stream for {validated_app_name} on {validated_host}"),
+    })
+}
+
+#[tauri::command]
+pub async fn get_runtime_metrics(
+    state: State<'_, AppState>,
+) -> Result<RuntimeMetricsView, String> {
+    let (process_memory_bytes, process_cpu_percent) = state.sample_process_metrics();
+    let uptime_secs = state.started_at.elapsed().as_secs();
+    let (sqlite_db_bytes, sqlite_wal_bytes) = state.store.database_file_sizes();
+    let installed_games_count = state.store.count_installed_games().unwrap_or(0);
+    let catalog_releases_count = state.store.count_catalog_releases().unwrap_or(0);
+    let active_downloads_count = {
+        let guard = state.downloads.read().await;
+        guard
+            .values()
+            .filter(|d| {
+                d.finalizing
+                    || matches!(
+                        d.record.state.as_str(),
+                        "downloading" | "queued" | "verifying"
+                    )
+            })
+            .count() as u32
+    };
+    let lan_peers_count = state.lan_discovery.list_peers().await.len() as u32;
+
+    Ok(RuntimeMetricsView {
+        process_memory_bytes,
+        process_cpu_percent,
+        uptime_secs,
+        sqlite_db_bytes,
+        sqlite_wal_bytes,
+        installed_games_count,
+        catalog_releases_count,
+        active_downloads_count,
+        lan_peers_count,
+    })
+}
+
+#[tauri::command]
+pub async fn optimize_database(
+    state: State<'_, AppState>,
+) -> Result<DatabaseOptimizeResult, String> {
+    let store = Arc::clone(&state.store);
+    let (before_bytes, after_bytes) =
+        tokio::task::spawn_blocking(move || store.optimize_database())
+            .await
+            .map_err(|e| format!("database optimization task failed: {e}"))?
+            .map_err(|e| format!("failed to optimize database: {e}"))?;
+    let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
+    Ok(DatabaseOptimizeResult {
+        before_bytes,
+        after_bytes,
+        reclaimed_bytes,
+        wal_checkpointed: true,
+    })
 }
 
 #[cfg(test)]
@@ -3055,6 +3273,7 @@ mod tests {
                     hidden: false,
                     collections: cols,
                     note_markdown: String::new(),
+                    moonlight_app_name: None,
                 })
                 .unwrap();
         }
@@ -3235,5 +3454,49 @@ mod tests {
         assert_eq!(effective_download_limit_for_settings(&cfg, 23), (true, 20480));
         assert_eq!(effective_download_limit_for_settings(&cfg, 3), (true, 20480));
         assert_eq!(effective_download_limit_for_settings(&cfg, 14), (false, 2000));
+        assert_eq!(cfg.default_moonlight_host, "");
+    }
+
+    #[test]
+    fn moonlight_app_name_resolution_prefers_explicit_then_override_then_title() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        store
+            .upsert_installed_game(&opendepot_store::InstalledGameRecord {
+                source_id: "src-a".to_string(),
+                game_id: "hollow-knight".to_string(),
+                version: "1.5.78".to_string(),
+                platform: "windows".to_string(),
+                title: "Hollow Knight".to_string(),
+                install_path: "/games/hk".to_string(),
+                size_bytes: 1024,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: now,
+            })
+            .unwrap();
+
+        assert_eq!(
+            resolve_moonlight_app_name_for_game(&store, "hollow-knight", None).unwrap(),
+            "Hollow Knight"
+        );
+
+        store
+            .upsert_game_properties(&GamePropertiesRecord {
+                source_id: "src-a".to_string(),
+                game_id: "hollow-knight".to_string(),
+                moonlight_app_name: Some("Hollow Knight Sunshine".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            resolve_moonlight_app_name_for_game(&store, "hollow-knight", None).unwrap(),
+            "Hollow Knight Sunshine"
+        );
+        assert_eq!(
+            resolve_moonlight_app_name_for_game(&store, "hollow-knight", Some("Desktop")).unwrap(),
+            "Desktop"
+        );
     }
 }

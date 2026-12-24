@@ -8,6 +8,7 @@ import {
   FileDown,
   FileJson,
   Gamepad2,
+  Keyboard,
   RefreshCw,
   Share2,
   ShieldCheck,
@@ -24,6 +25,7 @@ import type {
 import { getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
+import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import type { NavigationHandlers } from "./HomeView";
 import { LanPeersStrip } from "./LanPeersStrip";
 import { SafeImage } from "./SafeImage";
@@ -81,6 +83,7 @@ interface StoreViewProps {
   onInstallLocalTorrent?: () => Promise<void> | void;
   onRemoveSource: (sourceId: string) => Promise<void>;
   onSelectGame: (group: StoreGameGroupView) => void;
+  onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -117,6 +120,7 @@ export function StoreView({
   onInstallLocalTorrent,
   onRemoveSource,
   onSelectGame,
+  onOpenVirtualKeyboard,
   onNotify
 }: StoreViewProps) {
   const t = createTranslator(lang);
@@ -1031,6 +1035,24 @@ export function StoreView({
             placeholder={t("store.searchPlaceholder")}
             aria-label={t("store.searchPlaceholder")}
           />
+          {onOpenVirtualKeyboard && (
+            <button
+              type="button"
+              className="ps-vk-trigger-btn"
+              title={t("vk.openButton")}
+              aria-label={t("vk.openButton")}
+              onClick={() =>
+                onOpenVirtualKeyboard({
+                  title: t("store.title"),
+                  initialValue: searchFilter,
+                  placeholder: t("store.searchPlaceholder"),
+                  onSubmit: (val) => setSearchFilter(val)
+                })
+              }
+            >
+              <Keyboard size={15} strokeWidth={1.75} />
+            </button>
+          )}
           {sources.length > 0 && (
             <button
               type="button"
@@ -1064,6 +1086,24 @@ export function StoreView({
             placeholder={t("store.connectPlaceholder")}
             aria-label={t("store.connectPlaceholder")}
           />
+          {onOpenVirtualKeyboard && (
+            <button
+              type="button"
+              className="ps-vk-trigger-btn"
+              title={t("vk.openButton")}
+              aria-label={t("vk.openButton")}
+              onClick={() =>
+                onOpenVirtualKeyboard({
+                  title: t("home.connect"),
+                  initialValue: sourceInput,
+                  placeholder: t("store.connectPlaceholder"),
+                  onSubmit: (val) => setSourceInput(val)
+                })
+              }
+            >
+              <Keyboard size={15} strokeWidth={1.75} />
+            </button>
+          )}
           <button
             type="submit"
             className="ps-cta-primary"

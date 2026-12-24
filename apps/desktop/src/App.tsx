@@ -59,6 +59,11 @@ const FriendsModal = lazy(() =>
 const GameDetailModal = lazy(() =>
   import("./components/GameDetailModal").then((m) => ({ default: m.GameDetailModal }))
 );
+const GamepadKeyboardModal = lazy(() =>
+  import("./components/GamepadKeyboardModal").then((m) => ({
+    default: m.GamepadKeyboardModal
+  }))
+);
 const GamePropertiesModal = lazy(() =>
   import("./components/GamePropertiesModal").then((m) => ({
     default: m.GamePropertiesModal
@@ -116,6 +121,7 @@ import type {
   GameUpdateProgressEvent,
   InstalledGameView,
   LibraryFolderView,
+  MoonlightStatusView,
   NavSection,
   PowerActionCountdownEvent,
   PropertiesTab,
@@ -132,6 +138,7 @@ import type {
   WishlistEntryView
 } from "./types/opendepot";
 import type { SpeedSample } from "./components/DownloadsDrawer";
+import type { VirtualKeyboardConfig } from "./components/GamepadKeyboardModal";
 import type { AddGameModalTab } from "./components/AddGameModal";
 import type { LaunchSafetyWarningTarget } from "./components/LaunchSafetyModal";
 import type { TrophyShowcaseTab } from "./components/TrophiesShowcaseModal";
@@ -211,9 +218,17 @@ export function App() {
     () => loadCustomWelcomeWallpaper()
   );
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
+  const keyboardOverlayRef = useRef<LocalOverlayHandlers | null>(null);
   const localOverlayRef = useRef<LocalOverlayHandlers | null>(null);
   const modalNavRef = useRef<NavigationHandlers | null>(null);
   const homeNavRef = useRef<NavigationHandlers | null>(null);
+
+  const registerKeyboardOverlay = useCallback(
+    (handlers: LocalOverlayHandlers | null) => {
+      keyboardOverlayRef.current = handlers;
+    },
+    []
+  );
 
   const registerLocalOverlay = useCallback(
     (handlers: LocalOverlayHandlers | null) => {
@@ -315,6 +330,10 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [virtualKeyboard, setVirtualKeyboard] =
+    useState<VirtualKeyboardConfig | null>(null);
+  const [moonlightStatus, setMoonlightStatus] =
+    useState<MoonlightStatusView | null>(null);
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSection>("storage");
   const [addGameOpen, setAddGameOpen] = useState(false);
@@ -407,7 +426,8 @@ export function App() {
       nextGameUpdates,
       nextSaveConflicts,
       nextDownloadSchedule,
-      nextPowerStatus
+      nextPowerStatus,
+      nextMoonlightStatus
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -428,7 +448,8 @@ export function App() {
       api.checkGameUpdates().catch(() => []),
       api.listPendingSaveConflicts().catch(() => []),
       api.getDownloadSchedule().catch(() => DEFAULT_DOWNLOAD_SCHEDULE),
-      api.getSystemPowerStatus().catch(() => null)
+      api.getSystemPowerStatus().catch(() => null),
+      api.getMoonlightStatus().catch(() => null)
     ]);
 
     setSources(nextSources);
@@ -438,6 +459,7 @@ export function App() {
     setSettings(nextSettings);
     setDownloadSchedule(nextDownloadSchedule);
     setPowerStatus(nextPowerStatus);
+    setMoonlightStatus(nextMoonlightStatus);
     if (
       nextPowerStatus &&
       nextPowerStatus.pending_countdown_secs !== null &&
@@ -1859,7 +1881,64 @@ export function App() {
     setFocusZone("actions");
   }, []);
 
+  const openVirtualKeyboard = useCallback((config: VirtualKeyboardConfig) => {
+    playConfirmChime();
+    setVirtualKeyboard(config);
+  }, []);
+
+  const openQuickVirtualKeyboard = useCallback(() => {
+    const lang = getUiLanguage();
+    openVirtualKeyboard({
+      title: translate(lang, "vk.title"),
+      initialValue: searchQuery,
+      placeholder: translate(lang, "nav.searchPlaceholder"),
+      onSubmit: (val) => {
+        setSearchQuery(val);
+        if (val.trim()) {
+          setSection("games");
+          setHubExpanded(false);
+          setSearchOpen(true);
+        }
+      }
+    });
+  }, [openVirtualKeyboard, searchQuery]);
+
+  const handleStreamMoonlight = useCallback(
+    async (gameId: string, title?: string) => {
+      const lang = getUiLanguage();
+      try {
+        const result = await api.launchMoonlightStream({
+          gameId,
+          host: moonlightStatus?.default_host?.trim() || null,
+          appName: null
+        });
+        playConfirmChime();
+        triggerGamepadHaptic("confirm");
+        pushToast(
+          result.launched ? "success" : "info",
+          result.message ||
+            `${translate(lang, "moonlight.launchedToast")}: ${
+              result.app_name || title || gameId
+            }`
+        );
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error
+            ? error.message
+            : translate(lang, "moonlight.launchFailedToast")
+        );
+      }
+    },
+    [moonlightStatus, pushToast]
+  );
+
+  const moonlightReady = Boolean(
+    moonlightStatus?.installed && moonlightStatus.default_host.trim()
+  );
+
   const anyOverlayOpen =
+    virtualKeyboard !== null ||
     powerCountdown !== null ||
     launchWarningTarget !== null ||
     activeSaveConflict !== null ||
@@ -1880,7 +1959,10 @@ export function App() {
     allGamesOpen;
 
   const closeTopOverlay = useCallback(() => {
-    if (powerCountdown) {
+    if (virtualKeyboard) {
+      playBackTick();
+      setVirtualKeyboard(null);
+    } else if (powerCountdown) {
       handleCancelPowerCountdown().catch(() => {});
     } else if (launchWarningTarget) {
       playBackTick();
@@ -1939,6 +2021,7 @@ export function App() {
       handleSetHubExpanded(false);
     }
   }, [
+    virtualKeyboard,
     powerCountdown,
     handleCancelPowerCountdown,
     launchWarningTarget,
@@ -2040,6 +2123,30 @@ export function App() {
         (event.key.toLowerCase() === "k" || event.code === "KeyK")
       ) {
         event.preventDefault();
+        if (event.shiftKey) {
+          setVirtualKeyboard((prev) => {
+            if (prev) {
+              playBackTick();
+              return null;
+            }
+            const lang = getUiLanguage();
+            playConfirmChime();
+            return {
+              title: translate(lang, "vk.title"),
+              initialValue: searchQuery,
+              placeholder: translate(lang, "nav.searchPlaceholder"),
+              onSubmit: (val) => {
+                setSearchQuery(val);
+                if (val.trim()) {
+                  setSection("games");
+                  setHubExpanded(false);
+                  setSearchOpen(true);
+                }
+              }
+            };
+          });
+          return;
+        }
         setCommandPaletteOpen((prev) => {
           const next = !prev;
           if (next) {
@@ -2054,7 +2161,7 @@ export function App() {
     window.addEventListener("keydown", handleCommandPaletteShortcut);
     return () =>
       window.removeEventListener("keydown", handleCommandPaletteShortcut);
-  }, []);
+  }, [searchQuery]);
 
   useEffect(() => {
     const handleCompanionShortcut = (event: KeyboardEvent) => {
@@ -2179,6 +2286,14 @@ export function App() {
 
   const gamepadStatus = useGamepad({
     onPrevTab: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onPrevTab?.();
+        return;
+      }
+      if (localOverlayRef.current?.onPrevTab) {
+        localOverlayRef.current.onPrevTab();
+        return;
+      }
       if (anyOverlayOpen || localOverlayRef.current || searchOpen) {
         return;
       }
@@ -2188,6 +2303,14 @@ export function App() {
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
     onNextTab: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onNextTab?.();
+        return;
+      }
+      if (localOverlayRef.current?.onNextTab) {
+        localOverlayRef.current.onNextTab();
+        return;
+      }
       if (anyOverlayOpen || localOverlayRef.current || searchOpen) {
         return;
       }
@@ -2196,7 +2319,25 @@ export function App() {
       setFocusZone("rail");
       setSection((prev) => (prev === "games" ? "host" : "games"));
     },
+    onSecondary: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onSecondary?.();
+        return;
+      }
+      localOverlayRef.current?.onSecondary?.();
+    },
+    onTertiary: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onTertiary?.();
+        return;
+      }
+      localOverlayRef.current?.onTertiary?.();
+    },
     onLeft: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onPrev?.();
+        return;
+      }
       triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onPrev?.();
@@ -2224,6 +2365,10 @@ export function App() {
       }
     },
     onRight: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onNext?.();
+        return;
+      }
       triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onNext?.();
@@ -2251,6 +2396,10 @@ export function App() {
       }
     },
     onDown: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onDown?.();
+        return;
+      }
       triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onDown?.();
@@ -2274,6 +2423,10 @@ export function App() {
       }
     },
     onUp: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onUp?.();
+        return;
+      }
       triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.onUp?.();
@@ -2297,6 +2450,10 @@ export function App() {
       }
     },
     onConfirm: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.onConfirm?.();
+        return;
+      }
       triggerGamepadHaptic("confirm");
       if (localOverlayRef.current) {
         localOverlayRef.current.onConfirm?.();
@@ -2320,6 +2477,10 @@ export function App() {
       }
     },
     onBack: () => {
+      if (keyboardOverlayRef.current) {
+        keyboardOverlayRef.current.dismiss();
+        return;
+      }
       triggerGamepadHaptic("nav");
       if (localOverlayRef.current) {
         localOverlayRef.current.dismiss();
@@ -2737,6 +2898,7 @@ export function App() {
             pinnedNotesGameId={pinnedNotes?.gameId ?? null}
             keyboardEnabled={!anyOverlayOpen && !searchOpen && !controlCenterOpen}
             customWelcomeWallpaper={customWelcomeWallpaper}
+            moonlightReady={moonlightReady}
             lang={uiLang}
             onWelcomeBackdropChange={setWelcomeBackdrop}
             onCustomWelcomeWallpaperChange={setCustomWelcomeWallpaper}
@@ -2751,6 +2913,7 @@ export function App() {
             onOpenFriends={() => setFriendsOpen(true)}
             onOpenTrophiesShowcase={(tab) => openTrophiesShowcase(tab ?? "games")}
             onLaunchGame={handleLaunch}
+            onStreamGame={handleStreamMoonlight}
             onDownloadGame={handleDownloadUnified}
             onPauseDownload={handlePauseDownload}
             onResumeDownload={handleResumeDownload}
@@ -2814,6 +2977,7 @@ export function App() {
             open={storeOpen}
             navActive={
               storeOpen &&
+              !virtualKeyboard &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -2855,6 +3019,7 @@ export function App() {
             onInstallLocalTorrent={handlePickLocalTorrent}
             onRemoveSource={handleRemoveSource}
             onSelectGame={(group) => setStoreSheetGame(group)}
+            onOpenVirtualKeyboard={openVirtualKeyboard}
             onNotify={pushToast}
           />
         )}
@@ -2864,6 +3029,7 @@ export function App() {
             group={storeSheetGame}
             navActive={
               storeSheetGame !== null &&
+              !virtualKeyboard &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -2926,6 +3092,7 @@ export function App() {
             open={allGamesOpen}
             navActive={
               allGamesOpen &&
+              !virtualKeyboard &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -2961,6 +3128,7 @@ export function App() {
             onToggleFavorite={handleToggleFavorite}
             onUpdateGameCollections={handleUpdateGameCollections}
             onCollectionImported={refreshAll}
+            onOpenVirtualKeyboard={openVirtualKeyboard}
             onNotify={pushToast}
           />
         )}
@@ -3112,6 +3280,7 @@ export function App() {
                 return "";
               }
             }}
+            onOpenVirtualKeyboard={openVirtualKeyboard}
           />
         )}
 
@@ -3120,6 +3289,7 @@ export function App() {
             open={trophiesOpen}
             navActive={
               trophiesOpen &&
+              !virtualKeyboard &&
               !powerCountdown &&
               !launchWarningTarget &&
               !activeSaveConflict &&
@@ -3260,6 +3430,8 @@ export function App() {
                 setPowerStatus(nextPower);
               }
             }}
+            onMoonlightStatusChanged={setMoonlightStatus}
+            onOpenVirtualKeyboard={openVirtualKeyboard}
             onNotify={pushToast}
           />
         )}
@@ -3409,6 +3581,7 @@ export function App() {
             onToggleCompanionOverlay={() => {
               handleToggleCompanionOverlay().catch(() => {});
             }}
+            onOpenKeyboard={openQuickVirtualKeyboard}
             onToggleFullscreen={toggleFullscreen}
             onOpenSettings={() => {
               setSettingsInitialSection("storage");
@@ -3420,6 +3593,7 @@ export function App() {
         {commandPaletteOpen && (
           <CommandPaletteModal
             open={commandPaletteOpen}
+            suspended={virtualKeyboard !== null}
             installedGames={installedGames}
             wishlist={wishlist}
             friends={social?.friends ?? []}
@@ -3467,6 +3641,16 @@ export function App() {
             onSwitchLanguage={() => {
               handleChangeUiLanguage(uiLang === "ru" ? "en" : "ru").catch(() => {});
             }}
+            onOpenVirtualKeyboard={openVirtualKeyboard}
+          />
+        )}
+
+        {virtualKeyboard && (
+          <GamepadKeyboardModal
+            config={virtualKeyboard}
+            lang={uiLang}
+            onRegisterLocalOverlay={registerKeyboardOverlay}
+            onClose={() => setVirtualKeyboard(null)}
           />
         )}
       </Suspense>

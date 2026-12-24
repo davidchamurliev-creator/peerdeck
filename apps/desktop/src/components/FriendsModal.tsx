@@ -7,6 +7,7 @@ import {
   Download,
   Edit3,
   Gamepad2,
+  Keyboard,
   LogOut,
   MessageSquare,
   Plus,
@@ -29,6 +30,7 @@ import type {
 } from "../types/opendepot";
 import { formatDateTime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import { LanPeersStrip } from "./LanPeersStrip";
 import { buildPeerdeckConnectUri, QrCodeCard } from "./QrCodeCard";
 import { SafeImage } from "./SafeImage";
@@ -56,6 +58,7 @@ interface FriendsModalProps {
   onJoinCircle: (inviteCode: string) => Promise<void>;
   onLeaveCircle: (circleId: string) => Promise<void>;
   onRegenerateCircleInvite: (circleId: string) => Promise<string>;
+  onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
 }
 
 export function FriendsModal({
@@ -80,7 +83,8 @@ export function FriendsModal({
   onCreateCircle,
   onJoinCircle,
   onLeaveCircle,
-  onRegenerateCircleInvite
+  onRegenerateCircleInvite,
+  onOpenVirtualKeyboard
 }: FriendsModalProps) {
   const t = createTranslator(lang);
   const [editingName, setEditingName] = useState(false);
@@ -585,6 +589,24 @@ export function FriendsModal({
                   placeholder={t("friends.chatPlaceholder")}
                   aria-label={t("friends.chatPlaceholder")}
                 />
+                {onOpenVirtualKeyboard && (
+                  <button
+                    type="button"
+                    className="ps-vk-trigger-btn"
+                    title={t("vk.openButton")}
+                    aria-label={t("vk.openButton")}
+                    onClick={() =>
+                      onOpenVirtualKeyboard({
+                        title: activeChatFriend.display_name,
+                        initialValue: chatInput,
+                        placeholder: t("friends.chatPlaceholder"),
+                        onSubmit: (val) => setChatInput(val)
+                      })
+                    }
+                  >
+                    <Keyboard size={15} strokeWidth={1.75} />
+                  </button>
+                )}
                 <button
                   type="submit"
                   className="ps-btn ps-btn-primary ps-btn-sm"
@@ -851,6 +873,24 @@ export function FriendsModal({
                     onChange={(event) => setFriendCodeInput(event.target.value)}
                     placeholder={t("friends.pasteFriendCode")}
                   />
+                  {onOpenVirtualKeyboard && (
+                    <button
+                      type="button"
+                      className="ps-vk-trigger-btn"
+                      title={t("vk.openButton")}
+                      aria-label={t("vk.openButton")}
+                      onClick={() =>
+                        onOpenVirtualKeyboard({
+                          title: t("friends.title"),
+                          initialValue: friendCodeInput,
+                          placeholder: t("friends.pasteFriendCode"),
+                          onSubmit: (val) => setFriendCodeInput(val)
+                        })
+                      }
+                    >
+                      <Keyboard size={15} strokeWidth={1.75} />
+                    </button>
+                  )}
                   <input
                     className="ps-input"
                     style={{ flex: 1, minWidth: 140 }}

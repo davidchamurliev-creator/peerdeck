@@ -10,6 +10,8 @@ export type GamepadAction =
   | "down"
   | "confirm"
   | "back"
+  | "secondary"
+  | "tertiary"
   | "prev_tab"
   | "next_tab";
 
@@ -20,6 +22,8 @@ export interface GamepadHandlers {
   onDown?: () => void;
   onConfirm?: () => void;
   onBack?: () => void;
+  onSecondary?: () => void;
+  onTertiary?: () => void;
   onPrevTab?: () => void;
   onNextTab?: () => void;
 }
@@ -211,6 +215,12 @@ export function useGamepad(handlers: GamepadHandlers): GamepadStatus {
         case "back":
           h.onBack?.();
           break;
+        case "secondary":
+          h.onSecondary?.();
+          break;
+        case "tertiary":
+          h.onTertiary?.();
+          break;
         case "prev_tab":
           h.onPrevTab?.();
           break;
@@ -299,11 +309,17 @@ export function useGamepad(handlers: GamepadHandlers): GamepadStatus {
         const backPressed = isSonyNonStandard
           ? Boolean(buttons[2]?.pressed)
           : Boolean(buttons[1]?.pressed);
+        const secondaryPressed = isSonyNonStandard
+          ? Boolean(buttons[0]?.pressed)
+          : Boolean(buttons[2]?.pressed);
+        const tertiaryPressed = Boolean(buttons[3]?.pressed);
         const l1Pressed = Boolean(buttons[4]?.pressed);
         const r1Pressed = Boolean(buttons[5]?.pressed);
 
         fireOnce("confirm", "confirm", confirmPressed);
         fireOnce("back", "back", backPressed);
+        fireRepeatable("secondary", "secondary", secondaryPressed, now);
+        fireOnce("tertiary", "tertiary", tertiaryPressed);
         fireOnce("l1", "prev_tab", l1Pressed);
         fireOnce("r1", "next_tab", r1Pressed);
       }

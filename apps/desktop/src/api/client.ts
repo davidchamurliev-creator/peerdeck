@@ -16,6 +16,7 @@ import type {
   CompatRunnerInfo,
   DaemonStatus,
   DailyPlaytimePointView,
+  DatabaseOptimizeResult,
   DeepLinkPayloadView,
   DiscoveredPcGameView,
   DiskSpaceCheckView,
@@ -52,11 +53,14 @@ import type {
   LibraryFolderView,
   LocalTorrentInspectView,
   MagnetHealthView,
+  MoonlightLaunchResult,
+  MoonlightStatusView,
   PeerdeckCircleView,
   PlaySessionView,
   PlaytimeAnalyticsView,
   PowerActionCountdownEvent,
   RecentTrophyUnlockView,
+  RuntimeMetricsView,
   SaveBackupView,
   SaveConflictView,
   SaveSyncResult,
@@ -139,6 +143,10 @@ interface DemoStore {
   pendingSaveConflicts: SaveConflictView[];
   downloadSchedule: DownloadScheduleSettings;
   pendingCountdownSecs: number | null;
+  moonlightStatus: MoonlightStatusView;
+  demoStartedAtMs: number;
+  sqliteDbBytes: number;
+  sqliteWalBytes: number;
 }
 
 function normalizeDemoTitle(title: string): string {
@@ -1889,7 +1897,15 @@ function createInitialDemoStore(): DemoStore {
     lanPeers,
     pendingSaveConflicts,
     downloadSchedule,
-    pendingCountdownSecs: null
+    pendingCountdownSecs: null,
+    moonlightStatus: {
+      installed: true,
+      executable_path: "/Applications/Moonlight.app/Contents/MacOS/Moonlight",
+      default_host: "192.168.1.42"
+    },
+    demoStartedAtMs: Date.now() - 4_320_000,
+    sqliteDbBytes: 6_840_000,
+    sqliteWalBytes: 1_520_000
   };
 }
 
@@ -2932,7 +2948,8 @@ export async function getGameProperties(
     collections: installed?.collections ?? [],
     cover_url: installed?.cover_url ?? catalog?.cover_url ?? null,
     hero_url: installed?.hero_url ?? catalog?.hero_url ?? null,
-    is_local_share: installed?.is_local_share ?? false
+    is_local_share: installed?.is_local_share ?? false,
+    moonlight_app_name: null
   };
   store.propertiesByGame[gameId] = created;
   return { ...created };
@@ -6336,5 +6353,136 @@ export async function subscribePowerActionCountdown(
   demoPowerCountdownListeners.add(handler);
   return () => {
     demoPowerCountdownListeners.delete(handler);
+  };
+}
+
+export async function getMoonlightStatus(): Promise<MoonlightStatusView> {
+  if (isTauriRuntime()) {
+    return invoke<MoonlightStatusView>("get_moonlight_status");
+  }
+  const store = getDemoStore();
+  return { ...store.moonlightStatus };
+}
+
+export async function setDefaultMoonlightHost(
+  host: string
+): Promise<MoonlightStatusView> {
+  const cleanHost = host.trim();
+  if (isTauriRuntime()) {
+    return invoke<MoonlightStatusView>("set_default_moonlight_host", {
+      host: cleanHost
+    });
+  }
+  const store = getDemoStore();
+  store.moonlightStatus = {
+    ...store.moonlightStatus,
+    default_host: cleanHost
+  };
+  return { ...store.moonlightStatus };
+}
+
+export async function launchMoonlightStream(params: {
+  gameId?: string | null;
+  host?: string | null;
+  appName?: string | null;
+}): Promise<MoonlightLaunchResult> {
+  const gameId = params.gameId ?? null;
+  const host = params.host?.trim() || null;
+  const appName = params.appName?.trim() || null;
+  if (isTauriRuntime()) {
+    return invoke<MoonlightLaunchResult>("launch_moonlight_stream", {
+      gameId,
+      host,
+      appName
+    });
+  }
+  const store = getDemoStore();
+  const resolvedHost = host || store.moonlightStatus.default_host.trim();
+  if (!store.moonlightStatus.installed) {
+    throw new Error("Moonlight client is not installed on this device.");
+  }
+  if (!resolvedHost) {
+    throw new Error("Configure a default Moonlight Host PC first.");
+  }
+  const props = gameId ? store.propertiesByGame[gameId] : undefined;
+  const installed = gameId
+    ? store.installed.find((item) => item.game_id === gameId)
+    : undefined;
+  const catalogGame = gameId
+    ? store.games.find((item) => item.game_id === gameId)
+    : undefined;
+  const resolvedApp =
+    appName ||
+    props?.moonlight_app_name?.trim() ||
+    installed?.title ||
+    catalogGame?.title ||
+    "Desktop";
+  return {
+    launched: true,
+    host: resolvedHost,
+    app_name: resolvedApp,
+    message: `Streaming ${resolvedApp} from ${resolvedHost} via Moonlight.`
+  };
+}
+
+export async function getRuntimeMetrics(): Promise<RuntimeMetricsView> {
+  if (isTauriRuntime()) {
+    return invoke<RuntimeMetricsView>("get_runtime_metrics");
+  }
+  const store = getDemoStore();
+  const activeDownloadsCount = store.downloads.filter(
+    (d) =>
+      d.state === "downloading" ||
+      d.state === "queued" ||
+      d.state === "verifying"
+  ).length;
+  const uptimeSecs = Math.max(
+    1,
+    Math.floor((Date.now() - store.demoStartedAtMs) / 1000)
+  );
+  return {
+    process_memory_bytes: 138_400_000,
+    process_cpu_percent: 1.4,
+    uptime_secs: uptimeSecs,
+    sqlite_db_bytes: store.sqliteDbBytes,
+    sqlite_wal_bytes: store.sqliteWalBytes,
+    installed_games_count: store.installed.length,
+    catalog_releases_count: store.games.length + store.externalOptions.length,
+    active_downloads_count: activeDownloadsCount,
+    lan_peers_count: store.lanPeers.length
+  };
+}
+
+export async function optimizeDatabase(): Promise<DatabaseOptimizeResult> {
+  if (isTauriRuntime()) {
+    return invoke<DatabaseOptimizeResult>("optimize_database");
+  }
+  const store = getDemoStore();
+  const beforeBytes = store.sqliteDbBytes + store.sqliteWalBytes;
+  const hadWal = store.sqliteWalBytes > 0;
+  const compactedDb = Math.max(
+    4_950_000,
+    Math.round(store.sqliteDbBytes * 0.88)
+  );
+  store.sqliteDbBytes = compactedDb;
+  store.sqliteWalBytes = 0;
+  const afterBytes = store.sqliteDbBytes + store.sqliteWalBytes;
+  const reclaimedBytes = Math.max(0, beforeBytes - afterBytes);
+  store.storageDiagnostics = {
+    ...store.storageDiagnostics,
+    cache_bytes: Math.max(
+      12_000_000,
+      store.storageDiagnostics.cache_bytes - reclaimedBytes
+    ),
+    total_overhead_bytes: Math.max(
+      12_000_000,
+      store.storageDiagnostics.total_overhead_bytes - reclaimedBytes
+    )
+  };
+  return {
+    before_bytes: beforeBytes,
+    after_bytes: afterBytes,
+    reclaimed_bytes: reclaimedBytes,
+    wal_checkpointed: hadWal
   };
 }

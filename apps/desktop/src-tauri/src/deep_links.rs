@@ -52,12 +52,9 @@ pub fn percent_decode_utf8(input: &str) -> Result<String, String> {
 }
 
 fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = input.split_at(prefix.len());
-    if head.eq_ignore_ascii_case(prefix) {
-        Some(tail)
+    let head = input.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        input.get(prefix.len()..)
     } else {
         None
     }
@@ -358,5 +355,14 @@ mod tests {
         assert!(parse_deep_link_arg("/Applications/Peerdeck.app").is_none());
         assert!(parse_deep_link_arg("/Users/gamer/notes.txt").is_none());
         assert!(parse_deep_link_arg("magnet:?xt=urn:btih:abc\nnewline").is_none());
+        assert!(parse_deep_link_arg("Привет мир! файл.txt").is_none());
+
+        let cyrillic_torrent = parse_deep_link_arg("Привет мир!.torrent").unwrap();
+        assert_eq!(cyrillic_torrent.kind, "torrent_file");
+        assert_eq!(cyrillic_torrent.value, "Привет мир!.torrent");
+
+        let cjk_json = parse_deep_link_arg("ゲームコレクション.json").unwrap();
+        assert_eq!(cjk_json.kind, "json_source");
+        assert_eq!(cjk_json.value, "ゲームコレクション.json");
     }
 }

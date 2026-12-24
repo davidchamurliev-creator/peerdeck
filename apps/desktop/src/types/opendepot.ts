@@ -256,6 +256,8 @@ export interface AppSettings {
   preferred_repack_languages?: string[];
   ui_language?: string;
   auto_sync_external_sources?: boolean;
+  download_schedule?: DownloadScheduleSettings;
+  default_moonlight_host?: string;
 }
 
 export interface SyncResult {
@@ -406,7 +408,11 @@ export interface GameProperties {
   cover_url: string | null;
   hero_url: string | null;
   is_local_share: boolean;
+  moonlight_app_name?: string | null;
 }
+
+export type GamePropertiesView = GameProperties;
+export type UpdateGamePropertiesRequest = GameProperties;
 
 export interface ArtworkCandidate {
   id: string;
@@ -900,6 +906,38 @@ export interface SystemPowerStatusView {
 export interface PowerActionCountdownEvent {
   action: "sleep" | "shutdown";
   remaining_secs: number;
+}
+
+export interface MoonlightStatusView {
+  installed: boolean;
+  executable_path: string | null;
+  default_host: string;
+}
+
+export interface MoonlightLaunchResult {
+  launched: boolean;
+  host: string;
+  app_name: string;
+  message: string;
+}
+
+export interface RuntimeMetricsView {
+  process_memory_bytes: number;
+  process_cpu_percent: number;
+  uptime_secs: number;
+  sqlite_db_bytes: number;
+  sqlite_wal_bytes: number;
+  installed_games_count: number;
+  catalog_releases_count: number;
+  active_downloads_count: number;
+  lan_peers_count: number;
+}
+
+export interface DatabaseOptimizeResult {
+  before_bytes: number;
+  after_bytes: number;
+  reclaimed_bytes: number;
+  wal_checkpointed: boolean;
 }
 
 export type NavSection = "games" | "host";

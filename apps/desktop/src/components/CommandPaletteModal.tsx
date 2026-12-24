@@ -6,6 +6,7 @@ import {
   FileDown,
   Globe,
   HardDrive,
+  Keyboard,
   Maximize2,
   Minimize2,
   Play,
@@ -23,11 +24,13 @@ import type {
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
+import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import type { LocalOverlayHandlers } from "./HomeView";
 import { SafeImage } from "./SafeImage";
 
 interface CommandPaletteModalProps {
   open: boolean;
+  suspended?: boolean;
   installedGames: InstalledGameView[];
   wishlist: WishlistEntryView[];
   friends: FriendView[];
@@ -47,6 +50,7 @@ interface CommandPaletteModalProps {
   onOpenSettings: () => void;
   onToggleFullscreen: () => void;
   onSwitchLanguage: () => void;
+  onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
 }
 
 type CommandSectionId = "games" | "wishlist" | "friends" | "actions";
@@ -67,6 +71,7 @@ interface CommandPaletteItem {
 
 export function CommandPaletteModal({
   open,
+  suspended = false,
   installedGames,
   wishlist,
   friends,
@@ -85,7 +90,8 @@ export function CommandPaletteModal({
   onOpenFriends,
   onOpenSettings,
   onToggleFullscreen,
-  onSwitchLanguage
+  onSwitchLanguage,
+  onOpenVirtualKeyboard
 }: CommandPaletteModalProps) {
   const t = createTranslator(lang);
   const [query, setQuery] = useState("");
@@ -428,7 +434,7 @@ export function CommandPaletteModal({
   }, [open, onRegisterLocalOverlay]);
 
   useEffect(() => {
-    if (!open) {
+    if (!open || suspended) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -452,7 +458,7 @@ export function CommandPaletteModal({
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [open]);
+  }, [open, suspended]);
 
   if (!open) {
     return null;
@@ -499,6 +505,27 @@ export function CommandPaletteModal({
               aria-label={t("nav.clearSearch")}
             >
               <X size={14} />
+            </button>
+          )}
+          {onOpenVirtualKeyboard && (
+            <button
+              type="button"
+              className="ps-vk-trigger-btn"
+              title={t("vk.openButton")}
+              aria-label={t("vk.openButton")}
+              onClick={() =>
+                onOpenVirtualKeyboard({
+                  title: t("cmd.triggerHint"),
+                  initialValue: query,
+                  placeholder: t("cmd.placeholder"),
+                  onSubmit: (val) => {
+                    setQuery(val);
+                    setActiveIdx(0);
+                  }
+                })
+              }
+            >
+              <Keyboard size={15} strokeWidth={1.75} />
             </button>
           )}
         </div>

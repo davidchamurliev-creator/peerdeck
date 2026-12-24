@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, Timelike, Utc};
 use directories::ProjectDirs;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use opendepot_p2p::{
     ContentEngine, DhtBep44Client, FetchedSourceBundle, HybridCatalogSync, IrohNode,
     LanDiscoveryService, RqbitEngine,
@@ -102,6 +103,7 @@ pub struct PendingGameUpdate {
     pub source_id: String,
     pub game_id: String,
     pub install_dir: String,
+    pub mods_install_dir: String,
     pub target_version: String,
     pub paused_mod_ids: Vec<String>,
 }
@@ -132,6 +134,7 @@ pub struct AppState {
     pub paused_for_gameplay: RwLock<Vec<String>>,
     pub power_countdown_cancel: Arc<AtomicBool>,
     pub power_countdown_remaining: Arc<AtomicU32>,
+    pub power_countdown_gen: Arc<AtomicU64>,
     pub paused_by_battery: Arc<AtomicBool>,
     pub paused_by_battery_ids: RwLock<Vec<String>>,
     pub prev_active_downloads_for_power: StdMutex<usize>,
@@ -140,6 +143,8 @@ pub struct AppState {
     pub unload_webview_on_close: AtomicBool,
     pub allow_exit: AtomicBool,
     pub tray_active: AtomicBool,
+    pub started_at: Instant,
+    pub metrics_system: StdMutex<System>,
     pub app_handle: Arc<StdMutex<Option<AppHandle>>>,
 }
 
@@ -200,6 +205,14 @@ impl AppState {
             initial_shared_count,
         ));
 
+        let mut metrics_system = System::new();
+        let self_pid = Pid::from_u32(std::process::id());
+        metrics_system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[self_pid]),
+            true,
+            ProcessRefreshKind::nothing().with_memory().with_cpu(),
+        );
+
         Ok(Self {
             store,
             db_path,
@@ -224,6 +237,7 @@ impl AppState {
             paused_for_gameplay: RwLock::new(Vec::new()),
             power_countdown_cancel: Arc::new(AtomicBool::new(false)),
             power_countdown_remaining: Arc::new(AtomicU32::new(0)),
+            power_countdown_gen: Arc::new(AtomicU64::new(0)),
             paused_by_battery: Arc::new(AtomicBool::new(false)),
             paused_by_battery_ids: RwLock::new(Vec::new()),
             prev_active_downloads_for_power: StdMutex::new(0),
@@ -232,8 +246,35 @@ impl AppState {
             unload_webview_on_close: AtomicBool::new(unload_webview_on_close),
             allow_exit: AtomicBool::new(false),
             tray_active: AtomicBool::new(false),
+            started_at: Instant::now(),
+            metrics_system: StdMutex::new(metrics_system),
             app_handle: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    pub fn sample_process_metrics(&self) -> (u64, f32) {
+        let self_pid = Pid::from_u32(std::process::id());
+        let Ok(mut sys) = self.metrics_system.lock() else {
+            return (0, 0.0);
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[self_pid]),
+            true,
+            ProcessRefreshKind::nothing().with_memory().with_cpu(),
+        );
+        match sys.process(self_pid) {
+            Some(proc_info) => {
+                let mem = proc_info.memory();
+                let raw_cpu = proc_info.cpu_usage();
+                let cpu = if raw_cpu.is_finite() {
+                    raw_cpu.max(0.0)
+                } else {
+                    0.0
+                };
+                (mem, cpu)
+            }
+            None => (0, 0.0),
+        }
     }
 
     pub fn record_source_sync_result(&self, source_id: &str, result: &Result<SyncResult, String>) {
@@ -376,7 +417,7 @@ impl AppState {
             let store = Arc::clone(&self.store);
             let source_id = pending.source_id.clone();
             let game_id = pending.game_id.clone();
-            let install_dir = expand_tilde_path(&pending.install_dir);
+            let install_dir = expand_tilde_path(&pending.mods_install_dir);
             let mod_ids = pending.paused_mod_ids.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 restore_paused_mods_blocking(&store, &source_id, &game_id, &install_dir, &mod_ids)
@@ -2276,26 +2317,30 @@ fn spawn_power_action_countdown(app: AppHandle, action: String) {
     let state = app.state::<AppState>();
     let cancel_flag = Arc::clone(&state.power_countdown_cancel);
     let remaining_counter = Arc::clone(&state.power_countdown_remaining);
+    let gen_counter = Arc::clone(&state.power_countdown_gen);
     if remaining_counter
         .compare_exchange(0, 30, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
     }
+    let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     cancel_flag.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
         for remaining in (1..=30u32).rev() {
-            if cancel_flag.load(Ordering::SeqCst) {
-                remaining_counter.store(0, Ordering::SeqCst);
-                emit_if_window_exists(
-                    &app,
-                    "power-action-countdown",
-                    PowerActionCountdownEvent {
-                        action: "none".to_string(),
-                        remaining_secs: 0,
-                    },
-                );
+            if cancel_flag.load(Ordering::SeqCst) || gen_counter.load(Ordering::SeqCst) != my_gen {
+                if gen_counter.load(Ordering::SeqCst) == my_gen {
+                    remaining_counter.store(0, Ordering::SeqCst);
+                    emit_if_window_exists(
+                        &app,
+                        "power-action-countdown",
+                        PowerActionCountdownEvent {
+                            action: "none".to_string(),
+                            remaining_secs: 0,
+                        },
+                    );
+                }
                 return;
             }
             remaining_counter.store(remaining, Ordering::SeqCst);
@@ -2310,16 +2355,18 @@ fn spawn_power_action_countdown(app: AppHandle, action: String) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        if cancel_flag.load(Ordering::SeqCst) {
-            remaining_counter.store(0, Ordering::SeqCst);
-            emit_if_window_exists(
-                &app,
-                "power-action-countdown",
-                PowerActionCountdownEvent {
-                    action: "none".to_string(),
-                    remaining_secs: 0,
-                },
-            );
+        if cancel_flag.load(Ordering::SeqCst) || gen_counter.load(Ordering::SeqCst) != my_gen {
+            if gen_counter.load(Ordering::SeqCst) == my_gen {
+                remaining_counter.store(0, Ordering::SeqCst);
+                emit_if_window_exists(
+                    &app,
+                    "power-action-countdown",
+                    PowerActionCountdownEvent {
+                        action: "none".to_string(),
+                        remaining_secs: 0,
+                    },
+                );
+            }
             return;
         }
 

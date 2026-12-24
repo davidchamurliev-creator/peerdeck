@@ -40,6 +40,7 @@ type DockItemId =
   | "companion"
   | "sound"
   | "controller"
+  | "keyboard"
   | "fullscreen"
   | "settings";
 
@@ -62,6 +63,7 @@ interface ControlCenterProps {
   onOpenFriends: () => void;
   onOpenTrophiesShowcase: () => void;
   onToggleCompanionOverlay?: () => void;
+  onOpenKeyboard?: () => void;
   onToggleFullscreen?: () => Promise<void> | void;
   onOpenSettings: () => void;
 }
@@ -75,6 +77,7 @@ const DOCK_ORDER: readonly DockItemId[] = [
   "companion",
   "sound",
   "controller",
+  "keyboard",
   "fullscreen",
   "settings"
 ];
@@ -106,6 +109,7 @@ export function ControlCenter({
   onOpenFriends,
   onOpenTrophiesShowcase,
   onToggleCompanionOverlay,
+  onOpenKeyboard,
   onToggleFullscreen,
   onOpenSettings
 }: ControlCenterProps) {
@@ -237,6 +241,12 @@ export function ControlCenter({
         setControllerInfoOpen((prev) => !prev);
         return;
       }
+      if (itemId === "keyboard") {
+        playConfirmChime();
+        onClose();
+        onOpenKeyboard?.();
+        return;
+      }
       if (itemId === "fullscreen") {
         playConfirmChime();
         onToggleFullscreen?.();
@@ -256,6 +266,7 @@ export function ControlCenter({
       onOpenFriends,
       onOpenTrophiesShowcase,
       onToggleCompanionOverlay,
+      onOpenKeyboard,
       soundPrefs.enabled,
       onToggleFullscreen,
       onOpenSettings
@@ -438,6 +449,8 @@ export function ControlCenter({
         return soundPrefs.enabled ? t("cc.soundOn") : t("cc.soundMuted");
       case "controller":
         return controllerLabel;
+      case "keyboard":
+        return t("cc.keyboard");
       case "fullscreen":
         return isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen");
       case "settings":
@@ -693,10 +706,24 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${isFullscreen ? "active" : ""} ${!inSwitcher && focusedIdx === 8 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 8 ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
               setFocusedIdx(8);
+            }}
+            onClick={() => activateDockItem("keyboard")}
+            aria-label={t("cc.keyboard")}
+            title={`${t("cc.keyboard")} (Ctrl/Cmd+Shift+K)`}
+          >
+            <Keyboard size={20} strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            className={`ps-dock-item ${isFullscreen ? "active" : ""} ${!inSwitcher && focusedIdx === 9 ? "focused" : ""}`}
+            onMouseEnter={() => {
+              setInSwitcher(false);
+              setFocusedIdx(9);
             }}
             onClick={() => activateDockItem("fullscreen")}
             aria-label={isFullscreen ? t("cc.exitFullscreen") : t("cc.fullscreen")}
@@ -712,10 +739,10 @@ export function ControlCenter({
 
           <button
             type="button"
-            className={`ps-dock-item ${!inSwitcher && focusedIdx === 9 ? "focused" : ""}`}
+            className={`ps-dock-item ${!inSwitcher && focusedIdx === 10 ? "focused" : ""}`}
             onMouseEnter={() => {
               setInSwitcher(false);
-              setFocusedIdx(9);
+              setFocusedIdx(10);
             }}
             onClick={() => activateDockItem("settings")}
             aria-label={t("cc.settings")}

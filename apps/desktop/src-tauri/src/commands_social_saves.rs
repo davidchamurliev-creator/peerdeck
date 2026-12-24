@@ -878,8 +878,8 @@ pub async fn resolve_save_conflict(
     choice: String,
 ) -> Result<SaveSyncResult, String> {
     let pending = {
-        let mut guard = state.pending_save_conflicts.write().await;
-        guard.remove(&game_id)
+        let guard = state.pending_save_conflicts.read().await;
+        guard.get(&game_id).cloned()
     }
     .ok_or_else(|| format!("no pending save conflict for {game_id}"))?;
 
@@ -914,6 +914,7 @@ pub async fn resolve_save_conflict(
             })
             .await;
             set_last_synced_hash(&state.store, &game_id, &pending.local_bundle.meta.blake3)?;
+            state.pending_save_conflicts.write().await.remove(&game_id);
             let backups = build_backup_views(&backup_root, &game_id)?;
             Ok(SaveSyncResult {
                 game_id,
@@ -934,6 +935,7 @@ pub async fn resolve_save_conflict(
             .map_err(|e| format!("restore conflict task failed: {e}"))?
             .map_err(|e| format!("failed to restore remote saves: {e}"))?;
             set_last_synced_hash(&state.store, &game_id, &pending.remote_bundle.meta.blake3)?;
+            state.pending_save_conflicts.write().await.remove(&game_id);
             let backups = build_backup_views(&backup_root, &game_id)?;
             Ok(SaveSyncResult {
                 game_id,

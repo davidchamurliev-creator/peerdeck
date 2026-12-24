@@ -1963,10 +1963,12 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
 #[tauri::command]
 pub async fn update_settings(
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let prev_autostart = state.settings.read().await.autostart_minimized;
-    if settings.autostart_minimized != prev_autostart
+    let prev = state.settings.read().await.clone();
+    settings.download_schedule = prev.download_schedule;
+    settings.default_moonlight_host = prev.default_moonlight_host;
+    if settings.autostart_minimized != prev.autostart_minimized
         && let Err(err) = autostart::set_autostart_enabled(settings.autostart_minimized, true)
     {
         warn!(error = %err, "failed to update OS autostart setting");
@@ -5305,6 +5307,7 @@ pub async fn start_game_update(
         source_id: installed.source_id.clone(),
         game_id: installed.game_id.clone(),
         install_dir: effective_install_dir.to_string_lossy().to_string(),
+        mods_install_dir: existing_install_dir.to_string_lossy().to_string(),
         target_version: clean_version.clone(),
         paused_mod_ids: paused_mod_ids.clone(),
     };
@@ -5784,6 +5787,7 @@ mod tests {
             source_id: "ext-fitgirl".to_string(),
             game_id: "hades-ii".to_string(),
             install_dir: game_dir.to_string_lossy().to_string(),
+            mods_install_dir: game_dir.to_string_lossy().to_string(),
             target_version: "1.2.0".to_string(),
             paused_mod_ids: paused,
         };

@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   Download,
+  Keyboard,
   Plus,
   Star,
   Upload,
@@ -14,6 +15,7 @@ import type { DownloadView, InstalledGameView } from "../types/opendepot";
 import { formatHubPlaytime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { playBackTick, playConfirmChime, playFocusTick } from "../utils/sound";
+import type { VirtualKeyboardConfig } from "./GamepadKeyboardModal";
 import {
   getGameKey,
   type LocalOverlayHandlers,
@@ -42,6 +44,7 @@ interface AllGamesViewProps {
     nextCollections: string[]
   ) => Promise<void>;
   onCollectionImported?: () => Promise<void>;
+  onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -66,6 +69,7 @@ export function AllGamesView({
   onToggleFavorite,
   onUpdateGameCollections,
   onCollectionImported,
+  onOpenVirtualKeyboard,
   onNotify
 }: AllGamesViewProps) {
   const t = createTranslator(lang);
@@ -618,6 +622,24 @@ export function AllGamesView({
             placeholder={t("library.searchPlaceholder")}
             aria-label={t("library.searchPlaceholder")}
           />
+          {onOpenVirtualKeyboard && (
+            <button
+              type="button"
+              className="ps-vk-trigger-btn"
+              title={t("vk.openButton")}
+              aria-label={t("vk.openButton")}
+              onClick={() =>
+                onOpenVirtualKeyboard({
+                  title: t("library.title"),
+                  initialValue: query,
+                  placeholder: t("library.searchPlaceholder"),
+                  onSubmit: (val) => setQuery(val)
+                })
+              }
+            >
+              <Keyboard size={15} strokeWidth={1.75} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -821,6 +843,25 @@ export function AllGamesView({
                 disabled={creatingCollection}
                 autoFocus
               />
+              {onOpenVirtualKeyboard && (
+                <button
+                  type="button"
+                  className="ps-vk-trigger-btn"
+                  title={t("vk.openButton")}
+                  aria-label={t("vk.openButton")}
+                  disabled={creatingCollection}
+                  onClick={() =>
+                    onOpenVirtualKeyboard({
+                      title: t("collections.newBtn"),
+                      initialValue: newCollectionName,
+                      placeholder: t("collections.newPlaceholder"),
+                      onSubmit: (val) => setNewCollectionName(val)
+                    })
+                  }
+                >
+                  <Keyboard size={15} strokeWidth={1.75} />
+                </button>
+              )}
               <button
                 type="submit"
                 className="ps-btn ps-btn-primary ps-btn-sm"
