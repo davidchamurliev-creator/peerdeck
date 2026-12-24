@@ -57,6 +57,19 @@ fn main() {
             spawn_download_poller(app.handle().clone());
             gamepad::spawn_gamepad_poller(app.handle().clone());
             dev_control::spawn_if_enabled(app.handle().clone());
+            let lan_service = std::sync::Arc::clone(&app.state::<AppState>().lan_discovery);
+            tauri::async_runtime::spawn(async move {
+                lan_service.run_loop().await;
+            });
+            let lan_refresh_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(15));
+                loop {
+                    interval.tick().await;
+                    let state = lan_refresh_handle.state::<AppState>();
+                    state.refresh_lan_discovery_info().await;
+                }
+            });
             let resume_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = resume_handle.state::<AppState>();
@@ -178,7 +191,10 @@ fn main() {
             commands::remove_from_wishlist,
             commands::check_game_updates,
             commands::get_game_news,
+            commands::get_game_completion_time,
             commands_storage::check_install_disk_space,
+            commands_storage::get_system_hardware_specs,
+            commands_storage::evaluate_game_requirements,
             commands_storage::get_storage_diagnostics,
             commands_storage::clear_peerdeck_temp_cache,
             commands_storage::auto_discover_pc_game_folders,
@@ -203,6 +219,7 @@ fn main() {
             commands_storage::pick_torrent_file,
             commands_social_saves::list_save_backups,
             commands_social_saves::sync_game_saves,
+            commands_social_saves::list_pending_save_conflicts,
             commands_social_saves::resolve_save_conflict,
             commands_social_saves::restore_save_backup,
             commands_social_saves::auto_detect_save_folder,
@@ -227,6 +244,8 @@ fn main() {
             commands_social_saves::send_friend_chat_message,
             commands_social_saves::mark_friend_chat_read,
             commands_social_saves::get_unread_chat_counts,
+            commands_social_saves::list_lan_peers,
+            commands_social_saves::connect_lan_peer,
             gamepad::get_gamepad_status,
         ])
         .build(tauri::generate_context!())

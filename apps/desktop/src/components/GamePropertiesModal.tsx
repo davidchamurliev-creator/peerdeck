@@ -51,12 +51,15 @@ interface GamePropertiesModalProps {
   game: InstalledGameView | null;
   initialTab: PropertiesTab;
   pinnedNotesGameId: string | null;
+  pendingSaveConflict?: SaveConflictView | null;
   lang?: ResolvedUiLanguage;
   onRegisterLocalOverlay?: (handlers: LocalOverlayHandlers | null) => void;
   onClose: () => void;
   onUpdated: () => Promise<void>;
   onTogglePinNotes: (game: InstalledGameView, notes: string) => void;
   onNotesSaved?: (gameId: string, notes: string) => void;
+  onOpenSaveConflict?: (conflict: SaveConflictView) => void;
+  onSaveConflictDetected?: (conflict: SaveConflictView) => void;
   onTriggerTrophyToast: (gameTitle: string, trophy: TrophyView) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
@@ -171,12 +174,15 @@ export function GamePropertiesModal({
   game,
   initialTab,
   pinnedNotesGameId,
+  pendingSaveConflict = null,
   lang = "en",
   onRegisterLocalOverlay,
   onClose,
   onUpdated,
   onTogglePinNotes,
   onNotesSaved,
+  onOpenSaveConflict,
+  onSaveConflictDetected,
   onTriggerTrophyToast,
   onNotify
 }: GamePropertiesModalProps) {
@@ -195,6 +201,7 @@ export function GamePropertiesModal({
 
   const [backups, setBackups] = useState<SaveBackupView[]>([]);
   const [syncingSaves, setSyncingSaves] = useState(false);
+  const [restoringBackupId, setRestoringBackupId] = useState<string | null>(null);
   const [detectingSaveFolder, setDetectingSaveFolder] = useState(false);
   const [saveConflict, setSaveConflict] = useState<SaveConflictView | null>(null);
 
@@ -249,14 +256,16 @@ export function GamePropertiesModal({
           loadedTrophies,
           loadedShots,
           loadedMods,
-          loadedRunners
+          loadedRunners,
+          loadedConflicts
         ] = await Promise.all([
           api.getGameProperties(target.source_id, target.game_id),
           api.listSaveBackups(target.game_id).catch(() => []),
           api.getGameTrophies(target.source_id, target.game_id).catch(() => null),
           api.listScreenshots(target.game_id).catch(() => []),
           api.listInstalledMods(target.source_id, target.game_id).catch(() => []),
-          api.listCompatRunners().catch(() => [])
+          api.listCompatRunners().catch(() => []),
+          api.listPendingSaveConflicts().catch(() => [])
         ]);
         if (loadRequestId.current !== reqId) {
           return;
@@ -269,6 +278,9 @@ export function GamePropertiesModal({
         setScreenshots(loadedShots);
         setInstalledMods(loadedMods);
         setCompatRunners(loadedRunners);
+        const matchingConflict =
+          loadedConflicts.find((item) => item.game_id === target.game_id) ?? null;
+        setSaveConflict(matchingConflict);
       } catch (error) {
         if (loadRequestId.current !== reqId) {
           return;
@@ -299,6 +311,21 @@ export function GamePropertiesModal({
       setPendingModSubdir("");
     }
   }, [game, loadAllForGame]);
+
+  useEffect(() => {
+    if (!game) {
+      return;
+    }
+    if (pendingSaveConflict && pendingSaveConflict.game_id === game.game_id) {
+      setSaveConflict(pendingSaveConflict);
+    } else if (pendingSaveConflict === null) {
+      setSaveConflict((prev) => (prev && prev.game_id === game.game_id ? null : prev));
+      api
+        .listSaveBackups(game.game_id)
+        .then(setBackups)
+        .catch(() => {});
+    }
+  }, [game, pendingSaveConflict]);
 
   if (!game) {
     return null;
@@ -559,8 +586,15 @@ export function GamePropertiesModal({
       const res = await api.syncGameSaves(game.source_id, game.game_id);
       setBackups(res.backups);
       if (res.status === "conflict" && res.conflict) {
-        setSaveConflict(res.conflict);
+        const enriched: SaveConflictView = {
+          ...res.conflict,
+          game_title: res.conflict.game_title || game.title
+        };
+        setSaveConflict(enriched);
+        onSaveConflictDetected?.(enriched);
+        onOpenSaveConflict?.(enriched);
       } else {
+        setSaveConflict(null);
         onNotify(res.status === "error" ? "error" : "success", res.message);
       }
     } catch (error) {
@@ -608,6 +642,10 @@ export function GamePropertiesModal({
   };
 
   const handleRestoreBackup = async (backupId: string) => {
+    if (restoringBackupId) {
+      return;
+    }
+    setRestoringBackupId(backupId);
     try {
       const res = await api.restoreSaveBackup(game.game_id, backupId);
       setBackups(res.backups);
@@ -617,6 +655,8 @@ export function GamePropertiesModal({
         "error",
         error instanceof Error ? error.message : "Restore failed."
       );
+    } finally {
+      setRestoringBackupId(null);
     }
   };
 
@@ -1163,83 +1203,119 @@ export function GamePropertiesModal({
                     </div>
                   </div>
 
-                  {saveConflict && (
+                  {(pendingSaveConflict || saveConflict) && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                      <div className="ps-alert-warn">
-                        <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
-                        <div>
-                          <div style={{ fontWeight: 500, fontSize: 14.5 }}>Save Conflict Detected</div>
-                          <div style={{ fontSize: 12.5, opacity: 0.88, marginTop: 2 }}>
-                            Choose which save snapshot to keep. The other version is archived in backups.
+                      <div className="ps-save-conflict-banner">
+                        <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                          <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 500, fontSize: 14.5 }}>
+                              {t("saves.pendingBannerTitle")}
+                            </div>
+                            <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 2 }}>
+                              {t("saves.pendingBannerDesc")}
+                            </div>
                           </div>
                         </div>
-                      </div>
-
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-                        <div className="ps-surface-block">
-                          <div className="ps-label">This PC (Local)</div>
-                          <div style={{ fontWeight: 500, marginTop: 6 }}>
-                            {formatDateTime(saveConflict.local_updated_at)}
-                          </div>
-                          <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
-                            {formatBytes(saveConflict.local_size_bytes)}
-                          </div>
+                        {onOpenSaveConflict && (
                           <button
                             type="button"
                             className="ps-btn ps-btn-primary ps-btn-sm"
-                            onClick={() => handleResolveConflict("local")}
+                            style={{ flexShrink: 0 }}
+                            onClick={() => {
+                              const active = pendingSaveConflict ?? saveConflict;
+                              if (active) {
+                                onOpenSaveConflict({
+                                  ...active,
+                                  game_title: active.game_title || game.title
+                                });
+                              }
+                            }}
                           >
-                            Keep Local
+                            <span>{t("saves.resolveConflictBtn")}</span>
                           </button>
-                        </div>
-
-                        <div className="ps-surface-block">
-                          <div className="ps-label">{saveConflict.remote_device_name}</div>
-                          <div style={{ fontWeight: 500, marginTop: 6 }}>
-                            {formatDateTime(saveConflict.remote_updated_at)}
-                          </div>
-                          <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
-                            {formatBytes(saveConflict.remote_size_bytes)}
-                          </div>
-                          <button
-                            type="button"
-                            className="ps-btn ps-btn-sm"
-                            onClick={() => handleResolveConflict("remote")}
-                          >
-                            Use Remote
-                          </button>
-                        </div>
+                        )}
                       </div>
+
+                      {!onOpenSaveConflict && (pendingSaveConflict ?? saveConflict) && (
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                          <div className="ps-surface-block">
+                            <div className="ps-label">{t("saves.thisPcLocal")}</div>
+                            <div style={{ fontWeight: 500, marginTop: 6 }}>
+                              {formatDateTime((pendingSaveConflict ?? saveConflict)!.local_updated_at)}
+                            </div>
+                            <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
+                              {formatBytes((pendingSaveConflict ?? saveConflict)!.local_size_bytes)}
+                            </div>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-primary ps-btn-sm"
+                              onClick={() => handleResolveConflict("local")}
+                            >
+                              {t("saves.keepLocal")}
+                            </button>
+                          </div>
+
+                          <div className="ps-surface-block">
+                            <div className="ps-label">
+                              {(pendingSaveConflict ?? saveConflict)!.remote_device_name}
+                            </div>
+                            <div style={{ fontWeight: 500, marginTop: 6 }}>
+                              {formatDateTime((pendingSaveConflict ?? saveConflict)!.remote_updated_at)}
+                            </div>
+                            <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", margin: "4px 0 12px" }}>
+                              {formatBytes((pendingSaveConflict ?? saveConflict)!.remote_size_bytes)}
+                            </div>
+                            <button
+                              type="button"
+                              className="ps-btn ps-btn-sm"
+                              onClick={() => handleResolveConflict("remote")}
+                            >
+                              {t("saves.useRemoteBackup")}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
                   <div>
                     <div className="ps-label" style={{ marginBottom: 8 }}>
-                      Rolling Backups
+                      {t("saves.rollingBackupsTitle")} ({Math.min(backups.length, 5)} / 5)
                     </div>
                     {backups.length === 0 ? (
                       <div style={{ fontSize: 13.5, color: "var(--ps-text-secondary)", padding: "8px 0" }}>
-                        No save backups captured yet.
+                        {t("saves.noBackupsYet")}
                       </div>
                     ) : (
                       <div className="ps-row-list">
-                        {backups.map((bak) => (
+                        {backups.slice(0, 5).map((bak, index) => (
                           <div key={bak.backup_id} className="ps-row-item">
                             <div>
-                              <div style={{ fontWeight: 500, fontSize: 14 }}>
-                                {formatDateTime(bak.created_at)}
+                              <div style={{ fontWeight: 500, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
+                                <span>{formatDateTime(bak.created_at)}</span>
+                                <span style={{ fontSize: 11.5, color: "var(--ps-text-muted)", fontWeight: 400 }}>
+                                  #{index + 1}
+                                </span>
                               </div>
                               <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", marginTop: 2 }}>
-                                {bak.device_name}, {bak.file_count} files, {formatBytes(bak.size_bytes)}
+                                {bak.device_name}, {bak.file_count} {t("saves.filesWord")}, {formatBytes(bak.size_bytes)}
                               </div>
                             </div>
                             <button
                               type="button"
                               className="ps-btn ps-btn-sm"
-                              onClick={() => handleRestoreBackup(bak.backup_id)}
+                              disabled={restoringBackupId !== null}
+                              onClick={() => {
+                                handleRestoreBackup(bak.backup_id).catch(() => {});
+                              }}
                             >
                               <RotateCcw size={13} />
-                              <span>Restore</span>
+                              <span>
+                                {restoringBackupId === bak.backup_id
+                                  ? t("saves.restoringBtn")
+                                  : t("saves.restoreBtn")}
+                              </span>
                             </button>
                           </div>
                         ))}

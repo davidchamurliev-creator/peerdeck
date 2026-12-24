@@ -1,6 +1,7 @@
 pub mod compat;
 pub mod mods;
 pub mod steam_vdf;
+pub mod sys_specs;
 
 pub use compat::{CompatRunnerInfo, detect_installed_compat_runners, resolve_compat_command};
 pub use mods::{InstalledModManifest, install_mod_from_path, set_mod_enabled, uninstall_mod};
@@ -8,6 +9,11 @@ pub use steam_vdf::{
     SteamLibraryApp, discover_steam_installed_apps, discover_steam_playtime_seconds,
     find_local_steam_artwork, parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,
     parse_steam_localconfig_playtime_minutes,
+};
+pub use sys_specs::{
+    HardwareCheckItem, HardwareCompatibilityReport, ParsedRequirements, SystemHardwareSpecs,
+    detect_gpu_name_cached, detect_system_hardware_specs, evaluate_requirements,
+    parse_requirements_text,
 };
 
 use chrono::{DateTime, Utc};

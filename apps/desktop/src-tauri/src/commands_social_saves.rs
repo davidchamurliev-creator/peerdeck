@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,15 +21,17 @@ use opendepot_social::{
     SignedPresenceHeartbeat, SocialStore, encode_circle_invite, sign_chat_message,
     verify_chat_message, verifying_key_from_hex,
 };
-use opendepot_store::{InstalledModRecord, Store};
+use opendepot_store::{InstalledModRecord, Store, SwarmPeerRecord};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tokio::sync::Mutex as AsyncMutex;
+use tracing::warn;
 
 use crate::models::{
     ChatGameCardView, ChatMessageView, CircleMemberView, FriendTrophySummaryView, FriendView,
-    GameModView, GameTrophiesView, PeerdeckCircleView, SaveBackupView, SaveConflictView,
-    SaveSyncResult, ScreenshotView, SocialStateView, TrophyShowcaseView, UnreadChatCountsView,
+    GameModView, GameTrophiesView, LanConnectResult, LanPeerView, PeerdeckCircleView,
+    SaveBackupView, SaveConflictView, SaveSyncResult, ScreenshotView, SocialStateView,
+    TrophyShowcaseView, UnreadChatCountsView,
 };
 use crate::state::{
     AppState, PendingSaveConflict, current_os_name, emit_if_window_exists, expand_tilde_path,
@@ -740,19 +742,15 @@ pub async fn sync_game_saves(
                 let target_dir = save_dir.ok_or_else(|| {
                     "save folder path is required to resolve conflict".to_string()
                 })?;
-                let conflict_view = SaveConflictView {
-                    game_id: game_id.clone(),
-                    local_updated_at: local.updated_at.to_rfc3339(),
-                    local_size_bytes: local.uncompressed_bytes,
-                    remote_updated_at: remote.updated_at.to_rfc3339(),
-                    remote_size_bytes: remote.uncompressed_bytes,
-                    remote_device_name: remote.device_name.clone(),
-                };
+                let game_title = resolve_game_title_for_saves(&state.store, &source_id, &game_id);
+                let conflict_view =
+                    build_save_conflict_view(&game_id, &game_title, &local, &remote);
                 {
                     let mut guard = state.pending_save_conflicts.write().await;
                     guard.insert(
                         game_id.clone(),
                         PendingSaveConflict {
+                            game_title,
                             save_dir: target_dir,
                             remote_node_id: Some(remote_code),
                             local_bundle: local_b,
@@ -760,6 +758,7 @@ pub async fn sync_game_saves(
                         },
                     );
                 }
+                emit_if_window_exists(&app, "save-conflict-detected", conflict_view.clone());
                 let backups = build_backup_views(&backup_root, &game_id)?;
                 SaveSyncResult {
                     game_id: game_id.clone(),
@@ -771,7 +770,6 @@ pub async fn sync_game_saves(
             }
         };
 
-        let _ = app;
         return Ok(result);
     }
 
@@ -809,6 +807,68 @@ pub async fn sync_game_saves(
         conflict: None,
         backups,
     })
+}
+
+fn resolve_game_title_for_saves(store: &Store, source_id: &str, game_id: &str) -> String {
+    if let Ok(Some(installed)) = store.get_installed_game(source_id, game_id)
+        && !installed.title.trim().is_empty()
+    {
+        return installed.title;
+    }
+    if let Ok(entries) = store.search_catalog("", Some(source_id), None)
+        && let Some(found) = entries.into_iter().find(|e| e.entry.game_id == game_id)
+        && !found.entry.title.trim().is_empty()
+    {
+        return found.entry.title;
+    }
+    if let Ok(installed_all) = store.list_installed_games()
+        && let Some(found) = installed_all.into_iter().find(|g| g.game_id == game_id)
+        && !found.title.trim().is_empty()
+    {
+        return found.title;
+    }
+    game_id.to_string()
+}
+
+fn build_save_conflict_view(
+    game_id: &str,
+    game_title: &str,
+    local: &SaveSnapshotMeta,
+    remote: &SaveSnapshotMeta,
+) -> SaveConflictView {
+    SaveConflictView {
+        game_id: game_id.to_string(),
+        local_updated_at: local.updated_at.to_rfc3339(),
+        local_size_bytes: local.uncompressed_bytes,
+        remote_updated_at: remote.updated_at.to_rfc3339(),
+        remote_size_bytes: remote.uncompressed_bytes,
+        remote_device_name: remote.device_name.clone(),
+        game_title: game_title.to_string(),
+        local_file_count: u32::try_from(local.file_count).unwrap_or(u32::MAX),
+        remote_file_count: u32::try_from(remote.file_count).unwrap_or(u32::MAX),
+        local_blake3: local.blake3.clone(),
+        remote_blake3: remote.blake3.clone(),
+    }
+}
+
+#[tauri::command]
+pub async fn list_pending_save_conflicts(
+    state: State<'_, AppState>,
+) -> Result<Vec<SaveConflictView>, String> {
+    let guard = state.pending_save_conflicts.read().await;
+    let mut views: Vec<SaveConflictView> = guard
+        .iter()
+        .map(|(game_id, pending)| {
+            build_save_conflict_view(
+                game_id,
+                &pending.game_title,
+                &pending.local_bundle.meta,
+                &pending.remote_bundle.meta,
+            )
+        })
+        .collect();
+    views.sort_by(|a, b| a.game_id.cmp(&b.game_id));
+    Ok(views)
 }
 
 #[tauri::command]
@@ -1427,6 +1487,7 @@ pub async fn set_display_name(
             .set_self_display_name(&name)
             .map_err(|e| e.to_string())?;
     }
+    state.refresh_lan_discovery_info().await;
     let activity = state.current_activity.read().await.clone();
     state.broadcast_presence(activity).await;
     let view = build_social_state_view(&state).await?;
@@ -1679,6 +1740,153 @@ pub async fn get_unread_chat_counts(
 ) -> Result<UnreadChatCountsView, String> {
     let guard = state.social_store.lock().await;
     Ok(build_unread_chat_counts_view(&guard))
+}
+
+#[tauri::command]
+pub async fn list_lan_peers(state: State<'_, AppState>) -> Result<Vec<LanPeerView>, String> {
+    let peers = state.lan_discovery.list_peers().await;
+    let friend_ids: HashSet<String> = {
+        let guard = state.social_store.lock().await;
+        guard
+            .list_friends()
+            .into_iter()
+            .map(|f| f.node_id.trim().to_ascii_lowercase())
+            .collect()
+    };
+    let connected_source_nodes: HashSet<String> = state
+        .store
+        .list_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.document.payload.transports.iroh_node_id)
+        .map(|id| id.trim().to_ascii_lowercase())
+        .collect();
+
+    Ok(peers
+        .into_iter()
+        .map(|peer| {
+            let key = peer.node_id.trim().to_ascii_lowercase();
+            LanPeerView {
+                node_id: peer.node_id,
+                display_name: peer.display_name,
+                device_os: peer.device_os,
+                lan_addr: peer.lan_addr,
+                shared_games_count: peer.shared_games_count,
+                last_seen_at: peer.last_seen_at.to_rfc3339(),
+                is_friend: friend_ids.contains(&key),
+                is_source_connected: connected_source_nodes.contains(&key),
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn connect_lan_peer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: String,
+    connect_mode: String,
+) -> Result<LanConnectResult, String> {
+    let clean_node_id = normalize_peer_node_id(&node_id);
+    if clean_node_id.is_empty() {
+        return Err("LAN peer node_id cannot be empty".to_string());
+    }
+    let mode = connect_mode.trim().to_ascii_lowercase();
+    let wants_friend = matches!(mode.as_str(), "friend" | "both");
+    let wants_source = matches!(mode.as_str(), "source" | "both");
+    if !wants_friend && !wants_source {
+        return Err(format!(
+            "invalid connect_mode '{connect_mode}': expected friend, source, or both"
+        ));
+    }
+
+    let discovered = state.lan_discovery.get_peer(&clean_node_id).await;
+    let display_name = discovered
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| {
+            let short: String = clean_node_id.chars().take(8).collect();
+            format!("Peer {short}")
+        });
+
+    let mut added_friend = false;
+    if wants_friend {
+        let pinned_pk = verifying_key_from_hex(&clean_node_id)
+            .ok()
+            .map(|vk| hex::encode(vk.to_bytes()));
+        {
+            let mut guard = state.social_store.lock().await;
+            guard
+                .add_friend(&clean_node_id, &display_name, pinned_pk)
+                .map_err(|e| e.to_string())?;
+        }
+        added_friend = true;
+        let activity = state.current_activity.read().await.clone();
+        state.broadcast_presence(activity).await;
+        if let Ok(view) = build_social_state_view(&state).await {
+            emit_if_window_exists(&app, "social-updated", view);
+        }
+    }
+
+    let mut added_source = false;
+    let mut synced_games = 0usize;
+    if wants_source {
+        let source_res: Result<(usize, String), String> = async {
+            let iroh_node = state.ensure_iroh_node().await?;
+            let (bundle, _) = state
+                .fetch_catalog_with_swarm_fallback(Some(clean_node_id.as_str()), None, None, None, &[])
+                .await
+                .map_err(|e| format!("failed to connect to LAN peer source: {e}"))?;
+            let origin_node_id = bundle.source.payload.transports.iroh_node_id.clone();
+            let sync = state.verify_and_ingest_bundle(bundle, None)?;
+            state
+                .register_replicated_source_if_ready(&sync.source_id, origin_node_id)
+                .await;
+            if clean_node_id != iroh_node.node_id() {
+                let _ = state.store.upsert_swarm_peer(&SwarmPeerRecord {
+                    source_id: sync.source_id.clone(),
+                    game_id: "*".to_string(),
+                    version: "*".to_string(),
+                    peer_node_id: clean_node_id.clone(),
+                    has_catalog: true,
+                    has_game: false,
+                    last_seen_at: Utc::now(),
+                });
+            }
+            if let Ok(views) = state.build_source_views() {
+                emit_if_window_exists(&app, "sources-updated", views);
+            }
+            Ok((sync.entry_count, sync.source_id))
+        }
+        .await;
+
+        match source_res {
+            Ok((entry_count, _)) => {
+                added_source = true;
+                synced_games = entry_count;
+            }
+            Err(err) => {
+                if wants_friend {
+                    warn!(
+                        node_id = %clean_node_id,
+                        error = %err,
+                        "LAN peer added as friend, source catalog sync skipped"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    Ok(LanConnectResult {
+        node_id: clean_node_id,
+        display_name,
+        added_friend,
+        added_source,
+        synced_games,
+    })
 }
 
 async fn build_social_state_view(state: &AppState) -> Result<SocialStateView, String> {

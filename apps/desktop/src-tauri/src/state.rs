@@ -8,7 +8,8 @@ use std::time::Duration;
 use chrono::Utc;
 use directories::ProjectDirs;
 use opendepot_p2p::{
-    ContentEngine, DhtBep44Client, FetchedSourceBundle, HybridCatalogSync, IrohNode, RqbitEngine,
+    ContentEngine, DhtBep44Client, FetchedSourceBundle, HybridCatalogSync, IrohNode,
+    LanDiscoveryService, RqbitEngine,
 };
 use opendepot_runner::{inspect_drive_space, verify_installed_files};
 use opendepot_saves::{SaveSnapshotBundle, load_game_trophies, summarize_trophies};
@@ -86,6 +87,7 @@ impl TrackedDownload {
 
 #[derive(Debug, Clone)]
 pub struct PendingSaveConflict {
+    pub game_title: String,
     pub save_dir: PathBuf,
     pub remote_node_id: Option<String>,
     pub local_bundle: SaveSnapshotBundle,
@@ -102,6 +104,7 @@ pub struct AppState {
     pub local_host: LocalHost,
     pub engine: AsyncMutex<Option<RqbitEngine>>,
     pub iroh: AsyncMutex<Option<IrohNode>>,
+    pub lan_discovery: Arc<LanDiscoveryService>,
     pub iroh_cancels: RwLock<HashMap<String, Arc<AtomicBool>>>,
     pub dht_client: StdMutex<Option<DhtBep44Client>>,
     pub downloads: RwLock<HashMap<String, TrackedDownload>>,
@@ -162,6 +165,17 @@ impl AppState {
         let social_path = data_dir.join("social_state.json");
         let social_store = SocialStore::load_or_init(&social_path, &default_node_id, &default_display_name)
             .map_err(|e| format!("failed to initialize social store: {e}"))?;
+        let initial_lan_name = social_store.self_profile().display_name.clone();
+        let initial_shared_count = local_host
+            .load_local_games()
+            .map(|g| g.len() as u32)
+            .unwrap_or(0);
+        let lan_discovery = Arc::new(LanDiscoveryService::new(
+            default_node_id,
+            initial_lan_name,
+            current_os_name().to_string(),
+            initial_shared_count,
+        ));
 
         Ok(Self {
             store,
@@ -173,6 +187,7 @@ impl AppState {
             local_host,
             engine: AsyncMutex::new(None),
             iroh: AsyncMutex::new(None),
+            lan_discovery,
             iroh_cancels: RwLock::new(HashMap::new()),
             dht_client: StdMutex::new(dht_client),
             downloads: RwLock::new(downloads_map),
@@ -284,7 +299,28 @@ impl AppState {
 
         info!(node_id = %node_id, "Internet P2P iroh node online");
         *guard = Some(node.clone());
+        drop(guard);
+        self.refresh_lan_discovery_info().await;
         Ok(node)
+    }
+
+    pub async fn refresh_lan_discovery_info(&self) {
+        let display_name = {
+            let guard = self.social_store.lock().await;
+            guard.self_profile().display_name.clone()
+        };
+        let node_id = self
+            .local_host
+            .iroh_node_id()
+            .unwrap_or_else(|| hex::encode(self.social_signing_key.verifying_key().to_bytes()));
+        let shared_games_count = self
+            .local_host
+            .load_local_games()
+            .map(|g| g.len() as u32)
+            .unwrap_or(0);
+        self.lan_discovery
+            .update_local_info(node_id, display_name, shared_games_count)
+            .await;
     }
 
     pub async fn apply_bandwidth_limits_live(&self, download_kbps: u64, upload_kbps: u64) {

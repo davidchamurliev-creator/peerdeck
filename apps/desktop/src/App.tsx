@@ -69,6 +69,11 @@ const LocalTorrentModal = lazy(() =>
     default: m.LocalTorrentModal
   }))
 );
+const SaveConflictModal = lazy(() =>
+  import("./components/SaveConflictModal").then((m) => ({
+    default: m.SaveConflictModal
+  }))
+);
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
@@ -96,6 +101,7 @@ import type {
   LibraryFolderView,
   NavSection,
   PropertiesTab,
+  SaveConflictView,
   SettingsSection,
   ShareInfo,
   SocialStateView,
@@ -276,6 +282,12 @@ export function App() {
     tab: PropertiesTab;
   } | null>(null);
   const [pinnedNotes, setPinnedNotes] = useState<PinnedNotesState | null>(null);
+  const [pendingSaveConflicts, setPendingSaveConflicts] = useState<
+    SaveConflictView[]
+  >([]);
+  const [activeSaveConflict, setActiveSaveConflict] =
+    useState<SaveConflictView | null>(null);
+  const initialConflictsPoppedRef = useRef(false);
   const [trophyNotification, setTrophyNotification] =
     useState<TrophyNotification | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -337,7 +349,8 @@ export function App() {
       nextStorePage,
       nextUnreadChat,
       nextWishlist,
-      nextGameUpdates
+      nextGameUpdates,
+      nextSaveConflicts
     ] = await Promise.all([
       api.listSources(),
       api.listCatalog(),
@@ -355,7 +368,8 @@ export function App() {
         .catch(() => null),
       api.getUnreadChatCounts().catch(() => ({ total: 0, by_peer: {} })),
       api.listWishlist().catch(() => []),
-      api.checkGameUpdates().catch(() => [])
+      api.checkGameUpdates().catch(() => []),
+      api.listPendingSaveConflicts().catch(() => [])
     ]);
 
     setSources(nextSources);
@@ -372,6 +386,11 @@ export function App() {
     setUnreadChatCounts(nextUnreadChat);
     setWishlist(nextWishlist);
     setGameUpdates(nextGameUpdates);
+    setPendingSaveConflicts(nextSaveConflicts);
+    if (!initialConflictsPoppedRef.current && nextSaveConflicts.length > 0) {
+      initialConflictsPoppedRef.current = true;
+      setActiveSaveConflict(nextSaveConflicts[0]);
+    }
     if (nextStorePage) {
       setStoreTotalCount(nextStorePage.total_count);
       setFeaturedStoreGames(nextStorePage.items);
@@ -509,6 +528,18 @@ export function App() {
           if (active) {
             setUnreadChatCounts(counts);
           }
+        })
+      );
+      register(
+        await api.subscribeSaveConflictDetected((conflict) => {
+          if (!active) {
+            return;
+          }
+          setPendingSaveConflicts((prev) => [
+            conflict,
+            ...prev.filter((item) => item.game_id !== conflict.game_id)
+          ]);
+          setActiveSaveConflict((prev) => prev ?? conflict);
         })
       );
     };
@@ -998,6 +1029,10 @@ export function App() {
       if (!pinnedNotes) {
         return;
       }
+      if (!pinnedNotes.sourceId || !pinnedNotes.gameId) {
+        setPinnedNotes((prev) => (prev ? { ...prev, notes: nextNotes } : null));
+        return;
+      }
       try {
         const existing = await api.getGameProperties(
           pinnedNotes.sourceId,
@@ -1015,6 +1050,86 @@ export function App() {
       }
     },
     [pinnedNotes, pushToast]
+  );
+
+  const handleToggleCompanionOverlay = useCallback(async () => {
+    if (pinnedNotes) {
+      playBackTick();
+      setPinnedNotes(null);
+      return;
+    }
+    playConfirmChime();
+    const heroInstalled =
+      activeHeroGame?.installed
+        ? installedGames.find(
+            (g) =>
+              g.source_id === activeHeroGame.sourceId &&
+              g.game_id === activeHeroGame.gameId
+          ) ?? null
+        : null;
+    const targetGame =
+      heroInstalled ??
+      [...installedGames].sort((a, b) => {
+        const ta = a.last_played_at ? Date.parse(a.last_played_at) : 0;
+        const tb = b.last_played_at ? Date.parse(b.last_played_at) : 0;
+        return tb - ta;
+      })[0] ??
+      null;
+
+    if (!targetGame) {
+      setPinnedNotes({
+        sourceId: "",
+        gameId: "",
+        gameTitle: translate(getUiLanguage(), "overlay.title"),
+        notes: ""
+      });
+      return;
+    }
+
+    try {
+      const loaded = await api.getGameProperties(
+        targetGame.source_id,
+        targetGame.game_id
+      );
+      setPinnedNotes({
+        sourceId: targetGame.source_id,
+        gameId: targetGame.game_id,
+        gameTitle: targetGame.title,
+        notes: loaded.notes
+      });
+    } catch {
+      setPinnedNotes({
+        sourceId: targetGame.source_id,
+        gameId: targetGame.game_id,
+        gameTitle: targetGame.title,
+        notes: ""
+      });
+    }
+  }, [pinnedNotes, activeHeroGame, installedGames]);
+
+  const handleResolveActiveSaveConflict = useCallback(
+    async (choice: "local" | "remote") => {
+      if (!activeSaveConflict) {
+        return;
+      }
+      const targetGameId = activeSaveConflict.game_id;
+      try {
+        const res = await api.resolveSaveConflict(targetGameId, choice);
+        const remaining = pendingSaveConflicts.filter(
+          (item) => item.game_id !== targetGameId
+        );
+        setPendingSaveConflicts(remaining);
+        setActiveSaveConflict(remaining[0] ?? null);
+        setHubRefreshVersion((v) => v + 1);
+        pushToast("success", res.message);
+      } catch (error) {
+        pushToast(
+          "error",
+          error instanceof Error ? error.message : "Conflict resolution failed."
+        );
+      }
+    },
+    [activeSaveConflict, pendingSaveConflicts, pushToast]
   );
 
   const handleSyncAll = useCallback(async () => {
@@ -1332,6 +1447,7 @@ export function App() {
   }, []);
 
   const anyOverlayOpen =
+    activeSaveConflict !== null ||
     commandPaletteOpen ||
     localTorrentPath !== null ||
     installTarget !== null ||
@@ -1348,7 +1464,10 @@ export function App() {
     allGamesOpen;
 
   const closeTopOverlay = useCallback(() => {
-    if (commandPaletteOpen) {
+    if (activeSaveConflict) {
+      playBackTick();
+      setActiveSaveConflict(null);
+    } else if (commandPaletteOpen) {
       playBackTick();
       setCommandPaletteOpen(false);
     } else if (localTorrentPath) {
@@ -1396,6 +1515,7 @@ export function App() {
       handleSetHubExpanded(false);
     }
   }, [
+    activeSaveConflict,
     commandPaletteOpen,
     localTorrentPath,
     installTarget,
@@ -1507,6 +1627,22 @@ export function App() {
     return () =>
       window.removeEventListener("keydown", handleCommandPaletteShortcut);
   }, []);
+
+  useEffect(() => {
+    const handleCompanionShortcut = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        (event.key.toLowerCase() === "o" || event.code === "KeyO")
+      ) {
+        event.preventDefault();
+        handleToggleCompanionOverlay().catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", handleCompanionShortcut);
+    return () => window.removeEventListener("keydown", handleCompanionShortcut);
+  }, [handleToggleCompanionOverlay]);
 
   useEffect(() => {
     if (anyOverlayOpen || searchOpen || controlCenterOpen) {
@@ -2241,6 +2377,7 @@ export function App() {
             open={storeOpen}
             navActive={
               storeOpen &&
+              !activeSaveConflict &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !storeSheetGame &&
@@ -2285,6 +2422,7 @@ export function App() {
             group={storeSheetGame}
             navActive={
               storeSheetGame !== null &&
+              !activeSaveConflict &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !detailGame &&
@@ -2342,6 +2480,7 @@ export function App() {
             open={allGamesOpen}
             navActive={
               allGamesOpen &&
+              !activeSaveConflict &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !storeOpen &&
@@ -2406,6 +2545,7 @@ export function App() {
             lang={uiLang}
             onClose={() => setFriendsOpen(false)}
             onUnreadCountsChanged={setUnreadChatCounts}
+            onLanPeerConnected={refreshAll}
             onConnectSharedGame={async (shareCode) => {
               try {
                 await handleAddIroh(shareCode);
@@ -2524,6 +2664,7 @@ export function App() {
             open={trophiesOpen}
             navActive={
               trophiesOpen &&
+              !activeSaveConflict &&
               !commandPaletteOpen &&
               !localTorrentPath &&
               !installTarget &&
@@ -2664,6 +2805,11 @@ export function App() {
             game={propertiesTarget.game}
             initialTab={propertiesTarget.tab}
             pinnedNotesGameId={pinnedNotes?.gameId ?? null}
+            pendingSaveConflict={
+              pendingSaveConflicts.find(
+                (item) => item.game_id === propertiesTarget.game.game_id
+              ) ?? null
+            }
             lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => {
@@ -2678,8 +2824,37 @@ export function App() {
               );
               setHubRefreshVersion((v) => v + 1);
             }}
+            onOpenSaveConflict={(conflict) => {
+              setPendingSaveConflicts((prev) => [
+                conflict,
+                ...prev.filter((item) => item.game_id !== conflict.game_id)
+              ]);
+              setActiveSaveConflict(conflict);
+            }}
+            onSaveConflictDetected={(conflict) => {
+              setPendingSaveConflicts((prev) => [
+                conflict,
+                ...prev.filter((item) => item.game_id !== conflict.game_id)
+              ]);
+            }}
             onTriggerTrophyToast={showTrophyToast}
             onNotify={pushToast}
+          />
+        )}
+
+        {activeSaveConflict && (
+          <SaveConflictModal
+            conflict={activeSaveConflict}
+            gameTitle={
+              activeSaveConflict.game_title ||
+              installedGames.find((g) => g.game_id === activeSaveConflict.game_id)
+                ?.title ||
+              activeSaveConflict.game_id
+            }
+            lang={uiLang}
+            onRegisterLocalOverlay={registerLocalOverlay}
+            onResolve={handleResolveActiveSaveConflict}
+            onDecideLater={() => setActiveSaveConflict(null)}
           />
         )}
 
@@ -2693,6 +2868,7 @@ export function App() {
             unreadChatTotal={unreadChatCounts.total}
             gamepadStatus={gamepadStatus}
             isFullscreen={isFullscreen}
+            companionOpen={pinnedNotes !== null}
             lang={uiLang}
             onRegisterLocalOverlay={registerLocalOverlay}
             onClose={() => setControlCenterOpen(false)}
@@ -2714,6 +2890,9 @@ export function App() {
             onOpenDownloads={() => setDownloadsOpen(true)}
             onOpenFriends={() => setFriendsOpen(true)}
             onOpenTrophiesShowcase={() => openTrophiesShowcase("games")}
+            onToggleCompanionOverlay={() => {
+              handleToggleCompanionOverlay().catch(() => {});
+            }}
             onToggleFullscreen={toggleFullscreen}
             onOpenSettings={() => {
               setSettingsInitialSection("storage");
@@ -2787,6 +2966,22 @@ export function App() {
         <FloatingNotesWidget
           gameTitle={pinnedNotes.gameTitle}
           notes={pinnedNotes.notes}
+          sourceId={pinnedNotes.sourceId || null}
+          gameId={pinnedNotes.gameId || null}
+          playtimeSeconds={
+            installedGames.find(
+              (g) =>
+                g.source_id === pinnedNotes.sourceId &&
+                g.game_id === pinnedNotes.gameId
+            )?.playtime_seconds ?? 0
+          }
+          friends={social?.friends ?? []}
+          unreadByPeer={unreadChatCounts.by_peer}
+          incomingChatMessage={incomingChatMessage}
+          lang={uiLang}
+          onUnreadCountsChanged={setUnreadChatCounts}
+          onOpenFriendsChat={() => setFriendsOpen(true)}
+          onNotify={pushToast}
           onSaveNotes={handleSavePinnedNotes}
           onClose={() => setPinnedNotes(null)}
         />

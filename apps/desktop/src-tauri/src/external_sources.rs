@@ -17,7 +17,7 @@ use crate::metadata::{
     ArtworkCandidate, SafePublicDnsResolver, is_disallowed_ip, search_artwork_candidates,
     validate_artwork_url,
 };
-use crate::models::{GameNewsItemView, HydratedMetadataView};
+use crate::models::{GameCompletionTimeView, GameNewsItemView, HydratedMetadataView};
 
 pub const MAX_EXTERNAL_JSON_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_LOCAL_JSON_BYTES: usize = 25 * 1024 * 1024;
@@ -27,17 +27,22 @@ const MAX_HYDRATE_CONCURRENCY: usize = 4;
 const MAX_STEAM_APPDETAILS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STEAM_APPREVIEWS_BYTES: usize = 512 * 1024;
 const MAX_STEAM_NEWS_BYTES: usize = 256 * 1024;
+const MAX_STEAMSPY_BYTES: usize = 128 * 1024;
 const MAX_PROTONDB_BYTES: usize = 32 * 1024;
 const MAX_STEAM_SCREENSHOTS: usize = 8;
 const MAX_REQUIREMENTS_CHARS: usize = 600;
 const MAX_STEAM_NEWS_CONTENT_CHARS: usize = 420;
 const MAX_STEAM_NEWS_CACHE_ENTRIES: usize = 200;
 const STEAM_NEWS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_COMPLETION_TIME_CACHE_ENTRIES: usize = 256;
+const COMPLETION_TIME_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 const USER_AGENT: &str = "PeerDeck/0.1";
 
 type SteamNewsCacheMap = HashMap<u64, (Instant, Vec<GameNewsItemView>)>;
+type CompletionTimeCacheMap = HashMap<String, (Instant, GameCompletionTimeView)>;
 
 static STEAM_NEWS_CACHE: OnceLock<Mutex<SteamNewsCacheMap>> = OnceLock::new();
+static COMPLETION_TIME_CACHE: OnceLock<Mutex<CompletionTimeCacheMap>> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 pub struct HydraSourceJson {
@@ -183,6 +188,18 @@ struct SteamNewsItemRaw {
     contents: String,
     #[serde(default)]
     date: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SteamSpyAppDetails {
+    #[serde(default)]
+    median_forever: u64,
+    #[serde(default)]
+    average_forever: u64,
+    #[serde(default)]
+    positive: u64,
+    #[serde(default)]
+    negative: u64,
 }
 
 pub fn compute_external_source_id(url: &str) -> String {
@@ -1275,6 +1292,145 @@ pub async fn fetch_steam_game_news(app_id: u64) -> Vec<GameNewsItemView> {
     items
 }
 
+pub fn unavailable_completion_time() -> GameCompletionTimeView {
+    GameCompletionTimeView {
+        source: "Unavailable".to_string(),
+        main_hours: None,
+        main_extra_hours: None,
+        completionist_hours: None,
+        sample_count: 0,
+    }
+}
+
+fn round_hours_one_decimal(hours: f64) -> f64 {
+    (hours * 10.0).round() / 10.0
+}
+
+pub fn parse_steamspy_completion_time_bytes(bytes: &[u8]) -> Option<GameCompletionTimeView> {
+    let parsed: SteamSpyAppDetails = serde_json::from_slice(bytes).ok()?;
+    if parsed.median_forever == 0 {
+        return Some(unavailable_completion_time());
+    }
+
+    let median_hours = parsed.median_forever as f64 / 60.0;
+    let average_hours = if parsed.average_forever > 0 {
+        parsed.average_forever as f64 / 60.0
+    } else {
+        median_hours
+    };
+
+    let main_hours = round_hours_one_decimal((median_hours * 0.85).max(0.5));
+    let main_extra_hours = round_hours_one_decimal(
+        median_hours
+            .max(average_hours)
+            .max(main_hours * 1.25),
+    );
+    let completionist_hours = round_hours_one_decimal(
+        (main_extra_hours * 1.5).max(average_hours * 1.75),
+    );
+    let sample_count = parsed.positive.saturating_add(parsed.negative);
+
+    Some(GameCompletionTimeView {
+        source: "SteamSpy Playtime".to_string(),
+        main_hours: Some(main_hours),
+        main_extra_hours: Some(main_extra_hours),
+        completionist_hours: Some(completionist_hours),
+        sample_count,
+    })
+}
+
+fn get_cached_completion_time(key: &str) -> Option<GameCompletionTimeView> {
+    let cache = COMPLETION_TIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    let now = Instant::now();
+    if let Some((fetched_at, item)) = guard.get(key) {
+        if now.saturating_duration_since(*fetched_at) < COMPLETION_TIME_CACHE_TTL {
+            return Some(item.clone());
+        }
+        guard.remove(key);
+    }
+    None
+}
+
+fn store_cached_completion_time(key: String, item: &GameCompletionTimeView) {
+    let cache = COMPLETION_TIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    if guard.len() >= MAX_COMPLETION_TIME_CACHE_ENTRIES && !guard.contains_key(&key) {
+        guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < COMPLETION_TIME_CACHE_TTL);
+        if guard.len() >= MAX_COMPLETION_TIME_CACHE_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(key, (now, item.clone()));
+}
+
+pub async fn fetch_game_completion_time(
+    title: &str,
+    steam_app_id: Option<u64>,
+) -> GameCompletionTimeView {
+    let Some(app_id) = steam_app_id.filter(|&id| id > 0) else {
+        let _ = title;
+        return unavailable_completion_time();
+    };
+
+    let cache_key = format!("steam:{app_id}");
+    if let Some(cached) = get_cached_completion_time(&cache_key) {
+        return cached;
+    }
+
+    let url = format!("https://steamspy.com/api.php?request=appdetails&appid={app_id}");
+    let Ok(parsed_url) = validate_artwork_url(&url) else {
+        return unavailable_completion_time();
+    };
+    let Ok(client) = build_safe_http_client_with_timeout(Duration::from_secs(4)) else {
+        return unavailable_completion_time();
+    };
+    let Ok(mut resp) = client.get(parsed_url).send().await else {
+        return unavailable_completion_time();
+    };
+    if let Some(remote) = resp.remote_addr()
+        && is_disallowed_ip(remote.ip())
+    {
+        return unavailable_completion_time();
+    }
+    if !resp.status().is_success() {
+        return unavailable_completion_time();
+    }
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_STEAMSPY_BYTES as u64
+    {
+        return unavailable_completion_time();
+    }
+
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_STEAMSPY_BYTES {
+                    return unavailable_completion_time();
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return unavailable_completion_time(),
+        }
+    }
+
+    let Some(parsed) = parse_steamspy_completion_time_bytes(&buf) else {
+        return unavailable_completion_time();
+    };
+    store_cached_completion_time(cache_key, &parsed);
+    parsed
+}
+
 async fn fetch_steam_app_details(
     client: &reqwest::Client,
     app_id: u64,
@@ -1712,5 +1868,48 @@ mod tests {
 
         assert!(parse_steam_news_bytes(b"{}").is_empty());
         assert!(parse_steam_news_bytes(b"invalid json").is_empty());
+    }
+
+    #[test]
+    fn parse_steamspy_completion_time_converts_playtime_and_handles_invalid_payloads() {
+        let valid = br#"{
+            "appid": 367520,
+            "name": "Hollow Knight",
+            "median_forever": 1800,
+            "average_forever": 2400,
+            "positive": 320000,
+            "negative": 9500
+        }"#;
+        let parsed = parse_steamspy_completion_time_bytes(valid).expect("valid SteamSpy JSON");
+        assert_eq!(parsed.source, "SteamSpy Playtime");
+        assert_eq!(parsed.sample_count, 329_500);
+        let main = parsed.main_hours.expect("main_hours present");
+        let main_extra = parsed.main_extra_hours.expect("main_extra_hours present");
+        let completionist = parsed
+            .completionist_hours
+            .expect("completionist_hours present");
+        assert_eq!(main, 25.5);
+        assert_eq!(main_extra, 40.0);
+        assert_eq!(completionist, 70.0);
+        assert!(main <= main_extra);
+        assert!(main_extra <= completionist);
+
+        let zero_playtime = br#"{
+            "appid": 999999,
+            "median_forever": 0,
+            "average_forever": 0,
+            "positive": 0,
+            "negative": 0
+        }"#;
+        let unavailable =
+            parse_steamspy_completion_time_bytes(zero_playtime).expect("zero median parses cleanly");
+        assert_eq!(unavailable.source, "Unavailable");
+        assert_eq!(unavailable.main_hours, None);
+        assert_eq!(unavailable.main_extra_hours, None);
+        assert_eq!(unavailable.completionist_hours, None);
+        assert_eq!(unavailable.sample_count, 0);
+
+        assert!(parse_steamspy_completion_time_bytes(b"not valid json").is_none());
+        assert!(parse_steamspy_completion_time_bytes(b"").is_none());
     }
 }

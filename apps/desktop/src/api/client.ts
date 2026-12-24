@@ -20,6 +20,7 @@ import type {
   DownloadView,
   FolderScanResult,
   FriendTrophySummaryView,
+  GameCompletionTimeView,
   GameDetailView,
   GameModView,
   GameNewsItemView,
@@ -29,9 +30,15 @@ import type {
   GameTrophyProgressRow,
   GameUpdateNoticeView,
   GamingActivitySummaryView,
+  HardwareCheckItemView,
+  HardwareCompatibilityVerdict,
+  HardwareCompatibilityView,
   HydratedMetadataView,
   InstalledGameView,
   InstalledModView,
+  LanConnectMode,
+  LanConnectResult,
+  LanPeerView,
   LaunchResult,
   LibraryFolderView,
   LocalTorrentInspectView,
@@ -41,6 +48,7 @@ import type {
   PlaytimeAnalyticsView,
   RecentTrophyUnlockView,
   SaveBackupView,
+  SaveConflictView,
   SaveSyncResult,
   ScreenshotView,
   ShareInfo,
@@ -51,6 +59,7 @@ import type {
   StoreSearchPageView,
   StoreSearchParams,
   SyncResult,
+  SystemHardwareSpecsView,
   TorrentFileEntry,
   TrophyShowcaseView,
   TrophyTier,
@@ -113,6 +122,8 @@ interface DemoStore {
   storageDiagnostics: StorageDiagnosticsView;
   wishlist: WishlistEntryView[];
   gameUpdates: GameUpdateNoticeView[];
+  lanPeers: LanPeerView[];
+  pendingSaveConflicts: SaveConflictView[];
 }
 
 function normalizeDemoTitle(title: string): string {
@@ -1803,6 +1814,31 @@ function createInitialDemoStore(): DemoStore {
     }
   ];
 
+  const lanPeers: LanPeerView[] = [
+    {
+      node_id: "lan-node-deck-01a8",
+      display_name: "Living Room Deck",
+      device_os: "SteamOS (Linux)",
+      lan_addr: "192.168.1.42:19421",
+      shared_games_count: 6,
+      last_seen_at: new Date(Date.now() - 4000).toISOString(),
+      is_friend: false,
+      is_source_connected: false
+    },
+    {
+      node_id: "lan-node-rig-9b22",
+      display_name: "Studio Rig",
+      device_os: "Windows 11",
+      lan_addr: "192.168.1.88:19421",
+      shared_games_count: 11,
+      last_seen_at: new Date(Date.now() - 9000).toISOString(),
+      is_friend: true,
+      is_source_connected: false
+    }
+  ];
+
+  const pendingSaveConflicts: SaveConflictView[] = [];
+
   return {
     sources,
     games,
@@ -1826,7 +1862,9 @@ function createInitialDemoStore(): DemoStore {
     autostartEnabled: true,
     storageDiagnostics,
     wishlist,
-    gameUpdates
+    gameUpdates,
+    lanPeers,
+    pendingSaveConflicts
   };
 }
 
@@ -2401,6 +2439,17 @@ export async function subscribeUnreadChatUpdated(
 ): Promise<UnlistenFn> {
   if (isTauriRuntime()) {
     return listen<UnreadChatCountsView>("unread-chat-updated", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function subscribeSaveConflictDetected(
+  handler: (conflict: SaveConflictView) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<SaveConflictView>("save-conflict-detected", (event) => {
       handler(event.payload);
     });
   }
@@ -3136,18 +3185,29 @@ export async function syncGameSaves(
   const store = getDemoStore();
   const backups = store.saveBackupsByGame[gameId] ?? [];
   if (gameId === "starlight-foundry" && backups.length < 4) {
+    const installedGame = store.installed.find((item) => item.game_id === gameId);
+    const conflict: SaveConflictView = {
+      game_id: gameId,
+      game_title: installedGame?.title ?? "Starlight Foundry",
+      local_updated_at: "2026-12-16T22:14:00Z",
+      local_size_bytes: 18_420_000,
+      local_file_count: 14,
+      local_blake3: "9f4c2a1b8e73d50411a9c2f87d02",
+      remote_updated_at: "2026-12-17T00:08:00Z",
+      remote_size_bytes: 19_110_000,
+      remote_file_count: 16,
+      remote_blake3: "c71e84d20a5b993f44d1b6e2a109",
+      remote_device_name: "Steam Deck (P2P)"
+    };
+    store.pendingSaveConflicts = [
+      conflict,
+      ...store.pendingSaveConflicts.filter((item) => item.game_id !== gameId)
+    ];
     return {
       game_id: gameId,
       status: "conflict",
       message: "Newer save detected on Steam Deck. Choose which version to keep.",
-      conflict: {
-        game_id: gameId,
-        local_updated_at: "2026-12-16T22:14:00Z",
-        local_size_bytes: 18_420_000,
-        remote_updated_at: "2026-12-17T00:08:00Z",
-        remote_size_bytes: 19_110_000,
-        remote_device_name: "Steam Deck (P2P)"
-      },
+      conflict,
       backups
     };
   }
@@ -3178,6 +3238,9 @@ export async function resolveSaveConflict(
     return invoke<SaveSyncResult>("resolve_save_conflict", { gameId, choice });
   }
   const store = getDemoStore();
+  store.pendingSaveConflicts = store.pendingSaveConflicts.filter(
+    (item) => item.game_id !== gameId
+  );
   const backups = store.saveBackupsByGame[gameId] ?? [];
   const nextBackup: SaveBackupView = {
     backup_id: `bak-${gameId}-${Date.now()}`,
@@ -5510,4 +5573,261 @@ export async function getGameNews(
       date_unix: nowSec - 86400 * 13
     }
   ];
+}
+
+export async function listLanPeers(): Promise<LanPeerView[]> {
+  if (isTauriRuntime()) {
+    return invoke<LanPeerView[]>("list_lan_peers");
+  }
+  const store = getDemoStore();
+  const nowIso = new Date().toISOString();
+  return store.lanPeers.map((peer) => ({
+    ...peer,
+    last_seen_at: nowIso
+  }));
+}
+
+export async function connectLanPeer(
+  nodeId: string,
+  connectMode: LanConnectMode
+): Promise<LanConnectResult> {
+  if (isTauriRuntime()) {
+    return invoke<LanConnectResult>("connect_lan_peer", {
+      nodeId,
+      connectMode
+    });
+  }
+  const store = getDemoStore();
+  const peer = store.lanPeers.find((item) => item.node_id === nodeId);
+  if (!peer) {
+    throw new Error("LAN peer is no longer reachable.");
+  }
+  let addedFriend = false;
+  let addedSource = false;
+  if ((connectMode === "friend" || connectMode === "both") && !peer.is_friend) {
+    peer.is_friend = true;
+    addedFriend = true;
+    if (!store.social.friends.some((f) => f.node_id === peer.node_id)) {
+      store.social.friends = [
+        {
+          node_id: peer.node_id,
+          display_name: peer.display_name,
+          share_code: `iroh:${peer.node_id}`,
+          status: "online",
+          current_game: null,
+          last_seen_at: new Date().toISOString(),
+          shared_games_count: peer.shared_games_count,
+          connection_type: "lan_direct"
+        },
+        ...store.social.friends
+      ];
+    }
+  }
+  if (
+    (connectMode === "source" || connectMode === "both") &&
+    !peer.is_source_connected
+  ) {
+    peer.is_source_connected = true;
+    addedSource = true;
+    const sourceId = `src-lan-${peer.node_id}`;
+    if (!store.sources.some((s) => s.source_id === sourceId)) {
+      store.sources = [
+        {
+          source_id: sourceId,
+          name: `${peer.display_name} (LAN)`,
+          description: `Local area peer connected at ${peer.lan_addr}.`,
+          seq: 1,
+          expires_at: "2027-12-31T00:00:00Z",
+          https_mirrors: [],
+          dht_public_key: null,
+          iroh_node_id: peer.node_id,
+          quorum_required: 1,
+          curators_total: 1,
+          last_synced_at: new Date().toISOString(),
+          transport_used: "LAN Direct",
+          entry_count: peer.shared_games_count,
+          source_kind: "peerdeck"
+        },
+        ...store.sources
+      ];
+    }
+  }
+  return {
+    node_id: peer.node_id,
+    display_name: peer.display_name,
+    added_friend: addedFriend,
+    added_source: addedSource,
+    synced_games: addedSource ? peer.shared_games_count : 0
+  };
+}
+
+export async function getSystemHardwareSpecs(): Promise<SystemHardwareSpecsView> {
+  if (isTauriRuntime()) {
+    return invoke<SystemHardwareSpecsView>("get_system_hardware_specs");
+  }
+  const store = getDemoStore();
+  const maxFreeBytes = store.libraryFolders.reduce(
+    (max, folder) => Math.max(max, folder.free_bytes),
+    312_000_000_000
+  );
+  return {
+    cpu_brand: "Apple M3 Pro",
+    cpu_cores: 12,
+    total_ram_gb: 32,
+    gpu_name: "Apple M3 Pro 18-Core GPU",
+    os_name: "macOS 15",
+    os_arch: "aarch64",
+    is_64bit: true,
+    max_free_disk_gb: Math.round(maxFreeBytes / (1024 * 1024 * 1024))
+  };
+}
+
+function parseReqGb(text: string | null | undefined, pattern: RegExp): number | null {
+  if (!text) {
+    return null;
+  }
+  const match = text.match(pattern);
+  if (!match) {
+    return null;
+  }
+  const value = Number.parseFloat(match[1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export async function evaluateGameRequirements(
+  minRequirements: string | null,
+  recRequirements: string | null,
+  requiredBytes?: number | null
+): Promise<HardwareCompatibilityView> {
+  if (isTauriRuntime()) {
+    return invoke<HardwareCompatibilityView>("evaluate_game_requirements", {
+      minRequirements: minRequirements ?? null,
+      recRequirements: recRequirements ?? null,
+      requiredBytes: requiredBytes ?? null
+    });
+  }
+  const specs = await getSystemHardwareSpecs();
+  const minRam = parseReqGb(minRequirements, /(?:memory|ram)[^\d]{0,18}(\d+(?:\.\d+)?)\s*gb/i);
+  const recRam = parseReqGb(recRequirements, /(?:memory|ram)[^\d]{0,18}(\d+(?:\.\d+)?)\s*gb/i);
+  const minDisk = parseReqGb(minRequirements, /(?:storage|disk|space)[^\d]{0,18}(\d+(?:\.\d+)?)\s*gb/i);
+  const fallbackDiskGb =
+    requiredBytes && requiredBytes > 0
+      ? Math.max(1, Math.ceil(requiredBytes / (1024 * 1024 * 1024)))
+      : null;
+  const targetDisk = minDisk ?? fallbackDiskGb;
+  const targetRam = recRam ?? minRam;
+
+  const ramStatus: HardwareCheckItemView["status"] =
+    targetRam === null
+      ? "unknown"
+      : specs.total_ram_gb >= (recRam ?? targetRam)
+      ? "pass"
+      : minRam !== null && specs.total_ram_gb >= minRam
+      ? "warn"
+      : "fail";
+
+  const storageStatus: HardwareCheckItemView["status"] =
+    targetDisk === null
+      ? "unknown"
+      : specs.max_free_disk_gb >= Math.ceil(targetDisk * 1.15)
+      ? "pass"
+      : specs.max_free_disk_gb >= targetDisk
+      ? "warn"
+      : "fail";
+
+  const osStatus: HardwareCheckItemView["status"] = specs.is_64bit ? "pass" : "warn";
+  const gpuStatus: HardwareCheckItemView["status"] =
+    minRequirements || recRequirements ? "pass" : "unknown";
+
+  const checks: HardwareCheckItemView[] = [
+    {
+      label: "RAM",
+      required:
+        minRam && recRam
+          ? `${minRam} GB min, ${recRam} GB rec`
+          : targetRam
+          ? `${targetRam} GB`
+          : "Not specified",
+      yours: `${specs.total_ram_gb} GB`,
+      status: ramStatus
+    },
+    {
+      label: "Storage",
+      required: targetDisk ? `${targetDisk} GB free` : "Not specified",
+      yours: `${specs.max_free_disk_gb} GB free`,
+      status: storageStatus
+    },
+    {
+      label: "OS",
+      required: "64-bit OS",
+      yours: `${specs.os_name} (${specs.os_arch})`,
+      status: osStatus
+    },
+    {
+      label: "CPU / GPU",
+      required: recRequirements
+        ? "64-bit Multi-Core, Dedicated GPU"
+        : minRequirements
+        ? "64-bit Multi-Core"
+        : "Not specified",
+      yours: `${specs.cpu_brand} (${specs.cpu_cores} cores), ${specs.gpu_name}`,
+      status: gpuStatus
+    }
+  ];
+
+  let verdict: HardwareCompatibilityVerdict = "unknown";
+  if (checks.some((item) => item.status === "fail")) {
+    verdict = "below";
+  } else if (checks.some((item) => item.status === "warn")) {
+    verdict = "minimum";
+  } else if (targetRam !== null || targetDisk !== null) {
+    verdict = "recommended";
+  }
+
+  const summary =
+    verdict === "recommended"
+      ? "Your PC meets or exceeds recommended specs."
+      : verdict === "minimum"
+      ? "Your PC meets minimum requirements with tight headroom."
+      : verdict === "below"
+      ? "One or more specs fall below the listed requirements."
+      : "System specs detected; game requirements are partial.";
+
+  return {
+    verdict,
+    summary,
+    checks,
+    specs
+  };
+}
+
+export async function getGameCompletionTime(
+  title: string,
+  steamAppId?: number | null
+): Promise<GameCompletionTimeView> {
+  if (isTauriRuntime()) {
+    return invoke<GameCompletionTimeView>("get_game_completion_time", {
+      title,
+      steamAppId: steamAppId ?? null
+    });
+  }
+  const seed = hashSeed(title.toLowerCase());
+  const mainHours = Math.round((8 + (seed % 26) + ((seed % 3) * 0.5)) * 10) / 10;
+  const mainExtraHours = Math.round((mainHours * 1.65) * 10) / 10;
+  const completionistHours = Math.round((mainHours * 2.8) * 10) / 10;
+  return {
+    source: "HowLongToBeat",
+    main_hours: mainHours,
+    main_extra_hours: mainExtraHours,
+    completionist_hours: completionistHours,
+    sample_count: 85 + (seed % 420)
+  };
+}
+
+export async function listPendingSaveConflicts(): Promise<SaveConflictView[]> {
+  if (isTauriRuntime()) {
+    return invoke<SaveConflictView[]>("list_pending_save_conflicts");
+  }
+  const store = getDemoStore();
+  return store.pendingSaveConflicts.map((item) => ({ ...item }));
 }

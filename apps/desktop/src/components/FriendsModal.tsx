@@ -28,6 +28,7 @@ import type {
 } from "../types/opendepot";
 import { formatDateTime, getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
+import { LanPeersStrip } from "./LanPeersStrip";
 import { SafeImage } from "./SafeImage";
 
 interface FriendsModalProps {
@@ -41,6 +42,7 @@ interface FriendsModalProps {
   onClose: () => void;
   onUnreadCountsChanged?: (counts: UnreadChatCountsView) => void;
   onConnectSharedGame?: (shareCode: string) => Promise<void>;
+  onLanPeerConnected?: () => Promise<void> | void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
   onSetDisplayName: (name: string) => Promise<void>;
   onAddFriend: (code: string, displayName?: string) => Promise<void>;
@@ -63,6 +65,7 @@ export function FriendsModal({
   onClose,
   onUnreadCountsChanged,
   onConnectSharedGame,
+  onLanPeerConnected,
   onNotify,
   onSetDisplayName,
   onAddFriend,
@@ -764,6 +767,13 @@ export function FriendsModal({
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <LanPeersStrip
+                  open={open && !activeChatFriend}
+                  lang={lang}
+                  onConnected={onLanPeerConnected}
+                  onNotify={onNotify}
+                />
+
                 <div style={{ fontSize: 17, fontWeight: 400 }}>
                   {t("friends.title")} ({social.friends.length})
                 </div>

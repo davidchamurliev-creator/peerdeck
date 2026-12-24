@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use opendepot_runner::{
-    InstalledModManifest, RunnerError, discover_steam_installed_apps, inspect_drive_space,
+    InstalledModManifest, RunnerError, SystemHardwareSpecs, detect_system_hardware_specs,
+    discover_steam_installed_apps, evaluate_requirements, inspect_drive_space,
     install_mod_from_path, move_game_installation, open_in_file_manager, set_mod_enabled,
     uninstall_mod, verify_all_files,
 };
@@ -18,7 +19,8 @@ use crate::autostart;
 use crate::installer::detect_best_game_executable;
 use crate::models::{
     AppSettings, CacheCleanupResultView, DiscoveredPcGameView, DiskSpaceCheckView, GameProperties,
-    InstalledGameView, InstalledModView, LibraryFolderView, StorageDiagnosticsView, UploadPeerView,
+    HardwareCheckItem, HardwareCompatibilityView, InstalledGameView, InstalledModView,
+    LibraryFolderView, StorageDiagnosticsView, SystemHardwareSpecsView, UploadPeerView,
     VerifyResult,
 };
 use crate::state::{
@@ -1878,6 +1880,62 @@ pub async fn clear_peerdeck_temp_cache(
         .prune_stale_metadata_cache(METADATA_CACHE_RETENTION_DAYS);
 
     Ok(result)
+}
+
+fn hardware_specs_to_view(specs: SystemHardwareSpecs) -> SystemHardwareSpecsView {
+    SystemHardwareSpecsView {
+        cpu_brand: specs.cpu_brand,
+        cpu_cores: specs.cpu_cores,
+        total_ram_gb: specs.total_ram_gb,
+        gpu_name: specs.gpu_name,
+        os_name: specs.os_name,
+        os_arch: specs.os_arch,
+        is_64bit: specs.is_64bit,
+        max_free_disk_gb: specs.max_free_disk_gb,
+    }
+}
+
+#[tauri::command]
+pub async fn get_system_hardware_specs() -> Result<SystemHardwareSpecsView, String> {
+    let specs = tokio::task::spawn_blocking(detect_system_hardware_specs)
+        .await
+        .map_err(|e| format!("hardware specs task failed: {e}"))?;
+    Ok(hardware_specs_to_view(specs))
+}
+
+#[tauri::command]
+pub async fn evaluate_game_requirements(
+    min_requirements: Option<String>,
+    rec_requirements: Option<String>,
+    required_bytes: Option<u64>,
+) -> Result<HardwareCompatibilityView, String> {
+    let report = tokio::task::spawn_blocking(move || {
+        let specs = detect_system_hardware_specs();
+        evaluate_requirements(
+            &specs,
+            min_requirements.as_deref(),
+            rec_requirements.as_deref(),
+            required_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("hardware compatibility evaluation task failed: {e}"))?;
+
+    Ok(HardwareCompatibilityView {
+        verdict: report.verdict,
+        summary: report.summary,
+        checks: report
+            .checks
+            .into_iter()
+            .map(|c| HardwareCheckItem {
+                label: c.label,
+                required: c.required,
+                yours: c.yours,
+                status: c.status,
+            })
+            .collect(),
+        specs: hardware_specs_to_view(report.specs),
+    })
 }
 
 #[cfg(test)]

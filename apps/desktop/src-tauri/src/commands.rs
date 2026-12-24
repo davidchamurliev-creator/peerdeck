@@ -38,8 +38,9 @@ use crate::autostart;
 use crate::commands_social_saves::resolve_save_dir_for_game;
 use crate::commands_storage::{parse_launch_args, resolve_target_install_root};
 use crate::external_sources::{
-    MAX_LOCAL_JSON_BYTES, fetch_hydra_source_json, fetch_steam_game_news, hydrate_batch_metadata,
-    hydrate_rich_game_details, parse_hydra_source_json_bytes,
+    MAX_LOCAL_JSON_BYTES, fetch_game_completion_time, fetch_hydra_source_json,
+    fetch_steam_game_news, hydrate_batch_metadata, hydrate_rich_game_details,
+    parse_hydra_source_json_bytes,
 };
 use crate::installer::{
     compute_working_dir_for_executable, detect_best_game_executable, is_installer_executable,
@@ -50,11 +51,11 @@ use crate::metadata::validate_artwork_url;
 use crate::models::{
     AppSettings, AttestationView, BackupImportSummaryView, BulkSourceImportResult,
     CatalogEntryView, DaemonStatus, DailyPlaytimePointView, DownloadOptionView, DownloadView,
-    GameDetailView, GameNewsItemView, GameSwarmStatusView, GameUpdateNoticeView,
-    GamingActivitySummaryView, HydratedMetadataView, InstalledGameView, LaunchResult,
-    LocalTorrentInspectView, MagnetHealthView, PlaySessionView, PlaytimeAnalyticsView, SourceView,
-    StoreGameGroupView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult,
-    WishlistEntryView,
+    GameCompletionTimeView, GameDetailView, GameNewsItemView, GameSwarmStatusView,
+    GameUpdateNoticeView, GamingActivitySummaryView, HydratedMetadataView, InstalledGameView,
+    LaunchResult, LocalTorrentInspectView, MagnetHealthView, PlaySessionView,
+    PlaytimeAnalyticsView, SourceView, StoreGameGroupView, StoreSearchPageView, SyncResult,
+    TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -4704,6 +4705,28 @@ pub async fn get_game_news(
         return Ok(Vec::new());
     };
     Ok(fetch_steam_game_news(app_id).await)
+}
+
+#[tauri::command]
+pub async fn get_game_completion_time(
+    state: State<'_, AppState>,
+    title: String,
+    steam_app_id: Option<u64>,
+) -> Result<GameCompletionTimeView, String> {
+    let resolved_app_id = steam_app_id.filter(|&id| id > 0).or_else(|| {
+        let norm = normalize_game_title(title.trim());
+        if norm.is_empty() {
+            return None;
+        }
+        state
+            .store
+            .get_cached_metadata(&norm)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.steam_app_id)
+            .filter(|&id| id > 0)
+    });
+    Ok(fetch_game_completion_time(&title, resolved_app_id).await)
 }
 
 #[cfg(test)]

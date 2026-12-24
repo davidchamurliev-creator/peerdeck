@@ -22,6 +22,7 @@ import { getCoverGradient } from "../utils/format";
 import { createTranslator, type ResolvedUiLanguage } from "../utils/i18n";
 import { connectSmartSource } from "../utils/sources";
 import type { NavigationHandlers } from "./HomeView";
+import { LanPeersStrip } from "./LanPeersStrip";
 import { SafeImage } from "./SafeImage";
 
 type StoreSortMode = "recent" | "title" | "sources" | "size";
@@ -1042,6 +1043,14 @@ export function StoreView({
             </button>
           )}
         </form>
+
+        <LanPeersStrip
+          open={open}
+          compact
+          lang={lang}
+          onConnected={onSourcesImported}
+          onNotify={onNotify}
+        />
 
         <div className="ps-store-toolbar">
           {sources.length > 0 && (

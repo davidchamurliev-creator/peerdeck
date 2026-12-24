@@ -375,6 +375,16 @@ pub struct SaveConflictView {
     pub remote_updated_at: String,
     pub remote_size_bytes: u64,
     pub remote_device_name: String,
+    #[serde(default)]
+    pub game_title: String,
+    #[serde(default)]
+    pub local_file_count: u32,
+    #[serde(default)]
+    pub remote_file_count: u32,
+    #[serde(default)]
+    pub local_blake3: String,
+    #[serde(default)]
+    pub remote_blake3: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -800,4 +810,62 @@ pub struct GameNewsItemView {
     pub feed_label: String,
     pub contents: String,
     pub date_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanPeerView {
+    pub node_id: String,
+    pub display_name: String,
+    pub device_os: String,
+    pub lan_addr: String,
+    pub shared_games_count: u32,
+    pub last_seen_at: String,
+    pub is_friend: bool,
+    pub is_source_connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanConnectResult {
+    pub node_id: String,
+    pub display_name: String,
+    pub added_friend: bool,
+    pub added_source: bool,
+    pub synced_games: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemHardwareSpecsView {
+    pub cpu_brand: String,
+    pub cpu_cores: usize,
+    pub total_ram_gb: f64,
+    pub gpu_name: String,
+    pub os_name: String,
+    pub os_arch: String,
+    pub is_64bit: bool,
+    pub max_free_disk_gb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareCheckItem {
+    pub label: String,
+    pub required: String,
+    pub yours: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareCompatibilityView {
+    pub verdict: String,
+    pub summary: String,
+    pub checks: Vec<HardwareCheckItem>,
+    pub specs: SystemHardwareSpecsView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GameCompletionTimeView {
+    pub source: String,
+    pub main_hours: Option<f64>,
+    pub main_extra_hours: Option<f64>,
+    pub completionist_hours: Option<f64>,
+    pub sample_count: u64,
 }

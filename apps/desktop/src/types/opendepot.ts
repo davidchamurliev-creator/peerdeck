@@ -438,10 +438,15 @@ export interface SaveBackupView {
 
 export interface SaveConflictView {
   game_id: string;
+  game_title?: string;
   local_updated_at: string;
   local_size_bytes: number;
+  local_file_count?: number;
+  local_blake3?: string;
   remote_updated_at: string;
   remote_size_bytes: number;
+  remote_file_count?: number;
+  remote_blake3?: string;
   remote_device_name: string;
 }
 
@@ -715,6 +720,68 @@ export interface GameNewsItemView {
   feed_label: string;
   contents: string;
   date_unix: number;
+}
+
+export type LanConnectMode = "friend" | "source" | "both";
+
+export interface LanPeerView {
+  node_id: string;
+  display_name: string;
+  device_os: string;
+  lan_addr: string;
+  shared_games_count: number;
+  last_seen_at: string;
+  is_friend: boolean;
+  is_source_connected: boolean;
+}
+
+export interface LanConnectResult {
+  node_id: string;
+  display_name: string;
+  added_friend: boolean;
+  added_source: boolean;
+  synced_games: number;
+}
+
+export interface SystemHardwareSpecsView {
+  cpu_brand: string;
+  cpu_cores: number;
+  total_ram_gb: number;
+  gpu_name: string;
+  os_name: string;
+  os_arch: string;
+  is_64bit: boolean;
+  max_free_disk_gb: number;
+}
+
+export type HardwareCheckStatus = "pass" | "warn" | "fail" | "unknown";
+
+export type HardwareCompatibilityVerdict =
+  | "recommended"
+  | "minimum"
+  | "below"
+  | "unknown";
+
+export interface HardwareCheckItemView {
+  label: string;
+  required: string;
+  yours: string;
+  status: HardwareCheckStatus;
+}
+
+export interface HardwareCompatibilityView {
+  verdict: HardwareCompatibilityVerdict;
+  summary: string;
+  checks: HardwareCheckItemView[];
+  specs: SystemHardwareSpecsView;
+}
+
+export interface GameCompletionTimeView {
+  source: string;
+  main_hours: number | null;
+  main_extra_hours: number | null;
+  completionist_hours: number | null;
+  sample_count: number;
 }
 
 export type NavSection = "games" | "host";

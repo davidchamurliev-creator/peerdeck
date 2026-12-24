@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowUpCircle,
   Bookmark,
   Check,
@@ -7,13 +8,16 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Clock,
   Copy,
+  Cpu,
   Download,
   Film,
   FolderOpen,
   FolderTree,
   Gamepad2,
   Globe,
+  Minus,
   MonitorCheck,
   Pause,
   Play,
@@ -25,7 +29,9 @@ import * as api from "../api/client";
 import type {
   DownloadOptionView,
   DownloadView,
+  GameCompletionTimeView,
   GameUpdateNoticeView,
+  HardwareCompatibilityView,
   HydratedMetadataView,
   InstalledGameView,
   MagnetHealthView,
@@ -116,6 +122,11 @@ export function StoreGameSheet({
     genres: string[];
   } | null>(null);
   const [richDetails, setRichDetails] = useState<HydratedMetadataView | null>(null);
+  const [compat, setCompat] = useState<HardwareCompatibilityView | null>(null);
+  const [compatExpanded, setCompatExpanded] = useState(true);
+  const [completionTime, setCompletionTime] = useState<GameCompletionTimeView | null>(
+    null
+  );
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [trailerOpen, setTrailerOpen] = useState(false);
   const [reqsExpanded, setReqsExpanded] = useState(false);
@@ -165,6 +176,9 @@ export function StoreGameSheet({
     setLightboxIdx(null);
     setTrailerOpen(false);
     setReqsExpanded(false);
+    setCompat(null);
+    setCompatExpanded(true);
+    setCompletionTime(null);
     setHealthByUri({});
     setExpandedFilesOptionId(null);
     setFilesByOptionId({});
@@ -232,10 +246,41 @@ export function StoreGameSheet({
         }
       });
 
+    const requiredBytes = group.best_size_bytes > 0 ? group.best_size_bytes : null;
+
+    const loadIntelligence = (
+      titleForHltb: string,
+      steamAppId: number | null,
+      minReqs: string | null,
+      recReqs: string | null
+    ) => {
+      api
+        .evaluateGameRequirements(minReqs, recReqs, requiredBytes)
+        .then((result) => {
+          if (requestIdRef.current === reqId) {
+            setCompat(result);
+          }
+        })
+        .catch(() => {});
+
+      api
+        .getGameCompletionTime(titleForHltb, steamAppId)
+        .then((result) => {
+          if (requestIdRef.current === reqId) {
+            setCompletionTime(result);
+          }
+        })
+        .catch(() => {});
+    };
+
     api
       .getStoreGameRichDetails(group.normalized_title)
       .then((details) => {
-        if (requestIdRef.current !== reqId || !details) {
+        if (requestIdRef.current !== reqId) {
+          return;
+        }
+        if (!details) {
+          loadIntelligence(group.title, group.steam_app_id, null, null);
           return;
         }
         setRichDetails(details);
@@ -254,11 +299,18 @@ export function StoreGameSheet({
           genres: details.genres.length > 0 ? details.genres : group.genres,
           steam_app_id: details.steam_app_id ?? group.steam_app_id
         });
+        loadIntelligence(
+          details.resolved_title || group.title,
+          details.steam_app_id ?? group.steam_app_id,
+          details.min_requirements ?? null,
+          details.rec_requirements ?? null
+        );
       })
       .catch(() => {
         if (requestIdRef.current !== reqId) {
           return;
         }
+        loadIntelligence(group.title, group.steam_app_id, null, null);
         if (!group.cover_url || !group.hero_url) {
           api
             .hydrateStoreMetadata([group.normalized_title])
@@ -893,6 +945,35 @@ export function StoreGameSheet({
     return null;
   }
 
+  const formatHoursValue = (hours: number | null | undefined): string | null => {
+    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
+      return null;
+    }
+    const rounded = Math.round(hours * 10) / 10;
+    const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+    return `${text} ${t("hltb.hoursShort")}`;
+  };
+
+  const mainStoryHours = formatHoursValue(completionTime?.main_hours);
+  const mainExtraHours = formatHoursValue(completionTime?.main_extra_hours);
+  const completionistHours = formatHoursValue(completionTime?.completionist_hours);
+  const hasCompletionTime = Boolean(
+    mainStoryHours || mainExtraHours || completionistHours
+  );
+
+  const compatVerdictLabel = (verdict: HardwareCompatibilityView["verdict"]): string => {
+    switch (verdict) {
+      case "recommended":
+        return t("compat.verdict.recommended");
+      case "minimum":
+        return t("compat.verdict.minimum");
+      case "below":
+        return t("compat.verdict.below");
+      default:
+        return t("compat.verdict.unknown");
+    }
+  };
+
   const heroArt = effectiveGroup.hero_url || effectiveGroup.cover_url || null;
   const gradient = getCoverGradient(effectiveGroup.title);
   const isVerified = effectiveGroup.best_trust_status === "verified";
@@ -1148,6 +1229,104 @@ export function StoreGameSheet({
                   {updateNotice.latest_raw_title}
                 </div>
               </div>
+            </div>
+          )}
+
+          {hasCompletionTime && completionTime && (
+            <div className="ps-hltb-strip" role="region" aria-label={t("hltb.title")}>
+              <div className="ps-hltb-head">
+                <div className="ps-hltb-title-wrap">
+                  <Clock size={14} strokeWidth={1.8} />
+                  <span className="ps-hltb-title">{t("hltb.title")}</span>
+                </div>
+                <span className="ps-hltb-source">
+                  {completionTime.source}
+                  {completionTime.sample_count > 0
+                    ? `, ${completionTime.sample_count.toLocaleString()} ${t("hltb.samples")}`
+                    : ""}
+                </span>
+              </div>
+              <div className="ps-hltb-grid">
+                {mainStoryHours && (
+                  <div className="ps-hltb-stat">
+                    <span className="ps-hltb-label">{t("hltb.mainStory")}</span>
+                    <span className="ps-hltb-val">{mainStoryHours}</span>
+                  </div>
+                )}
+                {mainExtraHours && (
+                  <div className="ps-hltb-stat">
+                    <span className="ps-hltb-label">{t("hltb.mainExtra")}</span>
+                    <span className="ps-hltb-val">{mainExtraHours}</span>
+                  </div>
+                )}
+                {completionistHours && (
+                  <div className="ps-hltb-stat">
+                    <span className="ps-hltb-label">{t("hltb.completionist")}</span>
+                    <span className="ps-hltb-val">{completionistHours}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {compat && (
+            <div className="ps-compat-card" role="region" aria-label={t("compat.title")}>
+              <div className="ps-compat-head">
+                <div className="ps-compat-title-group">
+                  <Cpu size={15} strokeWidth={1.8} />
+                  <span className="ps-compat-title">{t("compat.title")}</span>
+                  <span className={`ps-compat-verdict ${compat.verdict}`}>
+                    {compatVerdictLabel(compat.verdict)}
+                  </span>
+                </div>
+                {compat.checks.length > 0 && (
+                  <button
+                    type="button"
+                    className="ps-btn ps-btn-ghost ps-btn-sm"
+                    aria-expanded={compatExpanded}
+                    onClick={() => setCompatExpanded((prev) => !prev)}
+                  >
+                    <span>
+                      {compatExpanded ? t("compat.hideDetails") : t("compat.showDetails")}
+                    </span>
+                    {compatExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
+                )}
+              </div>
+
+              {compat.summary && (
+                <div className="ps-compat-summary">{compat.summary}</div>
+              )}
+
+              {compatExpanded && compat.checks.length > 0 && (
+                <div className="ps-compat-checks">
+                  <div className="ps-compat-row ps-compat-row-head">
+                    <span></span>
+                    <span>{t("compat.required")}</span>
+                    <span>{t("compat.yourPc")}</span>
+                  </div>
+                  {compat.checks.map((item) => (
+                    <div key={item.label} className={`ps-compat-row ${item.status}`}>
+                      <span className="ps-compat-label">
+                        <span className={`ps-compat-status-icon ${item.status}`} aria-hidden="true">
+                          {item.status === "pass" ? (
+                            <Check size={12} strokeWidth={2.2} />
+                          ) : item.status === "warn" ? (
+                            <AlertTriangle size={12} strokeWidth={2} />
+                          ) : item.status === "fail" ? (
+                            <X size={12} strokeWidth={2.2} />
+                          ) : (
+                            <Minus size={12} strokeWidth={2} />
+                          )}
+                        </span>
+                        <span>{item.label}</span>
+                      </span>
+                      <span className="ps-compat-cell">{item.required}</span>
+                      <span className="ps-compat-cell ps-compat-yours">{item.yours}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
