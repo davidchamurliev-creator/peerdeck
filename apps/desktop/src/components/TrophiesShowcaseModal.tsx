@@ -1,16 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Award, ChevronRight, Clock, Download, Flame, Layers, X } from "lucide-react";
+import {
+  Award,
+  ChevronRight,
+  Clock,
+  Download,
+  Eye,
+  EyeOff,
+  Flame,
+  History,
+  Image,
+  Layers,
+  X
+} from "lucide-react";
 import * as api from "../api/client";
 import type {
+  GameSessionHistoryView,
   GameTrophyProgressRow,
   GamingActivitySummaryView,
   RecentTrophyUnlockView,
   TopPlayedGameSummaryView,
   TrophyShowcaseView,
-  TrophyTier
+  TrophyTier,
+  TrophyView
 } from "../types/opendepot";
 import {
   formatDateOnly,
+  formatRelativeDate,
+  formatSessionDuration,
   formatTrophyRarity,
   getCoverGradient
 } from "../utils/format";
@@ -322,6 +338,252 @@ async function renderTrophyCardPng(
   });
 }
 
+async function renderWrapUpPng(
+  showcase: TrophyShowcaseView,
+  activity: GamingActivitySummaryView | null,
+  sessionHistory: GameSessionHistoryView | null,
+  playerName: string,
+  labels: {
+    header: string;
+    totalPlaytime: string;
+    sessionsPlayed: string;
+    trophyLevel: string;
+    platinums: string;
+    longestStreak: string;
+    day: string;
+    days: string;
+    topGames: string;
+    noGames: string;
+    hoursShort: string;
+    minShort: string;
+    session: string;
+    sessions: string;
+  }
+): Promise<void> {
+  const width = 1200;
+  const height = 630;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas context unavailable");
+  }
+
+  const fontStack = '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+
+  ctx.fillStyle = "#0a0b0e";
+  ctx.fillRect(0, 0, width, height);
+
+  const sheen = ctx.createLinearGradient(0, 0, width, height);
+  sheen.addColorStop(0, "rgba(255, 255, 255, 0.055)");
+  sheen.addColorStop(0.5, "rgba(255, 255, 255, 0.012)");
+  sheen.addColorStop(1, "rgba(255, 255, 255, 0.045)");
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, 0, width, height);
+
+  const glow = ctx.createRadialGradient(220, 90, 20, 220, 90, 560);
+  glow.addColorStop(0, "rgba(235, 240, 248, 0.08)");
+  glow.addColorStop(1, "rgba(10, 11, 14, 0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, width, height);
+
+  drawRoundedRect(ctx, 28, 28, width - 56, height - 56, 22);
+  ctx.fillStyle = "rgba(18, 20, 26, 0.82)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(255, 255, 255, 0.58)";
+  ctx.font = `500 13px ${fontStack}`;
+  ctx.fillText(labels.header, 72, 78);
+
+  const dateText = new Date().toISOString().slice(0, 10);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+  ctx.font = `400 13px ${fontStack}`;
+  ctx.fillText(dateText, width - 72, 78);
+  ctx.textAlign = "left";
+
+  const safePlayer = (playerName || "Player").trim() || "Player";
+  ctx.fillStyle = "#f5f6f8";
+  ctx.font = `300 44px ${fontStack}`;
+  ctx.fillText(truncateCanvasText(ctx, safePlayer, width - 160), 72, 134);
+
+  ctx.beginPath();
+  ctx.moveTo(72, 156);
+  ctx.lineTo(width - 72, 156);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  const totalSeconds =
+    activity && activity.total_seconds_30d > 0
+      ? activity.total_seconds_30d
+      : (sessionHistory?.sessions ?? []).reduce(
+          (sum, item) => sum + item.duration_seconds,
+          0
+        );
+  const sessionsCount =
+    activity && activity.sessions_count_30d > 0
+      ? activity.sessions_count_30d
+      : sessionHistory?.total_sessions ?? 0;
+  const longestStreak = activity?.longest_streak_days ?? 0;
+
+  const formatDurationHours = (secs: number): string => {
+    if (secs <= 0) {
+      return `0 ${labels.hoursShort}`;
+    }
+    if (secs < 3600) {
+      return `${Math.max(1, Math.round(secs / 60))} ${labels.minShort}`;
+    }
+    return `${(secs / 3600).toFixed(1).replace(/\.0$/, "")} ${labels.hoursShort}`;
+  };
+
+  const statCards = [
+    {
+      kicker: labels.totalPlaytime.toUpperCase(),
+      value: formatSessionDuration(totalSeconds),
+      sub: formatDurationHours(totalSeconds)
+    },
+    {
+      kicker: labels.sessionsPlayed.toUpperCase(),
+      value: `${sessionsCount}`,
+      sub:
+        sessionHistory && sessionHistory.longest_session_seconds > 0
+          ? formatSessionDuration(sessionHistory.longest_session_seconds)
+          : `${sessionsCount === 1 ? labels.session : labels.sessions}`
+    },
+    {
+      kicker: labels.trophyLevel.toUpperCase(),
+      value: `${showcase.level}`,
+      sub: `${showcase.platinum_count} ${labels.platinums}`
+    },
+    {
+      kicker: labels.longestStreak.toUpperCase(),
+      value: `${longestStreak}`,
+      sub: longestStreak === 1 ? labels.day : labels.days
+    }
+  ];
+
+  const cardGap = 16;
+  const statW = (width - 144 - cardGap * 3) / 4;
+  const statY = 180;
+  const statH = 118;
+
+  statCards.forEach((stat, idx) => {
+    const x = 72 + idx * (statW + cardGap);
+    drawRoundedRect(ctx, x, statY, statW, statH, 14);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.04)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = "rgba(255, 255, 255, 0.48)";
+    ctx.font = `500 11px ${fontStack}`;
+    ctx.fillText(truncateCanvasText(ctx, stat.kicker, statW - 32), x + 18, statY + 28);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `300 34px ${fontStack}`;
+    ctx.fillText(truncateCanvasText(ctx, stat.value, statW - 32), x + 18, statY + 74);
+
+    ctx.fillStyle = "rgba(255, 255, 255, 0.56)";
+    ctx.font = `400 13px ${fontStack}`;
+    ctx.fillText(truncateCanvasText(ctx, stat.sub, statW - 32), x + 18, statY + 100);
+  });
+
+  ctx.fillStyle = "rgba(255, 255, 255, 0.48)";
+  ctx.font = `500 12px ${fontStack}`;
+  ctx.fillText(labels.topGames, 72, 342);
+
+  const topGames = (activity?.top_games ?? []).slice(0, 3);
+  if (topGames.length === 0) {
+    drawRoundedRect(ctx, 72, 362, width - 144, 194, 14);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.03)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255, 255, 255, 0.56)";
+    ctx.font = `400 16px ${fontStack}`;
+    ctx.fillText(labels.noGames, 96, 466);
+  } else {
+    const maxSec = Math.max(1, ...topGames.map((item) => item.seconds));
+    const rowTop = 362;
+    const rowH = 60;
+    const rowGap = 12;
+
+    topGames.forEach((game, idx) => {
+      const y = rowTop + idx * (rowH + rowGap);
+      const boxW = width - 144;
+      drawRoundedRect(ctx, 72, y, boxW, rowH, 12);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.04)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+      ctx.font = `500 14px ${fontStack}`;
+      ctx.fillText(`0${idx + 1}`, 92, y + 27);
+
+      ctx.fillStyle = "#f5f6f8";
+      ctx.font = `500 16px ${fontStack}`;
+      ctx.fillText(truncateCanvasText(ctx, game.title, boxW - 260), 126, y + 27);
+
+      const gameHoursText = formatDurationHours(game.seconds);
+      const gameSessText = `${game.sessions} ${game.sessions === 1 ? labels.session : labels.sessions}`;
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#ffffff";
+      ctx.font = `500 15px ${fontStack}`;
+      ctx.fillText(`${gameHoursText}  (${gameSessText})`, 72 + boxW - 20, y + 27);
+      ctx.textAlign = "left";
+
+      const barX = 126;
+      const barY = y + 40;
+      const barW = boxW - 146;
+      const pct = Math.min(100, Math.max(4, Math.round((game.seconds / maxSec) * 100)));
+
+      drawRoundedRect(ctx, barX, barY, barW, 7, 4);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.12)";
+      ctx.fill();
+
+      drawRoundedRect(ctx, barX, barY, Math.max(10, (barW * pct) / 100), 7, 4);
+      ctx.fillStyle = idx === 0 ? "#ffffff" : idx === 1 ? "rgba(255, 255, 255, 0.78)" : "rgba(255, 255, 255, 0.56)";
+      ctx.fill();
+    });
+  }
+
+  const triggerDownload = (url: string, revoke: boolean) => {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "peerdeck-gaming-wrap-up.png";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    if (revoke) {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    }
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        triggerDownload(URL.createObjectURL(blob), true);
+        resolve();
+        return;
+      }
+      try {
+        triggerDownload(canvas.toDataURL("image/png"), false);
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    }, "image/png");
+  });
+}
+
 function tierClassName(tier: TrophyTier | string): string {
   switch (tier) {
     case "platinum":
@@ -359,13 +621,28 @@ export function TrophiesShowcaseModal({
   const [tab, setTab] = useState<TrophyShowcaseTab>(initialTab);
   const [showcase, setShowcase] = useState<TrophyShowcaseView | null>(null);
   const [activity, setActivity] = useState<GamingActivitySummaryView | null>(null);
+  const [sessionHistory, setSessionHistory] =
+    useState<GameSessionHistoryView | null>(null);
+  const [libraryTrophies, setLibraryTrophies] = useState<
+    Array<{
+      source_id: string;
+      game_id: string;
+      game_title: string;
+      trophy: TrophyView;
+    }>
+  >([]);
+  const [revealedTrophyKeys, setRevealedTrophyKeys] = useState<
+    Record<string, boolean>
+  >({});
   const [loading, setLoading] = useState(false);
   const [loadingActivity, setLoadingActivity] = useState(false);
+  const [loadingSessions, setLoadingSessions] = useState(false);
   const [exportingCard, setExportingCard] = useState(false);
+  const [exportingWrapUp, setExportingWrapUp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [focusIdx, setFocusIdx] = useState(0);
 
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const itemRefs = useRef<Array<HTMLElement | null>>([]);
   const reqIdRef = useRef(0);
 
   useEffect(() => {
@@ -377,8 +654,11 @@ export function TrophiesShowcaseModal({
     setTab(initialTab);
     setLoading(true);
     setLoadingActivity(true);
+    setLoadingSessions(true);
     setError(null);
     setFocusIdx(0);
+    setRevealedTrophyKeys({});
+    setLibraryTrophies([]);
 
     api
       .getTrophyShowcase()
@@ -387,6 +667,40 @@ export function TrophiesShowcaseModal({
           return;
         }
         setShowcase(data);
+        if (data.games.length > 0) {
+          Promise.allSettled(
+            data.games.map(async (row) => {
+              const gameTrophies = await api.getGameTrophies(
+                row.source_id,
+                row.game_id
+              );
+              return gameTrophies.trophies.map((trophy) => ({
+                source_id: row.source_id,
+                game_id: row.game_id,
+                game_title: row.title,
+                trophy
+              }));
+            })
+          )
+            .then((results) => {
+              if (reqIdRef.current !== reqId) {
+                return;
+              }
+              const flattened: Array<{
+                source_id: string;
+                game_id: string;
+                game_title: string;
+                trophy: TrophyView;
+              }> = [];
+              for (const res of results) {
+                if (res.status === "fulfilled") {
+                  flattened.push(...res.value);
+                }
+              }
+              setLibraryTrophies(flattened);
+            })
+            .catch(() => {});
+        }
       })
       .catch((err) => {
         if (reqIdRef.current !== reqId) {
@@ -421,7 +735,82 @@ export function TrophiesShowcaseModal({
           setLoadingActivity(false);
         }
       });
+
+    api
+      .listGameSessions(null, 10)
+      .then((history) => {
+        if (reqIdRef.current !== reqId) {
+          return;
+        }
+        setSessionHistory(history);
+      })
+      .catch(() => {
+        if (reqIdRef.current !== reqId) {
+          return;
+        }
+        setSessionHistory(null);
+      })
+      .finally(() => {
+        if (reqIdRef.current === reqId) {
+          setLoadingSessions(false);
+        }
+      });
   }, [open, initialTab]);
+
+  const toggleRevealTrophy = useCallback((key: string) => {
+    playFocusTick();
+    setRevealedTrophyKeys((prev) => ({
+      ...prev,
+      [key]: !prev[key]
+    }));
+  }, []);
+
+  const rarityDistribution = useMemo(() => {
+    let ultraRare = 0;
+    let veryRare = 0;
+    let rare = 0;
+    let common = 0;
+
+    const unlockedFromLibrary = libraryTrophies.filter(
+      (entry) => entry.trophy.unlocked
+    );
+    const rarities: number[] =
+      unlockedFromLibrary.length > 0
+        ? unlockedFromLibrary.map((entry) => entry.trophy.rarity_percent)
+        : (showcase?.recent_unlocks ?? [])
+            .filter((item) => item.unlocked !== false)
+            .map((item) => item.rarity_percent);
+
+    for (const rawPct of rarities) {
+      const pct = Number.isFinite(rawPct) && rawPct > 0 ? rawPct : 100;
+      if (pct < 5) {
+        ultraRare += 1;
+      } else if (pct < 15) {
+        veryRare += 1;
+      } else if (pct < 50) {
+        rare += 1;
+      } else {
+        common += 1;
+      }
+    }
+
+    const total = ultraRare + veryRare + rare + common;
+    return {
+      total,
+      ultraRare,
+      veryRare,
+      rare,
+      common
+    };
+  }, [libraryTrophies, showcase?.recent_unlocks]);
+
+  const hiddenLockedTrophies = useMemo(
+    () =>
+      libraryTrophies.filter(
+        (entry) => Boolean(entry.trophy.hidden && !entry.trophy.unlocked)
+      ),
+    [libraryTrophies]
+  );
 
   const platinumGames = useMemo(
     () => (showcase?.games ?? []).filter((g) => g.has_platinum),
@@ -595,6 +984,37 @@ export function TrophiesShowcaseModal({
     }
   }, [showcase, exportingCard, playerName, lang, onNotify]);
 
+  const handleExportWrapUp = useCallback(async () => {
+    if (!showcase || exportingWrapUp) {
+      return;
+    }
+    setExportingWrapUp(true);
+    try {
+      await renderWrapUpPng(showcase, activity, sessionHistory, playerName, {
+        header: t("trophies.wrapUpHeader"),
+        totalPlaytime: t("trophies.wrapUpTotalPlaytime"),
+        sessionsPlayed: t("trophies.wrapUpSessionsPlayed"),
+        trophyLevel: t("trophies.wrapUpTrophyLevel"),
+        platinums: t("trophies.wrapUpPlatinums"),
+        longestStreak: t("activity.longestStreak"),
+        day: t("activity.day"),
+        days: t("activity.days"),
+        topGames: t("trophies.wrapUpTopGames"),
+        noGames: t("trophies.wrapUpNoGames"),
+        hoursShort: t("activity.hoursShort"),
+        minShort: t("activity.minShort"),
+        session: t("hub.session"),
+        sessions: t("hub.sessions")
+      });
+      playConfirmChime();
+      onNotify?.("success", t("trophies.wrapUpExported"));
+    } catch {
+      onNotify?.("error", t("trophies.wrapUpExportFailed"));
+    } finally {
+      setExportingWrapUp(false);
+    }
+  }, [showcase, activity, sessionHistory, exportingWrapUp, playerName, lang, onNotify]);
+
   if (!open) {
     return null;
   }
@@ -653,7 +1073,7 @@ export function TrophiesShowcaseModal({
                         : ""}
                     </span>
                   </div>
-                  <div style={{ marginTop: 4 }}>
+                  <div className="ps-trophy-export-actions">
                     <button
                       type="button"
                       className="ps-btn ps-btn-sm"
@@ -667,6 +1087,21 @@ export function TrophiesShowcaseModal({
                         {exportingCard
                           ? t("trophies.exportingCard")
                           : t("trophies.saveCardPng")}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ps-btn ps-btn-sm"
+                      disabled={exportingWrapUp}
+                      onClick={() => {
+                        handleExportWrapUp().catch(() => {});
+                      }}
+                    >
+                      <Image size={13} />
+                      <span>
+                        {exportingWrapUp
+                          ? t("trophies.exportingWrapUp")
+                          : t("trophies.exportWrapUp")}
                       </span>
                     </button>
                   </div>
@@ -705,6 +1140,95 @@ export function TrophiesShowcaseModal({
                   </div>
                 </div>
               </div>
+
+              {rarityDistribution.total > 0 && (
+                <div className="ps-rarity-card">
+                  <div className="ps-rarity-head">
+                    <span className="ps-rarity-title">
+                      {t("trophies.rarityBreakdown")}
+                    </span>
+                    <span className="ps-rarity-total">
+                      {rarityDistribution.total} {t("trophies.unlocked")}
+                    </span>
+                  </div>
+                  <div
+                    className="ps-rarity-bar"
+                    role="img"
+                    aria-label={t("trophies.rarityBreakdown")}
+                  >
+                    {rarityDistribution.ultraRare > 0 && (
+                      <div
+                        className="ps-rarity-seg ps-rarity-seg-ultra"
+                        style={{
+                          flexGrow: rarityDistribution.ultraRare
+                        }}
+                      />
+                    )}
+                    {rarityDistribution.veryRare > 0 && (
+                      <div
+                        className="ps-rarity-seg ps-rarity-seg-very"
+                        style={{
+                          flexGrow: rarityDistribution.veryRare
+                        }}
+                      />
+                    )}
+                    {rarityDistribution.rare > 0 && (
+                      <div
+                        className="ps-rarity-seg ps-rarity-seg-rare"
+                        style={{
+                          flexGrow: rarityDistribution.rare
+                        }}
+                      />
+                    )}
+                    {rarityDistribution.common > 0 && (
+                      <div
+                        className="ps-rarity-seg ps-rarity-seg-common"
+                        style={{
+                          flexGrow: rarityDistribution.common
+                        }}
+                      />
+                    )}
+                  </div>
+                  <div className="ps-rarity-legend">
+                    <div className="ps-rarity-legend-item">
+                      <span className="ps-rarity-swatch ps-rarity-seg-ultra" />
+                      <span className="ps-rarity-legend-label">
+                        {t("trophies.ultraRare")}
+                      </span>
+                      <span className="ps-rarity-legend-val">
+                        {rarityDistribution.ultraRare}
+                      </span>
+                    </div>
+                    <div className="ps-rarity-legend-item">
+                      <span className="ps-rarity-swatch ps-rarity-seg-very" />
+                      <span className="ps-rarity-legend-label">
+                        {t("trophies.veryRare")}
+                      </span>
+                      <span className="ps-rarity-legend-val">
+                        {rarityDistribution.veryRare}
+                      </span>
+                    </div>
+                    <div className="ps-rarity-legend-item">
+                      <span className="ps-rarity-swatch ps-rarity-seg-rare" />
+                      <span className="ps-rarity-legend-label">
+                        {t("trophies.rare")}
+                      </span>
+                      <span className="ps-rarity-legend-val">
+                        {rarityDistribution.rare}
+                      </span>
+                    </div>
+                    <div className="ps-rarity-legend-item">
+                      <span className="ps-rarity-swatch ps-rarity-seg-common" />
+                      <span className="ps-rarity-legend-label">
+                        {t("trophies.common")}
+                      </span>
+                      <span className="ps-rarity-legend-val">
+                        {rarityDistribution.common}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="ps-trophy-tabs" role="tablist" aria-label={t("trophies.title")}>
                 {tabs.map((item) => {
@@ -886,61 +1410,220 @@ export function TrophiesShowcaseModal({
               )}
 
               {tab === "recent" && (
-                showcase.recent_unlocks.length === 0 ? (
+                showcase.recent_unlocks.length === 0 &&
+                hiddenLockedTrophies.length === 0 ? (
                   <div className="ps-trophies-empty">{t("trophies.emptyRecent")}</div>
                 ) : (
-                  <div className="ps-trophy-recent-list" role="list">
-                    {showcase.recent_unlocks.map((item, idx) => {
-                      const isFocused = navActive && focusIdx === idx;
-                      const rarityText = formatTrophyRarity(item.rarity_percent, true);
-                      return (
-                        <button
-                          key={`${item.source_id}::${item.game_id}::${item.trophy_id}`}
-                          ref={(el) => {
-                            itemRefs.current[idx] = el;
-                          }}
-                          type="button"
-                          role="listitem"
-                          className={`ps-trophy-recent-row ${isFocused ? "focused" : ""}`}
-                          onMouseEnter={() => setFocusIdx(idx)}
-                          onClick={() => {
-                            playConfirmChime();
-                            onClose();
-                            onOpenGameTrophies(item.source_id, item.game_id);
-                          }}
-                        >
-                          <SafeImage
-                            src={item.icon_url ?? null}
-                            alt={item.title}
-                            className="ps-trophy-icon-img"
-                            fallback={
-                              <span
-                                className={`ps-trophy-medal ${tierClassName(item.tier)}`}
+                  <div className="ps-trophy-recent-panel">
+                    {showcase.recent_unlocks.length > 0 && (
+                      <div className="ps-trophy-recent-list" role="list">
+                        {showcase.recent_unlocks.map((item, idx) => {
+                          const isFocused = navActive && focusIdx === idx;
+                          const itemKey = `${item.source_id}::${item.game_id}::${item.trophy_id}`;
+                          const isHiddenLocked = Boolean(
+                            item.hidden && item.unlocked === false
+                          );
+                          const isRevealed = Boolean(revealedTrophyKeys[itemKey]);
+                          const isMasked = isHiddenLocked && !isRevealed;
+                          const rarityText = formatTrophyRarity(
+                            item.rarity_percent,
+                            true
+                          );
+                          return (
+                            <div
+                              key={itemKey}
+                              ref={(el) => {
+                                itemRefs.current[idx] = el;
+                              }}
+                              role="listitem"
+                              className={`ps-trophy-recent-row ${isFocused ? "focused" : ""}`}
+                              onMouseEnter={() => setFocusIdx(idx)}
+                              onClick={() => {
+                                playConfirmChime();
+                                onClose();
+                                onOpenGameTrophies(item.source_id, item.game_id);
+                              }}
+                            >
+                              {isMasked ? (
+                                <span className="ps-trophy-medal ps-trophy-hidden-medal">
+                                  <EyeOff size={18} strokeWidth={1.6} />
+                                </span>
+                              ) : (
+                                <SafeImage
+                                  src={item.icon_url ?? null}
+                                  alt={item.title}
+                                  className="ps-trophy-icon-img"
+                                  fallback={
+                                    <span
+                                      className={`ps-trophy-medal ${tierClassName(item.tier)}`}
+                                    >
+                                      <Award size={18} strokeWidth={1.7} />
+                                    </span>
+                                  }
+                                />
+                              )}
+                              <div className="ps-trophy-recent-main">
+                                <div className="ps-trophy-recent-title-row">
+                                  <span className="ps-trophy-recent-title">
+                                    {isMasked
+                                      ? t("trophies.hiddenTrophy")
+                                      : item.title}
+                                  </span>
+                                  <span className="ps-trophy-recent-date">
+                                    {isMasked
+                                      ? t("trophies.hiddenTrophy")
+                                      : formatDateOnly(item.unlocked_at)}
+                                  </span>
+                                </div>
+                                {isMasked ? (
+                                  <div className="ps-trophy-spoiler-veil">
+                                    <EyeOff size={12} strokeWidth={1.7} />
+                                    <span>{t("trophies.hiddenDescHint")}</span>
+                                  </div>
+                                ) : (
+                                  <div className="ps-trophy-recent-desc">
+                                    {item.description}
+                                  </div>
+                                )}
+                                <div className="ps-trophy-recent-meta">
+                                  <span>{item.game_title}</span>
+                                  <div className="ps-trophy-recent-meta-right">
+                                    {rarityText && <span>{rarityText}</span>}
+                                    {isHiddenLocked && (
+                                      <button
+                                        type="button"
+                                        className="ps-trophy-spoiler-btn"
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          toggleRevealTrophy(itemKey);
+                                        }}
+                                      >
+                                        {isRevealed ? (
+                                          <EyeOff size={12} strokeWidth={1.7} />
+                                        ) : (
+                                          <Eye size={12} strokeWidth={1.7} />
+                                        )}
+                                        <span>
+                                          {isRevealed
+                                            ? t("trophies.hideSpoiler")
+                                            : t("trophies.revealSpoiler")}
+                                        </span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {hiddenLockedTrophies.length > 0 && (
+                      <div className="ps-trophy-hidden-section">
+                        <div className="ps-activity-top-head">
+                          <span className="ps-activity-top-title">
+                            {t("trophies.hiddenSectionTitle")}
+                          </span>
+                          <span className="ps-rarity-total">
+                            {hiddenLockedTrophies.length}
+                          </span>
+                        </div>
+                        <div className="ps-trophy-recent-list" role="list">
+                          {hiddenLockedTrophies.map((entry) => {
+                            const itemKey = `hidden::${entry.source_id}::${entry.game_id}::${entry.trophy.trophy_id}`;
+                            const isRevealed = Boolean(
+                              revealedTrophyKeys[itemKey]
+                            );
+                            const isMasked = !isRevealed;
+                            const rarityText = formatTrophyRarity(
+                              entry.trophy.rarity_percent,
+                              true
+                            );
+                            return (
+                              <div
+                                key={itemKey}
+                                role="listitem"
+                                className="ps-trophy-recent-row ps-trophy-hidden-row"
+                                onClick={() => {
+                                  playConfirmChime();
+                                  onClose();
+                                  onOpenGameTrophies(
+                                    entry.source_id,
+                                    entry.game_id
+                                  );
+                                }}
                               >
-                                <Award size={18} strokeWidth={1.7} />
-                              </span>
-                            }
-                          />
-                          <div className="ps-trophy-recent-main">
-                            <div className="ps-trophy-recent-title-row">
-                              <span className="ps-trophy-recent-title">
-                                {item.title}
-                              </span>
-                              <span className="ps-trophy-recent-date">
-                                {formatDateOnly(item.unlocked_at)}
-                              </span>
-                            </div>
-                            <div className="ps-trophy-recent-desc">
-                              {item.description}
-                            </div>
-                            <div className="ps-trophy-recent-meta">
-                              <span>{item.game_title}</span>
-                              {rarityText && <span>{rarityText}</span>}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+                                {isMasked ? (
+                                  <span className="ps-trophy-medal ps-trophy-hidden-medal">
+                                    <EyeOff size={18} strokeWidth={1.6} />
+                                  </span>
+                                ) : (
+                                  <SafeImage
+                                    src={
+                                      entry.trophy.icon_gray_url ??
+                                      entry.trophy.icon_url ??
+                                      null
+                                    }
+                                    alt={entry.trophy.title}
+                                    className="ps-trophy-icon-img locked"
+                                    fallback={
+                                      <span
+                                        className={`ps-trophy-medal ${tierClassName(entry.trophy.tier)}`}
+                                      >
+                                        <Award size={18} strokeWidth={1.7} />
+                                      </span>
+                                    }
+                                  />
+                                )}
+                                <div className="ps-trophy-recent-main">
+                                  <div className="ps-trophy-recent-title-row">
+                                    <span className="ps-trophy-recent-title">
+                                      {isMasked
+                                        ? t("trophies.hiddenTrophy")
+                                        : entry.trophy.title}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="ps-trophy-spoiler-btn"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        toggleRevealTrophy(itemKey);
+                                      }}
+                                    >
+                                      {isRevealed ? (
+                                        <EyeOff size={12} strokeWidth={1.7} />
+                                      ) : (
+                                        <Eye size={12} strokeWidth={1.7} />
+                                      )}
+                                      <span>
+                                        {isRevealed
+                                          ? t("trophies.hideSpoiler")
+                                          : t("trophies.revealSpoiler")}
+                                      </span>
+                                    </button>
+                                  </div>
+                                  {isMasked ? (
+                                    <div className="ps-trophy-spoiler-veil">
+                                      <EyeOff size={12} strokeWidth={1.7} />
+                                      <span>{t("trophies.hiddenDescHint")}</span>
+                                    </div>
+                                  ) : (
+                                    <div className="ps-trophy-recent-desc">
+                                      {entry.trophy.description}
+                                    </div>
+                                  )}
+                                  <div className="ps-trophy-recent-meta">
+                                    <span>{entry.game_title}</span>
+                                    {rarityText && <span>{rarityText}</span>}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )
               )}
@@ -1129,6 +1812,72 @@ export function TrophiesShowcaseModal({
                         })}
                       </div>
                     )}
+
+                    <div className="ps-activity-sessions-section">
+                      <div className="ps-activity-top-head">
+                        <span className="ps-activity-top-title ps-activity-sessions-heading">
+                          <History size={13} strokeWidth={1.8} />
+                          <span>{t("activity.recentSessionsTitle")}</span>
+                        </span>
+                        {sessionHistory && sessionHistory.total_sessions > 0 && (
+                          <div className="ps-activity-sessions-summary">
+                            <span>
+                              {t("hub.totalSessions")}:{" "}
+                              <strong>{sessionHistory.total_sessions}</strong>
+                            </span>
+                            <span>
+                              {t("hub.avgSession")}:{" "}
+                              <strong>
+                                {formatSessionDuration(
+                                  sessionHistory.average_session_seconds
+                                )}
+                              </strong>
+                            </span>
+                            <span>
+                              {t("hub.longestSession")}:{" "}
+                              <strong>
+                                {formatSessionDuration(
+                                  sessionHistory.longest_session_seconds
+                                )}
+                              </strong>
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {loadingSessions && !sessionHistory ? (
+                        <div className="ps-trophies-empty">
+                          {t("common.loading")}
+                        </div>
+                      ) : !sessionHistory || sessionHistory.sessions.length === 0 ? (
+                        <div className="ps-trophies-empty">
+                          {t("activity.noRecentSessions")}
+                        </div>
+                      ) : (
+                        <div className="ps-session-log-list" role="list">
+                          {sessionHistory.sessions.map((session) => (
+                            <div
+                              key={session.id}
+                              role="listitem"
+                              className="ps-session-log-row"
+                            >
+                              <div className="ps-session-log-main">
+                                <span className="ps-session-log-game">
+                                  {session.game_title}
+                                </span>
+                                <span className="ps-session-log-date">
+                                  {formatRelativeDate(session.started_at)},{" "}
+                                  {formatDateOnly(session.started_at)}
+                                </span>
+                              </div>
+                              <span className="ps-session-log-dur">
+                                {formatSessionDuration(session.duration_seconds)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )
               )}

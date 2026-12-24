@@ -53,12 +53,12 @@ use crate::models::{
     ActivityFeedItemView, AppSettings, AttestationView, BackupImportSummaryView,
     BulkSourceImportResult, CatalogEntryView, DaemonStatus, DailyPlaytimePointView,
     DeepLinkPayloadView, DownloadOptionView, DownloadView, GameCompletionTimeView, GameDetailView,
-    GameNewsItemView, GameSwarmStatusView, GameUpdateNoticeView, GameUpdateStartResult,
-    GamingActivitySummaryView, HydratedMetadataView, InstalledGameView, LaunchResult,
-    LocalTorrentInspectView, MagnetHealthView, NetworkDiagnosticsView, NetworkProbeResultView,
-    PlaySessionView, PlaytimeAnalyticsView, SourceReputationView, SourceView, StoreGameGroupView,
-    StoreReleaseOptionView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView,
-    VerifyResult, WishlistEntryView,
+    GameNewsItemView, GameSessionHistoryView, GameSwarmStatusView, GameUpdateNoticeView,
+    GameUpdateStartResult, GamingActivitySummaryView, HydratedMetadataView, InstalledGameView,
+    LaunchResult, LocalTorrentInspectView, MagnetHealthView, NetworkDiagnosticsView,
+    NetworkProbeResultView, PlaySessionRecordView, PlaySessionView, PlaytimeAnalyticsView,
+    SourceReputationView, SourceView, StoreGameGroupView, StoreReleaseOptionView,
+    StoreSearchPageView, SyncResult, TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -1299,6 +1299,7 @@ pub async fn launch_game(
     let version_for_msg = installed.version.clone();
     let title_for_rescan = installed.title.clone();
     let title_for_trophies = installed.title.clone();
+    let title_for_session = installed.title.clone();
     let steam_app_id = manifest
         .payload
         .metadata
@@ -1411,10 +1412,11 @@ pub async fn launch_game(
                 {
                     error!(error = %err, "failed to record playtime");
                 }
-                if elapsed_secs >= 5
-                    && let Err(err) = st.store.record_play_session(
+                if elapsed_secs > 0
+                    && let Err(err) = st.store.record_play_session_with_title(
                         &src_for_task,
                         &game_for_task,
+                        &title_for_session,
                         session_started_at,
                         ended_at,
                         elapsed_secs,
@@ -6890,6 +6892,40 @@ pub async fn list_activity_feed(
             created_at: rec.created_at,
         })
         .collect())
+}
+
+#[tauri::command]
+pub async fn list_game_sessions(
+    state: State<'_, AppState>,
+    game_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<GameSessionHistoryView, String> {
+    let effective_limit = limit.unwrap_or(20) as usize;
+    let store = Arc::clone(&state.store);
+    let summary = tokio::task::spawn_blocking(move || {
+        store.list_game_sessions(game_id.as_deref(), effective_limit)
+    })
+    .await
+    .map_err(|e| format!("game session history query task failed: {e}"))?
+    .map_err(|e| format!("failed to load game session history: {e}"))?;
+
+    Ok(GameSessionHistoryView {
+        sessions: summary
+            .sessions
+            .into_iter()
+            .map(|rec| PlaySessionRecordView {
+                id: rec.id,
+                game_id: rec.game_id,
+                game_title: rec.game_title,
+                started_at: rec.started_at,
+                ended_at: rec.ended_at,
+                duration_seconds: rec.duration_seconds,
+            })
+            .collect(),
+        total_sessions: summary.total_sessions,
+        average_session_seconds: summary.average_session_seconds,
+        longest_session_seconds: summary.longest_session_seconds,
+    })
 }
 
 #[tauri::command]

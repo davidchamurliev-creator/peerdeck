@@ -169,6 +169,24 @@ pub struct PlaySessionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameSessionRecord {
+    pub id: i64,
+    pub game_id: String,
+    pub game_title: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameSessionHistorySummary {
+    pub sessions: Vec<GameSessionRecord>,
+    pub total_sessions: u32,
+    pub average_session_seconds: u64,
+    pub longest_session_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DailyPlaytimePoint {
     pub date: String,
     pub seconds: u64,
@@ -320,6 +338,7 @@ pub struct ActivityEventRecord {
 
 const MAX_ACTIVITY_EVENTS: i64 = 200;
 const GAME_PLAYED_DEDUP_MINUTES: i64 = 30;
+const MAX_PLAY_SESSIONS: i64 = 1000;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -629,13 +648,15 @@ impl Store {
 
             CREATE TABLE IF NOT EXISTS play_sessions (
                 session_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_id TEXT NOT NULL,
+                source_id TEXT NOT NULL DEFAULT '',
                 game_id TEXT NOT NULL,
+                game_title TEXT NOT NULL DEFAULT '',
                 started_at TEXT NOT NULL,
                 ended_at TEXT NOT NULL,
                 duration_seconds INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_play_sessions_game ON play_sessions(source_id, game_id, ended_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_play_sessions_game_ended ON play_sessions(game_id, ended_at DESC);
             CREATE INDEX IF NOT EXISTS idx_play_sessions_ended ON play_sessions(ended_at DESC);
 
             CREATE TABLE IF NOT EXISTS wishlist (
@@ -677,6 +698,12 @@ impl Store {
         ensure_column_exists(&conn, "metadata_cache", "min_requirements", "TEXT")?;
         ensure_column_exists(&conn, "metadata_cache", "rec_requirements", "TEXT")?;
         ensure_column_exists(&conn, "metadata_cache", "protondb_tier", "TEXT")?;
+        ensure_column_exists(
+            &conn,
+            "play_sessions",
+            "game_title",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_metadata_cache_controller
                 ON metadata_cache(normalized_title)
@@ -2254,20 +2281,131 @@ impl Store {
         ended_at: DateTime<Utc>,
         duration_seconds: u64,
     ) -> Result<i64, StoreError> {
+        self.record_play_session_with_title(
+            source_id,
+            game_id,
+            "",
+            started_at,
+            ended_at,
+            duration_seconds,
+        )
+    }
+
+    pub fn record_play_session_with_title(
+        &self,
+        source_id: &str,
+        game_id: &str,
+        game_title: &str,
+        started_at: DateTime<Utc>,
+        ended_at: DateTime<Utc>,
+        duration_seconds: u64,
+    ) -> Result<i64, StoreError> {
+        if duration_seconds == 0 {
+            return Ok(0);
+        }
+        let clean_source_id = source_id.trim();
+        let clean_game_id = game_id.trim();
+        if clean_game_id.is_empty() {
+            return Ok(0);
+        }
+        let clean_title = game_title.trim();
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO play_sessions (
-                source_id, game_id, started_at, ended_at, duration_seconds
-            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                source_id, game_id, game_title, started_at, ended_at, duration_seconds
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
-                source_id,
-                game_id,
+                clean_source_id,
+                clean_game_id,
+                clean_title,
                 format_sortable_timestamp(started_at),
                 format_sortable_timestamp(ended_at),
                 u64_to_i64(duration_seconds)
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let inserted_id = conn.last_insert_rowid();
+        conn.execute(
+            "DELETE FROM play_sessions
+             WHERE session_id NOT IN (
+                 SELECT session_id
+                 FROM play_sessions
+                 ORDER BY ended_at DESC, session_id DESC
+                 LIMIT ?1
+             )",
+            params![MAX_PLAY_SESSIONS],
+        )?;
+        Ok(inserted_id)
+    }
+
+    pub fn list_game_sessions(
+        &self,
+        game_id: Option<&str>,
+        limit: usize,
+    ) -> Result<GameSessionHistorySummary, StoreError> {
+        let effective_limit = if limit == 0 {
+            20usize
+        } else {
+            limit.clamp(1, 100)
+        };
+        let clean_game_id = game_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.lock_conn()?;
+
+        let (total_i64, avg_i64, longest_i64): (i64, i64, i64) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(CAST(ROUND(AVG(duration_seconds)) AS INTEGER), 0),
+                COALESCE(MAX(duration_seconds), 0)
+             FROM play_sessions
+             WHERE (?1 IS NULL OR game_id = ?1)",
+            params![clean_game_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT
+                ps.session_id,
+                ps.game_id,
+                COALESCE(NULLIF(TRIM(ps.game_title), ''), NULLIF(TRIM(ig.title), ''), ps.game_id) AS resolved_title,
+                ps.started_at,
+                ps.ended_at,
+                ps.duration_seconds
+             FROM play_sessions ps
+             LEFT JOIN installed_games ig
+               ON ig.source_id = ps.source_id AND ig.game_id = ps.game_id
+             WHERE (?1 IS NULL OR ps.game_id = ?1)
+             ORDER BY ps.ended_at DESC, ps.session_id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![clean_game_id, u64_to_i64(effective_limit as u64)],
+            |row| {
+                let id: i64 = row.get(0)?;
+                let game_id: String = row.get(1)?;
+                let game_title: String = row.get(2)?;
+                let started_at: String = row.get(3)?;
+                let ended_at: String = row.get(4)?;
+                let duration_seconds: i64 = row.get(5)?;
+                Ok(GameSessionRecord {
+                    id,
+                    game_id,
+                    game_title,
+                    started_at,
+                    ended_at,
+                    duration_seconds: i64_to_u64(duration_seconds),
+                })
+            },
+        )?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+
+        Ok(GameSessionHistorySummary {
+            sessions,
+            total_sessions: u32::try_from(total_i64.max(0)).unwrap_or(0),
+            average_session_seconds: i64_to_u64(avg_i64),
+            longest_session_seconds: i64_to_u64(longest_i64),
+        })
     }
 
     pub fn list_play_sessions(
@@ -2363,7 +2501,7 @@ impl Store {
         let mut top_stmt = conn.prepare(
             "SELECT ps.source_id,
                     ps.game_id,
-                    COALESCE(NULLIF(TRIM(ig.title), ''), ps.game_id) AS title,
+                    COALESCE(NULLIF(TRIM(ig.title), ''), NULLIF(TRIM(ps.game_title), ''), ps.game_id) AS title,
                     COALESCE(SUM(ps.duration_seconds), 0) AS total_sec,
                     COUNT(*) AS session_count
              FROM play_sessions ps
@@ -7247,5 +7385,139 @@ mod tests {
         assert_eq!(filtered_single.items.len(), 1);
         assert_eq!(filtered_single.items[0].option_count, 2);
         assert_eq!(filtered_single.items[0].source_count, 1);
+    }
+
+    #[test]
+    fn list_game_sessions_filters_aggregates_orders_and_prunes() {
+        let store = Store::open_in_memory().unwrap();
+        let empty = store.list_game_sessions(None, 20).unwrap();
+        assert!(empty.sessions.is_empty());
+        assert_eq!(empty.total_sessions, 0);
+        assert_eq!(empty.average_session_seconds, 0);
+        assert_eq!(empty.longest_session_seconds, 0);
+
+        let base = Utc::now() - Duration::hours(20);
+        let at_min = |mins: i64| base + Duration::minutes(mins);
+
+        let skipped = store
+            .record_play_session_with_title(
+                "src-1",
+                "hades",
+                "Hades",
+                at_min(0),
+                at_min(0),
+                0,
+            )
+            .unwrap();
+        assert_eq!(skipped, 0);
+
+        let h1 = store
+            .record_play_session_with_title(
+                "src-1",
+                "hades",
+                "Hades",
+                at_min(10),
+                at_min(20),
+                600,
+            )
+            .unwrap();
+        let c1 = store
+            .record_play_session_with_title(
+                "src-1",
+                "celeste",
+                "Celeste",
+                at_min(30),
+                at_min(60),
+                1800,
+            )
+            .unwrap();
+        let h2 = store
+            .record_play_session_with_title(
+                "src-1",
+                "hades",
+                "Hades",
+                at_min(70),
+                at_min(100),
+                1800,
+            )
+            .unwrap();
+        let h3 = store
+            .record_play_session_with_title(
+                "src-1",
+                "hades",
+                "Hades",
+                at_min(110),
+                at_min(125),
+                900,
+            )
+            .unwrap();
+
+        assert!(h1 > 0 && c1 > h1 && h2 > c1 && h3 > h2);
+
+        let hades_limited = store.list_game_sessions(Some("hades"), 2).unwrap();
+        assert_eq!(hades_limited.total_sessions, 3);
+        assert_eq!(hades_limited.average_session_seconds, 1100);
+        assert_eq!(hades_limited.longest_session_seconds, 1800);
+        assert_eq!(hades_limited.sessions.len(), 2);
+        assert_eq!(hades_limited.sessions[0].id, h3);
+        assert_eq!(hades_limited.sessions[0].game_title, "Hades");
+        assert_eq!(hades_limited.sessions[0].duration_seconds, 900);
+        assert_eq!(hades_limited.sessions[1].id, h2);
+        assert_eq!(hades_limited.sessions[1].duration_seconds, 1800);
+
+        let global_all = store.list_game_sessions(None, 0).unwrap();
+        assert_eq!(global_all.total_sessions, 4);
+        assert_eq!(global_all.average_session_seconds, 1275);
+        assert_eq!(global_all.longest_session_seconds, 1800);
+        assert_eq!(global_all.sessions.len(), 4);
+        assert_eq!(global_all.sessions[0].id, h3);
+        assert_eq!(global_all.sessions[1].id, h2);
+        assert_eq!(global_all.sessions[2].id, c1);
+        assert_eq!(global_all.sessions[2].game_title, "Celeste");
+        assert_eq!(global_all.sessions[3].id, h1);
+
+        store
+            .upsert_installed_game(&InstalledGameRecord {
+                source_id: "src-legacy".to_string(),
+                game_id: "legacy-rpg".to_string(),
+                version: "1.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Legacy RPG".to_string(),
+                install_path: "/games/legacy-rpg".to_string(),
+                size_bytes: 1000,
+                playtime_seconds: 0,
+                last_played_at: None,
+                installed_at: Utc::now(),
+            })
+            .unwrap();
+        store
+            .record_play_session("src-legacy", "legacy-rpg", at_min(130), at_min(140), 600)
+            .unwrap();
+        let legacy = store.list_game_sessions(Some("legacy-rpg"), 10).unwrap();
+        assert_eq!(legacy.sessions.len(), 1);
+        assert_eq!(legacy.sessions[0].game_title, "Legacy RPG");
+
+        let store_prune = Store::open_in_memory().unwrap();
+        let prune_base = Utc::now() - Duration::minutes(2000);
+        for idx in 0..1015i64 {
+            store_prune
+                .record_play_session_with_title(
+                    "src-1",
+                    "endless",
+                    "Endless",
+                    prune_base + Duration::seconds(idx * 60),
+                    prune_base + Duration::seconds(idx * 60 + 30),
+                    (idx as u64) + 1,
+                )
+                .unwrap();
+        }
+        let capped = store_prune.list_game_sessions(Some("endless"), 500).unwrap();
+        assert_eq!(capped.total_sessions, 1000);
+        assert_eq!(capped.sessions.len(), 100);
+        assert_eq!(capped.longest_session_seconds, 1015);
+        assert_eq!(capped.sessions[0].duration_seconds, 1015);
+
+        let default_capped = store_prune.list_game_sessions(None, 0).unwrap();
+        assert_eq!(default_capped.sessions.len(), 20);
     }
 }

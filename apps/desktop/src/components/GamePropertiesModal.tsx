@@ -9,6 +9,8 @@ import {
   CloudUpload,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -268,6 +270,9 @@ export function GamePropertiesModal({
   const [saveConflict, setSaveConflict] = useState<SaveConflictView | null>(null);
 
   const [trophies, setTrophies] = useState<GameTrophiesView | null>(null);
+  const [revealedTrophyIds, setRevealedTrophyIds] = useState<
+    Record<string, boolean>
+  >({});
   const [syncingTrophies, setSyncingTrophies] = useState(false);
   const [screenshots, setScreenshots] = useState<ScreenshotView[]>([]);
   const [lightboxShot, setLightboxShot] = useState<ScreenshotView | null>(null);
@@ -290,6 +295,7 @@ export function GamePropertiesModal({
 
   useEffect(() => {
     setTab(initialTab);
+    setRevealedTrophyIds({});
   }, [initialTab, game]);
 
   useEffect(() => {
@@ -1747,6 +1753,9 @@ export function GamePropertiesModal({
                               100
                           )
                         );
+                        const isHiddenLocked = Boolean(trophy.hidden && !trophy.unlocked);
+                        const isRevealed = Boolean(revealedTrophyIds[trophy.trophy_id]);
+                        const isMasked = isHiddenLocked && !isRevealed;
                         const iconSrc = trophy.unlocked
                           ? trophy.icon_url
                           : (trophy.icon_gray_url ?? trophy.icon_url);
@@ -1755,33 +1764,46 @@ export function GamePropertiesModal({
                           <div
                             key={trophy.trophy_id}
                             className="ps-row-item"
-                            style={{ opacity: trophy.unlocked ? 1 : 0.65 }}
+                            style={{ opacity: trophy.unlocked ? 1 : 0.72 }}
                           >
                             <div style={{ display: "flex", alignItems: "center", gap: 14, flex: 1, minWidth: 0 }}>
-                              <SafeImage
-                                src={iconSrc}
-                                alt={trophy.title}
-                                className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
-                                fallback={
-                                  <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
-                                    <Award size={20} />
-                                  </div>
-                                }
-                              />
+                              {isMasked ? (
+                                <div className="ps-trophy-medal ps-trophy-hidden-medal">
+                                  <EyeOff size={18} />
+                                </div>
+                              ) : (
+                                <SafeImage
+                                  src={iconSrc}
+                                  alt={trophy.title}
+                                  className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
+                                  fallback={
+                                    <div className={`ps-trophy-medal ps-trophy-${trophy.tier}`}>
+                                      <Award size={20} />
+                                    </div>
+                                  }
+                                />
+                              )}
                               <div style={{ flex: 1, minWidth: 0 }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                                   <span style={{ fontWeight: 500, fontSize: 14.5 }}>
-                                    {trophy.title}
+                                    {isMasked ? t("trophies.hiddenTrophy") : trophy.title}
                                   </span>
                                   <span style={{ fontSize: 12, color: "var(--ps-text-muted)" }}>
                                     <span style={{ textTransform: "capitalize" }}>{trophy.tier}</span>
                                     {rarityLabel ? `, ${rarityLabel}` : ""}
                                   </span>
                                 </div>
-                                <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 3 }}>
-                                  {trophy.description}
-                                </div>
-                                {!trophy.unlocked && trophy.progress_target > 1 && (
+                                {isMasked ? (
+                                  <div className="ps-trophy-spoiler-veil" style={{ marginTop: 6 }}>
+                                    <EyeOff size={12} strokeWidth={1.7} />
+                                    <span>{t("trophies.hiddenDescHint")}</span>
+                                  </div>
+                                ) : (
+                                  <div style={{ fontSize: 12.5, color: "var(--ps-text-secondary)", marginTop: 3 }}>
+                                    {trophy.description}
+                                  </div>
+                                )}
+                                {!trophy.unlocked && !isMasked && trophy.progress_target > 1 && (
                                   <div style={{ marginTop: 8, maxWidth: 260 }}>
                                     <div className="ps-progress-track">
                                       <div
@@ -1796,8 +1818,37 @@ export function GamePropertiesModal({
                                 )}
                               </div>
                             </div>
-                            <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", textAlign: "right", flexShrink: 0 }}>
-                              {trophy.unlocked ? formatDateTime(trophy.unlocked_at) : "Locked"}
+                            <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6, flexShrink: 0 }}>
+                              <div style={{ fontSize: 12, color: "var(--ps-text-secondary)", textAlign: "right" }}>
+                                {trophy.unlocked
+                                  ? formatDateTime(trophy.unlocked_at)
+                                  : isMasked
+                                    ? t("trophies.hiddenTrophy")
+                                    : "Locked"}
+                              </div>
+                              {isHiddenLocked && (
+                                <button
+                                  type="button"
+                                  className="ps-trophy-spoiler-btn"
+                                  onClick={() =>
+                                    setRevealedTrophyIds((prev) => ({
+                                      ...prev,
+                                      [trophy.trophy_id]: !prev[trophy.trophy_id]
+                                    }))
+                                  }
+                                >
+                                  {isRevealed ? (
+                                    <EyeOff size={12} strokeWidth={1.7} />
+                                  ) : (
+                                    <Eye size={12} strokeWidth={1.7} />
+                                  )}
+                                  <span>
+                                    {isRevealed
+                                      ? t("trophies.hideSpoiler")
+                                      : t("trophies.revealSpoiler")}
+                                  </span>
+                                </button>
+                              )}
                             </div>
                           </div>
                         );

@@ -50,6 +50,19 @@ export function formatHubPlaytime(seconds: number): string {
   return `${hours.toFixed(1)} hrs`;
 }
 
+export function formatSessionDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return "0m";
+  }
+  const totalMinutes = Math.max(1, Math.round(seconds / 60));
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
 export function formatRelativeDate(iso: string | null): string {
   if (!iso) {
     return "Never";

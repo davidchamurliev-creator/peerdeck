@@ -207,6 +207,7 @@ fn main() {
             commands::get_game_completion_time,
             commands::get_source_reputation_report,
             commands::list_activity_feed,
+            commands::list_game_sessions,
             commands::get_network_diagnostics,
             commands::run_network_reachability_probe,
             commands_storage::check_install_disk_space,

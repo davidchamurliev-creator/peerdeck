@@ -486,7 +486,10 @@ export interface TrophyView {
   rarity_percent: number;
   icon_url?: string | null;
   icon_gray_url?: string | null;
+  hidden?: boolean;
 }
+
+export type TrophyItemView = TrophyView;
 
 export interface GameTrophiesView {
   game_id: string;
@@ -623,6 +626,22 @@ export interface DailyPlaytimePointView {
   seconds: number;
 }
 
+export interface PlaySessionRecordView {
+  id: number;
+  game_id: string;
+  game_title: string;
+  started_at: string;
+  ended_at: string;
+  duration_seconds: number;
+}
+
+export interface GameSessionHistoryView {
+  sessions: PlaySessionRecordView[];
+  total_sessions: number;
+  average_session_seconds: number;
+  longest_session_seconds: number;
+}
+
 export interface PlaytimeAnalyticsView {
   total_seconds: number;
   last_14_days_seconds: number;
@@ -657,6 +676,8 @@ export interface RecentTrophyUnlockView {
   unlocked_at: string;
   rarity_percent: number;
   icon_url?: string | null;
+  hidden?: boolean;
+  unlocked?: boolean;
 }
 
 export interface TrophyShowcaseView {

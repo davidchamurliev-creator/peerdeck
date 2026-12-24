@@ -1073,4 +1073,22 @@ pub struct WindowChromeInfoView {
     pub macos_overlay_inset: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaySessionRecordView {
+    pub id: i64,
+    pub game_id: String,
+    pub game_title: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameSessionHistoryView {
+    pub sessions: Vec<PlaySessionRecordView>,
+    pub total_sessions: u32,
+    pub average_session_seconds: u64,
+    pub longest_session_seconds: u64,
+}
+
 pub use crate::deep_links::DeepLinkPayloadView;

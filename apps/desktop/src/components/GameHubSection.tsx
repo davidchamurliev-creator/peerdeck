@@ -9,8 +9,11 @@ import {
   Clock,
   CloudUpload,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   Film,
+  History,
   Newspaper,
   Pin,
   Plus,
@@ -27,6 +30,7 @@ import type {
   GameModView,
   GameNewsItemView,
   GameProperties,
+  GameSessionHistoryView,
   GameSwarmStatusView,
   GameTrophiesView,
   GameUpdateNoticeView,
@@ -43,6 +47,7 @@ import {
   formatDateTime,
   formatHubPlaytime,
   formatRelativeDate,
+  formatSessionDuration,
   formatTrophyRarity,
   getCoverGradient
 } from "../utils/format";
@@ -204,6 +209,11 @@ export function GameHubSection({
   const [swarmStatus, setSwarmStatus] = useState<GameSwarmStatusView | null>(null);
   const [playtimeAnalytics, setPlaytimeAnalytics] =
     useState<PlaytimeAnalyticsView | null>(null);
+  const [sessionHistory, setSessionHistory] =
+    useState<GameSessionHistoryView | null>(null);
+  const [revealedTrophyIds, setRevealedTrophyIds] = useState<
+    Record<string, boolean>
+  >({});
   const [newsItems, setNewsItems] = useState<GameNewsItemView[]>([]);
   const [activeNewsItem, setActiveNewsItem] = useState<GameNewsItemView | null>(null);
   const [hubTrailerUrl, setHubTrailerUrl] = useState<string | null>(null);
@@ -289,6 +299,8 @@ export function GameHubSection({
       setBackups([]);
       setSwarmStatus(null);
       setPlaytimeAnalytics(null);
+      setSessionHistory(null);
+      setRevealedTrophyIds({});
       setNewsItems([]);
       setActiveNewsItem(null);
       if (hubTrailerVideoRef.current) {
@@ -319,7 +331,8 @@ export function GameHubSection({
           modsRes,
           backupsRes,
           swarmRes,
-          analyticsRes
+          analyticsRes,
+          sessionsRes
         ] = await Promise.allSettled([
           api.getGameDetail(game.sourceId, game.gameId),
           api.getGameProperties(game.sourceId, game.gameId),
@@ -332,7 +345,8 @@ export function GameHubSection({
             sourceId: game.sourceId,
             gameId: game.gameId,
             days: 14
-          })
+          }),
+          api.listGameSessions(game.gameId, 6)
         ]);
         if (!active || activeGameKeyRef.current !== requestGameKey) {
           return;
@@ -347,6 +361,9 @@ export function GameHubSection({
         setPlaytimeAnalytics(
           analyticsRes.status === "fulfilled" ? analyticsRes.value : null
         );
+        setSessionHistory(
+          sessionsRes.status === "fulfilled" ? sessionsRes.value : null
+        );
       } else {
         const [detailRes, swarmRes] = await Promise.allSettled([
           api.getGameDetail(game.sourceId, game.gameId),
@@ -358,6 +375,7 @@ export function GameHubSection({
         setDetail(detailRes.status === "fulfilled" ? detailRes.value : null);
         setSwarmStatus(swarmRes.status === "fulfilled" ? swarmRes.value : null);
         setPlaytimeAnalytics(null);
+        setSessionHistory(null);
         setProperties(null);
         setTrophies(null);
         setScreenshots([]);
@@ -754,7 +772,17 @@ export function GameHubSection({
 
   const hasUpdateCard = Boolean(updateNotice);
   const row0Offset = hasUpdateCard ? 1 : 0;
+  const hasSessionsCard = game.installed;
+  const trophyStartOffset = row0Offset + 4 + (hasSessionsCard ? 1 : 0);
   const trophyList = trophies?.trophies ?? [];
+
+  const toggleRevealTrophy = useCallback((trophyId: string) => {
+    playFocusTick();
+    setRevealedTrophyIds((prev) => ({
+      ...prev,
+      [trophyId]: !prev[trophyId]
+    }));
+  }, []);
 
   const showNewsRow = newsItems.length > 0;
   const primaryRowIdx = 0;
@@ -764,7 +792,7 @@ export function GameHubSection({
   const friendsRowIdx = showNewsRow ? 4 : 3;
 
   const sectionRowCounts = useMemo(() => {
-    const row0Count = row0Offset + 4 + trophyList.length;
+    const row0Count = trophyStartOffset + trophyList.length;
     const mediaCount = screenshots.length + 1;
     const notesCount = 3 + mods.length;
     const friendsCount =
@@ -777,7 +805,7 @@ export function GameHubSection({
     }
     return [row0Count, mediaCount, notesCount, friendsCount];
   }, [
-    row0Offset,
+    trophyStartOffset,
     trophyList.length,
     screenshots.length,
     showNewsRow,
@@ -816,13 +844,13 @@ export function GameHubSection({
         return;
       }
       const idx = focusedCard - row0Offset;
-      if (idx === 0 || idx >= 4) {
+      if (idx === 0 || focusedCard >= trophyStartOffset) {
         if (game.installedRecord) {
           onOpenProperties(game.installedRecord, "trophies");
         } else if (onOpenTrophiesShowcase) {
           onOpenTrophiesShowcase();
         }
-      } else if (idx === 1 || idx === 2 || idx === 3) {
+      } else if (idx >= 1 && idx <= (hasSessionsCard ? 4 : 3)) {
         if (game.installedRecord) {
           onOpenProperties(game.installedRecord, "general");
         }
@@ -892,6 +920,8 @@ export function GameHubSection({
     onStartGameUpdate,
     onViewUpdateInStore,
     row0Offset,
+    hasSessionsCard,
+    trophyStartOffset,
     game,
     onOpenProperties,
     onOpenTrophiesShowcase,
@@ -1321,18 +1351,90 @@ export function GameHubSection({
             </div>
           </button>
 
+          {hasSessionsCard && (
+            <button
+              ref={(el) => setCardRef(primaryRowIdx, row0Offset + 4, el)}
+              type="button"
+              className={`ps-hub-card ps-hub-sessions-card ${isCardFocused(primaryRowIdx, row0Offset + 4) ? "focused" : ""}`}
+              onMouseEnter={() => {
+                if (isFocused) {
+                  setFocusedRow(primaryRowIdx);
+                  setFocusedCard(row0Offset + 4);
+                }
+              }}
+              onClick={() => {
+                if (game.installedRecord) {
+                  onOpenProperties(game.installedRecord, "general");
+                }
+              }}
+            >
+              <div className="ps-hub-card-kicker">
+                <History size={14} strokeWidth={1.7} />
+                <span>{t("hub.recentSessions")}</span>
+              </div>
+              <div className="ps-hub-sessions-stats">
+                <div className="ps-hub-sessions-stat">
+                  <span className="ps-hub-sessions-stat-label">
+                    {t("hub.totalSessions")}
+                  </span>
+                  <span className="ps-hub-sessions-stat-val">
+                    {sessionHistory?.total_sessions ?? 0}
+                  </span>
+                </div>
+                <div className="ps-hub-sessions-stat">
+                  <span className="ps-hub-sessions-stat-label">
+                    {t("hub.avgSession")}
+                  </span>
+                  <span className="ps-hub-sessions-stat-val">
+                    {formatSessionDuration(
+                      sessionHistory?.average_session_seconds ?? 0
+                    )}
+                  </span>
+                </div>
+                <div className="ps-hub-sessions-stat">
+                  <span className="ps-hub-sessions-stat-label">
+                    {t("hub.longestSession")}
+                  </span>
+                  <span className="ps-hub-sessions-stat-val">
+                    {formatSessionDuration(
+                      sessionHistory?.longest_session_seconds ?? 0
+                    )}
+                  </span>
+                </div>
+              </div>
+              <div className="ps-hub-sessions-list">
+                {sessionHistory && sessionHistory.sessions.length > 0 ? (
+                  sessionHistory.sessions.slice(0, 3).map((session) => (
+                    <div key={session.id} className="ps-hub-session-row">
+                      <span className="ps-hub-session-date">
+                        {formatRelativeDate(session.started_at)}
+                      </span>
+                      <span className="ps-hub-session-dur">
+                        {formatSessionDuration(session.duration_seconds)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="ps-hub-card-sub">{t("hub.noSessionsYet")}</div>
+                )}
+              </div>
+            </button>
+          )}
+
           {trophyList.map((trophy, idx) => {
-            const cardIdx = row0Offset + 4 + idx;
+            const cardIdx = trophyStartOffset + idx;
+            const isHiddenLocked = Boolean(trophy.hidden && !trophy.unlocked);
+            const isRevealed = Boolean(revealedTrophyIds[trophy.trophy_id]);
+            const isMasked = isHiddenLocked && !isRevealed;
             const iconSrc = trophy.unlocked
               ? trophy.icon_url
               : (trophy.icon_gray_url ?? trophy.icon_url);
             const rarityLabel = formatTrophyRarity(trophy.rarity_percent, true);
             return (
-              <button
+              <div
                 key={trophy.trophy_id}
                 ref={(el) => setCardRef(primaryRowIdx, cardIdx, el)}
-                type="button"
-                className={`ps-hub-card ps-hub-trophy-card ${trophy.unlocked ? "" : "locked"} ${isCardFocused(primaryRowIdx, cardIdx) ? "focused" : ""}`}
+                className={`ps-hub-card ps-hub-trophy-card interactive ${trophy.unlocked ? "" : "locked"} ${isCardFocused(primaryRowIdx, cardIdx) ? "focused" : ""}`}
                 onMouseEnter={() => {
                   if (isFocused) {
                     setFocusedRow(primaryRowIdx);
@@ -1346,30 +1448,72 @@ export function GameHubSection({
                 }}
               >
                 <div className="ps-hub-trophy-top">
-                  <SafeImage
-                    src={iconSrc}
-                    alt={trophy.title}
-                    className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
-                    fallback={
-                      <span className={`ps-trophy-medal ${tierClassName(trophy.tier)}`}>
-                        <Award size={18} strokeWidth={1.7} />
-                      </span>
-                    }
-                  />
+                  {isMasked ? (
+                    <span className="ps-trophy-medal ps-trophy-hidden-medal">
+                      <EyeOff size={18} strokeWidth={1.6} />
+                    </span>
+                  ) : (
+                    <SafeImage
+                      src={iconSrc}
+                      alt={trophy.title}
+                      className={`ps-trophy-icon-img ${trophy.unlocked ? "" : "locked"}`}
+                      fallback={
+                        <span className={`ps-trophy-medal ${tierClassName(trophy.tier)}`}>
+                          <Award size={18} strokeWidth={1.7} />
+                        </span>
+                      }
+                    />
+                  )}
                   <div className="ps-hub-trophy-meta">
-                    <span className="ps-hub-trophy-title">{trophy.title}</span>
+                    <span className="ps-hub-trophy-title">
+                      {isMasked ? t("trophies.hiddenTrophy") : trophy.title}
+                    </span>
                     <span className="ps-hub-card-sub">
-                      {trophy.unlocked
-                        ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at)}`
-                        : `${t("hub.progress")} ${trophy.progress_current} / ${trophy.progress_target}`}
+                      {isMasked
+                        ? t("trophies.hiddenTrophy")
+                        : trophy.unlocked
+                          ? `${t("hub.unlocked")} ${formatDateOnly(trophy.unlocked_at)}`
+                          : `${t("hub.progress")} ${trophy.progress_current} / ${trophy.progress_target}`}
                     </span>
                   </div>
                 </div>
-                <p className="ps-hub-trophy-desc">{trophy.description}</p>
-                {rarityLabel && (
-                  <div className="ps-hub-trophy-rarity">{rarityLabel}</div>
+                {isMasked ? (
+                  <div className="ps-trophy-spoiler-veil">
+                    <EyeOff size={12} strokeWidth={1.7} />
+                    <span>{t("trophies.hiddenDescHint")}</span>
+                  </div>
+                ) : (
+                  <p className="ps-hub-trophy-desc">{trophy.description}</p>
                 )}
-              </button>
+                <div className="ps-hub-trophy-footer">
+                  {rarityLabel ? (
+                    <span className="ps-hub-trophy-rarity">{rarityLabel}</span>
+                  ) : (
+                    <span />
+                  )}
+                  {isHiddenLocked && (
+                    <button
+                      type="button"
+                      className="ps-trophy-spoiler-btn"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleRevealTrophy(trophy.trophy_id);
+                      }}
+                    >
+                      {isRevealed ? (
+                        <EyeOff size={12} strokeWidth={1.7} />
+                      ) : (
+                        <Eye size={12} strokeWidth={1.7} />
+                      )}
+                      <span>
+                        {isRevealed
+                          ? t("trophies.hideSpoiler")
+                          : t("trophies.revealSpoiler")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
             );
           })}
         </div>

@@ -34,6 +34,7 @@ import type {
   GameModView,
   GameNewsItemView,
   GameProperties,
+  GameSessionHistoryView,
   GameSwarmStatusView,
   GameTrophiesView,
   GameTrophyProgressRow,
@@ -61,6 +62,7 @@ import type {
   NetworkDiagnosticsView,
   NetworkProbeResultView,
   PeerdeckCircleView,
+  PlaySessionRecordView,
   PlaySessionView,
   PlaytimeAnalyticsView,
   PowerActionCountdownEvent,
@@ -1111,7 +1113,8 @@ function createInitialDemoStore(): DemoStore {
           unlocked_at: null,
           progress_current: 640,
           progress_target: 1000,
-          rarity_percent: 5.4
+          rarity_percent: 5.4,
+          hidden: true
         },
         {
           trophy_id: "sf-bronze-5",
@@ -1122,7 +1125,8 @@ function createInitialDemoStore(): DemoStore {
           unlocked_at: null,
           progress_current: 0,
           progress_target: 1,
-          rarity_percent: 38.7
+          rarity_percent: 38.7,
+          hidden: true
         },
         {
           trophy_id: "sf-bronze-6",
@@ -1217,7 +1221,8 @@ function createInitialDemoStore(): DemoStore {
           unlocked_at: null,
           progress_current: 0,
           progress_target: 1,
-          rarity_percent: 4.9
+          rarity_percent: 4.9,
+          hidden: true
         },
         {
           trophy_id: "vd-bronze-3",
@@ -1301,7 +1306,8 @@ function createInitialDemoStore(): DemoStore {
           unlocked_at: null,
           progress_current: 1,
           progress_target: 6,
-          rarity_percent: 5.8
+          rarity_percent: 5.8,
+          hidden: true
         },
         {
           trophy_id: "op-silver-2",
@@ -6952,5 +6958,70 @@ export async function getWindowChromeInfo(): Promise<WindowChromeInfoView> {
     platform: isMac ? "macos" : "windows",
     custom_controls: !isMac,
     macos_overlay_inset: isMac
+  };
+}
+
+export async function listGameSessions(
+  gameId: string | null = null,
+  limit = 10
+): Promise<GameSessionHistoryView> {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 10)));
+  if (isTauriRuntime()) {
+    return invoke<GameSessionHistoryView>("list_game_sessions", {
+      gameId: gameId ?? null,
+      limit: safeLimit
+    });
+  }
+
+  const nowMs = Date.now();
+  const buildRecord = (
+    id: number,
+    idKey: string,
+    title: string,
+    endedHoursAgo: number,
+    durationSeconds: number
+  ): PlaySessionRecordView => {
+    const endedMs = nowMs - endedHoursAgo * 3_600_000;
+    const startedMs = endedMs - durationSeconds * 1000;
+    return {
+      id,
+      game_id: idKey,
+      game_title: title,
+      started_at: new Date(startedMs).toISOString(),
+      ended_at: new Date(endedMs).toISOString(),
+      duration_seconds: durationSeconds
+    };
+  };
+
+  const demoSessions: PlaySessionRecordView[] = [
+    buildRecord(106, "starlight-foundry", "Starlight Foundry", 5, 6120),
+    buildRecord(105, "vector-drift-zero", "Vector Drift Zero", 23, 3900),
+    buildRecord(104, "starlight-foundry", "Starlight Foundry", 50, 8460),
+    buildRecord(103, "obsidian-protocol", "Obsidian Protocol", 88, 2700),
+    buildRecord(102, "starlight-foundry", "Starlight Foundry", 118, 4680),
+    buildRecord(101, "vector-drift-zero", "Vector Drift Zero", 142, 3180)
+  ];
+
+  const filtered = gameId
+    ? demoSessions.filter((item) => item.game_id === gameId)
+    : demoSessions;
+
+  const totalSessions = filtered.length;
+  const totalSeconds = filtered.reduce(
+    (sum, item) => sum + item.duration_seconds,
+    0
+  );
+  const longestSeconds = filtered.reduce(
+    (max, item) => Math.max(max, item.duration_seconds),
+    0
+  );
+  const averageSeconds =
+    totalSessions > 0 ? Math.round(totalSeconds / totalSessions) : 0;
+
+  return {
+    sessions: filtered.slice(0, safeLimit),
+    total_sessions: totalSessions,
+    average_session_seconds: averageSeconds,
+    longest_session_seconds: longestSeconds
   };
 }

@@ -9345,6 +9345,344 @@ button.ps-hub-card,
   flex-wrap: wrap;
 }
 
+.ps-hub-sessions-card {
+  width: 318px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ps-hub-sessions-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ps-hub-sessions-stat {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ps-hub-sessions-stat-label {
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ps-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-hub-sessions-stat-val {
+  font-size: 16px;
+  font-weight: 300;
+  color: var(--ps-white);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.ps-hub-sessions-list {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ps-hub-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-hub-session-date {
+  color: var(--ps-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-hub-session-dur {
+  color: var(--ps-text);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.ps-hub-trophy-footer {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ps-hub-trophy-footer .ps-hub-trophy-rarity {
+  margin-top: 0;
+}
+
+.ps-trophy-hidden-medal {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.ps-trophy-spoiler-veil {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  color: var(--ps-text-muted);
+  line-height: 1.35;
+}
+
+.ps-trophy-spoiler-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ps-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.ps-trophy-spoiler-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.ps-trophy-spoiler-btn:focus-visible {
+  outline: 2px solid var(--ps-white);
+  outline-offset: 2px;
+}
+
+.ps-trophy-export-actions {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ps-rarity-card {
+  padding: 14px 18px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ps-rarity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ps-rarity-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ps-text-muted);
+}
+
+.ps-rarity-total {
+  font-size: 12px;
+  color: var(--ps-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-rarity-bar {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.ps-rarity-seg {
+  min-width: 6px;
+  height: 100%;
+  transition: flex-grow 220ms ease;
+}
+
+.ps-rarity-seg-ultra {
+  background: #ffffff;
+}
+
+.ps-rarity-seg-very {
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.ps-rarity-seg-rare {
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.ps-rarity-seg-common {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.ps-rarity-legend {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ps-rarity-legend-item {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ps-rarity-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.ps-rarity-legend-label {
+  color: var(--ps-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-rarity-legend-val {
+  margin-left: auto;
+  color: var(--ps-white);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-trophy-recent-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ps-trophy-recent-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ps-trophy-hidden-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ps-trophy-hidden-row {
+  opacity: 0.88;
+}
+
+.ps-activity-sessions-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ps-activity-sessions-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ps-activity-sessions-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--ps-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-activity-sessions-summary strong {
+  color: var(--ps-white);
+  font-weight: 500;
+}
+
+.ps-session-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ps-session-log-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ps-session-log-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ps-session-log-game {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ps-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-session-log-date {
+  font-size: 11.5px;
+  color: var(--ps-text-muted);
+}
+
+.ps-session-log-dur {
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--ps-white);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .ps-rarity-legend {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ps-img-skeleton {
     animation: none;
@@ -9353,7 +9691,9 @@ button.ps-hub-card,
 
   :where(.ps-safe-img),
   .ps-store-spotlight-dot,
-  .ps-dl-mirror-btn {
+  .ps-dl-mirror-btn,
+  .ps-trophy-spoiler-btn,
+  .ps-rarity-seg {
     transition: none;
   }
 }
