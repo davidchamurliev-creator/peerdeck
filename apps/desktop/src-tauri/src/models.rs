@@ -592,6 +592,15 @@ pub struct StoreGameGroupView {
     pub primary_game_id: Option<String>,
     pub primary_download_key: Option<String>,
     pub primary_source_name: String,
+    #[serde(default)]
+    pub has_instant_play: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshArtworkResultView {
+    pub scanned: usize,
+    pub updated: usize,
+    pub remaining_missing: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

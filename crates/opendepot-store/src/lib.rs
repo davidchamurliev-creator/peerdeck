@@ -45,6 +45,33 @@ pub fn clamp_personal_rating(rating: u8) -> u8 {
     rating.min(5)
 }
 
+pub const INSTANT_PLAY_KEYWORDS: &[&str] = &[
+    "portable",
+    "pre-installed",
+    "preinstalled",
+    "pre installed",
+    "steamrip",
+    "steam rip",
+    "insaneramzes",
+    "0xdeadc0de",
+    "unpacked",
+    "no-install",
+    "no install",
+    "direct play",
+    "распакован",
+    "портатив",
+    "без установк",
+];
+
+pub fn is_instant_play_release_title(raw_title: &str) -> bool {
+    let lower = raw_title.to_lowercase();
+    INSTANT_PLAY_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn external_release_is_instant_play(raw_title: &str, source_name: &str) -> bool {
+    is_instant_play_release_title(raw_title) || is_instant_play_release_title(source_name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SourceSyncState {
     pub max_source_seq: u64,
@@ -315,6 +342,8 @@ pub struct StoreGroupSummary {
     pub primary_download_key: String,
     pub primary_source_id: String,
     pub primary_source_name: String,
+    #[serde(default)]
+    pub has_instant_play: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +367,8 @@ pub struct StoreSearchFilter {
     pub min_size_bytes: Option<u64>,
     pub max_size_bytes: Option<u64>,
     pub controller_only: bool,
+    #[serde(default)]
+    pub instant_play_only: bool,
     pub limit: usize,
     pub offset: usize,
 }
@@ -673,6 +704,7 @@ impl Store {
                 hero_url TEXT,
                 summary TEXT,
                 genres_json TEXT NOT NULL DEFAULT '[]',
+                is_instant_play INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (source_id) REFERENCES external_sources(source_id) ON DELETE CASCADE
             );
 
@@ -790,10 +822,21 @@ impl Store {
             "load_order",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        if ensure_column_exists_added(
+            &conn,
+            "external_downloads",
+            "is_instant_play",
+            "INTEGER NOT NULL DEFAULT 0",
+        )? {
+            backfill_external_instant_play(&conn)?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_metadata_cache_controller
                 ON metadata_cache(normalized_title)
-                WHERE controller_support IS NOT NULL AND TRIM(controller_support) != '';",
+                WHERE controller_support IS NOT NULL AND TRIM(controller_support) != '';
+            CREATE INDEX IF NOT EXISTS idx_ext_dl_instant_play
+                ON external_downloads(normalized_title)
+                WHERE is_instant_play = 1;",
         )?;
         Ok(())
     }
@@ -1948,8 +1991,9 @@ impl Store {
                 "INSERT INTO external_downloads (
                     download_key, source_id, source_name, raw_title, clean_title,
                     normalized_title, file_size_text, file_size_bytes, uris_json,
-                    upload_date, steam_app_id, cover_url, hero_url, summary, genres_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    upload_date, steam_app_id, cover_url, hero_url, summary, genres_json,
+                    is_instant_play
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(download_key) DO UPDATE SET
                     source_id = excluded.source_id,
                     source_name = excluded.source_name,
@@ -1964,7 +2008,8 @@ impl Store {
                     cover_url = excluded.cover_url,
                     hero_url = excluded.hero_url,
                     summary = excluded.summary,
-                    genres_json = excluded.genres_json",
+                    genres_json = excluded.genres_json,
+                    is_instant_play = excluded.is_instant_play",
             )?;
             let mut insert_fts = tx.prepare(
                 "INSERT INTO external_downloads_fts (
@@ -1983,6 +2028,14 @@ impl Store {
                 } else {
                     serde_json::to_string(&entry.genres)?
                 };
+                let is_instant_play = if external_release_is_instant_play(
+                    &entry.raw_title,
+                    &entry.source_name,
+                ) {
+                    1i64
+                } else {
+                    0i64
+                };
                 insert_dl.execute(params![
                     entry.download_key,
                     source_id,
@@ -1998,7 +2051,8 @@ impl Store {
                     entry.cover_url,
                     entry.hero_url,
                     entry.summary,
-                    genres_json
+                    genres_json,
+                    is_instant_play
                 ])?;
                 insert_fts.execute(params![
                     entry.download_key,
@@ -2061,6 +2115,7 @@ impl Store {
             min_size_bytes: None,
             max_size_bytes: None,
             controller_only: false,
+            instant_play_only: false,
             limit,
             offset,
         };
@@ -2087,6 +2142,7 @@ impl Store {
             min_size_bytes: None,
             max_size_bytes: None,
             controller_only: false,
+            instant_play_only: false,
             limit,
             offset,
         };
@@ -2136,6 +2192,7 @@ impl Store {
                 filter.min_size_bytes,
                 filter.max_size_bytes,
                 filter.controller_only,
+                filter.instant_play_only,
                 exclude_json.as_deref(),
                 order_clause,
                 clamped_limit,
@@ -2154,6 +2211,7 @@ impl Store {
                 filter.min_size_bytes,
                 filter.max_size_bytes,
                 filter.controller_only,
+                filter.instant_play_only,
                 exclude_json.as_deref(),
                 order_clause,
                 clamped_limit,
@@ -2173,6 +2231,7 @@ impl Store {
             filter.min_size_bytes,
             filter.max_size_bytes,
             filter.controller_only,
+            filter.instant_play_only,
             exclude_json.as_deref(),
             order_clause,
             clamped_limit,
@@ -2229,6 +2288,7 @@ impl Store {
                     MAX(d.steam_app_id) OVER (PARTITION BY d.normalized_title) AS any_steam_app_id,
                     MAX(CASE WHEN d.genres_json != '[]' AND d.genres_json != '' THEN d.genres_json END)
                         OVER (PARTITION BY d.normalized_title) AS any_genres_json,
+                    MAX(d.is_instant_play) OVER (PARTITION BY d.normalized_title) AS has_instant_play,
                     ROW_NUMBER() OVER (
                         PARTITION BY d.normalized_title
                         ORDER BY
@@ -2261,7 +2321,8 @@ impl Store {
                     r.latest_upload_date,
                     r.download_key AS primary_download_key,
                     r.source_id AS primary_source_id,
-                    r.source_name AS primary_source_name
+                    r.source_name AS primary_source_name,
+                    r.has_instant_play
                 FROM ranked r
                 LEFT JOIN metadata_cache mc ON mc.normalized_title = r.normalized_title
                 LEFT JOIN source_stats ss ON ss.normalized_title = r.normalized_title
@@ -2281,7 +2342,8 @@ impl Store {
                 latest_upload_date,
                 primary_download_key,
                 primary_source_id,
-                primary_source_name
+                primary_source_name,
+                has_instant_play
             FROM grouped
             ORDER BY
                 (CASE WHEN hero_url IS NOT NULL AND TRIM(hero_url) != '' THEN 400 ELSE 0 END)
@@ -2314,6 +2376,38 @@ impl Store {
             map_featured_store_candidate_row,
         )?;
         collect_rows(rows)
+    }
+
+    pub fn list_external_titles_missing_cover(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.lock_conn()?;
+        let clamped_limit = limit.clamp(1, 10_000);
+        let mut stmt = conn.prepare(
+            "SELECT
+                d.normalized_title,
+                MIN(d.clean_title) AS clean_title
+             FROM external_downloads d
+             LEFT JOIN metadata_cache mc ON mc.normalized_title = d.normalized_title
+             GROUP BY d.normalized_title
+             HAVING MAX(CASE WHEN d.cover_url IS NOT NULL AND TRIM(d.cover_url) != '' THEN 1 ELSE 0 END) = 0
+                AND MAX(CASE WHEN mc.cover_url IS NOT NULL AND TRIM(mc.cover_url) != '' THEN 1 ELSE 0 END) = 0
+             ORDER BY
+                MAX(d.upload_date) DESC,
+                COUNT(*) DESC,
+                MIN(d.clean_title) COLLATE NOCASE ASC,
+                d.normalized_title ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![u64_to_i64(clamped_limit as u64)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn list_external_options_for_title(
@@ -3275,6 +3369,16 @@ fn ensure_column_exists(
     column: &str,
     column_def: &str,
 ) -> Result<(), StoreError> {
+    let _ = ensure_column_exists_added(conn, table, column, column_def)?;
+    Ok(())
+}
+
+fn ensure_column_exists_added(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<bool, StoreError> {
     let exists = {
         let pragma = format!("PRAGMA table_info({table})");
         let mut stmt = conn.prepare(&pragma)?;
@@ -3290,10 +3394,39 @@ fn ensure_column_exists(
         found
     };
     if exists {
-        return Ok(());
+        return Ok(false);
     }
     let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
     conn.execute(&alter, [])?;
+    Ok(true)
+}
+
+fn backfill_external_instant_play(conn: &Connection) -> Result<(), StoreError> {
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT download_key, raw_title, source_name FROM external_downloads",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in mapped {
+            out.push(item?);
+        }
+        out
+    };
+    let mut update_stmt = conn.prepare(
+        "UPDATE external_downloads SET is_instant_play = 1 WHERE download_key = ?1",
+    )?;
+    for (download_key, raw_title, source_name) in rows {
+        if external_release_is_instant_play(&raw_title, &source_name) {
+            update_stmt.execute(params![download_key])?;
+        }
+    }
     Ok(())
 }
 
@@ -4282,6 +4415,7 @@ fn build_external_grouped_sql(
                 MAX(d.steam_app_id) OVER (PARTITION BY d.normalized_title) AS any_steam_app_id,
                 MAX(CASE WHEN d.genres_json != '[]' AND d.genres_json != '' THEN d.genres_json END)
                     OVER (PARTITION BY d.normalized_title) AS any_genres_json,
+                MAX(d.is_instant_play) OVER (PARTITION BY d.normalized_title) AS has_instant_play,
                 ROW_NUMBER() OVER (
                     PARTITION BY d.normalized_title
                     ORDER BY
@@ -4321,7 +4455,8 @@ fn build_external_grouped_sql(
                 r.latest_upload_date,
                 r.download_key AS primary_download_key,
                 r.source_id AS primary_source_id,
-                r.source_name AS primary_source_name
+                r.source_name AS primary_source_name,
+                r.has_instant_play
             FROM ranked r
             LEFT JOIN metadata_cache mc ON mc.normalized_title = r.normalized_title
             LEFT JOIN source_stats ss ON ss.normalized_title = r.normalized_title
@@ -4342,6 +4477,7 @@ fn build_external_grouped_sql(
             primary_download_key,
             primary_source_id,
             primary_source_name,
+            has_instant_play,
             COUNT(*) OVER() AS total_count
         FROM grouped
         ORDER BY {order_clause}
@@ -4364,6 +4500,7 @@ fn execute_external_grouped_query(
     min_size_bytes: Option<u64>,
     max_size_bytes: Option<u64>,
     controller_only: bool,
+    instant_play_only: bool,
     exclude_json: Option<&str>,
     order_clause: &str,
     limit: usize,
@@ -4405,6 +4542,9 @@ fn execute_external_grouped_query(
             "mc_ctrl.controller_support IS NOT NULL AND TRIM(mc_ctrl.controller_support) != ''"
                 .to_string(),
         );
+    }
+    if instant_play_only {
+        where_clauses.push("d.is_instant_play = 1".to_string());
     }
     if let Some(sid) = source_id {
         filter_params.push(Value::Text(sid.to_string()));
@@ -4621,7 +4761,8 @@ fn map_store_group_summary_row(
     let primary_download_key: String = row.get(11)?;
     let primary_source_id: String = row.get(12)?;
     let primary_source_name: String = row.get(13)?;
-    let total_count: i64 = row.get(14)?;
+    let has_instant_play: i64 = row.get(14)?;
+    let total_count: i64 = row.get(15)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
@@ -4647,6 +4788,7 @@ fn map_store_group_summary_row(
                 primary_download_key,
                 primary_source_id,
                 primary_source_name,
+                has_instant_play: has_instant_play != 0,
             },
             usize::try_from(total_count).unwrap_or(0),
         ))
@@ -4670,6 +4812,7 @@ fn map_featured_store_candidate_row(
     let primary_download_key: String = row.get(11)?;
     let primary_source_id: String = row.get(12)?;
     let primary_source_name: String = row.get(13)?;
+    let has_instant_play: i64 = row.get(14)?;
 
     Ok((|| {
         let genres: Vec<String> = serde_json::from_str(&genres_json)?;
@@ -4696,6 +4839,7 @@ fn map_featured_store_candidate_row(
                 primary_download_key,
                 primary_source_id,
                 primary_source_name,
+                has_instant_play: has_instant_play != 0,
             },
             distinct_source_count: parsed_distinct,
         })
@@ -7150,6 +7294,7 @@ mod tests {
                 min_size_bytes: Some(min_bytes),
                 max_size_bytes: Some(max_bytes),
                 controller_only: true,
+                instant_play_only: false,
                 limit: 20,
                 offset: 0,
             })
@@ -7188,6 +7333,7 @@ mod tests {
                 min_size_bytes: Some(min_bytes),
                 max_size_bytes: Some(max_bytes),
                 controller_only: true,
+                instant_play_only: false,
                 limit: 20,
                 offset: 0,
             })
@@ -8086,5 +8232,209 @@ mod tests {
 
         let default_capped = store_prune.list_game_sessions(None, 0).unwrap();
         assert_eq!(default_capped.sessions.len(), 20);
+    }
+
+    #[test]
+    fn search_store_groups_filtered_instant_play_detection_and_exact_count() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        for (sid, name) in [
+            ("ext-fitgirl", "FitGirl Repacks"),
+            ("ext-steamrip", "SteamRIP"),
+            ("ext-community", "Community"),
+        ] {
+            store
+                .upsert_external_source(&ExternalSourceRecord {
+                    source_id: sid.to_string(),
+                    name: name.to_string(),
+                    url: format!("https://example.org/{sid}.json"),
+                    entry_count: 1,
+                    last_synced_at: now,
+                })
+                .unwrap();
+        }
+
+        let make_entry = |key: &str,
+                          sid: &str,
+                          sname: &str,
+                          raw: &str,
+                          clean: &str,
+                          date: &str,
+                          cover: Option<&str>| ExternalDownloadRecord {
+            download_key: key.to_string(),
+            source_id: sid.to_string(),
+            source_name: sname.to_string(),
+            raw_title: raw.to_string(),
+            clean_title: clean.to_string(),
+            normalized_title: normalize_game_title(clean),
+            file_size_text: "10 GB".to_string(),
+            file_size_bytes: 10_000_000_000,
+            uris: vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string()],
+            upload_date: Some(date.to_string()),
+            steam_app_id: None,
+            cover_url: cover.map(str::to_string),
+            hero_url: None,
+            summary: None,
+            genres: vec!["Action".to_string()],
+        };
+
+        store
+            .replace_external_downloads(
+                "ext-fitgirl",
+                &[
+                    make_entry(
+                        "k-repack-only",
+                        "ext-fitgirl",
+                        "FitGirl Repacks",
+                        "Repack Only Saga [FitGirl Repack]",
+                        "Repack Only Saga",
+                        "2026-12-24",
+                        None,
+                    ),
+                    make_entry(
+                        "k-mixed-repack",
+                        "ext-fitgirl",
+                        "FitGirl Repacks",
+                        "Hybrid Quest [FitGirl Repack]",
+                        "Hybrid Quest",
+                        "2026-12-23",
+                        Some("https://cdn.example.org/hybrid.jpg"),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        store
+            .replace_external_downloads(
+                "ext-steamrip",
+                &[make_entry(
+                    "k-steamrip",
+                    "ext-steamrip",
+                    "SteamRIP",
+                    "SteamRip Runner v1.2",
+                    "SteamRip Runner",
+                    "2026-12-22",
+                    None,
+                )],
+            )
+            .unwrap();
+
+        store
+            .replace_external_downloads(
+                "ext-community",
+                &[
+                    make_entry(
+                        "k-portable",
+                        "ext-community",
+                        "Community",
+                        "Portable Blade [Portable]",
+                        "Portable Blade",
+                        "2026-12-21",
+                        None,
+                    ),
+                    make_entry(
+                        "k-ru",
+                        "ext-community",
+                        "Community",
+                        "Ru Horizon [Распакованная версия]",
+                        "Ru Horizon",
+                        "2026-12-20",
+                        None,
+                    ),
+                    make_entry(
+                        "k-mixed-portable",
+                        "ext-community",
+                        "Community",
+                        "Hybrid Quest [Pre-Installed]",
+                        "Hybrid Quest",
+                        "2026-12-19",
+                        None,
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let (all_items, all_total) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                sort: "title".to_string(),
+                limit: 20,
+                offset: 0,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(all_total, 5);
+        assert_eq!(all_items.len(), 5);
+
+        let by_norm: BTreeMap<String, bool> = all_items
+            .iter()
+            .map(|g| (g.normalized_title.clone(), g.has_instant_play))
+            .collect();
+        assert_eq!(by_norm.get("repack only saga"), Some(&false));
+        assert_eq!(by_norm.get("hybrid quest"), Some(&true));
+        assert_eq!(by_norm.get("steamrip runner"), Some(&true));
+        assert_eq!(by_norm.get("portable blade"), Some(&true));
+        assert_eq!(by_norm.get("ru horizon"), Some(&true));
+
+        let (ip_page1, ip_total1) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                sort: "title".to_string(),
+                instant_play_only: true,
+                limit: 2,
+                offset: 0,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(ip_total1, 4);
+        assert_eq!(ip_page1.len(), 2);
+        assert!(ip_page1.iter().all(|g| g.has_instant_play));
+        assert!(ip_page1.iter().all(|g| g.normalized_title != "repack only saga"));
+
+        let (ip_page2, ip_total2) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                sort: "title".to_string(),
+                instant_play_only: true,
+                limit: 2,
+                offset: 2,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(ip_total2, 4);
+        assert_eq!(ip_page2.len(), 2);
+        assert!(ip_page2.iter().all(|g| g.has_instant_play));
+
+        let (ip_empty_page, ip_total_oob) = store
+            .search_store_groups_filtered(&StoreSearchFilter {
+                sort: "title".to_string(),
+                instant_play_only: true,
+                limit: 2,
+                offset: 10,
+                ..StoreSearchFilter::default()
+            })
+            .unwrap();
+        assert_eq!(ip_total_oob, 4);
+        assert!(ip_empty_page.is_empty());
+
+        let missing = store.list_external_titles_missing_cover(50).unwrap();
+        let missing_norms: Vec<&str> = missing.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(missing_norms.len(), 4);
+        assert!(!missing_norms.contains(&"hybrid quest"));
+        assert!(missing_norms.contains(&"repack only saga"));
+        assert!(missing_norms.contains(&"steamrip runner"));
+        assert!(missing_norms.contains(&"portable blade"));
+        assert!(missing_norms.contains(&"ru horizon"));
+
+        store
+            .upsert_cached_metadata(&CachedGameMetadata {
+                normalized_title: "portable blade".to_string(),
+                resolved_title: "Portable Blade".to_string(),
+                cover_url: Some("https://cdn.example.org/portable.jpg".to_string()),
+                fetched_at: now,
+                ..CachedGameMetadata::default()
+            })
+            .unwrap();
+        let missing_after = store.list_external_titles_missing_cover(50).unwrap();
+        assert_eq!(missing_after.len(), 3);
+        assert!(missing_after.iter().all(|(n, _)| n != "portable blade"));
     }
 }

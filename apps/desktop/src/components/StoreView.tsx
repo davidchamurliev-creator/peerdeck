@@ -8,11 +8,14 @@ import {
   FileDown,
   FileJson,
   Gamepad2,
+  HardDrive,
   Keyboard,
   RefreshCw,
+  RotateCcw,
   Share2,
   ShieldCheck,
-  X
+  X,
+  Zap
 } from "lucide-react";
 import * as api from "../api/client";
 import type {
@@ -32,7 +35,14 @@ import { SafeImage } from "./SafeImage";
 
 type StoreSortMode = "recent" | "title" | "sources" | "size";
 type StoreTrustFilter = "" | "verified" | "external";
-type StoreSizeFilter = "" | "under5" | "5to25" | "25to60" | "60plus";
+type StoreSizeFilter =
+  | ""
+  | "under5"
+  | "under10"
+  | "under30"
+  | "5to25"
+  | "25to60"
+  | "60plus";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -43,6 +53,10 @@ function resolveSizeBounds(sizeFilter: StoreSizeFilter): {
   switch (sizeFilter) {
     case "under5":
       return { max_size_bytes: 5 * GIB };
+    case "under10":
+      return { max_size_bytes: 10 * GIB };
+    case "under30":
+      return { max_size_bytes: 30 * GIB };
     case "5to25":
       return { min_size_bytes: 5 * GIB, max_size_bytes: 25 * GIB };
     case "25to60":
@@ -139,7 +153,10 @@ export function StoreView({
   const [trustFilter, setTrustFilter] = useState<StoreTrustFilter>("");
   const [sizeFilter, setSizeFilter] = useState<StoreSizeFilter>("");
   const [controllerOnly, setControllerOnly] = useState(false);
+  const [instantPlayOnly, setInstantPlayOnly] = useState(false);
   const [wishlistOnly, setWishlistOnly] = useState(false);
+  const [refreshingArtwork, setRefreshingArtwork] = useState(false);
+  const [artworkReloadNonce, setArtworkReloadNonce] = useState(0);
   const [sortBy, setSortBy] = useState<StoreSortMode>("recent");
   const [searchFilter, setSearchFilter] = useState(() => initialSearchQuery);
   const [debouncedQuery, setDebouncedQuery] = useState(() =>
@@ -219,7 +236,7 @@ export function StoreView({
     return () => {
       active = false;
     };
-  }, [open, sources.length, catalogVersion]);
+  }, [open, sources.length, catalogVersion, artworkReloadNonce]);
 
   useEffect(() => {
     if (!open || sources.length === 0) {
@@ -344,6 +361,7 @@ export function StoreView({
     trustFilter === "" &&
     sizeFilter === "" &&
     !controllerOnly &&
+    !instantPlayOnly &&
     !wishlistOnly;
 
   const showSpotlight = isSpotlightIdle && spotlightItems.length > 0;
@@ -463,7 +481,8 @@ export function StoreView({
               min_size_bytes: sizeBounds.min_size_bytes,
               max_size_bytes: sizeBounds.max_size_bytes,
               controller_only: controllerOnly || undefined,
-              trust_filter: trustFilter || null
+              trust_filter: trustFilter || null,
+              instantPlayOnly: instantPlayOnly || undefined
             })
             .catch(() => ({ total_count: 0, items: [] as StoreGameGroupView[] }))
         )
@@ -522,7 +541,8 @@ export function StoreView({
         min_size_bytes: sizeBounds.min_size_bytes,
         max_size_bytes: sizeBounds.max_size_bytes,
         controller_only: controllerOnly || undefined,
-        trust_filter: trustFilter || null
+        trust_filter: trustFilter || null,
+        instantPlayOnly: instantPlayOnly || undefined
       })
       .then((page) => {
         if (queryRequestIdRef.current !== reqId) {
@@ -565,10 +585,12 @@ export function StoreView({
     trustFilter,
     sizeFilter,
     controllerOnly,
+    instantPlayOnly,
     wishlistOnly,
     wishlist,
     sortBy,
     catalogVersion,
+    artworkReloadNonce,
     sources.length,
     mergeGenres,
     onNotify
@@ -594,7 +616,8 @@ export function StoreView({
         min_size_bytes: sizeBounds.min_size_bytes,
         max_size_bytes: sizeBounds.max_size_bytes,
         controller_only: controllerOnly || undefined,
-        trust_filter: trustFilter || null
+        trust_filter: trustFilter || null,
+        instantPlayOnly: instantPlayOnly || undefined
       })
       .then((page) => {
         if (queryRequestIdRef.current !== reqId) {
@@ -639,6 +662,7 @@ export function StoreView({
     trustFilter,
     sizeFilter,
     controllerOnly,
+    instantPlayOnly,
     sortBy,
     items.length,
     mergeGenres
@@ -1189,6 +1213,53 @@ export function StoreView({
     }
   };
 
+  const handleRefreshArtwork = useCallback(async () => {
+    if (refreshingArtwork) {
+      return;
+    }
+    setRefreshingArtwork(true);
+    try {
+      const result = await api.refreshMissingArtwork(12);
+      hydratedKeysRef.current.clear();
+      hydrationRetriesRef.current.clear();
+      if (result.updated > 0) {
+        onNotify(
+          "success",
+          t("artwork.updatedCovers").replace("{count}", String(result.updated))
+        );
+        setArtworkReloadNonce((prev) => prev + 1);
+        await onSourcesImported?.();
+      } else {
+        onNotify("info", t("artwork.allUpToDate"));
+      }
+    } catch (error) {
+      onNotify(
+        "error",
+        error instanceof Error ? error.message : t("artwork.refreshFailed")
+      );
+    } finally {
+      setRefreshingArtwork(false);
+    }
+  }, [refreshingArtwork, onNotify, onSourcesImported, lang]);
+
+  const hasActiveQuickFilter =
+    instantPlayOnly ||
+    trustFilter === "verified" ||
+    controllerOnly ||
+    sizeFilter === "under10" ||
+    sizeFilter === "under30";
+
+  const handleResetQuickFilters = useCallback(() => {
+    setInstantPlayOnly(false);
+    if (trustFilter === "verified") {
+      setTrustFilter("");
+    }
+    setControllerOnly(false);
+    if (sizeFilter === "under10" || sizeFilter === "under30") {
+      setSizeFilter("");
+    }
+  }, [trustFilter, sizeFilter]);
+
   if (!open) {
     return null;
   }
@@ -1264,20 +1335,118 @@ export function StoreView({
             </button>
           )}
           {sources.length > 0 && (
-            <button
-              type="button"
-              className="ps-btn ps-btn-sm"
-              onClick={onSyncAll}
-              disabled={syncingAll}
-            >
-              <RefreshCw size={14} />
-              <span>{syncingAll ? t("store.refreshing") : t("store.refreshAll")}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="ps-btn ps-btn-ghost ps-btn-sm"
+                onClick={() => {
+                  handleRefreshArtwork().catch(() => {});
+                }}
+                disabled={refreshingArtwork}
+                title={t("artwork.refreshBtn")}
+              >
+                <RefreshCw
+                  size={14}
+                  className={refreshingArtwork ? "ps-spin" : undefined}
+                />
+                <span>
+                  {refreshingArtwork
+                    ? t("artwork.refreshing")
+                    : t("artwork.refreshBtn")}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ps-btn ps-btn-sm"
+                onClick={onSyncAll}
+                disabled={syncingAll}
+              >
+                <RefreshCw size={14} />
+                <span>
+                  {syncingAll ? t("store.refreshing") : t("store.refreshAll")}
+                </span>
+              </button>
+            </>
           )}
         </div>
       </div>
 
       <div className="ps-store-controls-stage">
+        {sources.length > 0 && (
+          <div
+            className="ps-store-quick-filters"
+            role="group"
+            aria-label={t("store.quickFiltersAria")}
+          >
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${instantPlayOnly ? "active" : ""}`}
+              aria-pressed={instantPlayOnly}
+              onClick={() => setInstantPlayOnly((prev) => !prev)}
+            >
+              <Zap size={13} strokeWidth={1.9} />
+              <span>{t("store.quickFilter.instantPlay")}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${trustFilter === "verified" ? "active" : ""}`}
+              aria-pressed={trustFilter === "verified"}
+              onClick={() =>
+                setTrustFilter((prev) => (prev === "verified" ? "" : "verified"))
+              }
+            >
+              <ShieldCheck size={13} strokeWidth={1.9} />
+              <span>{t("store.quickFilter.verifiedSwarm")}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${controllerOnly ? "active" : ""}`}
+              aria-pressed={controllerOnly}
+              onClick={() => setControllerOnly((prev) => !prev)}
+            >
+              <Gamepad2 size={13} strokeWidth={1.9} />
+              <span>{t("store.quickFilter.controllerReady")}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${sizeFilter === "under10" ? "active" : ""}`}
+              aria-pressed={sizeFilter === "under10"}
+              onClick={() =>
+                setSizeFilter((prev) => (prev === "under10" ? "" : "under10"))
+              }
+            >
+              <HardDrive size={13} strokeWidth={1.85} />
+              <span>{t("store.quickFilter.under10gb")}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`ps-store-filter-pill ${sizeFilter === "under30" ? "active" : ""}`}
+              aria-pressed={sizeFilter === "under30"}
+              onClick={() =>
+                setSizeFilter((prev) => (prev === "under30" ? "" : "under30"))
+              }
+            >
+              <HardDrive size={13} strokeWidth={1.85} />
+              <span>{t("store.quickFilter.under30gb")}</span>
+            </button>
+
+            {hasActiveQuickFilter && (
+              <button
+                type="button"
+                className="ps-store-filter-pill ps-store-filter-pill-reset"
+                onClick={handleResetQuickFilters}
+              >
+                <RotateCcw size={12} strokeWidth={1.9} />
+                <span>{t("store.quickFilter.reset")}</span>
+              </button>
+            )}
+          </div>
+        )}
+
         <form className="ps-store-connect-bar" onSubmit={handleConnect}>
           <textarea
             ref={sourceInputRef}
@@ -1487,20 +1656,12 @@ export function StoreView({
             >
               <option value="">{t("store.filterSizeAny")}</option>
               <option value="under5">{t("store.filterSizeUnder5")}</option>
+              <option value="under10">{t("store.filterSizeUnder10")}</option>
+              <option value="under30">{t("store.filterSizeUnder30")}</option>
               <option value="5to25">{t("store.filterSize5to25")}</option>
               <option value="25to60">{t("store.filterSize25to60")}</option>
               <option value="60plus">{t("store.filterSize60Plus")}</option>
             </select>
-
-            <button
-              type="button"
-              className={`ps-store-filter-pill ${controllerOnly ? "active" : ""}`}
-              aria-pressed={controllerOnly}
-              onClick={() => setControllerOnly((prev) => !prev)}
-            >
-              <Gamepad2 size={14} strokeWidth={1.75} />
-              <span>{t("store.filterController")}</span>
-            </button>
 
             <button
               type="button"
@@ -1823,6 +1984,12 @@ export function StoreView({
                                   </div>
                                 }
                               />
+                              {group.has_instant_play && (
+                                <span className="ps-store-instant-pill">
+                                  <Zap size={10} strokeWidth={2.2} aria-hidden="true" />
+                                  <span>{t("store.instantPlayBadge")}</span>
+                                </span>
+                              )}
                               {!group.installed && (
                                 <span
                                   className="ps-tile-download-glyph"

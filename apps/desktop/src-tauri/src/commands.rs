@@ -28,7 +28,8 @@ use opendepot_spec::{
 use opendepot_store::{
     DownloadRecord, ExternalSourceRecord, GamePropertiesRecord, InstalledGameRecord, Store,
     StoreSearchFilter, SwarmPeerRecord, WishlistEntryRecord, clamp_personal_rating,
-    clean_release_title, normalize_game_title, parse_upload_or_release_date, validate_play_status,
+    clean_release_title, is_instant_play_release_title, normalize_game_title,
+    parse_upload_or_release_date, validate_play_status,
 };
 use opendepot_trust::{evaluate_manifest, sha256_bytes, verify_source};
 use serde::{Deserialize, Serialize};
@@ -46,8 +47,8 @@ use crate::commands_storage::{
 };
 use crate::external_sources::{
     MAX_LOCAL_JSON_BYTES, fetch_game_completion_time, fetch_hydra_source_json,
-    fetch_steam_game_news, hydrate_batch_metadata, hydrate_rich_game_details,
-    parse_hydra_source_json_bytes,
+    fetch_steam_game_news, hydrate_batch_metadata, hydrate_missing_artwork_batch,
+    hydrate_rich_game_details, parse_hydra_source_json_bytes,
 };
 use crate::installer::{
     compute_working_dir_for_executable, detect_best_game_executable, is_installer_executable,
@@ -63,9 +64,9 @@ use crate::models::{
     GameUpdateStartResult, GamingActivitySummaryView, HydratedMetadataView, InstalledGameView,
     LaunchResult, LocalTorrentInspectView, MagnetHealthView, NetworkDiagnosticsView,
     NetworkProbeResultView, PlaySessionRecordView, PlaySessionView, PlaytimeAnalyticsView,
-    PostExitSyncStatusEvent, SourceReputationView, SourceView, StoreGameGroupView,
-    StoreReleaseOptionView, StoreSearchPageView, SyncResult, TopPlayedGameSummaryView,
-    VerifyResult, WishlistEntryView,
+    PostExitSyncStatusEvent, RefreshArtworkResultView, SourceReputationView, SourceView,
+    StoreGameGroupView, StoreReleaseOptionView, StoreSearchPageView, SyncResult,
+    TopPlayedGameSummaryView, VerifyResult, WishlistEntryView,
 };
 use crate::souvenirs::capture_souvenir_screenshot_blocking;
 use crate::state::{
@@ -3335,6 +3336,7 @@ fn build_peerdeck_store_groups_with_sources(
                         primary_game_id: Some(view.game_id),
                         primary_download_key: None,
                         primary_source_name: view.source_name,
+                        has_instant_play: true,
                     },
                 );
             }
@@ -3346,6 +3348,7 @@ fn build_peerdeck_store_groups_with_sources(
     Ok((list, source_sets))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_external_options_into_peerdeck_groups(
     store: &Store,
     peerdeck_groups: &mut [StoreGameGroupView],
@@ -3353,6 +3356,7 @@ fn merge_external_options_into_peerdeck_groups(
     genre_filter: Option<&str>,
     min_size_bytes: Option<u64>,
     max_size_bytes: Option<u64>,
+    instant_play_only: bool,
 ) -> (HashSet<String>, usize) {
     let mut peerdeck_titles = HashSet::with_capacity(peerdeck_groups.len());
     let mut overlap_count = 0usize;
@@ -3386,6 +3390,12 @@ fn merge_external_options_into_peerdeck_groups(
                     {
                         return false;
                     }
+                    if instant_play_only
+                        && !(is_instant_play_release_title(&opt.raw_title)
+                            || is_instant_play_release_title(&opt.source_name))
+                    {
+                        return false;
+                    }
                     true
                 })
                 .collect();
@@ -3409,6 +3419,7 @@ fn merge_external_options_into_peerdeck_groups(
     (peerdeck_titles, overlap_count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_peerdeck_store_groups(
     store: &Store,
     groups: Vec<StoreGameGroupView>,
@@ -3416,10 +3427,14 @@ fn filter_peerdeck_store_groups(
     max_size_bytes: Option<u64>,
     controller_only: bool,
     trust_mode: Option<&str>,
+    instant_play_only: bool,
 ) -> Vec<StoreGameGroupView> {
     groups
         .into_iter()
         .filter(|group| {
+            if instant_play_only && !group.has_instant_play {
+                return false;
+            }
             if let Some(min_b) = min_size_bytes
                 && group.best_size_bytes < min_b
             {
@@ -3471,6 +3486,7 @@ pub async fn search_store_catalog(
     max_size_bytes: Option<u64>,
     controller_only: Option<bool>,
     trust_filter: Option<String>,
+    instant_play_only: Option<bool>,
 ) -> Result<StoreSearchPageView, String> {
     let q = query.as_deref().unwrap_or("").trim();
     let src_filter = source_id
@@ -3486,6 +3502,7 @@ pub async fn search_store_catalog(
     let page_limit = limit.unwrap_or(48).clamp(1, 200);
     let page_offset = offset.unwrap_or(0);
     let ctrl_only = controller_only.unwrap_or(false);
+    let instant_only = instant_play_only.unwrap_or(false);
     let trust_mode = trust_filter
         .as_deref()
         .map(str::trim)
@@ -3508,6 +3525,7 @@ pub async fn search_store_catalog(
         min_size_bytes,
         max_size_bytes,
         controller_only: ctrl_only,
+        instant_play_only: instant_only,
         limit: lim,
         offset: off,
     };
@@ -3567,6 +3585,7 @@ pub async fn search_store_catalog(
             max_size_bytes,
             ctrl_only,
             trust_mode,
+            instant_only,
         );
         let total_count = peerdeck_groups.len();
         let items = peerdeck_groups
@@ -3605,6 +3624,7 @@ pub async fn search_store_catalog(
         max_size_bytes,
         ctrl_only,
         trust_mode,
+        instant_only,
     );
 
     if trust_mode.is_some_and(|m| m.eq_ignore_ascii_case("verified")) {
@@ -3636,6 +3656,7 @@ pub async fn search_store_catalog(
         genre_filter,
         min_size_bytes,
         max_size_bytes,
+        instant_only,
     );
     sort_store_game_groups(&mut peerdeck_groups, sort_key);
 
@@ -3735,6 +3756,7 @@ fn external_group_to_view(
         primary_game_id: None,
         primary_download_key: Some(group.primary_download_key),
         primary_source_name: group.primary_source_name,
+        has_instant_play: group.has_instant_play,
     }
 }
 
@@ -3940,23 +3962,18 @@ fn mirror_delivery_rank(opt: &StoreReleaseOptionView) -> u8 {
     if opt.protocol.eq_ignore_ascii_case("peerdeck_swarm") {
         return 0;
     }
-    let haystack = format!("{} {}", opt.source_name, opt.raw_title).to_ascii_lowercase();
-    if haystack.contains("portable")
-        || haystack.contains("pre-installed")
-        || haystack.contains("preinstalled")
-        || haystack.contains("pre installed")
-        || haystack.contains("steamrip")
-        || haystack.contains("unpacked")
-    {
+    let haystack = format!("{} {}", opt.source_name, opt.raw_title);
+    if is_instant_play_release_title(&haystack) {
         return 0;
     }
-    if haystack.contains("repack")
-        || haystack.contains("fitgirl")
-        || haystack.contains("dodi")
-        || haystack.contains("xatab")
-        || haystack.contains("elamigos")
-        || haystack.contains("installer")
-        || haystack
+    let lower = haystack.to_ascii_lowercase();
+    if lower.contains("repack")
+        || lower.contains("fitgirl")
+        || lower.contains("dodi")
+        || lower.contains("xatab")
+        || lower.contains("elamigos")
+        || lower.contains("installer")
+        || lower
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|tok| matches!(tok, "setup" | "iso"))
     {
@@ -4975,6 +4992,7 @@ where
                             primary_game_id: Some(stored_entry.entry.game_id.clone()),
                             primary_download_key: None,
                             primary_source_name: stored_source.name.clone(),
+                            has_instant_play: true,
                         },
                         distinct_source_count: 1,
                         swarm_peer_count: swarm_peers,
@@ -5113,6 +5131,139 @@ pub async fn hydrate_store_metadata(
         sgdb_key.as_deref(),
     )
     .await)
+}
+
+fn clamp_refresh_artwork_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(12).clamp(1, 24)
+}
+
+fn collect_missing_artwork_candidates(store: &Store) -> Result<Vec<(String, String)>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+
+    let installed = store.list_installed_games().map_err(|e| e.to_string())?;
+    let all_props = store.list_all_game_properties().unwrap_or_default();
+    let props_map: HashMap<(String, String), GamePropertiesRecord> = all_props
+        .into_iter()
+        .map(|p| ((p.source_id.clone(), p.game_id.clone()), p))
+        .collect();
+
+    for rec in installed {
+        let has_custom_cover = props_map
+            .get(&(rec.source_id.clone(), rec.game_id.clone()))
+            .and_then(|p| p.custom_cover_path.as_deref())
+            .is_some_and(|u| !u.trim().is_empty());
+        if has_custom_cover {
+            continue;
+        }
+        let has_manifest_cover = store
+            .get_manifest(&rec.source_id, &rec.game_id, &rec.version, &rec.platform)
+            .ok()
+            .flatten()
+            .and_then(|m| m.payload.metadata.cover_url)
+            .is_some_and(|u| !u.trim().is_empty());
+        if has_manifest_cover {
+            continue;
+        }
+        let norm = normalize_game_title(&rec.title);
+        if norm.is_empty() {
+            continue;
+        }
+        let has_cached_cover = store
+            .get_cached_metadata(&norm)
+            .ok()
+            .flatten()
+            .and_then(|m| m.cover_url)
+            .is_some_and(|u| !u.trim().is_empty());
+        if has_cached_cover {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            let clean = clean_release_title(&rec.title);
+            let query_title = if clean.is_empty() {
+                rec.title.trim().to_string()
+            } else {
+                clean
+            };
+            candidates.push((norm, query_title));
+        }
+    }
+
+    let ext_missing = store
+        .list_external_titles_missing_cover(10_000)
+        .map_err(|e| e.to_string())?;
+    for (norm, clean_title) in ext_missing {
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        let query_title = if clean_title.trim().is_empty() {
+            norm.clone()
+        } else {
+            clean_title
+        };
+        candidates.push((norm, query_title));
+    }
+
+    Ok(candidates)
+}
+
+#[tauri::command]
+pub async fn refresh_missing_artwork(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<RefreshArtworkResultView, String> {
+    let batch_limit = clamp_refresh_artwork_limit(limit);
+    let candidates = collect_missing_artwork_candidates(&state.store)?;
+    let total_missing = candidates.len();
+    if total_missing == 0 {
+        return Ok(RefreshArtworkResultView {
+            scanned: 0,
+            updated: 0,
+            remaining_missing: 0,
+        });
+    }
+
+    let batch: Vec<(String, String)> = candidates.into_iter().take(batch_limit).collect();
+    let scanned = batch.len();
+    let sgdb_key = state.settings.read().await.steamgriddb_api_key.clone();
+
+    let hydrated = hydrate_missing_artwork_batch(
+        &state.store,
+        &state.hydrating_store_keys,
+        &batch,
+        sgdb_key.as_deref(),
+    )
+    .await;
+
+    let updated = batch
+        .iter()
+        .filter(|(norm, _)| {
+            hydrated.iter().any(|item| {
+                item.normalized_title == *norm && has_non_empty_text(item.cover_url.as_deref())
+            }) || state
+                .store
+                .get_cached_metadata(norm)
+                .ok()
+                .flatten()
+                .and_then(|m| m.cover_url)
+                .is_some_and(|u| !u.trim().is_empty())
+        })
+        .count();
+
+    let remaining_missing = total_missing.saturating_sub(updated);
+
+    if updated > 0
+        && let Ok(views) = state.build_installed_views()
+    {
+        emit_if_window_exists(&app, "library-updated", views);
+    }
+
+    Ok(RefreshArtworkResultView {
+        scanned,
+        updated,
+        remaining_missing,
+    })
 }
 
 #[tauri::command]
@@ -8556,6 +8707,7 @@ mod tests {
                 primary_game_id: None,
                 primary_download_key: Some("k".to_string()),
                 primary_source_name: "Source".to_string(),
+                has_instant_play: false,
             },
             distinct_source_count: sources,
             swarm_peer_count: peers,
@@ -8984,6 +9136,7 @@ mod tests {
             primary_game_id: Some("elden-ring".to_string()),
             primary_download_key: None,
             primary_source_name: "Peerdeck Alpha".to_string(),
+            has_instant_play: true,
         }];
         let mut source_sets: HashMap<String, HashSet<String>> = HashMap::new();
         source_sets.insert(
@@ -8998,6 +9151,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert!(titles.contains("elden ring"));
         assert_eq!(overlaps, 1);
@@ -9514,5 +9668,218 @@ mod tests {
         crate::state::sort_download_views(&mut items);
         let sorted_ids: Vec<&str> = items.iter().map(|(_, v)| v.download_id.as_str()).collect();
         assert_eq!(sorted_ids, vec!["dl-2", "dl-1", "dl-3"]);
+    }
+
+    #[test]
+    fn is_instant_play_release_title_matches_en_and_ru_keywords_and_rejects_repacks() {
+        let positive_cases = [
+            "Hollow Knight [Portable]",
+            "Cyberpunk 2077 Pre-Installed v2.1",
+            "Hades II Preinstalled Edition",
+            "Celeste (Pre Installed)",
+            "Elden Ring SteamRIP Free Download",
+            "Balatro [Steam Rip]",
+            "Alan Wake 2 [InsaneRamZes]",
+            "Starfield [0xdeadc0de]",
+            "Witcher 3 Unpacked Build",
+            "Ori [No-Install]",
+            "Subnautica No Install",
+            "Slay the Spire Direct Play",
+            "Metro Exodus [Распакованная версия]",
+            "STALKER 2 [РАСПАКОВАННАЯ]",
+            "Factorio [Портативная сборка]",
+            "Control (Без установки)",
+        ];
+        for title in positive_cases {
+            assert!(
+                is_instant_play_release_title(title),
+                "expected instant-play match for: {title}"
+            );
+        }
+
+        let negative_cases = [
+            "Hollow Knight [FitGirl Repack]",
+            "Elden Ring [DODI Repack]",
+            "Cyberpunk 2077 Setup.exe v2.1",
+            "The Witcher 3 [ElAmigos ISO]",
+            "Stardew Valley GOG Installer",
+            "Baldur's Gate 3 RePack by xatab",
+            "Hades v1.38",
+        ];
+        for title in negative_cases {
+            assert!(
+                !is_instant_play_release_title(title),
+                "expected non-instant-play for: {title}"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_missing_artwork_limit_clamping_and_candidate_selection() {
+        assert_eq!(clamp_refresh_artwork_limit(None), 12);
+        assert_eq!(clamp_refresh_artwork_limit(Some(0)), 1);
+        assert_eq!(clamp_refresh_artwork_limit(Some(1)), 1);
+        assert_eq!(clamp_refresh_artwork_limit(Some(15)), 15);
+        assert_eq!(clamp_refresh_artwork_limit(Some(24)), 24);
+        assert_eq!(clamp_refresh_artwork_limit(Some(999)), 24);
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let insert_installed = |source_id: &str, game_id: &str, title: &str| {
+            store
+                .upsert_installed_game(&InstalledGameRecord {
+                    source_id: source_id.to_string(),
+                    game_id: game_id.to_string(),
+                    version: "1.0".to_string(),
+                    platform: "windows".to_string(),
+                    title: title.to_string(),
+                    install_path: format!("/games/{game_id}"),
+                    size_bytes: 1_000_000,
+                    playtime_seconds: 0,
+                    last_played_at: None,
+                    installed_at: now,
+                })
+                .unwrap();
+        };
+
+        insert_installed("local-share", "missing-installed", "Alpha Missing");
+        insert_installed("local-share", "empty-cache-installed", "Beta Retry");
+        insert_installed("local-share", "custom-cover-installed", "Gamma Custom");
+        insert_installed("local-share", "cached-cover-installed", "Delta Cached");
+        insert_installed("local-share", "manifest-cover-installed", "Epsilon Manifest");
+
+        store
+            .upsert_game_properties(&GamePropertiesRecord {
+                source_id: "local-share".to_string(),
+                game_id: "custom-cover-installed".to_string(),
+                custom_cover_path: Some("/covers/gamma.png".to_string()),
+                ..GamePropertiesRecord::default()
+            })
+            .unwrap();
+
+        store
+            .upsert_cached_metadata(&opendepot_store::CachedGameMetadata {
+                normalized_title: "beta retry".to_string(),
+                resolved_title: "Beta Retry".to_string(),
+                cover_url: Some("   ".to_string()),
+                fetched_at: now,
+                ..opendepot_store::CachedGameMetadata::default()
+            })
+            .unwrap();
+
+        store
+            .upsert_cached_metadata(&opendepot_store::CachedGameMetadata {
+                normalized_title: "delta cached".to_string(),
+                resolved_title: "Delta Cached".to_string(),
+                cover_url: Some("https://cdn.example.org/delta.jpg".to_string()),
+                fetched_at: now,
+                ..opendepot_store::CachedGameMetadata::default()
+            })
+            .unwrap();
+
+        let manifest_with_cover = ManifestDocument {
+            payload: ManifestPayload {
+                schema_version: SCHEMA_VERSION,
+                source_id: "local-share".to_string(),
+                game_id: "manifest-cover-installed".to_string(),
+                version: "1.0".to_string(),
+                platform: "windows".to_string(),
+                title: "Epsilon Manifest".to_string(),
+                release_date: now,
+                metadata: GameMetadata {
+                    summary: "Summary".to_string(),
+                    genres: vec!["Action".to_string()],
+                    license: "MIT".to_string(),
+                    cover_url: Some("https://cdn.example.org/epsilon.jpg".to_string()),
+                    hero_url: None,
+                    logo_url: None,
+                    external_ids: ExternalIds::default(),
+                },
+                distribution: DistributionInfo {
+                    protocol: "local".to_string(),
+                    torrent_url: None,
+                    magnet_uri: None,
+                    infohash_v1: None,
+                    infohash_v2: None,
+                    iroh_node_id: None,
+                    web_seeds: Vec::new(),
+                    total_size_bytes: 1_000_000,
+                    critical_files: Vec::new(),
+                    files_manifest: Vec::new(),
+                },
+                launch: LaunchConfig {
+                    executable: "game.exe".to_string(),
+                    args: Vec::new(),
+                    working_dir: ".".to_string(),
+                    env: BTreeMap::new(),
+                    prerequisites: Vec::new(),
+                    linux_compat: None,
+                    save_paths: Vec::new(),
+                },
+                mods: Vec::new(),
+            },
+            attestations: Vec::new(),
+        };
+        store.save_manifest(&manifest_with_cover).unwrap();
+
+        store
+            .upsert_external_source(&ExternalSourceRecord {
+                source_id: "ext-src".to_string(),
+                name: "ExtSrc".to_string(),
+                url: "https://example.org/ext.json".to_string(),
+                entry_count: 3,
+                last_synced_at: now,
+            })
+            .unwrap();
+
+        let make_ext = |key: &str, title: &str, cover: Option<&str>, date: &str| {
+            opendepot_store::ExternalDownloadRecord {
+                download_key: key.to_string(),
+                source_id: "ext-src".to_string(),
+                source_name: "ExtSrc".to_string(),
+                raw_title: title.to_string(),
+                clean_title: title.to_string(),
+                normalized_title: normalize_game_title(title),
+                file_size_text: "5 GB".to_string(),
+                file_size_bytes: 5_000_000_000,
+                uris: vec![
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+                ],
+                upload_date: Some(date.to_string()),
+                steam_app_id: None,
+                cover_url: cover.map(str::to_string),
+                hero_url: None,
+                summary: None,
+                genres: vec![],
+            }
+        };
+
+        store
+            .replace_external_downloads(
+                "ext-src",
+                &[
+                    make_ext("k-dup", "Alpha Missing", None, "2026-12-24"),
+                    make_ext("k-ext-miss", "Zeta External Missing", None, "2026-12-23"),
+                    make_ext(
+                        "k-ext-has",
+                        "Eta External Covered",
+                        Some("https://cdn.example.org/eta.jpg"),
+                        "2026-12-22",
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let candidates = collect_missing_artwork_candidates(&store).unwrap();
+        let norms: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(norms.len(), 3);
+        assert!(norms[0..2].contains(&"alpha missing"));
+        assert!(norms[0..2].contains(&"beta retry"));
+        assert_eq!(norms[2], "zeta external missing");
+        assert!(!norms.contains(&"gamma custom"));
+        assert!(!norms.contains(&"delta cached"));
+        assert!(!norms.contains(&"epsilon manifest"));
+        assert!(!norms.contains(&"eta external covered"));
     }
 }

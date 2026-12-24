@@ -73,6 +73,7 @@ import type {
   PostExitSyncStatusEvent,
   PowerActionCountdownEvent,
   RecentTrophyUnlockView,
+  RefreshArtworkResultView,
   RuntimeMetricsView,
   SaveBackupDiffView,
   SaveBackupView,
@@ -185,6 +186,24 @@ function normalizeDemoTitle(title: string): string {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function isInstantPlayDemoRelease(rawTitle: string): boolean {
+  const lower = rawTitle.toLowerCase();
+  if (
+    lower.includes("repack") ||
+    lower.includes("setup") ||
+    lower.includes("installer")
+  ) {
+    return false;
+  }
+  return (
+    lower.includes("portable") ||
+    lower.includes("direct") ||
+    lower.includes("clean") ||
+    lower.includes("pre-installed") ||
+    lower.includes("preinstalled")
+  );
 }
 
 function createInitialDemoStore(): DemoStore {
@@ -1739,7 +1758,7 @@ function createInitialDemoStore(): DemoStore {
       source_id: "src-hydra-community",
       source_name: "Hydra Repack Index",
       download_key: "ext:src-hydra-community:iron-meridian",
-      raw_title: "Iron Meridian Complete Pack v2.4",
+      raw_title: "Iron Meridian Complete Repack (Setup) v2.4",
       protocol: "magnet",
       uri: "magnet:?xt=urn:btih:bb1234bc5678de901234fa5678bc901234de5678",
       file_size_text: "18.4 GB",
@@ -1773,7 +1792,7 @@ function createInitialDemoStore(): DemoStore {
       source_id: "src-hydra-community",
       source_name: "Hydra Repack Index",
       download_key: "ext:src-hydra-community:titan-horizon",
-      raw_title: "Titan Horizon Complete Edition v2.1",
+      raw_title: "Titan Horizon Complete Edition v2.1 Repack (Setup)",
       protocol: "magnet",
       uri: "magnet:?xt=urn:btih:cc1234bc5678de901234fa5678bc901234de5678",
       file_size_text: "68.5 GB",
@@ -4461,6 +4480,9 @@ export async function stopSeedingLocalGame(gameId: string): Promise<void> {
 export async function searchStoreCatalog(
   params?: StoreSearchParams
 ): Promise<StoreSearchPageView> {
+  const instantPlayOnly = Boolean(
+    params?.instantPlayOnly ?? params?.instant_play_only
+  );
   if (isTauriRuntime()) {
     return invoke<StoreSearchPageView>("search_store_catalog", {
       query: params?.query ?? null,
@@ -4472,7 +4494,8 @@ export async function searchStoreCatalog(
       minSizeBytes: params?.min_size_bytes ?? null,
       maxSizeBytes: params?.max_size_bytes ?? null,
       controllerOnly: params?.controller_only ?? null,
-      trustFilter: params?.trust_filter ?? null
+      trustFilter: params?.trust_filter ?? null,
+      instantPlayOnly
     });
   }
 
@@ -4531,12 +4554,14 @@ export async function searchStoreCatalog(
         primary_source_id: game.source_id,
         primary_game_id: game.game_id,
         primary_download_key: null,
-        primary_source_name: game.source_name
+        primary_source_name: game.source_name,
+        has_instant_play: true
       });
     } else {
       existing.option_count += 1;
       existing.source_count = distinctSources;
       existing.installed = existing.installed || isInstalled;
+      existing.has_instant_play = true;
       existing.best_size_bytes = Math.max(existing.best_size_bytes, game.total_size_bytes);
       if (game.release_date && (!existing.latest_upload_date || game.release_date > existing.latest_upload_date)) {
         existing.latest_upload_date = game.release_date;
@@ -4553,6 +4578,7 @@ export async function searchStoreCatalog(
     const hydrated = store.hydratedMeta[norm];
     const existing = groups.get(norm);
     const isInstalled = installedSet.has(norm);
+    const extInstantPlay = isInstantPlayDemoRelease(ext.raw_title);
     if (!existing) {
       groups.set(norm, {
         normalized_title: norm,
@@ -4571,12 +4597,15 @@ export async function searchStoreCatalog(
         primary_source_id: ext.source_id,
         primary_game_id: null,
         primary_download_key: ext.download_key,
-        primary_source_name: ext.source_name
+        primary_source_name: ext.source_name,
+        has_instant_play: extInstantPlay
       });
     } else {
       existing.option_count += 1;
       existing.source_count = distinctSources;
       existing.installed = existing.installed || isInstalled;
+      existing.has_instant_play =
+        Boolean(existing.has_instant_play) || extInstantPlay;
       if (ext.upload_date && (!existing.latest_upload_date || ext.upload_date > existing.latest_upload_date)) {
         existing.latest_upload_date = ext.upload_date;
       }
@@ -4623,6 +4652,10 @@ export async function searchStoreCatalog(
     });
   }
 
+  if (instantPlayOnly) {
+    list = list.filter((item) => Boolean(item.has_instant_play));
+  }
+
   list.sort((a, b) => {
     if (sortMode === "title") {
       return a.title.localeCompare(b.title);
@@ -4650,6 +4683,131 @@ export async function searchStoreCatalog(
   return {
     total_count: list.length,
     items: list.slice(offset, offset + limit)
+  };
+}
+
+export async function refreshMissingArtwork(
+  limit = 12
+): Promise<RefreshArtworkResultView> {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 12)));
+  if (isTauriRuntime()) {
+    return invoke<RefreshArtworkResultView>("refresh_missing_artwork", {
+      limit: safeLimit
+    });
+  }
+
+  const store = getDemoStore();
+  type MissingTarget = {
+    norm: string;
+    title: string;
+    subtitle: string;
+    apply: (cover: string, hero: string) => void;
+  };
+  const targets: MissingTarget[] = [];
+  const seen = new Set<string>();
+
+  for (const installed of store.installed) {
+    if (installed.cover_url && installed.hero_url) {
+      continue;
+    }
+    const norm = normalizeDemoTitle(installed.title);
+    if (seen.has(norm)) {
+      continue;
+    }
+    seen.add(norm);
+    targets.push({
+      norm,
+      title: installed.title,
+      subtitle: installed.version || "Library",
+      apply: (cover, hero) => {
+        if (!installed.cover_url) {
+          installed.cover_url = cover;
+        }
+        if (!installed.hero_url) {
+          installed.hero_url = hero;
+        }
+      }
+    });
+  }
+
+  for (const game of store.games) {
+    if (game.cover_url && game.hero_url) {
+      continue;
+    }
+    const norm = normalizeDemoTitle(game.title);
+    if (seen.has(norm)) {
+      continue;
+    }
+    seen.add(norm);
+    targets.push({
+      norm,
+      title: game.title,
+      subtitle: game.genres[0] ?? game.source_name,
+      apply: (cover, hero) => {
+        if (!game.cover_url) {
+          game.cover_url = cover;
+        }
+        if (!game.hero_url) {
+          game.hero_url = hero;
+        }
+      }
+    });
+  }
+
+  for (const ext of store.externalOptions) {
+    const norm = ext.normalized_title;
+    const hydrated = store.hydratedMeta[norm];
+    if (hydrated?.cover_url && hydrated?.hero_url) {
+      continue;
+    }
+    if (seen.has(norm)) {
+      continue;
+    }
+    seen.add(norm);
+    targets.push({
+      norm,
+      title: ext.title,
+      subtitle: ext.genres[0] ?? ext.source_name,
+      apply: (cover, hero) => {
+        const existing = store.hydratedMeta[norm];
+        store.hydratedMeta[norm] = {
+          normalized_title: norm,
+          steam_app_id: existing?.steam_app_id ?? ext.steam_app_id,
+          resolved_title: existing?.resolved_title ?? ext.title,
+          cover_url: existing?.cover_url ?? cover,
+          hero_url: existing?.hero_url ?? hero,
+          summary: existing?.summary ?? ext.summary,
+          genres: existing?.genres.length ? existing.genres : [...ext.genres]
+        };
+      }
+    });
+  }
+
+  const batch = targets.slice(0, safeLimit);
+  for (const target of batch) {
+    const cover = buildDemoArtworkSvg(
+      target.title,
+      target.subtitle,
+      "#131720",
+      "#252d3c",
+      "#d5dae4",
+      false
+    );
+    const hero = buildDemoArtworkSvg(
+      target.title,
+      target.subtitle,
+      "#0e1118",
+      "#1f2634",
+      "#d5dae4",
+      true
+    );
+    target.apply(cover, hero);
+  }
+
+  return {
+    scanned: batch.length,
+    updated: batch.length,
+    remaining_missing: Math.max(0, targets.length - batch.length)
   };
 }
 

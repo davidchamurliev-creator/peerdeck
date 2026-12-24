@@ -187,6 +187,7 @@ fn main() {
             commands::get_store_featured_highlights,
             commands::get_store_game_options,
             commands::hydrate_store_metadata,
+            commands::refresh_missing_artwork,
             commands::get_store_game_rich_details,
             commands::get_playtime_analytics,
             commands::get_gaming_activity_summary,

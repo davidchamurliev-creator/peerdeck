@@ -58,6 +58,13 @@ export interface StoreGameGroupView {
   primary_game_id: string | null;
   primary_download_key: string | null;
   primary_source_name: string;
+  has_instant_play?: boolean;
+}
+
+export interface RefreshArtworkResultView {
+  scanned: number;
+  updated: number;
+  remaining_missing: number;
 }
 
 export interface StoreSearchPageView {
@@ -76,6 +83,8 @@ export interface StoreSearchParams {
   max_size_bytes?: number;
   controller_only?: boolean;
   trust_filter?: "verified" | "external" | null;
+  instantPlayOnly?: boolean;
+  instant_play_only?: boolean;
 }
 
 export interface DownloadOptionView {

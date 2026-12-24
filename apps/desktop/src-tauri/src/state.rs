@@ -1665,14 +1665,26 @@ impl AppState {
                     let cover = manifest
                         .as_ref()
                         .and_then(|doc| doc.payload.metadata.cover_url.clone())
-                        .or_else(|| cached_meta.as_ref().and_then(|c| c.cover_url.clone()));
+                        .filter(|u| !u.trim().is_empty())
+                        .or_else(|| {
+                            cached_meta
+                                .as_ref()
+                                .and_then(|c| c.cover_url.clone())
+                                .filter(|u| !u.trim().is_empty())
+                        });
                     let hero = manifest
                         .as_ref()
                         .and_then(|doc| doc.payload.metadata.hero_url.clone())
-                        .or_else(|| cached_meta.as_ref().and_then(|c| c.hero_url.clone()));
+                        .filter(|u| !u.trim().is_empty())
+                        .or_else(|| {
+                            cached_meta
+                                .as_ref()
+                                .and_then(|c| c.hero_url.clone())
+                                .filter(|u| !u.trim().is_empty())
+                        });
                     ("external".to_string(), None, cover, hero)
                 } else {
-                    match (source, manifest) {
+                    let (status_str, rev_reason, mut cover, mut hero) = match (source, manifest) {
                         (Some(src), Some(doc)) => {
                             let report =
                                 evaluate_manifest(&src.document, &doc, revocations.as_ref(), now);
@@ -1697,15 +1709,32 @@ impl AppState {
                             };
                             (trust_status_to_string(status), rev_reason, None, None)
                         }
+                    };
+                    let needs_cover = cover.as_deref().is_none_or(|u| u.trim().is_empty());
+                    let needs_hero = hero.as_deref().is_none_or(|u| u.trim().is_empty());
+                    if (needs_cover || needs_hero)
+                        && let Ok(Some(cached_meta)) = self
+                            .store
+                            .get_cached_metadata(&normalize_game_title(&rec.title))
+                    {
+                        if needs_cover {
+                            cover = cached_meta.cover_url.filter(|u| !u.trim().is_empty());
+                        }
+                        if needs_hero {
+                            hero = cached_meta.hero_url.filter(|u| !u.trim().is_empty());
+                        }
                     }
+                    (status_str, rev_reason, cover, hero)
                 };
 
             let props = props_map.get(&(rec.source_id.clone(), rec.game_id.clone()));
             let raw_cover = props
                 .and_then(|p| p.custom_cover_path.as_deref())
+                .filter(|u| !u.trim().is_empty())
                 .or(manifest_cover.as_deref());
             let raw_hero = props
                 .and_then(|p| p.custom_hero_path.as_deref())
+                .filter(|u| !u.trim().is_empty())
                 .or(manifest_hero.as_deref());
 
             let cover_url =

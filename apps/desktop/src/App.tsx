@@ -3818,6 +3818,7 @@ export function App() {
             onUpdateGameCollections={handleUpdateGameCollections}
             onCollectionImported={refreshAll}
             onRefreshLibrary={refreshAll}
+            onArtworkRefreshed={refreshAll}
             onOpenVirtualKeyboard={openVirtualKeyboard}
             onNotify={pushToast}
           />

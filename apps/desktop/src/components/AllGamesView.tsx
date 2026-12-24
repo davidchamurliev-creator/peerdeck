@@ -7,6 +7,7 @@ import {
   Download,
   Keyboard,
   Plus,
+  RefreshCw,
   Star,
   Upload,
   X
@@ -173,6 +174,7 @@ interface AllGamesViewProps {
   ) => Promise<void>;
   onCollectionImported?: () => Promise<void>;
   onRefreshLibrary?: () => Promise<void>;
+  onArtworkRefreshed?: () => Promise<void> | void;
   onOpenVirtualKeyboard?: (config: VirtualKeyboardConfig) => void;
   onNotify?: (tone: "info" | "success" | "error", message: string) => void;
 }
@@ -200,6 +202,7 @@ export function AllGamesView({
   onUpdateGameCollections,
   onCollectionImported,
   onRefreshLibrary,
+  onArtworkRefreshed,
   onOpenVirtualKeyboard,
   onNotify
 }: AllGamesViewProps) {
@@ -221,6 +224,7 @@ export function AllGamesView({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [batchBusy, setBatchBusy] = useState(false);
+  const [refreshingArtwork, setRefreshingArtwork] = useState(false);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -522,6 +526,40 @@ export function AllGamesView({
   const activeCollectionName = filter.startsWith("collection:")
     ? filter.slice("collection:".length)
     : null;
+
+  const handleRefreshArtwork = useCallback(async () => {
+    if (refreshingArtwork) {
+      return;
+    }
+    playFocusTick();
+    setRefreshingArtwork(true);
+    try {
+      const result = await api.refreshMissingArtwork(12);
+      if (result.updated > 0) {
+        await (onArtworkRefreshed ?? onRefreshLibrary)?.();
+        playConfirmChime();
+        onNotify?.(
+          "success",
+          t("artwork.updatedCovers").replace("{count}", String(result.updated))
+        );
+      } else {
+        onNotify?.("info", t("artwork.allUpToDate"));
+      }
+    } catch (error) {
+      onNotify?.(
+        "error",
+        error instanceof Error ? error.message : t("artwork.refreshFailed")
+      );
+    } finally {
+      setRefreshingArtwork(false);
+    }
+  }, [
+    refreshingArtwork,
+    onArtworkRefreshed,
+    onRefreshLibrary,
+    onNotify,
+    lang
+  ]);
 
   const handleExportCollection = useCallback(async () => {
     const targetName = activeCollectionName ?? collections[0] ?? null;
@@ -1152,6 +1190,25 @@ export function AllGamesView({
           </div>
 
           <div className="ps-store-filters">
+            <button
+              type="button"
+              className="ps-btn ps-btn-ghost ps-btn-sm"
+              disabled={refreshingArtwork}
+              onClick={() => {
+                handleRefreshArtwork().catch(() => {});
+              }}
+              title={t("artwork.refreshBtn")}
+            >
+              <RefreshCw
+                size={14}
+                className={refreshingArtwork ? "ps-spin" : undefined}
+              />
+              <span>
+                {refreshingArtwork
+                  ? t("artwork.refreshing")
+                  : t("artwork.refreshBtn")}
+              </span>
+            </button>
             <select
               className="ps-store-select"
               value={sort}

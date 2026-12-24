@@ -518,12 +518,75 @@ pub async fn hydrate_batch_metadata(
         }
     }
 
+    hydrate_metadata_batch_inner(
+        store,
+        in_flight_keys,
+        unique_items,
+        MAX_HYDRATE_BATCH,
+        false,
+        sgdb_key,
+    )
+    .await
+}
+
+pub async fn hydrate_missing_artwork_batch(
+    store: &Arc<Store>,
+    in_flight_keys: &Mutex<HashSet<String>>,
+    items: &[(String, String)],
+    sgdb_key: Option<&str>,
+) -> Vec<HydratedMetadataView> {
+    let mut seen = HashSet::new();
+    let mut unique_items: Vec<(String, String)> = Vec::new();
+    for (raw_norm, raw_query) in items {
+        let norm = normalize_game_title(raw_norm);
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        let trimmed = raw_query.trim();
+        let query_title = if trimmed.is_empty() {
+            norm.clone()
+        } else {
+            trimmed.to_string()
+        };
+        unique_items.push((norm, query_title));
+    }
+
+    let max_batch = unique_items.len().min(24);
+    hydrate_metadata_batch_inner(
+        store,
+        in_flight_keys,
+        unique_items,
+        max_batch,
+        true,
+        sgdb_key,
+    )
+    .await
+}
+
+fn cached_metadata_satisfies(cached: &CachedGameMetadata, require_cover: bool) -> bool {
+    if !require_cover {
+        return true;
+    }
+    cached
+        .cover_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
+}
+
+async fn hydrate_metadata_batch_inner(
+    store: &Arc<Store>,
+    in_flight_keys: &Mutex<HashSet<String>>,
+    unique_items: Vec<(String, String)>,
+    max_batch: usize,
+    require_cover: bool,
+    sgdb_key: Option<&str>,
+) -> Vec<HydratedMetadataView> {
     let mut results = Vec::with_capacity(unique_items.len());
     let mut uncached_candidates = Vec::new();
 
     for (norm, query_title) in unique_items {
         match store.get_cached_metadata(&norm) {
-            Ok(Some(cached)) => {
+            Ok(Some(cached)) if cached_metadata_satisfies(&cached, require_cover) => {
                 results.push(cached_to_view(cached));
             }
             _ => {
@@ -537,7 +600,7 @@ pub async fn hydrate_batch_metadata(
     }
 
     let (claimed, mut in_flight_guard) =
-        claim_in_flight_hydration_keys(in_flight_keys, uncached_candidates, MAX_HYDRATE_BATCH);
+        claim_in_flight_hydration_keys(in_flight_keys, uncached_candidates, max_batch);
     if claimed.is_empty() {
         return results;
     }
@@ -545,7 +608,7 @@ pub async fn hydrate_batch_metadata(
     let mut misses = Vec::with_capacity(claimed.len());
     for (norm, query_title) in claimed {
         match store.get_cached_metadata(&norm) {
-            Ok(Some(cached)) => {
+            Ok(Some(cached)) if cached_metadata_satisfies(&cached, require_cover) => {
                 in_flight_guard.release_key(&norm);
                 results.push(cached_to_view(cached));
             }
